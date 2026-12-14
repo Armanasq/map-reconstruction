@@ -1,0 +1,95 @@
+"""Oxford Spires access: paths, calibration, trajectories, raw sweeps, and per-point de-skewing.
+
+Data root: environment variable SPIRES_ROOT (the dataset's Hugging Face layout: sequences/, ground_truth_map/).
+Calibration: configs/sensor.yaml of the official dataset tools: T_base_lidar = (t = [0, 0, 0.124] m, q_xyzw = [0, 0, 1, 0]),
+a 180 deg rotation about z. Its negative control (identity rotation) puts returns ~0.7 m off the survey (results/survey).
+"""
+import os, re, zipfile
+from pathlib import Path
+import numpy as np
+from scipy.spatial.transform import Rotation
+from .pcd import read_pcd, xyz
+
+ROOT = Path(os.environ.get("SPIRES_ROOT", "data/spires")).expanduser()
+SEQ = {"kb02": "2024-03-12-keble-college-02", "kb03": "2024-03-12-keble-college-03", "kb04": "2024-03-12-keble-college-04",
+       "kb05": "2024-03-12-keble-college-05", "cc02": "2024-03-18-christ-church-02", "oq01": "2024-03-13-observatory-quarter-01",
+       "bl02": "2024-03-14-blenheim-palace-02"}
+SITE = {"kb": "keble-college", "cc": "christ-church", "oq": "observatory-quarter", "bl": "blenheim-palace"}
+T_BASE_LIDAR = np.eye(4)
+T_BASE_LIDAR[:3, :3] = Rotation.from_quat([0, 0, 1, 0]).as_matrix()
+T_BASE_LIDAR[:3, 3] = [0, 0, 0.124]
+
+
+def seq_dir(key):
+    return ROOT / "sequences" / SEQ[key]
+
+
+def tls_path(key):
+    return ROOT / "ground_truth_map" / SITE[key[:2]] / "merged-cloud-1cm.pcd"
+
+
+def tum(path):
+    """TUM trajectory -> (t [s], T [N,4,4]). Quaternions are x, y, z, w (scalar last)."""
+    x = np.loadtxt(path, ndmin=2)
+    T = np.tile(np.eye(4), (len(x), 1, 1))
+    T[:, :3, :3] = Rotation.from_quat(x[:, 4:8]).as_matrix()
+    T[:, :3, 3] = x[:, 1:4]
+    return x[:, 0], T
+
+
+def interp(ts, T, tq, max_gap=0.15):
+    """Poses at times tq: slerp rotation, linear translation. NaN outside the trajectory or across gaps > max_gap s."""
+    tq = np.atleast_1d(np.asarray(tq, float))
+    j = np.clip(np.searchsorted(ts, tq), 1, len(ts) - 1); i = j - 1
+    ok = (tq >= ts[0]) & (tq <= ts[-1]) & (ts[j] - ts[i] <= max_gap)
+    w = np.clip((tq - ts[i]) / np.maximum(ts[j] - ts[i], 1e-12), 0, 1)
+    R0 = Rotation.from_matrix(T[i, :3, :3]); R1 = Rotation.from_matrix(T[j, :3, :3])
+    R = R0 * Rotation.from_rotvec((R0.inv() * R1).as_rotvec() * w[:, None])
+    out = np.tile(np.eye(4), (len(tq), 1, 1))
+    out[:, :3, :3] = R.as_matrix(); out[:, :3, 3] = (1 - w)[:, None] * T[i, :3, 3] + w[:, None] * T[j, :3, 3]
+    out[~ok] = np.nan
+    return out
+
+
+class Sweeps:
+    """Raw LiDAR sweeps of one sequence, read from raw/lidar-clouds.zip without extracting it."""
+
+    def __init__(self, key):
+        self.z = zipfile.ZipFile(seq_dir(key) / "raw/lidar-clouds.zip")
+        self.names = sorted(n for n in self.z.namelist() if n.endswith(".pcd"))
+        self.t = np.array([float(re.search(r"(\d+\.\d+)\.pcd$", n).group(1)) for n in self.names])
+
+    def __len__(self):
+        return len(self.names)
+
+    def __getitem__(self, i):
+        return read_pcd(self.z.read(self.names[i]))
+
+
+def deskew(a, ts, T, T_bl=T_BASE_LIDAR, rmin=1.0, rmax=60.0, single_pose=False):
+    """World points of one sweep, each transformed with the pose at its own timestamp (exact per-point interpolation).
+
+    Returns dict: p (N,3) world points, o (N,3) per-point sensor origins, r range, ring, t, keep (mask into the sweep).
+    single_pose=True uses the sweep's median time for every point (the no-de-skew control).
+    """
+    p = xyz(a); t = a["timestamp"].astype(np.float64); r = np.linalg.norm(p, axis=1)
+    keep = np.isfinite(r) & (r >= rmin) & (r <= rmax)
+    tq = np.full(keep.sum(), np.median(t[keep])) if single_pose else t[keep]
+    G = interp(ts, T, tq) @ T_bl
+    w = np.einsum("nij,nj->ni", G[:, :3, :3], p[keep]) + G[:, :3, 3]
+    ok = np.isfinite(w[:, 0]); idx = np.nonzero(keep)[0][ok]
+    return dict(p=w[ok], o=G[ok, :3, 3], r=r[idx], ring=a["ring"][idx].astype(np.int16), t=t[idx], keep=idx)
+
+
+def dual_duplicate_mask(a, az_tol_deg=0.05):
+    """True for the second copy of an identical dual-return pair (same ring, same azimuth, same range).
+
+    Pairs are found by (ring, azimuth), not by timestamp: the two echoes of one firing carry timestamps ~166.65 us apart
+    (results/survey/survey_dual_returns.json). Differing pairs are both kept.
+    """
+    p = xyz(a); ring = a["ring"].astype(np.int64); r = np.linalg.norm(p, axis=1)
+    az = np.degrees(np.arctan2(p[:, 1], p[:, 0])) % 360
+    o = np.lexsort((az, ring)); dup = np.zeros(len(a), bool)
+    same = (ring[o][1:] == ring[o][:-1]) & (np.diff(az[o]) < az_tol_deg) & (np.abs(np.diff(r[o])) < 1e-4)
+    dup[o[1:][same]] = True
+    return dup
