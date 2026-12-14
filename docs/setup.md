@@ -24,9 +24,11 @@ cd map-reconstruction
 Two files describe the same environment. Use the lock file to get exactly the packages that produced the published results:
 
 ```bash
-micromamba create -n recon3d -f configs/conda-linux-64.lock     # or: conda create -n recon3d --file configs/conda-linux-64.lock
+micromamba create -n recon3d -f configs/conda-linux-64.lock
 micromamba activate recon3d
 ```
+
+With conda, the first line is `conda create -n recon3d --file configs/conda-linux-64.lock`.
 
 `configs/environment.yml` lists only the direct dependencies, so the solver picks the newest compatible versions on the day you run it:
 
@@ -56,7 +58,7 @@ hf download ori-drs/oxford_spires_dataset --repo-type dataset --local-dir data/s
     ground_truth_map/keble-college/merged-cloud-1cm.pcd
 ```
 
-The dataset is licensed [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/) by its authors, for non-commercial use. If you publish results made with it, cite Tao et al. (2025). The full reference is in `CITATION.cff`.
+The dataset is licensed [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/) by its authors, for non-commercial use. If you publish results made with it, cite Tao et al. (2025). The full reference is in [`CITATION.cff`](https://github.com/Armanasq/map-reconstruction/blob/main/CITATION.cff).
 
 ## Check the installation
 
