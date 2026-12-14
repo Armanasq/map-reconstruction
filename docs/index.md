@@ -1,0 +1,51 @@
+---
+hide: [navigation, toc]
+title: Home
+---
+
+<div class="title-page" markdown>
+
+<div class="overline">A course built on the Oxford Spires dataset</div>
+
+# 3D Map Reconstruction from Real Sensor Data
+
+<p class="standfirst">How a handheld LiDAR, three cameras and an inertial sensor become a map of an Oxford college, and how to tell whether that map is right.</p>
+
+The course works through one recording at a time. Each method is derived, implemented and run on the raw data, then scored against a terrestrial laser survey that locates the same walls to a few millimetres. It assumes undergraduate linear algebra and probability and working Python. Nothing about 3D reconstruction is assumed.
+
+<div class="begin" markdown>
+[Begin with Chapter 1](01-what-3d-map-reconstruction-is.md) [Setup](setup.md) [Full outline](toc.md)
+</div>
+
+</div>
+
+## Contents
+
+<ul class="contents">
+<li><span class="part">A</span><span class="name">Foundations</span><span class="chapters">1–5</span></li>
+<li><span class="part">B</span><span class="name">Sensors and the dataset</span><span class="chapters">6–11</span></li>
+<li><span class="part">C</span><span class="name">Measuring a reconstruction</span><span class="chapters">12–13</span></li>
+<li><span class="part">D</span><span class="name">A first map from reference poses</span><span class="chapters">14–15</span></li>
+<li><span class="part">E</span><span class="name">Surface reconstruction and volumetric fusion</span><span class="chapters">16–20</span></li>
+<li><span class="part">F</span><span class="name">Forward-model LiDAR fusion</span><span class="chapters">21–26</span></li>
+<li><span class="part">G</span><span class="name">Estimating the trajectory</span><span class="chapters">27–31</span></li>
+<li><span class="part">H</span><span class="name">Reconstruction from images</span><span class="chapters">32–36</span></li>
+<li><span class="part">I</span><span class="name">Multi-sensor, site-scale mapping</span><span class="chapters">37–40</span></li>
+<li><span class="part">J</span><span class="name">Research practice</span><span class="chapters">41–42</span></li>
+</ul>
+
+Parts A to F form the core: a complete LiDAR reconstruction of one sequence under the dataset's reference trajectory. Part G removes that trajectory. Parts H to J extend to images, several sensors and a whole site.
+
+## How results are marked
+
+<dl class="marks">
+<dt>[I]</dt><dd>Implemented in this course and run on the course data.</dd>
+<dt>[R]</dt><dd>Published code, re-run here under the course protocol.</dd>
+<dt>[P]</dt><dd>Discussed from the paper. The numbers are the authors'.</dd>
+</dl>
+
+A chapter is published when its acceptance tests pass. A test that fails stays in the text, with the measured cause.
+
+## State of the work
+
+Chapter 1 is written, with its three figures. One figure fails an acceptance test, and the chapter shows why. Chapters 2 to 42 are specified in the [outline](toc.md) and not yet written.
