@@ -14,6 +14,8 @@ SCENE.json
            {"line": npz (xyz, ordered), radius, color, strength}   an emissive tube
            {"plane": png, corners: [[x,y,z] x 4] (image u,v = 0,0 / 1,0 / 1,1 / 0,1), strength}
   markers  list of {xyz, radius, color} emissive spheres (used by the camera smoke test)
+  path     optional fly-through {fps, frames: [{loc, target}, ...]}: one camera key per frame. out ending in .mp4 writes an
+           H.264 video with Blender's own FFmpeg; any other out is a prefix for numbered PNG frames (out0001.png, ...).
 Every npz holds float32 'xyz' (or 'verts' + 'faces') in the figure's local frame and optional uint8 'rgb' (sRGB).
 """
 import json, math, sys
@@ -147,13 +149,26 @@ def main(spec):
     C = S["camera"]; cd = bpy.data.cameras.new("cam"); cd.lens = C["lens"]; cd.sensor_width = 36; cd.sensor_fit = "HORIZONTAL"
     cd.clip_start, cd.clip_end = 0.1, 5000; cam = link(bpy.data.objects.new("cam", cd)); cam.location = C["loc"]
     cam.rotation_euler = (Vector(C["target"]) - Vector(C["loc"])).to_track_quat("-Z", "Y").to_euler(); sc.camera = cam
+    P = S.get("path")
+    if P:  # a key on every frame, so no interpolation happens between the frames that are rendered
+        for k, f in enumerate(P["frames"], 1):
+            cam.location = f["loc"]; cam.rotation_euler = (Vector(f["target"]) - Vector(f["loc"])).to_track_quat("-Z", "Y").to_euler()
+            cam.keyframe_insert("location", frame=k); cam.keyframe_insert("rotation_euler", frame=k)
+        sc.frame_start, sc.frame_end = 1, len(P["frames"]); sc.render.fps = P["fps"]; sc.render.use_persistent_data = True
+        if S["out"].endswith(".mp4"):
+            im = sc.render.image_settings; im.file_format = "FFMPEG"; im.color_mode = "RGB"; sc.render.film_transparent = False
+            ff = sc.render.ffmpeg; ff.format = "MPEG4"; ff.codec = "H264"; ff.constant_rate_factor = "HIGH"; ff.ffmpeg_preset = "BEST"
     for i, L in enumerate(S.get("layers", [])):
         kind = next(k for k in ("points", "mesh", "line", "plane") if k in L)
         print("LAYER", kind, L[kind], globals()[kind](L, i))
     for i, M in enumerate(S.get("markers", [])):
         bpy.ops.mesh.primitive_uv_sphere_add(radius=M["radius"], location=M["xyz"], segments=32, ring_count=16)
         bpy.context.object.data.materials.append(material(f"mk{i}", color=M["color"], shader="emission", strength=1.0))
-    sc.render.filepath = S["out"]; bpy.ops.render.render(write_still=True); print("WROTE", S["out"])
+    sc.render.filepath = S["out"]
+    if P:
+        bpy.ops.render.render(animation=True); print("WROTE", S["out"], len(P["frames"]), "frames")
+    else:
+        bpy.ops.render.render(write_still=True); print("WROTE", S["out"])
 
 
 main(sys.argv[sys.argv.index("--") + 1])

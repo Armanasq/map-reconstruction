@@ -30,14 +30,14 @@ micromamba activate recon3d
 
 With conda, the first line is `conda create -n recon3d --file configs/conda-linux-64.lock`.
 
-`configs/environment.yml` lists only the direct dependencies, so the solver picks the newest compatible versions on the day you run it:
+`configs/environment.yml` lists only the direct dependencies and leaves the solver to choose every version on the day you run it:
 
 ```bash
 conda env create -f configs/environment.yml
 conda activate recon3d
 ```
 
-The two can differ. On the day this page was written, `environment.yml` resolved to numpy 1.26 and scikit-image 0.20, while the lock file holds numpy 2.4 and scikit-image 0.26. The published results were made with the locked versions. A full Chapter 1 run with the `environment.yml` versions reproduced every published number to the digits printed, but later chapters guarantee that only for the lock file.
+The two can differ. Before `numpy>=2` was added to `environment.yml`, the solver chose numpy 1.26 and scikit-image 0.20, although the lock file holds numpy 2.4 and scikit-image 0.26. A full Chapter 1 run with those older versions still reproduced every published number to the digits printed. With the bound, the file solved on 15 December 2026 to the same 311 packages at the same versions as the lock. That agreement lasts only until conda-forge publishes new versions. The published results were made with the locked versions. [Chapter 2](02-tools-and-environment.md#21-a-reproducible-environment-and-its-lock-file) shows how to compare the two yourself.
 
 ## Install Blender
 

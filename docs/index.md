@@ -48,4 +48,8 @@ A chapter is published when its acceptance tests pass. A test that fails stays i
 
 ## State of the work
 
-Chapter 1 is written, with its three figures. One figure fails an acceptance test, and the chapter shows why. Chapters 2 to 42 are specified in the [outline](toc.md) and not yet written.
+Chapter 1 is written, with its three figures. One figure fails an acceptance test, and the chapter shows why.
+
+[Chapter 2](02-tools-and-environment.md) is written except for the part that builds VDBFusion from source, which has not been run. Its lab fails one of its own acceptance tests at coarse voxels, for a measured reason.
+
+Chapters 3 to 42 are specified in the [outline](toc.md) and not yet written.
