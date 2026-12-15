@@ -65,9 +65,13 @@ Groups are ranked by the number of 10 cm voxels they occupy. Group 2 alone holds
 
 How many sweeps saw a point says less than it seems to. 40 % of far points were seen by 10 sweeps or fewer, the median is 16, and a person walking past would be seen by few. So would any surface glimpsed once through a gap. Several large groups were seen over more than 500 s, which rules out a passer-by for them but says nothing about the rest.
 
-A second analysis, added after the full run (`labs/ch15/far.py`), asked a narrower question of a random sample of far points: does the survey have a surface between the point and the nearest position on the walked path? For 38.5 % of the sample it does, which suggests points measured through an opening into space the survey never scanned. A check written before it ran (K2) failed. In the camera image, fewer than four of six such points landed on a window, a door or another opening. Two causes were tested. Mirror images in window glass were ruled out: reflected back across the façade, the points land no nearer the survey than a control does. A wrong viewpoint was confirmed: 95 % of the points have a clear line of sight from some other position on the path, so the nearest position is not where the LiDAR saw them from. With the crops taken from a clear position instead, K2 failed again: two of five points fell on window glass, one on a dark recess, and two on brick. The cause is not known, and the analysis stopped there.
+A second analysis, added after the full run (`labs/ch15/far.py`), asked a narrower question of a random sample of far points: does the survey have a surface between the point and the walked path? The voxel map keeps neither the beam nor the time of a return, so it used the nearest position on the path as the viewpoint. For 38.5 % of the sample the survey was in the way. A check written before it ran (K2) wanted at least four of six such points to land on a window, a door or another opening in the camera image. It failed twice. The cause tests found that the viewpoint was wrong: 95 % of these points have a clear line of sight from some other position on the path, so the test picked out points hidden from the nearest position, not points seen through anything. A mirror image in window glass, reflected back across the façade, landed no nearer the survey than a control did.
 
-What this chapter can say about the disagreement is therefore limited. It is concentrated along façades, and the filter of 15.3 removes less than a quarter of it. How much is people, how much is space behind openings, and how much is something else, the measurements here do not separate. Chapter 17 carves free space along every beam, and a point that later beams pass through is evidence of a transient. That is the first test that can tell these causes apart.
+The fix was to stop guessing the viewpoint. `labs/ch15/far_returns.py` goes back to the raw returns of every 100th sweep, 2,050,366 returns, where each one has its own time, sensor origin and echo order (Chapter 14's firing grid). It asks the same question along each return's own beam, with the segment test unchanged. 2.6 % of the sampled returns lie more than 20 cm from the survey, and 18 % of those lie behind a surveyed surface along their own beam. With the true viewpoint, K2 passes as written. Of the six sampled returns, one falls outside every camera image. Four of the other five land on openings (a leaded window, a pane, an archway and a window behind a tree), and the fifth on the edge of a buttress. In the smoke run all five crops fell on windows.
+
+A second check, written before this run, came from the way glass splits a pulse. A terrestrial scanner's pulse that meets a window gives an echo on the glass and further echoes from behind it or from what the glass reflects (Yun and Sim, 2018, Sec. 1 and Fig. 1). If the returns behind the façade come through openings, they should mostly be the last echo of a firing whose two echoes differ. They are: 85 % of them, against 4.2 % of all returns, twenty times as often (check E1). The first echo falls on the glass, the frame or the edge, and the last one in a room or a passage the survey never entered. A footprint that straddles a frame or an edge gives the same pattern, two echoes and the last one behind (Chapter 6, mixed pixels), and the crops do not tell the two apart.
+
+Openings and edges therefore account for at most about a fifth of the far returns. The other 82 % lie in front of the survey along their beams. Of those, 15 % are last echoes of split firings, more than three times the overall share, so edges explain some of them too. What the rest are, whether people, moved objects or plants that changed between the walk and the survey, these measurements do not separate. Chapter 17 carves free space along every beam, and a return that later beams pass through is evidence of a transient.
 
 ## 15.5 The first full map of Keble College
 
@@ -94,7 +98,7 @@ Removing every far point and nothing else would raise precision to 0.832. That i
 
 All three pass. S1 removes 100 % and 0 %, D1 matches exactly, and A1 counts 202,706,152 at each step. The smoke run, on 60 sweeps, passed S1 and A1. D1 is only compared on the full sequence, where Chapter 11's count applies.
 
-`labs/ch15/far.py` is the second analysis of 15.4. Its check K1, a point behind a synthetic wall seen from in front of it, is in `tests/test_ch15.py` and passes. K2 failed twice on the smoke sample, and the full sample was not run. The two cause tests are in `labs/ch15/diag_k2.py`.
+`labs/ch15/far.py` is the second analysis of 15.4. Its check K1, a point behind a synthetic wall seen from in front of it, is in `tests/test_ch15.py` and passes. K2 failed twice on the smoke sample, and the full sample was not run. The two cause tests are in `labs/ch15/diag_k2.py`. `labs/ch15/far_returns.py` repeats the question on the raw returns with their own beams. It checks K2 unchanged, E1 (the echo order of 15.4) and E0, an accounting of the returns: single echoes, plus one per identical pair, plus two per split pair, equal the returns kept. All three pass on the smoke run of 5 sweeps and on the full run of 69.
 
 ## Run it yourself
 
@@ -103,6 +107,8 @@ SPIRES_ROOT=<dataset root> python -W error -m labs.ch15.accumulate runs/ch15/acc
 SPIRES_ROOT=<dataset root> python -W error -m labs.ch15.accumulate runs/ch15/accumulate
 SPIRES_ROOT=<dataset root> python labs/ch15/chart.py runs
 SPIRES_ROOT=<dataset root> python -W error -m labs.ch15.far runs --smoke
+SPIRES_ROOT=<dataset root> python -W error -m labs.ch15.far_returns runs --smoke
+SPIRES_ROOT=<dataset root> python -W error -m labs.ch15.far_returns runs
 ```
 
 The full run took 25 min on the course's compute server, with 16 processes reading sweeps. Its peak memory was 45 GB. The records of the published run are in `results/ch15/`. Values to compare:
@@ -113,6 +119,8 @@ The full run took 25 min on the course's compute server, with 16 processes readi
 | `accumulate/full/accumulate.json`, `map.points` | 172435140 |
 | `accumulate/full/accumulate.json`, `map.precision` | 0.806861 |
 | `accumulate/full/accumulate.json`, `SOR.removed` | 4866430 |
+| `far_returns/full/far_returns.json`, `counts.behind` | 9759 |
+| `far_returns/full/far_returns.json`, `E1.last_split_share_behind` | 0.846706 |
 
 ## Exercises
 
@@ -129,6 +137,7 @@ The full run took 25 min on the course's compute server, with 16 processes readi
 
 Marks follow the course convention: **[I]** implemented here, **[R]** re-run here, **[P]** discussed from the source.
 
+- Yun, J.-S. and Sim, J.-Y. (2018). Reflection removal for large-scale 3D point clouds. *IEEE/CVF CVPR*, 4597–4605. [doi:10.1109/CVPR.2018.00483](https://doi.org/10.1109/CVPR.2018.00483). How glass splits a LiDAR pulse into several echoes. [P]
 - Rusu, R. B., Marton, Z. C., Blodow, N., Dolha, M. and Beetz, M. (2008). Towards 3D point cloud based object maps for household environments. *Robotics and Autonomous Systems* 56(11), 927–941. [doi:10.1016/j.robot.2008.08.005](https://doi.org/10.1016/j.robot.2008.08.005). Cited by PCL as the origin of statistical outlier removal. The paper itself was not read here, and the lab uses Open3D's one-sided rule (Section 15.3), not a two-sided band. [P]
 - Zhou, Q.-Y., Park, J. and Koltun, V. (2018). Open3D: a modern library for 3D data processing. arXiv:1801.09847. [R]
 - Tao, Y. et al. (2025). The Oxford Spires Dataset. *International Journal of Robotics Research*. [doi:10.1177/02783649251369905](https://doi.org/10.1177/02783649251369905). [P]
@@ -138,7 +147,7 @@ Marks follow the course convention: **[I]** implemented here, **[R]** re-run her
 | Item | Status |
 |---|---|
 | 15.1–15.3, 15.5 | written; S1, D1 and A1 pass |
-| 15.4 | the pre-written grouping does not isolate causes at full scale. The added viewpoint analysis failed K2 twice, with one cause found and one open. Why the map disagrees with the survey is not established |
+| 15.4 | the pre-written grouping does not isolate causes at full scale. The viewpoint analysis (`far.py`) failed K2 twice. Redone on raw returns with their own beams (`far_returns.py`): K2, E0 and E1 pass, and about a fifth of the far returns lie behind the survey along their own beams, seen through openings or past edges. The other four fifths are not separated |
 | Figure | far points from above. The fly-through the outline asks for is not made: it needs a decimated, error-coloured copy of the map that has not been built |
 | Exercises | answers checked by hand |
 | Re-run from a clean clone of commit `a257fdf` | smoke, full and far-point outputs byte-identical, crops included; 65 tests pass |

@@ -27,6 +27,8 @@ construction. Cause tests (labs/ch15/diag_k2.py): reflecting the points across t
 The crop of a "behind" point is now taken from the nearest path position with a clear line of sight, sampled every 2 s.
 The classification and K2's criterion are unchanged. Second smoke run: K2 failed again. Of five crops, two fall on window
 glass, one on a dark recess and two on brick. The cause is not found, and the full sample was not run.
+Redone in labs/ch15/far_returns.py with each raw return's own beam, where K2 passes as written. This
+script's failures stay as recorded.
 SMOKE (--smoke): 600 sampled points. Full: 200,000.
 """
 import json, shutil, sys

@@ -326,6 +326,8 @@ $$\delta \approx \frac{m}{n_\text{in}} \cdot \frac{ks}{2\Phi(k)-1} = \frac{100}{
 
 where $2\Phi(k)-1$ is the share of inliers inside the quadratic zone. The measured 3.44 mm is within 6 % of it. R2 stays in the record as failed.
 
+A loss whose influence falls back to zero removes the bias. The SLAM Handbook lists such redescending losses next to Huber, Tukey's biweight among them, and warns that they are not convex, so the solver needs a start near the answer (Carlone et al., 2026, Sec. 3.3). `labs/ch03/fix_robust.py` runs the biweight on the R2 set itself, starting from the Huber plane, with $c = 4.685$, the constant that keeps 95 % efficiency under Gaussian noise. Its cut-off, $cs$ = 9.4 cm, lies below the nearest outlier. All 100 outliers end with zero weight, and the offset is −0.16 mm, a quarter of a bound standard deviation. A fit to the 900 points known to be inliers gives −0.08 mm. Both checks written before that run passed. R2 itself stays failed, because it is a statement about Huber.
+
 **Half the points wrong (check R3, passed).** With 50 % one-sided outliers the Huber offset was 116 mm, total least squares 287 mm. The docstring's prediction that the Huber bias would level off near $ks = 2.7$ cm was also wrong. The estimate sits where the capped pulls from both sides balance, and with equal numbers on each side that point lies inside the band of outliers. Check R3 asked only for more than ten bound standard deviations of error, and that held.
 
 RANSAC takes a different route. Draw three points, fit the plane through them, count the points within a threshold (5 cm here), keep the best plane, then refit by total least squares on its inliers. If a fraction $w$ of the points are inliers, $N$ draws contain at least one all-inlier sample with probability $p$ when
@@ -425,6 +427,7 @@ python -W error -m labs.ch03.robust runs/ch01/fig runs/ch01 runs/ch03/robust --s
 python -W error -m labs.ch03.robust runs/ch01/fig runs/ch01 runs/ch03/robust
 python -W error -m labs.ch03.lm runs/ch03/lm --smoke
 python -W error -m labs.ch03.lm runs/ch03/lm
+python -W error -m labs.ch03.fix_robust runs/ch03/fix_robust
 python -W error -m labs.ch03.fp32 runs/ch01 runs/ch03/fp32 --smoke
 python -W error -m labs.ch03.fp32 runs/ch01 runs/ch03/fp32
 SPIRES_ROOT=<dataset root> python -W error -m labs.ch03.graph runs/ch03/graph
@@ -440,6 +443,7 @@ The four labs with a smoke mode write `smoke/` or `full/` under the directory th
 | `lm/full/lm.json`, `L2.alg_bias_m` | −0.17987 |
 | `fp32/full/fp32.json`, `site.f32_expand.median_m` | 0.010672 |
 | `graph/graph.json`, `nnz_L` | time 32,591, random 3,885, rcm 3,167 |
+| `fix_robust/fix_robust.json`, `biweight_offset_m` | -0.000157 |
 
 ## Exercises
 
@@ -472,6 +476,7 @@ Marks follow the course convention: **[I]** implemented here, **[R]** re-run her
 - Moré, J. J. (1978). The Levenberg–Marquardt algorithm: implementation and theory. In *Numerical Analysis*, Lecture Notes in Mathematics 630, 105–116. Springer. The algorithm behind MINPACK. [R]
 - Kåsa, I. (1976). A circle fitting procedure and its error analysis. *IEEE Transactions on Instrumentation and Measurement* 25(1), 8–14. The algebraic fit. [I]
 - Huber, P. J. (1964). Robust estimation of a location parameter. *Annals of Mathematical Statistics* 35(1), 73–101. [I]
+- Carlone, L., Kim, A., Barfoot, T., Cremers, D. and Dellaert, F. (eds.) (2026). *SLAM Handbook: From Localization and Mapping to Spatial Intelligence*, chapter 3. Cambridge University Press. Robust losses, Tukey's biweight among them, and their solvers. [P]
 - Hampel, F. R. (1974). The influence curve and its role in robust estimation. *Journal of the American Statistical Association* 69(346), 383–393. The influence function behind the R2 prediction. [P]
 - Fischler, M. A. and Bolles, R. C. (1981). Random sample consensus: a paradigm for model fitting with applications to image analysis and automated cartography. *Communications of the ACM* 24(6), 381–395. [I]
 - Cuthill, E. and McKee, J. (1969). Reducing the bandwidth of sparse symmetric matrices. *Proceedings of the 24th ACM National Conference*, 157–172. Used through SciPy. [P]
@@ -488,7 +493,7 @@ Marks follow the course convention: **[I]** implemented here, **[R]** re-run her
 | 3.3 probability, Cramér–Rao bound | written, checks C1 and C2 pass; C2 revised before its first run |
 | 3.4 Gauss–Newton and Levenberg–Marquardt | written, L2 passes, **L1 fails** (4 nm against 1 nm), cause measured; line search described, not implemented |
 | 3.4 sparsity | written, G1–G3 pass after the nonzero count was corrected |
-| 3.5 robust estimation | written, R1 and R3 pass, **R2 fails**, cause predicted within 6 % |
+| 3.5 robust estimation | written, R1 and R3 pass, **R2 fails**, cause predicted within 6 %. Tukey's biweight from the Huber start (`fix_robust.py`) passes both checks written for it |
 | 3.6 floating point | written, F1–F3 pass |
 | Exercises | answers checked by hand; exercise 7 also by a test |
 | Re-run from a clean clone of commit `31cfb1c` | all nine result files byte-identical to the runs the text quotes; 23 tests pass |

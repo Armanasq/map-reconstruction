@@ -381,6 +381,8 @@ Grazing rays account for most of the error. Filtering rays is a diagnosis here, 
 
 For the rest of the course this means: at the 5 cm voxels of Chapter 1 the code inflates a surface curved at 1 m radius by about 3 mm, a tenth of the 3 cm range noise of the sensor, and it meets S2. At 10 cm and above it does not. Chapter 18 treats the signed distance function in full.
 
+A later lab tried a repair from the literature. Curless and Levoy (1996, Sec. 3) give each range sample a weight that falls with the angle between the surface normal and the line of sight, because grazing samples are the least certain. `labs/ch02/fix_sphere.py` adds that weight, $\cos\theta$, to the code of Chapter 1 and changes nothing else. The normal comes from the 20 nearest end points, not from the known sphere, and it is within 0.07° of the true normal (median). The criteria are those of this lab, unchanged. S2 now holds at 10 cm, with 6.7 mm against a limit of 10 mm, and still fails at 20 cm, with 32.3 mm against 20 mm. At 2 and 5 cm the error falls to 0.57 and 1.55 mm. The weight is a partial repair. At 20 cm the truncation band is 60 cm deep on a sphere of radius 1 m, and the curvature term of the projective distance is the likely reason it is not enough, though that was not tested further. S2 stays failed at 20 cm.
+
 **VDBFusion.** The course outline asks for the lab with VDBFusion. It is not built yet (Section 2.2). When it is, the same rays, criteria and negative control apply unchanged. Its distance is not the projective one: in `VDBVolume.cpp` (commit 1b22ae8), each voxel a ray crosses within $\pm\tau$ of the end point gets the Euclidean distance from its centre to the end point, signed by which side of the end point it lies on along the ray. The voxel centre is computed as `indexToWorld(voxel) + v/2`, exactly the convention the negative control S3 is there to check.
 
 ## Run it yourself
@@ -393,6 +395,8 @@ micromamba create -n probe --dry-run --json -f configs/environment.yml > runs/ch
 python -m labs.ch02.env_compare runs/ch02/solve.json runs/ch02/env_compare.json
 python -W error -m labs.ch02.sphere runs/ch02/sphere --smoke
 python -W error -m labs.ch02.sphere runs/ch02/sphere
+python -W error -m labs.ch02.fix_sphere runs/ch02/fix_sphere --smoke
+python -W error -m labs.ch02.fix_sphere runs/ch02/fix_sphere
 python -W error -m labs.ch02.diag_sphere runs/ch02/sphere/diag_sphere.json
 python labs/ch02/chart.py runs/ch02/sphere/full/sphere.json
 python -W error -m labs.ch02.export runs/ch01/fig runs/ch02/export
@@ -411,6 +415,7 @@ The published outputs are in `results/ch02/`, with the same layout as `runs/ch02
 | `sphere/full/sphere.json`, `rows[2].S2` ($v$ = 10 cm) | `false` |
 | `sphere/full/run.json`, `config.sha256` | `fb420b0e…` |
 | `export/export.json`, `E1.file_bytes` and `E2.file_bytes` | 48532134 and 4439472 |
+| `fix_sphere/full/fix_sphere.json`, `rows[2].S2` and `rows[3].S2` ($v$ = 10 and 20 cm) | `true` and `false` |
 
 The sphere numbers depend only on NumPy's random generator with seed 0 and on the arithmetic, and should agree to the digits shown on any machine with the locked versions.
 
@@ -436,7 +441,7 @@ The sphere numbers depend only on NumPy's random generator with seed 0 and on th
 
 Marks follow the course convention: **[I]** implemented here, **[R]** re-run here, **[P]** discussed from the paper.
 
-- Curless, B. and Levoy, M. (1996). A volumetric method for building complex models from range images. *SIGGRAPH*. The projective signed distance used by `tsdf`. [P], implemented in Ch. 18
+- Curless, B. and Levoy, M. (1996). A volumetric method for building complex models from range images. *SIGGRAPH*. The projective signed distance used by `tsdf`, and the angle weight of `fix_sphere.py`. [P], implemented in Ch. 18
 - Lorensen, W. E. and Cline, H. E. (1987). Marching cubes: a high resolution 3D surface construction algorithm. *ACM SIGGRAPH Computer Graphics* 21(4), 163–169. Used through scikit-image. [P]
 - Museth, K. (2013). VDB: high-resolution sparse volumes with dynamic topology. *ACM Transactions on Graphics* 32(3), article 27. doi:10.1145/2487228.2487235. The data structure of OpenVDB. [P]
 - Vizzo, I., Guadagnino, T., Behley, J. and Stachniss, C. (2022). VDBFusion: flexible and efficient TSDF integration of range sensor data. *Sensors* 22(3), 1296. doi:10.3390/s22031296. [P], to be re-run in the lab
@@ -452,7 +457,7 @@ Marks follow the course convention: **[I]** implemented here, **[R]** re-run her
 | 2.4 remote compute | written |
 | 2.5 run records | written, 5 known-answer tests pass |
 | 2.6 conventions | written |
-| Lab with the Chapter 1 code | run, S1 and S3 pass, **S2 fails** at 10 and 20 cm, cause measured |
+| Lab with the Chapter 1 code | run, S1 and S3 pass, **S2 fails** at 10 and 20 cm, cause measured. With the angle weight of Curless and Levoy (`fix_sphere.py`), S2 passes at 10 cm and still fails at 20 cm |
 | Lab with VDBFusion | **not run**, waits for 2.2 |
 | Exercises | answers from the runs or checked by hand |
 | Re-run from a clean clone of commit `0a06a7c` | sphere, export and environment numbers identical; the video re-render has a byte-identical scene file and passes V2, but its pixels differ from the published video (PSNR 41.8 dB on average, 40.1 dB at worst). The cause of that difference has not been tested |
