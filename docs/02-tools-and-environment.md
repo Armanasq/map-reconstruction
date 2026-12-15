@@ -157,11 +157,11 @@ Because the server's copy of the code is synchronised rather than committed, its
 
 ## 2.5 Run records
 
-Every lab script of this chapter and the later ones writes a `run.json` next to its outputs. This is the record of the full sphere run of the lab:
+Every lab script of this chapter and the later ones writes a `run.json` next to its outputs. This is the record of the full sphere run of the lab, as published in `results/ch02/sphere/full/`:
 
 ```json
 {
- "code": {"commit": "02a70f51a091c61fcf630b93a0ff0afd00476c54", "dirty": true},
+ "code": {"commit": "0a06a7caf7bf08dee0c21ce4b793ec689ca55c11", "dirty": false},
  "config": {"values": {"R": 1.0, "C": [0.3, -0.2, 1.7], "origins": 12, "rays_per_origin": 40000,
                        "seed": 0, "tau_voxels": 3, "voxels": [0.02, 0.05, 0.1, 0.2]},
             "sha256": "fb420b0e545b29968c5a652681fe8f7b05ba34624232b5f24e5ec6ff7deedfeb"},
@@ -170,8 +170,8 @@ Every lab script of this chapter and the later ones writes a `run.json` next to 
              "cpu": "AMD Ryzen Threadripper 1920X 12-Core Processor", "cpu_count": 24,
              "memory_bytes": 67294523392, "gpus": ["NVIDIA GeForce RTX 5070", "NVIDIA GeForce RTX 5070"],
              "packages": {"numpy": "2.4.6", "scipy": "1.17.1", "scikit-image": "0.26.0", "open3d": "0.20.0"}},
- "time": {"start": "2026-12-14T22:15:25+00:00", "end": "2026-12-14T22:15:32+00:00", "elapsed_s": 6.41},
- "memory": {"peak_self_bytes": 362455040, "peak_largest_child_bytes": 36487168},
+ "time": {"start": "2026-12-14T22:47:31+00:00", "end": "2026-12-14T22:47:35+00:00", "elapsed_s": 3.844},
+ "memory": {"peak_self_bytes": 362237952, "peak_largest_child_bytes": 36474880},
  "status": "ok",
  "extra": {"PASS": false}
 }
@@ -309,7 +309,7 @@ The prediction $v^2/(8R)$ for the median error was not a criterion.
 <line class="line s3" x1="470" x2="484" y1="152.5" y2="152.5"/><text class="lab" x="490" y="156.5">exact distances</text>
 </svg>
 <!-- /generated:fig2-1-chart -->
-<figcaption><b>Figure 2.3.</b> Median radial error of the sphere mesh against voxel size, both axes logarithmic. Blue: the signed distance code of Chapter 1. Aqua: exact distances at the voxel centres, meshed by the same code, which stay under the predicted bound $v^2/(8R)$ (dotted). Orange: the Chapter 1 mesh moved by half a voxel, the negative control. The dashed line is the S2 limit $v/10$; blue crosses it between 5 and 10 cm. Code: <code>labs/ch02/sphere.py</code>, <code>chart.py</code>.</figcaption>
+<figcaption><b>Figure 2.3.</b> Median radial error of the sphere mesh against voxel size, both axes logarithmic. Blue: the signed distance code of Chapter 1. Aqua: exact distances at the voxel centres, meshed by the same code, which stay under the predicted bound <i>v</i><sup>2</sup>/(8<i>R</i>) (dotted). Orange: the Chapter 1 mesh moved by half a voxel, the negative control. The dashed line is the S2 limit <i>v</i>/10; blue crosses it between 5 and 10 cm. Code: <code>labs/ch02/sphere.py</code>, <code>chart.py</code>.</figcaption>
 </figure>
 
 <!-- generated:fig2-1-table -->
@@ -366,7 +366,7 @@ $$
 <text class="lab" x="59.3" y="11.3" text-anchor="start">ray, 65° from the normal</text>
 </svg>
 <!-- /generated:fig2-2 -->
-<figcaption><b>Figure 2.4.</b> One ray meeting a circle 65° from the normal, drawn to scale with an exaggerated $k = 0.42R$. Both samples carry the projective value $\pm k$. The one in front lies farther from the surface than the tangent plane suggests, the one behind nearer. Code: <code>labs/ch02/chart.py</code>.</figcaption>
+<figcaption><b>Figure 2.4.</b> One ray meeting a circle 65° from the normal, drawn to scale with an exaggerated <i>k</i> = 0.42<i>R</i>. Both samples carry the projective value ±<i>k</i>. The one in front lies farther from the surface than the tangent plane suggests, the one behind nearer. Code: <code>labs/ch02/chart.py</code>.</figcaption>
 </figure>
 
 A voxel just inside the sphere therefore receives values more negative than it would below a plane at the same depth, and a voxel just outside receives values smaller than above a plane at the same height. Both push the zero crossing outward. The term grows with $k^2$, so with the truncation, and with $\sin^2\theta$, so it is largest for rays that graze the surface. Removing the rays that meet the sphere more than 60° from the normal, a quarter of them, tests that:
@@ -455,5 +455,6 @@ Marks follow the course convention: **[I]** implemented here, **[R]** re-run her
 | Lab with the Chapter 1 code | run, S1 and S3 pass, **S2 fails** at 10 and 20 cm, cause measured |
 | Lab with VDBFusion | **not run**, waits for 2.2 |
 | Exercises | answers from the runs or checked by hand |
+| Re-run from a clean clone of commit `0a06a7c` | sphere, export and environment numbers identical; the video re-render has a byte-identical scene file and passes V2, but its pixels differ from the published video (PSNR 41.8 dB on average, 40.1 dB at worst). The cause of that difference has not been tested |
 
 The export first decimated the mesh for the web and failed its own distance limit (Section 2.6). The decimation was removed, not the check. The lab's stricter criterion S2 was written to catch a defect the course outline's criterion cannot see. It fails for a different reason, the curvature error of the projective distance, and the failure is published as measured. The prediction of the median error, $v^2/(8R)$, was wrong by a factor of ten for the full method and right for the meshing step alone.

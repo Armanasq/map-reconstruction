@@ -21,7 +21,6 @@ that wrote it.
 import json, struct, sys
 from pathlib import Path
 import numpy as np
-import open3d as o3d
 from recon3d.runrec import RunRecord
 
 PLY_BYTES = {"char": 1, "uchar": 1, "int8": 1, "uint8": 1, "short": 2, "ushort": 2, "int16": 2, "uint16": 2,
@@ -78,6 +77,7 @@ def main(fig, out, faces):
 
 
 def export(fig, out, faces):
+    import open3d as o3d                                # here, so the format checks and the writer import without it
     res = {}
     xyz = np.load(fig / "facade_points.npz")["xyz"].astype(np.float64)
     pc = o3d.geometry.PointCloud(o3d.utility.Vector3dVector(xyz))
