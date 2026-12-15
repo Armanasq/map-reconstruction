@@ -178,7 +178,7 @@ The cause was tested on the smoke run's map, where G1 failed the same way (0.781
 
 So the metric responds to a known error in the direction and roughly the amount geometry says it should, and it is more forgiving than a plane model where the scene is not made of planes. The check stays failed as written; the diagnosis is in `labs/ch12/diag_g1.py`.
 
-The table also says how little the metric sees of small errors. A 1 cm translation of the entire map lowers precision at 5 cm by 0.0006. Chapter 13 measures how much the score moves when nothing changes at all, and a 1 cm error will turn out to be far below it.
+The table also says how little the metric sees of small errors. A 1 cm translation of the entire map lowers precision at 5 cm by 0.0006. Chapter 13 measures how much the score moves when nothing changes at all. A 1 cm error turns out to be below the smallest difference this sequence can show.
 
 ## Run it yourself
 

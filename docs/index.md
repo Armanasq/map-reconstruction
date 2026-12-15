@@ -72,4 +72,6 @@ Chapter 1 is written, with its three figures. One figure fails an acceptance tes
 
 [Chapter 12](12-evaluating-a-3d-reconstruction.md) takes the dataset's own map evaluation apart. The course's metrics reproduce the official code exactly, and the benchmark script as published fails on import. A known shift of the map moves the score by about what geometry predicts, but less than a plane model says once the shift reaches 10 cm.
 
-Chapters 13 to 42 are specified in the [outline](toc.md) and not yet written.
+[Chapter 13](13-experiments-statistics-and-reproducibility.md) measures how much the score moves when nothing changes, from two maps of the same walk. Treating map points as independent understates the error more than a hundred times. A paired comparison on Keble College 04 can show a difference of 0.0017 in precision, and a 1 cm shift of the whole map is smaller than that.
+
+Chapters 14 to 42 are specified in the [outline](toc.md) and not yet written.
