@@ -183,7 +183,7 @@ SPIRES_ROOT=<dataset root> python -W error -m labs.ch07.lines runs/ch07/lines
 python labs/ch07/chart.py runs/ch07
 ```
 
-The dataset's `calibration/cam{0,1,2}.yaml`, `sequences/2024-03-12-keble-college-04/raw/images.zip` and `processed/colmap/transforms_colmap.json` must be under the dataset root. The lab ends with `"PASS": false`, the C2 failure. Values to compare:
+The dataset's `calibration/cam{0,1,2}.yaml`, `sequences/2024-03-12-keble-college-04/raw/images.zip` and `processed/colmap/transforms_colmap.json` must be under the dataset root. The lab ends with `"PASS": false`, the C2 failure. Published outputs are in `results/ch07/`. Values to compare:
 
 | File and key | Value |
 |---|---|
@@ -226,3 +226,4 @@ Marks follow the course convention: **[I]** implemented here, **[R]** re-run her
 | 7.4 calibration quality | **C2 fails** on cam1 and cam2, cause tested (principal point); **C1 withdrawn** as unanswerable before the full run |
 | 7.5 photometric effects | white balance measured; vignetting not measurable from scene images |
 | Exercises | answers checked by hand or read from the run |
+| Re-run from a clean clone of commit `b598803` | both result files and the figure byte-identical; 46 tests pass |
