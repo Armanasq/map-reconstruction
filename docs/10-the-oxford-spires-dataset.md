@@ -156,7 +156,7 @@ SPIRES_ROOT=<dataset root> python -W error -m labs.ch10.inventory runs/ch10/inve
 python labs/ch10/chart.py runs/ch10
 ```
 
-It ends with `"PASS": false`, the V2 failure. With fewer sequences on disk, L1 and R1 check only those present. Values to compare:
+It ends with `"PASS": false`, the V2 failure. The records of the published run are in `results/ch10/`. With fewer sequences on disk, L1 and R1 check only those present. Values to compare:
 
 | File and key | Value |
 |---|---|
@@ -194,3 +194,4 @@ Marks follow the course convention: **[I]** implemented here, **[R]** re-run her
 | 10.5 benchmarks | written from the paper |
 | 10.6–10.8 sizes, gaps, split | written; the split fixed before any reconstruction method |
 | Exercises | answers checked by hand or read from the run |
+| Re-run from a clean clone of commit `5ccb7c0` | both result files byte-identical; 52 tests pass |
