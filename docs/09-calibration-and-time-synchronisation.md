@@ -13,7 +13,7 @@ An extrinsic calibration is one rigid transform per pair of sensors: three angle
 | cameras $C_0, C_1, C_2$ | `T_cam_lidar` for each camera, same file | this chapter |
 | IMU $I$ | `T_cam0_imu`, same file, chained through $C_0$ and $L$ | Chapter 8 |
 
-The per-camera intrinsics files say they were "Created by Kalibr and DiffCal using joined-camchain.yaml". Kalibr estimates camera–camera and camera–IMU transforms from images of a calibration target, with the IMU motion modelled as a continuous-time spline (Furgale et al., 2013). The camera–LiDAR transforms need a further step, which the files do not describe. This course has not checked how it was done.
+The per-camera intrinsics files say they were "Created by Kalibr and DiffCal using joined-camchain.yaml". Kalibr estimates camera–camera and camera–IMU transforms from images of a calibration target, with the IMU motion modelled as a continuous-time spline (Furgale et al., 2013). The camera–LiDAR transforms come from a second tool, DiffCal (Fu et al., 2023). The dataset paper (Section 4.4) says the three cameras were calibrated against the LiDAR as one bundle, with the camera–camera extrinsics from Kalibr held fixed, so the rig as a whole has a single LiDAR transform. It states no accuracy for it. Kalibr's camera–camera residuals are given: a mean of 0.22 to 0.23 px (Table 2).
 
 The rotations in the file should place the cameras where their labels say. Chained into the base frame, the optical axes point along $(1.00, -0.01, -0.01)$ for `cam_front`, $(0.01, 1.00, 0.00)$ for `cam_left` and $(0.00, -1.00, 0.00)$ for `cam_right`, with $x$ forward and $y$ to the left. All three cameras sit 4.4 cm above the base origin. Those values are a check on the reading of the file, not on the calibration.
 
@@ -27,7 +27,7 @@ $$\delta\theta = \omega\,\delta t, \qquad \delta p = v\,\delta t.$$
 
 On this sequence the rig turns at a median 0.3 rad/s, measured at the 360 images of the lab, and walks at a median 1.2 m/s (Chapter 8). An offset of 10 ms is then 3 mrad of rotation, 2 px at the centre of these cameras, plus 1.2 cm of position. During a fast turn, 2 rad/s, the same 10 ms is 14 px.
 
-Chapter 8 found the IMU and the trajectory 1 ms apart, the resolution of its search. The LiDAR carries a time for every return, and Chapter 4 de-skewed with it. The camera is the remaining clock.
+The dataset paper (Section 3.1) describes the clocks. The cameras and the IMU are hardware-synchronised, and each image is stamped at the middle of its exposure. The LiDAR is not triggered; its clock and the host's are tied by the Precision Time Protocol, to "sub-microsecond accuracy". Chapter 8 found the IMU and the trajectory 1 ms apart, the resolution of its search. The camera is the clock left to check.
 
 ## 9.3 Checking a calibration with the data
 
@@ -202,7 +202,7 @@ Three causes were tested.
 
 With COLMAP's intrinsics, cam2's yaw minima move from +0.10° and +0.15° (near and far) to −0.45° and −0.30°, a shift of about the 0.47° that its 5.7 px of principal point corresponds to. Pitch and yaw therefore cannot be checked independently of the intrinsics, and the consistent +0.15° yaw of the Kalibr run is at most a statement about Kalibr's pair of intrinsics and extrinsics. Roll does not depend on the principal point. cam1's roll stays at +0.15° near and +0.40° far with COLMAP's intrinsics.
 
-The remaining explanation is a roll of about 0.3° in cam1's published camera–LiDAR rotation. Nothing above confirms it independently, and the larger value far away is not explained. P2 stays failed as written, and later chapters keep the published calibration. A roll of 0.3° moves a point 600 px from the image centre by 3 px.
+The remaining explanation is a roll of about 0.3° in cam1's published camera–LiDAR rotation. Since DiffCal fitted one transform for the whole rig, such an error would sit in Kalibr's cam1-to-cam0 extrinsic rather than in DiffCal's result. Nothing above confirms it independently, and the larger value far away is not explained. P2 stays failed as written, and later chapters keep the published calibration. A roll of 0.3° moves a point 600 px from the image centre by 3 px.
 
 ## 9.4 When to trust a published calibration
 
@@ -233,7 +233,7 @@ SPIRES_ROOT=<dataset root> python -W error -m labs.ch09.figure docs/assets/ch09/
 python labs/ch09/chart.py runs/ch09
 ```
 
-The main lab ends with `"PASS": false`: P0 and P2 fail, P1 and P3 pass. Values to compare:
+The main lab ends with `"PASS": false`: P0 and P2 fail, P1 and P3 pass. The records of the published run are in `results/ch09/`. Values to compare:
 
 | File and key | Value |
 |---|---|
@@ -261,6 +261,7 @@ The main lab ends with `"PASS": false`: P0 and P2 fail, P1 and P3 pass. Values t
 Marks follow the course convention: **[I]** implemented here, **[R]** re-run here, **[P]** discussed from the source.
 
 - Furgale, P., Rehder, J. and Siegwart, R. (2013). Unified temporal and spatial calibration for multi-sensor systems. *IEEE/RSJ International Conference on Intelligent Robots and Systems*, 1280–1286. Kalibr. [P]
+- Fu, L. F. T., Chebrolu, N. and Fallon, M. (2023). Extrinsic calibration of camera to LIDAR using a differentiable checkerboard model. *IEEE/RSJ International Conference on Intelligent Robots and Systems*, 1825–1831. DiffCal. [P]
 - Levinson, J. and Thrun, S. (2013). Automatic online calibration of cameras and lasers. *Robotics: Science and Systems*. Edge alignment between LiDAR depth discontinuities and image edges, scored over perturbations of the calibration. [I], in a simpler form
 - Canny, J. (1986). A computational approach to edge detection. *IEEE Transactions on Pattern Analysis and Machine Intelligence* 8(6), 679–698. [I], through scikit-image
 - Tao, Y. et al. (2025). The Oxford Spires Dataset: benchmarking large-scale LiDAR-visual localisation, reconstruction and radiance field methods. *International Journal of Robotics Research*. doi:10.1177/02783649251369905. The rig whose calibration is checked here. [P]
@@ -274,3 +275,4 @@ Marks follow the course convention: **[I]** implemented here, **[R]** re-run her
 | 9.3 checking with data | **P0 fails** (null mis-specified, tested); P1 passes; **P2 fails** on cam1 roll (translation, rig rotation and intrinsics tested and rejected; a 0.3° roll of the published extrinsic remains, unconfirmed); P3 passes |
 | 9.4 when to trust | written, from Chapters 4, 7, 8 and 9 |
 | Exercises | answers checked by hand |
+| Re-run from a clean clone of commit `4ef6466` | all result files and the figure byte-identical (`diag_p2.json` gains its `intrinsics` key, nothing else); 51 tests pass |
