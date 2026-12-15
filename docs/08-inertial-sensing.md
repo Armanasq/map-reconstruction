@@ -146,7 +146,7 @@ SPIRES_ROOT=<dataset root> python -W error -m labs.ch08.imu runs/ch08/imu
 python labs/ch08/chart.py runs/ch08
 ```
 
-It ends with `"PASS": false`, the D1 failure. Values to compare:
+It ends with `"PASS": false`, the D1 failure. The records of the published run are in `results/ch08/`. Values to compare:
 
 | File and key | Value |
 |---|---|
@@ -188,3 +188,4 @@ Marks follow the course convention: **[I]** implemented here, **[R]** re-run her
 | 8.3 integration and drift | **D1 fails** (slope 1.28), cause tested (initial velocity from the reference; slope 2.17 once removed) |
 | 8.4 what can be ignored | written, with numbers for this rig |
 | Exercises | answers checked by hand or read from the run |
+| Re-run from a clean clone of commit `68f9226` | both result files byte-identical; 48 tests pass |
