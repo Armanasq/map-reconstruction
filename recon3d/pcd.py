@@ -8,8 +8,9 @@
 The record type honours COUNT: a field with COUNT c > 1 becomes a (c,) sub-array, and each '_' padding field is named
 '_pad<i>'. A reader that ignores COUNT reads the wrong bytes without raising an error, so byte accounting is asserted:
 data bytes == POINTS x record size, exactly. One allowance, measured on the raw Spires LiDAR files: each ends with zero
-bytes that pad header + data to a multiple of 4,096 B. Trailing bytes pass only if all are zero and the padded total is
-a multiple of 4,096. Any other surplus or deficit fails.
+bytes whose count, added to the header's, is a multiple of 4,096 B (4,096 exactly on all 6,828 sweeps of Keble College
+04, Chapter 11). Trailing bytes pass only if all are zero and header + trailing bytes is a multiple of 4,096. Any other
+surplus or deficit fails.
 """
 import numpy as np
 
