@@ -66,4 +66,6 @@ Chapter 1 is written, with its three figures. One figure fails an acceptance tes
 
 [Chapter 9](09-calibration-and-time-synchronisation.md) projects LiDAR edges into the three cameras. The clocks agree within 2 ms. One camera seems rolled 0.3° against its published calibration, and pitch and yaw turn out to be inseparable from the intrinsics.
 
-Chapters 10 to 42 are specified in the [outline](toc.md) and not yet written.
+[Chapter 10](10-the-oxford-spires-dataset.md) surveys the dataset and re-runs the trajectory table of its paper, all 32 values. One of them turns out to measure a scale error. The chapter also fixes the course's held-out sequences.
+
+Chapters 11 to 42 are specified in the [outline](toc.md) and not yet written.
