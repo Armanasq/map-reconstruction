@@ -94,7 +94,7 @@ python -W error -m labs.ch18.diag_t2
 python labs/ch18/chart.py runs
 ```
 
-The lab needs Chapter 1's 4 cm survey. The full run fuses 52 squares, three at a time, in 50 minutes on the course's compute server, scoring included. The squares took 102 minutes summed over processes. Values to compare:
+The lab needs Chapter 1's 4 cm survey. The full run fuses 52 squares, three at a time. The published run took 33 minutes on the course's compute server, scoring included, and the squares took 65 minutes summed over processes. An earlier run of the same code, with another chapter's run sharing the machine, took 50 minutes. It ran inside a 20 GB memory limit and peaked at 17.4 GB for the smoke run, the diagnostic and the full run together. The records of the published run are in `results/ch18/`. Values to compare:
 
 | File and key | Value |
 |---|---|
@@ -140,3 +140,4 @@ Marks follow the course convention: **[I]** implemented here, **[R]** re-run her
 | Checks | T1, T3, A1 and R1 pass. T2 fails for the straight-line distance, 2.11 mm against 2 mm, and the noise-free run of `diag_t2.py` shows the distance as the cause. T2 stays failed. T3's comparison was narrowed to the plane's four tiles after its first failure, tolerance unchanged |
 | Figure | Figure 18.1, light and dark |
 | Exercises | answers 1–4 checked by hand, 5 marked as expected |
+| Re-run from a clean clone of commit `5d8e35e` | smoke and full scores and every check identical in every digit to the first run. Only the timings and memory peaks differ. T1, T3, A1 and R1 pass, and T2 fails as before. `diag_t2.py` prints the same errors. 73 tests pass |
