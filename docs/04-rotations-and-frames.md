@@ -1527,3 +1527,4 @@ Marks follow the course convention: **[I]** implemented here, **[R]** re-run her
 | 4.7 uncertainty | written, P1 and P2 pass |
 | Lab, wrong frames | run, K0–K2 pass |
 | Exercises | answers checked by hand or read from the runs |
+| Re-run from a clean clone of commit `0650649` | all four result files byte-identical; 35 tests pass |
