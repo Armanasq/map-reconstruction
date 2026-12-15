@@ -151,3 +151,4 @@ Marks follow the course convention: **[I]** implemented here, **[R]** re-run her
 | Figure | far points from above. The fly-through the outline asks for is not made: it needs a decimated, error-coloured copy of the map that has not been built |
 | Exercises | answers checked by hand |
 | Re-run from a clean clone of commit `a257fdf` | smoke, full and far-point outputs byte-identical, crops included; 65 tests pass |
+| `far_returns.py` re-run from a clean clone of commit `1afab55` | smoke and full outputs byte-identical to the runs the text quotes; 66 tests pass. The camera crops stay with the run records on the compute host |
