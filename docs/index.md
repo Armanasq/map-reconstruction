@@ -64,4 +64,6 @@ Chapter 1 is written, with its three figures. One figure fails an acceptance tes
 
 [Chapter 8](08-inertial-sensing.md) measures the IMU against the reference trajectory, since the operator never stood still. Pure integration drifts 16 m in 10 s, and 1.1 m once the biases are removed. The predicted growth law failed because the reference's velocity is good to only a few cm/s, which the chapter measures.
 
-Chapters 9 to 42 are specified in the [outline](toc.md) and not yet written.
+[Chapter 9](09-calibration-and-time-synchronisation.md) projects LiDAR edges into the three cameras. The clocks agree within 2 ms. One camera seems rolled 0.3° against its published calibration, and pitch and yaw turn out to be inseparable from the intrinsics.
+
+Chapters 10 to 42 are specified in the [outline](toc.md) and not yet written.
