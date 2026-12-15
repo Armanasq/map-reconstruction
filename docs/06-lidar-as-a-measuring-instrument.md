@@ -456,7 +456,7 @@ SPIRES_ROOT=<dataset root> python -W error -m labs.ch06.noise runs/ch01 results/
 python labs/ch06/chart.py runs/ch06
 ```
 
-`firing` ends with `"PASS": false`, the F1 failure, and `noise` with `"PASS": true`. Values to compare:
+`firing` ends with `"PASS": false`, the F1 failure, and `noise` with `"PASS": true`. Published outputs are in `results/ch06/`. Values to compare:
 
 | File and key | Value |
 |---|---|
@@ -505,3 +505,4 @@ Marks follow the course convention: **[I]** implemented here, **[R]** re-run her
 | 6.8 range noise | N1 and N2 pass after the normal-sign fix; first-run value kept in the lab's history |
 | 6.9 what the recording keeps | measured; F3 passes after a fix to the check |
 | Exercises | answers checked by hand or read from the runs |
+| Re-run from a clean clone of commit `487ccc5` | all four result files byte-identical; 42 tests pass |
