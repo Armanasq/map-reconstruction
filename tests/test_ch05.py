@@ -1,0 +1,89 @@
+"""Tests for recon3d.geom and the mesh bookkeeping of Chapter 5, on shapes whose answers are known by hand.
+
+    python -m pytest tests            or            python tests/test_ch05.py
+"""
+import sys
+from pathlib import Path
+
+import numpy as np
+from scipy.spatial import cKDTree
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from recon3d import geom                                             # noqa: E402
+from labs.ch05.geometry import components                            # noqa: E402
+
+A, B, C = np.array([0.0, 0, 0]), np.array([1.0, 0, 0]), np.array([0.0, 1, 0])
+
+
+def closest(p):
+    p = np.atleast_2d(np.asarray(p, float)); n = len(p)
+    return geom.point_triangle(p, np.tile(A, (n, 1)), np.tile(B, (n, 1)), np.tile(C, (n, 1)))
+
+
+def test_point_triangle_hand_cases():
+    cases = {(0.25, 0.25, 2.0): (0.25, 0.25, 0),                     # above the face
+             (0.5, -1.0, 3.0): (0.5, 0, 0),                          # beyond edge ab
+             (1.0, 1.0, 0.0): (0.5, 0.5, 0),                         # beyond edge bc
+             (-1.0, 0.3, 0.0): (0, 0.3, 0),                          # beyond edge ac
+             (2.0, -1.0, 0.0): (1, 0, 0),                            # vertex b
+             (-1.0, -1.0, -1.0): (0, 0, 0),                          # vertex a
+             (-0.5, 3.0, 1.0): (0, 1, 0)}                            # vertex c
+    got = closest(list(cases))
+    assert np.abs(got - np.array(list(cases.values()))).max() < 1e-12
+
+
+def test_point_triangle_beats_dense_sampling():
+    rng = np.random.default_rng(5); p = rng.uniform(-1.5, 2.5, (300, 3))
+    u, v = np.meshgrid(np.linspace(0, 1, 201), np.linspace(0, 1, 201)); keep = u + v <= 1
+    S = np.c_[u[keep], v[keep], np.zeros(keep.sum())]                # the triangle sampled every 5 mm
+    q = closest(p); d = np.linalg.norm(p - q, axis=1)
+    dense = np.array([np.linalg.norm(S - x, axis=1).min() for x in p])
+    assert np.all(q[:, 2] == 0) and np.all(q[:, :2] >= -1e-12) and np.all(q[:, :2].sum(1) <= 1 + 1e-12)
+    assert np.all(d <= dense + 1e-12) and np.all(dense - d < 0.005)
+
+
+def labels_of(p, flat=0.004, thin=0.02, scatter=0.4):
+    lam, _, n = geom.local_pca(p, cKDTree(p)); return geom.label(lam, n, flat, thin, scatter)
+
+
+def test_labels_on_simple_shapes():
+    rng = np.random.default_rng(6); g = np.arange(0, 2, 0.04)
+    plane = np.c_[np.stack(np.meshgrid(g, g), -1).reshape(-1, 2), np.zeros(len(g) ** 2)] + rng.normal(0, 0.001, (len(g) ** 2, 3))
+    centre = np.all(np.abs(plane[:, :2] - 1) < 0.5, 1)
+    assert (labels_of(plane)[centre] == 1).all()
+    z = np.arange(0, 2, 0.02); wire = np.c_[np.zeros_like(z), np.zeros_like(z), z] + rng.normal(0, 0.001, (len(z), 3))
+    assert (labels_of(wire)[(z > 0.3) & (z < 1.7)] == 3).all()
+    ball = rng.normal(size=(20000, 3)); ball *= 0.6 * rng.uniform(0, 1, (20000, 1)) ** (1 / 3) / np.linalg.norm(ball, axis=1, keepdims=True)
+    lb = labels_of(ball)[np.linalg.norm(ball, axis=1) < 0.4]          # 32 isotropic neighbours: lam3/lam1 has a median
+    assert (lb == 4).mean() > 0.8 and not np.isin(lb, (1, 3)).any()   # near 0.53 and 13 % of them fall below 0.4 (edge)
+    floor = np.c_[np.stack(np.meshgrid(g, g), -1).reshape(-1, 2), np.zeros(len(g) ** 2)]
+    wall = np.c_[np.stack(np.meshgrid(g, g), -1).reshape(-1, 2)[:, [0]], np.zeros(len(g) ** 2), np.stack(np.meshgrid(g, g), -1).reshape(-1, 2)[:, [1]]]
+    corner = np.r_[floor, wall[wall[:, 2] > 0]] + rng.normal(0, 0.001, (len(floor) + (wall[:, 2] > 0).sum(), 3))
+    near = (np.abs(corner[:, 1]) < 0.03) & (np.abs(corner[:, 2]) < 0.03) & (corner[:, 0] > 0.3) & (corner[:, 0] < 1.7)
+    assert (labels_of(corner)[near] == 2).all()
+    sparse = np.c_[np.arange(5) * 1.0, np.zeros(5), np.zeros(5)]      # one point per metre: fewer than MIN_N neighbours
+    assert (labels_of(sparse) == 0).all()
+
+
+def test_local_pca_matches_brute_force():
+    rng = np.random.default_rng(7); p = rng.uniform(0, 1, (3000, 3)) * [1, 1, 0.1]
+    lam, nrm, n = geom.local_pca(p, cKDTree(p), k=20, radius=0.2)
+    for i in rng.choice(len(p), 50, replace=False):
+        d = np.linalg.norm(p - p[i], axis=1); o = np.argsort(d)[:20]; o = o[d[o] <= 0.2]
+        e, v = np.linalg.eigh(np.cov(p[o].T, bias=True))
+        assert n[i] == len(o) and np.abs(lam[i] - e[::-1]).max() < 1e-12 and abs(abs(nrm[i] @ v[:, 0]) - 1) < 1e-9
+
+
+def test_components_and_edges():
+    f = np.array([[0, 1, 2], [1, 3, 2], [4, 5, 6]])                  # a quad of two triangles and a lone triangle
+    ncomp, boundary, nonmanifold, nedges = components(f)
+    assert (ncomp, boundary, nonmanifold, nedges) == (2, 7, 0, 8)
+    fan = np.array([[0, 1, 2], [0, 1, 3], [0, 1, 4]])                # three triangles on one edge
+    assert components(fan)[2] == 1 and components(fan)[0] == 1
+
+
+if __name__ == "__main__":
+    for k, fn in list(globals().items()):
+        if k.startswith("test_"):
+            fn(); print("ok", k)
