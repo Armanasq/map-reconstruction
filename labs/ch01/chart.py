@@ -17,9 +17,9 @@ NO_SURVEY = "#bdbab3"
 # Raster figures are written twice, for the site's light and dark schemes (docs use #only-light and #only-dark).
 # Surfaces and inks are the site's; series colours are categorical slots 1 and 2 as validated for each surface.
 THEMES = {
-    "light": dict(bg="#fcfbf8", ink="#1b1a18", ink2="#4a4741", muted="#7a766e", rule="#e4e0d8", s1="#257de0", s2="#f47230",
+    "light": dict(bg="#fcfbf8", ink="#1b1a18", ink2="#4a4741", muted="#7a766e", rule="#e4e0d8", s1="#257de0", s2="#f47230", s3="#00b894",
                   seq=SEQ_BLUE[::2], low="#f4f8fd"),
-    "dark": dict(bg="#151413", ink="#e7e2d8", ink2="#bdb7ab", muted="#8d887e", rule="#2c2a27", s1="#338ced", s2="#e76624",
+    "dark": dict(bg="#151413", ink="#e7e2d8", ink2="#bdb7ab", muted="#8d887e", rule="#2c2a27", s1="#338ced", s2="#e76624", s3="#00a888",
                  seq=["#1b64be", "#2370cd", "#257de0", "#519ced", "#84b9f3", "#9dc8f7"], low="#1d1c1a"),
 }
 

@@ -80,4 +80,6 @@ Chapter 1 is written, with its three figures. One figure fails an acceptance tes
 
 [Chapter 16](16-surfaces-from-points.md) builds surfaces from that map three ways, by Poisson reconstruction, ball pivoting and a visibility cut of Delaunay tetrahedra. None of them agrees with the survey more often than the 5 cm voxels it was built from. Trimmed Poisson comes closest, within what the comparison can detect.
 
-Chapters 17 to 42 are specified in the [outline](toc.md) and not yet written.
+[Chapter 17](17-occupancy-and-free-space.md) uses the space each beam crossed to remove what a later beam saw through, with OctoMap's model. On the whole walk it removes 47 % of the voxel map and raises precision from 0.553 to 0.655, but a filter that removes the same number of thinly seen voxels and casts no ray does better on precision and on recall. Surfaces seen at a grazing angle are carved away with the transients.
+
+Chapters 18 to 42 are specified in the [outline](toc.md) and not yet written.
