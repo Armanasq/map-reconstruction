@@ -249,7 +249,7 @@ python -m labs.ch05.figure runs/ch05/classify/full runs/ch05/labels.webp
 python labs/ch05/chart.py runs/ch05
 ```
 
-`classify` ends with `"PASS": false`, which is the T1 failure above, and `geometry` with `"PASS": true`. The labels are in `results/ch05/labels.npz`, one `uint8` per point of `tls.npz` in its order (0 unlabelled, 1 planar, 2 edge, 3 thin, 4 vegetated). Values to compare:
+`classify` ends with `"PASS": false`, which is the T1 failure above, and `geometry` with `"PASS": true`. The labels are in `results/ch05/classify/full/labels.npz`, one `uint8` per point of `tls.npz` in its order (0 unlabelled, 1 planar, 2 edge, 3 thin, 4 vegetated). Values to compare:
 
 | File and key | Value |
 |---|---|
@@ -300,3 +300,4 @@ Marks follow the course convention: **[I]** implemented here, **[R]** re-run her
 | 5.6 surfaces | written, G1 and G2 pass; 3,796 zero-area triangles reported |
 | Lab, survey labels | R1 and R2 pass; labels published; the edge class is broad, as described above |
 | Exercises | answers checked by hand or read from the runs |
+| Re-run from a clean clone of commit `4fae246` | `classify` outputs and the labels byte-identical; `geometry` identical except its timings; 40 tests pass |
