@@ -147,7 +147,7 @@ SPIRES_ROOT=<dataset root> python -W error -m labs.ch11.diag_near runs/ch11/diag
 python labs/ch11/chart.py runs/ch11
 ```
 
-The survey uses 16 processes and took 15 s on the course's compute server. Values to compare:
+The survey uses 16 processes and took 15 s on the course's compute server. The records of the published run are in `results/ch11/`. Values to compare:
 
 | File and key | Value |
 |---|---|
@@ -187,3 +187,4 @@ Marks follow the course convention: **[I]** implemented here, **[R]** re-run her
 | 11.5 firings and states | R1 passes (Chapter 6 reproduced on every sweep); the empty block analysed, not explained |
 | 11.6–11.8 | written |
 | Exercises | answers checked by hand |
+| Re-run from a clean clone of commit `26d4ce7` | all five result files byte-identical; 54 tests pass |
