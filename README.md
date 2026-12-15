@@ -10,7 +10,7 @@ run on the raw recordings and scored against a terrestrial laser survey of the s
 **Read it at <https://armanasq.github.io/map-reconstruction/>.**
 
 The course is written for researchers and engineers who know linear algebra, probability and Python, and nothing yet
-about 3D reconstruction. The [outline](docs/toc.md) has 42 chapters in ten parts. Chapters 1 to 13 are published,
+about 3D reconstruction. The [outline](docs/toc.md) has 42 chapters in ten parts. Chapters 1 to 14 are published,
 Chapter 2 without its VDBFusion build. The other chapters are specified in the outline and published one at a time, each when its acceptance tests have run.
 
 ## Quick start

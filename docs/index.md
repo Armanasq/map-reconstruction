@@ -74,4 +74,6 @@ Chapter 1 is written, with its three figures. One figure fails an acceptance tes
 
 [Chapter 13](13-experiments-statistics-and-reproducibility.md) measures how much the score moves when nothing changes, from two maps of the same walk. Treating map points as independent understates the error more than a hundred times. A paired comparison on Keble College 04 can show a difference of 0.0017 in precision, and a 1 cm shift of the whole map is smaller than that.
 
-Chapters 14 to 42 are specified in the [outline](toc.md) and not yet written.
+[Chapter 14](14-motion-distortion-and-de-skewing.md) de-skews every sweep with the pose at each return's own time and measures what cheaper approximations cost. The setting is chosen without the survey, and per-return wins on both measures used. The survey, opened once afterwards, gives it a precision at 5 cm of 0.825 against 0.689 for one pose per sweep.
+
+Chapters 15 to 42 are specified in the [outline](toc.md) and not yet written.
