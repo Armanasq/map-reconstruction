@@ -52,4 +52,6 @@ Chapter 1 is written, with its three figures. One figure fails an acceptance tes
 
 [Chapter 2](02-tools-and-environment.md) is written except for the part that builds VDBFusion from source, which has not been run. Its lab fails one of its own acceptance tests at coarse voxels, for a measured reason.
 
-Chapters 3 to 42 are specified in the [outline](toc.md) and not yet written.
+[Chapter 3](03-mathematical-toolkit.md) is written. Two of its labs fail a check written before the run, one set tighter than the arithmetic can reach and one resting on a wrong prediction. The chapter gives the cause of each and keeps both checks as written.
+
+Chapters 4 to 42 are specified in the [outline](toc.md) and not yet written.
