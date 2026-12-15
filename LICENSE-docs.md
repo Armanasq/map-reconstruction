@@ -22,5 +22,5 @@ licence. Cite the dataset as:
 **Not covered.** The dataset itself is not in this repository and none of these licences applies to it. Its terms are
 set by its authors. Papers and other works cited in the course keep their own terms.
 
-**Third-party files shipped with the site.** The fonts in `docs/assets/fonts/` are IBM Plex and Charis SIL (subset), under
+**Third-party files shipped with the site.** The fonts in `docs/assets/fonts/` are IBM Plex and Charis, unmodified as released, under
 the SIL Open Font License 1.1. Their licence texts and copyright notices are in that folder.
