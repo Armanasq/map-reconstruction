@@ -85,7 +85,8 @@ Only the first and the last two are observed. Of the recorded slots, all but 3,1
 An empty slot is the hard case. Either the pulse found nothing within range, or something answered and the return was dropped. Where the empty slots are says something about which:
 
 <figure class="plate">
-<img src="../assets/ch11/occupancy.webp" alt="A heat map with azimuth from 0 to 360 degrees across and ring 0 to 63 up. The lower half is almost entirely pale: those beams nearly always return. Above about ring 20 the map darkens upward, to 60 to 100 percent empty at the top rings, which point at the sky. At the bottom left, rings 0 to 2 between about 60 and 99 degrees azimuth form a dark block, empty in nearly every sweep, with pale cells around it." loading="lazy">
+<img src="../assets/ch11/occupancy.webp#only-light" alt="A heat map with azimuth from 0 to 360 degrees across and ring 0 to 63 up. The lower half is almost entirely pale: those beams nearly always return. Above about ring 20 the map darkens upward, to 60 to 100 percent empty at the top rings, which point at the sky. At the bottom left, rings 0 to 2 between about 60 and 99 degrees azimuth form a dark block, empty in nearly every sweep, with pale cells around it." loading="lazy">
+<img src="../assets/ch11/occupancy-dark.webp#only-dark" alt="A heat map with azimuth from 0 to 360 degrees across and ring 0 to 63 up. The lower half is almost entirely pale: those beams nearly always return. Above about ring 20 the map darkens upward, to 60 to 100 percent empty at the top rings, which point at the sky. At the bottom left, rings 0 to 2 between about 60 and 99 degrees azimuth form a dark block, empty in nearly every sweep, with pale cells around it." loading="lazy">
 <figcaption><b>Figure 11.1.</b> Share of firing slots with no return, by ring and 3° of azimuth, over all 6,828 sweeps of Keble College 04. Code: <code>labs/ch11/survey.py</code>, <code>chart.py</code>.</figcaption>
 </figure>
 
