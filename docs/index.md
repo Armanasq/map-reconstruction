@@ -82,4 +82,6 @@ Chapter 1 is written, with its three figures. One figure fails an acceptance tes
 
 [Chapter 17](17-occupancy-and-free-space.md) uses the space each beam crossed to remove what a later beam saw through, with OctoMap's model. On the whole walk it removes 47 % of the voxel map and raises precision from 0.553 to 0.655, but a filter that removes the same number of thinly seen voxels and casts no ray does better on precision and on recall. Surfaces seen at a grazing angle are carved away with the transients.
 
-Chapters 18 to 42 are specified in the [outline](toc.md) and not yet written.
+[Chapter 18](18-truncated-signed-distance-fusion.md) averages short ramps of signed distance around every return and meshes the zero crossing, with the projective distance and with the straight-line distance VDBFusion uses. On the whole walk both fused meshes raise precision from 0.553 to 0.593 and lower recall from 0.905 to 0.842, a worse trade than Chapter 17's return-count filter. The straight-line distance fails the plane check, 2.1 mm against 2 mm, by its own geometry.
+
+Chapters 19 to 42 are specified in the [outline](toc.md) and not yet written.
