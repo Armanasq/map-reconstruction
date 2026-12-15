@@ -78,4 +78,6 @@ Chapter 1 is written, with its three figures. One figure fails an acceptance tes
 
 [Chapter 15](15-accumulating-a-point-cloud-map.md) puts every return of the walk into one map, 172 million points at 1 cm. Against the survey it has a precision of 0.807 and a recall of 0.910 at 5 cm. Three per cent of the map lies more than 20 cm off, mostly along façades. Outlier removal trades recall for precision without removing most of it, and the chapter's two attempts to explain it are reported with their failed checks.
 
-Chapters 16 to 42 are specified in the [outline](toc.md) and not yet written.
+[Chapter 16](16-surfaces-from-points.md) builds surfaces from that map three ways, by Poisson reconstruction, ball pivoting and a visibility cut of Delaunay tetrahedra. None of them agrees with the survey more often than the 5 cm voxels it was built from. Trimmed Poisson comes closest, within what the comparison can detect.
+
+Chapters 17 to 42 are specified in the [outline](toc.md) and not yet written.
