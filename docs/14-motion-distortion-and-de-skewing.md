@@ -215,4 +215,4 @@ Marks follow the course convention: **[I]** implemented here, **[R]** re-run her
 | Decision | per-return, by both measures on the full sequence. In the smoke run the consecutive-sweep measure picked 10 bins, and the written rule gave per-return |
 | Figure | no before-and-after rendering: Figure 1.3 shows the same correction on one sweep |
 | Exercises | answers checked by hand |
-| Re-run from a clean clone | CLEAN-TEXT |
+| Re-run from a clean clone of commit `de6d64f` | smoke and full outputs byte-identical; 62 tests pass |
