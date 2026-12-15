@@ -87,7 +87,7 @@ SPIRES_ROOT=<dataset root> python -W error -m labs.ch16.diag_points runs/ch16/di
 python labs/ch16/chart.py runs
 ```
 
-The full run meshes 52 squares. The largest holds 2.8 million voxels, and the visibility method needs 12 GB for it, most of it in the Delaunay triangulation. The squares are therefore scheduled against a memory budget, two at a time at most for the large ones, and the run needs about 20 GB in all. It took about two and a half hours on the course's compute server: 3 minutes to build the voxel map, 2 hours of meshing and 17 minutes of scoring. The meshing time summed over squares was 45 minutes for Poisson, 12 for ball pivoting and 97 for visibility. The records of the published run are in `results/ch16/`. Values to compare:
+The full run meshes 52 squares. The largest holds 2.8 million voxels, and the visibility method needs 12 GB for it, most of it in the Delaunay triangulation. The squares are therefore scheduled against a memory budget, two at a time at most for the large ones, and the run needs about 20 GB in all. The published run took three and a half hours on the course's compute server, with one thread per process and another chapter's run sharing the machine: 5 minutes to build the voxel map, 3 hours of meshing and 26 minutes of scoring. The meshing time summed over squares was 74 minutes for Poisson, 18 for ball pivoting and 149 for visibility. An earlier run of the same code with more threads took two and a half hours. The records of the published run are in `results/ch16/`. Values to compare:
 
 | File and key | Value |
 |---|---|
@@ -128,3 +128,4 @@ Marks follow the course convention: **[I]** implemented here, **[R]** re-run her
 | Lab | R1, A1, M1, M2 and M3 pass. M3 passed after three failures, each with its cause found and recorded |
 | Figure | Figure 16.1 |
 | Exercises | answers 1–3 checked by hand, 4 marked as expected |
+| Re-run from a clean clone of commit `e320659` | smoke and full scores identical in every digit to the first run, and the diagnostic byte-identical. Only the timings differ. M1, M2, M3 and A1 pass; Poisson printed "bad average roots" on 10 squares (1 to 11 each); 69 tests pass |
