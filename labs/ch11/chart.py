@@ -2,7 +2,7 @@
 
     python labs/ch11/chart.py RUNS_CH11
 
-RUNS_CH11 holds survey/full/{survey.json, occupancy.npy}. Writes docs/assets/ch11/occupancy.webp (share of firing
+RUNS_CH11 holds survey/full/{survey.json, occupancy.npy}. Writes docs/assets/ch11/occupancy.webp and occupancy-dark.webp (share of firing
 slots without a return, by ring and 3 deg azimuth sector, over all sweeps; the course's sequential blue ramp, lighter
 for fewer empty slots) and fills the tables of docs/11-reading-the-data-correctly.md.
 """
@@ -12,7 +12,7 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
-from labs.ch01.chart import SEQ_BLUE, put                           # noqa: E402
+from labs.ch01.chart import put, themed                           # noqa: E402
 
 DOC = ROOT / "docs/11-reading-the-data-correctly.md"
 
@@ -21,15 +21,17 @@ def figure(occ, dst):
     import matplotlib; matplotlib.use("Agg")
     import matplotlib.pyplot as plt
     from matplotlib.colors import BoundaryNorm, ListedColormap
-    cmap = ListedColormap(["#f4f8fd"] + SEQ_BLUE[::2]); norm = BoundaryNorm([0, 0.02, 0.1, 0.2, 0.4, 0.6, 0.8, 1.0], cmap.N)
-    fig, ax = plt.subplots(figsize=(9, 3.6), dpi=150)
-    im = ax.imshow(occ, origin="lower", aspect="auto", cmap=cmap, norm=norm, extent=[0, 360, -0.5, 63.5], interpolation="nearest")
-    ax.set_xlabel("azimuth in the LiDAR frame (degrees)"); ax.set_ylabel("ring (0 lowest)")
-    ax.set_xticks(range(0, 361, 45)); ax.set_yticks([0, 16, 32, 48, 63])
-    for s in ax.spines.values():
-        s.set_visible(False)
-    cb = fig.colorbar(im, ax=ax, fraction=0.03, pad=0.02, ticks=[0, 0.02, 0.1, 0.2, 0.4, 0.6, 0.8, 1.0]); cb.set_label("share of slots empty"); cb.outline.set_visible(False)
-    fig.tight_layout(); fig.savefig(dst, format="webp", pil_kwargs=dict(quality=85)); plt.close(fig)
+    for T, out, rc in themed(dst):
+        with plt.rc_context(rc):
+            cmap = ListedColormap([T["low"]] + T["seq"]); norm = BoundaryNorm([0, 0.02, 0.1, 0.2, 0.4, 0.6, 0.8, 1.0], cmap.N)
+            fig, ax = plt.subplots(figsize=(9, 3.6), dpi=150)
+            im = ax.imshow(occ, origin="lower", aspect="auto", cmap=cmap, norm=norm, extent=[0, 360, -0.5, 63.5], interpolation="nearest")
+            ax.set_xlabel("azimuth in the LiDAR frame (degrees)"); ax.set_ylabel("ring (0 lowest)")
+            ax.set_xticks(range(0, 361, 45)); ax.set_yticks([0, 16, 32, 48, 63])
+            for s in ax.spines.values():
+                s.set_visible(False)
+            cb = fig.colorbar(im, ax=ax, fraction=0.03, pad=0.02, ticks=[0, 0.02, 0.1, 0.2, 0.4, 0.6, 0.8, 1.0]); cb.set_label("share of slots empty"); cb.outline.set_visible(False)
+            fig.tight_layout(); fig.savefig(out, format="webp", pil_kwargs=dict(quality=85)); plt.close(fig)
 
 
 def states(d):

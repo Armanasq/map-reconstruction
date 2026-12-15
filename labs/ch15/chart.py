@@ -2,7 +2,7 @@
 
     python labs/ch15/chart.py RUNS_DIR
 
-RUNS_DIR holds ch15/accumulate/full/{accumulate.json, map_far.npz}. Writes docs/assets/ch15/far.webp (map points more
+RUNS_DIR holds ch15/accumulate/full/{accumulate.json, map_far.npz}. Writes docs/assets/ch15/far.webp and far-dark.webp (map points more
 than 20 cm from the survey, seen from above, in 0.5 m cells, split by how many sweeps put a return in their 10 cm voxel;
 the course's sequential blue ramp, darker for more points; the walked path in orange) and fills the tables of
 docs/15-accumulating-a-point-cloud-map.md. Needs SPIRES_ROOT for the trajectory.
@@ -13,7 +13,7 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
-from labs.ch01.chart import SEQ_BLUE, put                           # noqa: E402
+from labs.ch01.chart import put, themed                           # noqa: E402
 
 DOC = ROOT / "docs/15-accumulating-a-point-cloud-map.md"
 
@@ -26,18 +26,20 @@ def figure(p, nsw, path, dst):
     hi = np.ceil(np.r_[p[:, :2].max(0), path[:, :2].max(0)].reshape(2, 2).max(0)) + 2
     bx, by = np.arange(lo[0], hi[0] + 0.5, 0.5), np.arange(lo[1], hi[1] + 0.5, 0.5)
     edges = [1, 3, 10, 30, 100, 300, 1e9]
-    cmap = ListedColormap(SEQ_BLUE[::2]).with_extremes(under="#ffffff"); norm = BoundaryNorm(edges, cmap.N)
-    fig, axes = plt.subplots(1, 2, figsize=(12, 5.2), dpi=150, sharey=True)
-    for ax, sel, title in ((axes[0], nsw > 10, "seen by more than 10 sweeps"), (axes[1], nsw <= 10, "seen by 10 sweeps or fewer")):
-        H = np.histogram2d(p[sel, 0], p[sel, 1], bins=[bx, by])[0]
-        im = ax.imshow(H.T, origin="lower", extent=[bx[0], bx[-1], by[0], by[-1]], cmap=cmap, norm=norm, interpolation="nearest")
-        ax.plot(path[:, 0], path[:, 1], color="#e8742c", lw=0.6)
-        ax.set_title(f"{title}: {sel.mean():.0%} of far points", fontsize=10); ax.set_xlabel("x (m)"); ax.set_aspect("equal")
-        for s in ax.spines.values():
-            s.set_visible(False)
-    axes[0].set_ylabel("y (m)")
-    cb = fig.colorbar(im, ax=axes, fraction=0.02, pad=0.01, ticks=edges[:-1]); cb.set_label("far points per 0.5 m cell"); cb.outline.set_visible(False)
-    fig.savefig(dst, format="webp", pil_kwargs=dict(quality=85), bbox_inches="tight"); plt.close(fig)
+    for T, out, rc in themed(dst):
+        with plt.rc_context(rc):
+            cmap = ListedColormap(T["seq"]).with_extremes(under=T["bg"]); norm = BoundaryNorm(edges, cmap.N)
+            fig, axes = plt.subplots(1, 2, figsize=(12, 5.2), dpi=150, sharey=True)
+            for ax, sel, title in ((axes[0], nsw > 10, "seen by more than 10 sweeps"), (axes[1], nsw <= 10, "seen by 10 sweeps or fewer")):
+                H = np.histogram2d(p[sel, 0], p[sel, 1], bins=[bx, by])[0]
+                im = ax.imshow(H.T, origin="lower", extent=[bx[0], bx[-1], by[0], by[-1]], cmap=cmap, norm=norm, interpolation="nearest")
+                ax.plot(path[:, 0], path[:, 1], color=T["s2"], lw=0.6)
+                ax.set_title(f"{title}: {sel.mean():.0%} of far points", fontsize=10); ax.set_xlabel("x (m)"); ax.set_aspect("equal")
+                for s in ax.spines.values():
+                    s.set_visible(False)
+            axes[0].set_ylabel("y (m)")
+            cb = fig.colorbar(im, ax=axes, fraction=0.02, pad=0.01, ticks=edges[:-1]); cb.set_label("far points per 0.5 m cell"); cb.outline.set_visible(False)
+            fig.savefig(out, format="webp", pil_kwargs=dict(quality=85), bbox_inches="tight"); plt.close(fig)
 
 
 def scores(d):

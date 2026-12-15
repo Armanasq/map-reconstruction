@@ -14,6 +14,25 @@ DOC = Path(__file__).resolve().parents[2] / "docs/01-what-3d-map-reconstruction-
 SEQ_BLUE = ["#9dc8f7", "#84b9f3", "#6aabf1", "#519ced", "#338ced", "#257de0", "#2370cd", "#1b64be", "#1757ac", "#0f4a96", "#0e3d7e"]
 NO_SURVEY = "#bdbab3"
 
+# Raster figures are written twice, for the site's light and dark schemes (docs use #only-light and #only-dark).
+# Surfaces and inks are the site's; series colours are categorical slots 1 and 2 as validated for each surface.
+THEMES = {
+    "light": dict(bg="#fcfbf8", ink="#1b1a18", ink2="#4a4741", muted="#7a766e", rule="#e4e0d8", s1="#257de0", s2="#f47230",
+                  seq=SEQ_BLUE[::2], low="#f4f8fd"),
+    "dark": dict(bg="#151413", ink="#e7e2d8", ink2="#bdb7ab", muted="#8d887e", rule="#2c2a27", s1="#338ced", s2="#e76624",
+                 seq=["#1b64be", "#2370cd", "#257de0", "#519ced", "#84b9f3", "#9dc8f7"], low="#1d1c1a"),
+}
+
+
+def themed(dst):
+    """(theme, path, matplotlib rc) for each scheme: dst itself for light, dst with a -dark suffix for dark."""
+    dst = Path(dst)
+    for name, T in THEMES.items():
+        rc = {"figure.facecolor": T["bg"], "axes.facecolor": T["bg"], "savefig.facecolor": T["bg"], "text.color": T["ink2"],
+              "axes.labelcolor": T["ink2"], "axes.edgecolor": T["muted"], "xtick.color": T["muted"], "ytick.color": T["muted"],
+              "xtick.labelcolor": T["ink2"], "ytick.labelcolor": T["ink2"], "legend.labelcolor": T["ink2"]}
+        yield T, (dst if name == "light" else dst.with_name(dst.stem + "-dark" + dst.suffix)), rc
+
 
 def chart(c):
     W, H, L, R, T, B = 640, 300, 52, 150, 28, 44
