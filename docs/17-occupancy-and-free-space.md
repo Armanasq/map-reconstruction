@@ -111,7 +111,7 @@ SPIRES_ROOT=<dataset root> python -W error -m labs.ch17.diag_baseline runs/ch17/
 python labs/ch17/chart.py runs
 ```
 
-The lab needs Chapter 1's 4 cm survey and Chapter 5's labels for the class recall. The full run casts 202,706,152 rays through 26.9 billion cell crossings in 76 minutes with eight processes, and took an hour and a half in all. It ran inside a 16 GB memory limit. The tracked cells and their log-odds take 70 MB, and the rest is the voxel map and the scoring. `diag_baseline.py` repeats the carving and scores four maps, which took 78 minutes. Values to compare:
+The lab needs Chapter 1's 4 cm survey and Chapter 5's labels for the class recall. The full run casts 202,706,152 rays through 26.9 billion cell crossings in 76 minutes with eight processes, and took an hour and a half in all. It ran inside a 16 GB memory limit. The tracked cells and their log-odds take 70 MB, and the rest is the voxel map and the scoring. `diag_baseline.py` repeats the carving and scores four maps, which took 78 minutes. The records of the published run are in `results/ch17/`. Values to compare:
 
 | File and key | Value |
 |---|---|
@@ -156,3 +156,4 @@ Marks follow the course convention: **[I]** implemented here, **[R]** re-run her
 | Diagnostics | `diag_incidence.py`, both predictions held. `diag_baseline.py`, B1–B3 pass and the prediction held |
 | Figure | Figure 17.1, light and dark |
 | Exercises | answers 1–3 checked by hand, 4 marked as expected |
+| Re-run from a clean clone of commit `cf8793a` | smoke and full scores identical in every digit to the first run, and the incidence diagnostic and the baseline scores byte-identical. Only the timings differ. K1, K2, K3, A1, A2, R1b, B1, B2 and B3 pass, and R1 fails on the full run as before. 71 tests pass |
