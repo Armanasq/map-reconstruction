@@ -195,3 +195,4 @@ Marks follow the course convention: **[I]** implemented here, **[R]** re-run her
 | 8.4 what can be ignored | written, with numbers for this rig |
 | Exercises | answers checked by hand or read from the run |
 | Re-run from a clean clone of commit `68f9226` | both result files byte-identical; 48 tests pass |
+| `fix_velocity.py` re-run from a clean clone of commit `1afab55` | smoke and full outputs match the numbers above; 66 tests pass |

@@ -497,3 +497,4 @@ Marks follow the course convention: **[I]** implemented here, **[R]** re-run her
 | 3.6 floating point | written, F1–F3 pass |
 | Exercises | answers checked by hand; exercise 7 also by a test |
 | Re-run from a clean clone of commit `31cfb1c` | all nine result files byte-identical to the runs the text quotes; 23 tests pass |
+| `fix_robust.py` re-run from a clean clone of commit `1afab55` | output matches the numbers above; 66 tests pass |

@@ -461,5 +461,6 @@ Marks follow the course convention: **[I]** implemented here, **[R]** re-run her
 | Lab with VDBFusion | **not run**, waits for 2.2 |
 | Exercises | answers from the runs or checked by hand |
 | Re-run from a clean clone of commit `0a06a7c` | sphere, export and environment numbers identical; the video re-render has a byte-identical scene file and passes V2, but its pixels differ from the published video (PSNR 41.8 dB on average, 40.1 dB at worst). The cause of that difference has not been tested |
+| `fix_sphere.py` re-run from a clean clone of commit `1afab55` | smoke and full outputs match the numbers above; 66 tests pass |
 
 The export first decimated the mesh for the web and failed its own distance limit (Section 2.6). The decimation was removed, not the check. The lab's stricter criterion S2 was written to catch a defect the course outline's criterion cannot see. It fails for a different reason, the curvature error of the projective distance, and the failure is published as measured. The prediction of the median error, $v^2/(8R)$, was wrong by a factor of ten for the full method and right for the meshing step alone.
