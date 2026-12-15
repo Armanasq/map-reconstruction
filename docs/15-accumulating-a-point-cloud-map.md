@@ -105,7 +105,7 @@ SPIRES_ROOT=<dataset root> python labs/ch15/chart.py runs
 SPIRES_ROOT=<dataset root> python -W error -m labs.ch15.far runs --smoke
 ```
 
-The full run took 25 min on the course's compute server, with 16 processes reading sweeps. Its peak memory was 45 GB, most of it the map's and the survey's k-d trees. The records of the published run are in `results/ch15/`. Values to compare:
+The full run took 25 min on the course's compute server, with 16 processes reading sweeps. Its peak memory was 45 GB. The records of the published run are in `results/ch15/`. Values to compare:
 
 | File and key | Value |
 |---|---|
@@ -141,4 +141,4 @@ Marks follow the course convention: **[I]** implemented here, **[R]** re-run her
 | 15.4 | the pre-written grouping does not isolate causes at full scale. The added viewpoint analysis failed K2 twice, with one cause found and one open. Why the map disagrees with the survey is not established |
 | Figure | far points from above. The fly-through the outline asks for is not made: it needs a decimated, error-coloured copy of the map that has not been built |
 | Exercises | answers checked by hand |
-| Re-run from a clean clone | CLEAN-TEXT |
+| Re-run from a clean clone of commit `a257fdf` | smoke, full and far-point outputs byte-identical, crops included; 65 tests pass |
