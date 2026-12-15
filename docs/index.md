@@ -70,4 +70,6 @@ Chapter 1 is written, with its three figures. One figure fails an acceptance tes
 
 [Chapter 11](11-reading-the-data-correctly.md) checks every byte of the 6,828 raw sweeps and rebuilds the LiDAR's firing grid. A quarter of the firings left no return. Most of those are sky, and one small block is probably the operator's hand.
 
-Chapters 12 to 42 are specified in the [outline](toc.md) and not yet written.
+[Chapter 12](12-evaluating-a-3d-reconstruction.md) takes the dataset's own map evaluation apart. The course's metrics reproduce the official code exactly, and the benchmark script as published fails on import. A known shift of the map moves the score by about what geometry predicts, but less than a plane model says once the shift reaches 10 cm.
+
+Chapters 13 to 42 are specified in the [outline](toc.md) and not yet written.
