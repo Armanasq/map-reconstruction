@@ -68,4 +68,6 @@ Chapter 1 is written, with its three figures. One figure fails an acceptance tes
 
 [Chapter 10](10-the-oxford-spires-dataset.md) surveys the dataset and re-runs the trajectory table of its paper, all 32 values. One of them turns out to measure a scale error. The chapter also fixes the course's held-out sequences.
 
-Chapters 11 to 42 are specified in the [outline](toc.md) and not yet written.
+[Chapter 11](11-reading-the-data-correctly.md) checks every byte of the 6,828 raw sweeps and rebuilds the LiDAR's firing grid. A quarter of the firings left no return. Most of those are sky, and one small block is probably the operator's hand.
+
+Chapters 12 to 42 are specified in the [outline](toc.md) and not yet written.
