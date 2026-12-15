@@ -191,7 +191,7 @@ SPIRES_ROOT=<dataset root> python -W error -m labs.ch12.diag_g1 runs/ch12/diag_g
 python labs/ch12/chart.py runs/ch12
 ```
 
-The lab needs Open3D, for the official crop and voxel filter, and it loads the official `eval.py` from the cloned repository without installing it. The full run took 9 min 20 s on the course's compute server with 16 processes, and its peak memory was 13.4 GB, most of it the survey's k-d tree. Values to compare:
+The lab needs Open3D, for the official crop and voxel filter, and it loads the official `eval.py` from the cloned repository without installing it. The full run took 9 min 20 s on the course's compute server with 16 processes, and its peak memory was 13.4 GB, most of it the survey's k-d tree. The records of the published run are in `results/ch12/`. Values to compare:
 
 | File and key | Value |
 |---|---|
@@ -235,3 +235,4 @@ Marks follow the course convention: **[I]** implemented here, **[R]** re-run her
 | Lab | E0 and E1 pass; **G1 fails** (plane model at non-planar points, cause tested on the smoke map) |
 | Official octree filter | not reproduced: it needs the individual survey scans and a compiled extension |
 | Exercises | answers checked by hand |
+| Re-run from a clean clone of commit `917f131` | smoke, full and diagnostic outputs byte-identical; 56 tests pass |
