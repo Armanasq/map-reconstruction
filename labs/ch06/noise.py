@@ -1,0 +1,121 @@
+"""Chapter 6 lab, part 2: range noise, intensity and echo pairs of the QT64, measured on surveyed planar patches.
+
+    python -m labs.ch06.noise CH01_RUN LABELS OUT_DIR [--smoke]
+
+CH01_RUN holds tls.npz (the survey, 4 cm voxels); LABELS is labels.npz of Chapter 5. Every STEP-th raw sweep of Keble
+College 04 is de-skewed with the reference trajectory (recon3d.spires.deskew). Each return is matched to its nearest
+survey point; it is used for noise if that point is labelled planar and lies within 15 cm. The survey normal there
+(PCA of 32 neighbours) gives the signed residual d = (p - q) . n and the incidence angle between beam and normal.
+
+Pose error moves all returns of one patch together, so residuals are centred per patch: the median d of each (sweep,
+0.5 m survey cell) with at least 10 returns is subtracted. The spread left is the sensor's, plus the survey's own
+roughness at the 4 mm level. Range noise along the beam is sigma_n / cos(incidence), with sigma_n = 1.4826 x MAD of the
+centred residuals in a bin. Patch centring with m returns shrinks the spread by sqrt((m - 1) / m); with m >= 10 that
+is at most 5 % and is not corrected.
+
+Checks, written before running:
+ N1 (manual) the range noise at 2 to 10 m and incidence below 30 deg is between 1 and 3 cm; the QT64 manual states a
+    range precision of 2 cm (typical, 1 sigma).
+ N2 (arithmetic) adding Gaussian noise of 3 cm along each beam to the same returns raises the N1 value to within 10 %
+    of sqrt(sigma^2 + 3^2), where sigma is the N1 value without it. This checks the estimator, not the sensor.
+Reported: range noise and median intensity by range and incidence; the median uncentred residual by range (sensor
+bias plus whatever pose error remains, not separable here); the survey labels under the near and far echo of pairs that
+differ by more than 10 cm, against all returns; percentiles of the separation of differing pairs.
+SMOKE (--smoke): 5 sweeps.
+
+History. The first full run used the PCA normal with its arbitrary sign, so neighbouring returns of one patch could
+have residuals of opposite sign, the per-patch centring was wrong and the median residual by range meant nothing. That
+run gave N1 = 1.61 cm and N2 = 3.45 cm (predicted 3.41), both passing. Normals now point towards the sensor and d > 0
+means the return is short of the survey surface.
+"""
+import json, sys
+from pathlib import Path
+import numpy as np
+from scipy.spatial import cKDTree
+from recon3d import geom, spires
+from recon3d.pcd import xyz
+from recon3d.runrec import RunRecord
+
+R_EDGES = [1, 2, 4, 6, 10, 15, 25, 60]
+I_EDGES = [0, 15, 30, 45, 60, 75, 90]
+
+
+def robust_sd(x):
+    return float(1.4826 * np.median(np.abs(x - np.median(x)))) if len(x) else None
+
+
+def main(ch01, labels, out, smoke):
+    ch01, out = Path(ch01), Path(out) / ("smoke" if smoke else "full")
+    S = spires.Sweeps("kb04"); ts, T = spires.tum(spires.seq_dir("kb04") / "processed/trajectory/gt-tum.txt")
+    idx = np.linspace(0, len(S) - 1, 5).astype(int) if smoke else np.arange(0, len(S), 20)
+    with RunRecord(out, dict(sweeps=idx.tolist(), gate_m=0.15, cell_m=0.5, min_patch=10, added_sd_m=0.03), [ch01 / "tls.npz", Path(labels)]) as rec:
+        t = np.load(ch01 / "tls.npz"); off = t["offset"].astype(np.float64); x = t["xyz"].astype(np.float64); lab = np.load(labels)["label"]
+        tree = cKDTree(x); rng = np.random.default_rng(0)
+        cols = {k: [] for k in ("d", "dn", "inc", "r", "it", "cell", "sweep")}
+        lab_all = np.zeros(5, np.int64); lab_near = np.zeros(5, np.int64); lab_far = np.zeros(5, np.int64); sep = []
+        normal = np.zeros((len(x), 3)); pl = np.nonzero(lab == 1)[0]; normal[pl] = geom.local_pca(x[pl], tree)[1]
+        for k, i in enumerate(idx):
+            a = S[i]; D = spires.deskew(a, ts, T)
+            if len(D["p"]) == 0:
+                continue
+            p = D["p"] - off; o = D["o"] - off
+            dq, j = tree.query(p, workers=-1); lq = lab[j]; lab_all += np.bincount(lq, minlength=5)
+            # echo pairs in the sensor frame, as in labs.ch06.firing; label of the survey point under each echo
+            ps = xyz(a)[D["keep"]]; az = np.degrees(np.arctan2(ps[:, 1], ps[:, 0])) % 360; r = D["r"]
+            o_ = np.lexsort((az, D["ring"])); rs, azs = D["ring"][o_], az[o_]
+            sid = np.cumsum(np.r_[True, (rs[1:] != rs[:-1]) | (np.diff(azs) > 0.05)]) - 1
+            cnt = np.bincount(sid); two = np.nonzero(cnt == 2)[0]; st = np.searchsorted(sid, two)
+            e1, e2 = o_[st], o_[st + 1]; dr = np.abs(r[e1] - r[e2]); d10 = dr > 0.10
+            near = np.where(r[e1] < r[e2], e1, e2)[d10]; far = np.where(r[e1] < r[e2], e2, e1)[d10]
+            lab_near += np.bincount(lq[near], minlength=5); lab_far += np.bincount(lq[far], minlength=5); sep.append(dr[dr > 1e-4])
+            # noise on planar survey points
+            m = (lq == 1) & (dq < 0.15)
+            jj = j[m]; n = normal[jj]
+            beam = p[m] - o[m]; rr = np.linalg.norm(beam, axis=1); u = beam / rr[:, None]
+            n = n * -np.sign((u * n).sum(1))[:, None]                                   # towards the sensor: d > 0 is short
+            dd = ((p[m] - x[jj]) * n).sum(1); cosi = np.abs((u * n).sum(1))
+            noise = rng.normal(0, 0.03, len(rr)); dn = dd + noise * (u * n).sum(1)          # 3 cm along the beam, projected
+            cell = np.floor(x[jj] / 0.5).astype(np.int64); cell = (cell[:, 0] * 100003 + cell[:, 1]) * 100019 + cell[:, 2]
+            for key, v in (("d", dd), ("dn", dn), ("inc", np.degrees(np.arccos(np.clip(cosi, 0, 1)))), ("r", rr),
+                           ("it", a["intensity"][D["keep"]][m].astype(np.float64)), ("cell", cell), ("sweep", np.full(len(rr), k))):
+                cols[key].append(v)
+        c = {k: np.concatenate(v) for k, v in cols.items()}
+        # centre per (sweep, cell)
+        key = c["cell"] * 1000 + c["sweep"]; u_, inv, cnt = np.unique(key, return_inverse=True, return_counts=True)
+        ok = cnt[inv] >= 10
+        def centred(v):
+            o_ = np.argsort(inv, kind="stable"); med = np.zeros(len(u_))
+            starts = np.r_[0, np.cumsum(np.bincount(inv, minlength=len(u_)))[:-1]]
+            sv = v[o_]
+            for g in np.nonzero(cnt >= 10)[0]:
+                med[g] = np.median(sv[starts[g]:starts[g] + cnt[g]])
+            return v - med[inv]
+        cd, cdn = centred(c["d"]), centred(c["dn"])
+        cosi = np.cos(np.radians(c["inc"]))
+        tab = []
+        for r0, r1 in zip(R_EDGES[:-1], R_EDGES[1:]):
+            for i0, i1 in zip(I_EDGES[:-1], I_EDGES[1:]):
+                b = ok & (c["r"] >= r0) & (c["r"] < r1) & (c["inc"] >= i0) & (c["inc"] < i1)
+                if b.sum() >= 200:
+                    tab.append(dict(r=[r0, r1], inc=[i0, i1], n=int(b.sum()), sd_normal_cm=robust_sd(cd[b]) * 100,
+                                    sd_range_cm=robust_sd(cd[b] / cosi[b]) * 100, intensity_p50=float(np.median(c["it"][b]))))
+        ref = ok & (c["r"] >= 2) & (c["r"] < 10) & (c["inc"] < 30)
+        s0 = robust_sd(cd[ref] / cosi[ref]) * 100; s1 = robust_sd(cdn[ref] / cosi[ref]) * 100
+        N1 = dict(n=int(ref.sum()), sd_range_cm=s0, PASS=bool(1 <= s0 <= 3))
+        N2 = dict(sd_with_3cm_added_cm=s1, predicted_cm=float(np.hypot(s0, 3)), PASS=bool(abs(s1 / np.hypot(s0, 3) - 1) <= 0.10))
+        bias = [dict(r=[r0, r1], median_d_cm=float(np.median(c["d"][(c["r"] >= r0) & (c["r"] < r1)]) * 100)) for r0, r1 in zip(R_EDGES[:-1], R_EDGES[1:])
+                if ((c["r"] >= r0) & (c["r"] < r1)).sum() >= 200]
+        sp = np.concatenate(sep)
+        res = dict(sweeps=len(idx), returns_used=int(ok.sum()), patches=int((cnt >= 10).sum()), table=tab, bias=bias,
+                   pairs=dict(labels_all=lab_all.tolist(), labels_near=lab_near.tolist(), labels_far=lab_far.tolist(),
+                              sep_m=dict(min=float(sp.min()), p1=float(np.percentile(sp, 1)), p5=float(np.percentile(sp, 5)), p50=float(np.median(sp)))),
+                   N1=N1, N2=N2)
+        res["PASS"] = bool(N1["PASS"] and N2["PASS"]); rec.extra["PASS"] = res["PASS"]
+        (out / "noise.json").write_text(json.dumps(res, indent=1))
+    print(json.dumps({k: v for k, v in res.items() if k != "table"}, indent=1))
+    for row in tab:
+        print(row)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1], sys.argv[2], sys.argv[3], "--smoke" in sys.argv)

@@ -1,6 +1,6 @@
 # 5. Geometry of 3D data
 
-Every later chapter scores a map against the laser survey of Keble College, and an average over the whole survey hides where the errors are. A LiDAR map can be within 2 cm on the walls and 10 cm out on a hedge, and the average reports something in between that describes neither. So this chapter gives every survey point a label for the kind of structure it sits on: planar, edge, thin or vegetated. The labels go into `results/ch05/labels.npz`, and from Chapter 12 on every error is also reported per class.
+Every later chapter scores a map against the laser survey of Keble College, and an average over the whole survey hides where the errors are. A LiDAR map can be within 2 cm on the walls and 10 cm out on a hedge, and the average reports something in between that describes neither. So this chapter gives every survey point a label for the kind of structure it sits on: planar, edge, thin or vegetated. The labels go into `results/ch05/classify/full/labels.npz`, and from Chapter 12 on every error is also reported per class.
 
 Making the labels needs most of the geometry the course uses: neighbourhoods, which need a spatial index; principal component analysis of a neighbourhood; filters that remove points; and, for meshes, the distance from a point to a triangle. Each is built and measured on the same 15,658,781 survey points.
 

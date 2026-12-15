@@ -58,4 +58,6 @@ Chapter 1 is written, with its three figures. One figure fails an acceptance tes
 
 [Chapter 5](05-geometry-of-3d-data.md) labels every point of the survey as planar, edge, thin or vegetated, and later chapters report errors by those labels. The thin label failed its synthetic test at a 3 cm cylinder. The thresholds were not retuned on the test scene, and the chapter states what each label actually covers.
 
-Chapters 6 to 42 are specified in the [outline](toc.md) and not yet written.
+[Chapter 6](06-lidar-as-a-measuring-instrument.md) compares the QT64's manual with 342 raw sweeps. The return mode is settled from the echo order, and the range noise is measured on surveyed planar patches. The rings sit up to 0.48° away from the manual's design elevations, which fails a tolerance set before the run.
+
+Chapters 7 to 42 are specified in the [outline](toc.md) and not yet written.
