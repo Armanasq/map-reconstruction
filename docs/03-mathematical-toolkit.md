@@ -419,19 +419,19 @@ The course therefore keeps coordinates in the site frame, close enough to the or
 The labs read Chapter 1's run directory (`runs/ch01`, with `fig/` inside) and, for the pose graph, the reference trajectory of the dataset. Each takes under a minute on one CPU.
 
 ```bash
-python -W error -m labs.ch03.crb runs/ch03/crb/smoke --smoke
-python -W error -m labs.ch03.crb runs/ch03/crb/full
-python -W error -m labs.ch03.robust runs/ch01/fig runs/ch01 runs/ch03/robust/smoke --smoke
-python -W error -m labs.ch03.robust runs/ch01/fig runs/ch01 runs/ch03/robust/full
-python -W error -m labs.ch03.lm runs/ch03/lm/smoke --smoke
-python -W error -m labs.ch03.lm runs/ch03/lm/full
-python -W error -m labs.ch03.fp32 runs/ch01 runs/ch03/fp32/smoke --smoke
-python -W error -m labs.ch03.fp32 runs/ch01 runs/ch03/fp32/full
+python -W error -m labs.ch03.crb runs/ch03/crb --smoke
+python -W error -m labs.ch03.crb runs/ch03/crb
+python -W error -m labs.ch03.robust runs/ch01/fig runs/ch01 runs/ch03/robust --smoke
+python -W error -m labs.ch03.robust runs/ch01/fig runs/ch01 runs/ch03/robust
+python -W error -m labs.ch03.lm runs/ch03/lm --smoke
+python -W error -m labs.ch03.lm runs/ch03/lm
+python -W error -m labs.ch03.fp32 runs/ch01 runs/ch03/fp32 --smoke
+python -W error -m labs.ch03.fp32 runs/ch01 runs/ch03/fp32
 SPIRES_ROOT=<dataset root> python -W error -m labs.ch03.graph runs/ch03/graph
 python labs/ch03/chart.py runs/ch03
 ```
 
-Every lab states its checks in its docstring, written before the first run, together with the history of any check that was revised or failed. `crb`, `fp32` and `graph` end with `"PASS": true`. `robust` and `lm` end with `"PASS": false`, the R2 and L1 failures above. Published outputs are in `results/ch03/`. Values to compare:
+The four labs with a smoke mode write `smoke/` or `full/` under the directory they are given. Every lab states its checks in its docstring, written before the first run, together with the history of any check that was revised or failed. `crb`, `fp32` and `graph` end with `"PASS": true`. `robust` and `lm` end with `"PASS": false`, the R2 and L1 failures above. Published outputs are in `results/ch03/`. Values to compare:
 
 | File and key | Value |
 |---|---|
@@ -490,4 +490,5 @@ Marks follow the course convention: **[I]** implemented here, **[R]** re-run her
 | 3.4 sparsity | written, G1–G3 pass after the nonzero count was corrected |
 | 3.5 robust estimation | written, R1 and R3 pass, **R2 fails**, cause predicted within 6 % |
 | 3.6 floating point | written, F1–F3 pass |
-| Exercises | answers checked by hand |
+| Exercises | answers checked by hand; exercise 7 also by a test |
+| Re-run from a clean clone of commit `31cfb1c` | all nine result files byte-identical to the runs the text quotes; 23 tests pass |
