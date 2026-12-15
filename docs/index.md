@@ -60,4 +60,6 @@ Chapter 1 is written, with its three figures. One figure fails an acceptance tes
 
 [Chapter 6](06-lidar-as-a-measuring-instrument.md) compares the QT64's manual with 342 raw sweeps. The return mode is settled from the echo order, and the range noise is measured on surveyed planar patches. The rings sit up to 0.48° away from the manual's design elevations, which fails a tolerance set before the run.
 
-Chapters 7 to 42 are specified in the [outline](toc.md) and not yet written.
+[Chapter 7](07-cameras.md) builds the fisheye camera model and compares two calibrations of the three cameras. They disagree on the principal point by up to 5.7 px. A plumb-line check was withdrawn before its full run, because it could not have resolved its own tolerance.
+
+Chapters 8 to 42 are specified in the [outline](toc.md) and not yet written.
