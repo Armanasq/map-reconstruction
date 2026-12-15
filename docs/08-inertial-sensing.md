@@ -124,6 +124,8 @@ Without bias correction, the error is 16 m after 10 s. A gyroscope bias of 4.4 m
 
 D1 stays failed as written. The lesson is that a reference trajectory accurate to a centimetre in position is not, for the same reason, accurate to a centimetre per second in velocity. Methods that initialise an inertial filter from it inherit that error.
 
+Visual-inertial systems avoid differentiating positions. They take two known positions a short time apart, integrate the IMU between them, and solve for the velocity (Forster et al., 2017, for the preintegrated increments; Qin et al., 2018, Sec. V, for the alignment that starts VINS-Mono). `labs/ch08/fix_velocity.py` does this over the second before each start, so the window D1 scores is not touched. A unit test on a synthetic track with constant acceleration recovers the true velocity to $10^{-6}$ m/s. With the same 60 starts, biases and horizons, the error after 1 s is 2.0 cm instead of 7.3 cm, and the slope from 2 to 10 s is 1.78. D1, unchanged, passes with this starting velocity. The new velocity differs from the differentiated one by a median of 7.6 cm/s.
+
 Even the best curve stays far above what white noise alone predicts, 0.87 m against 16 cm at 10 s. The difference is bias that the sequence mean does not capture, residual tilt, and the reference's own errors.
 
 ## 8.4 Gravity, Earth rotation, and what can be ignored
@@ -143,6 +145,8 @@ The lab reads `raw/imu.csv` (37 MB) and the reference trajectory, and took 16 s 
 ```bash
 SPIRES_ROOT=<dataset root> python -W error -m labs.ch08.imu runs/ch08/imu --smoke
 SPIRES_ROOT=<dataset root> python -W error -m labs.ch08.imu runs/ch08/imu
+SPIRES_ROOT=<dataset root> python -W error -m labs.ch08.fix_velocity runs/ch08/imu runs/ch08/fix_velocity --smoke
+SPIRES_ROOT=<dataset root> python -W error -m labs.ch08.fix_velocity runs/ch08/imu runs/ch08/fix_velocity
 python labs/ch08/chart.py runs/ch08
 ```
 
@@ -153,6 +157,7 @@ It ends with `"PASS": false`, the D1 failure. The records of the published run a
 | `imu/full/imu.json`, `X1.angle_deg` | 0.90741 |
 | `imu/full/imu.json`, `D1.slope_2_10s` | 1.2756 |
 | `imu/full/imu.json`, `D1.slope_2_10s_velocity_fitted` | 2.1685 |
+| `fix_velocity/full/fix_velocity.json`, `slope_2_10s` | 1.7811 |
 
 ## Exercises
 
@@ -178,6 +183,7 @@ Marks follow the course convention: **[I]** implemented here, **[R]** re-run her
 - Groves, P. D. (2013). *Principles of GNSS, Inertial, and Multisensor Integrated Navigation Systems*, 2nd ed. Artech House. Error growth of inertial navigation. [P]
 - Furgale, P., Rehder, J. and Siegwart, R. (2013). Unified temporal and spatial calibration for multi-sensor systems. *IEEE/RSJ International Conference on Intelligent Robots and Systems*, 1280–1286. Kalibr and its IMU noise parameters. [P]
 - Forster, C., Carlone, L., Dellaert, F. and Scaramuzza, D. (2017). On-manifold preintegration for real-time visual–inertial odometry. *IEEE Transactions on Robotics* 33(1), 1–21. The integration used in Part G. [P]
+- Qin, T., Li, P. and Shen, S. (2018). VINS-Mono: a robust and versatile monocular visual-inertial state estimator. *IEEE Transactions on Robotics* 34(4), 1004–1020. [doi:10.1109/TRO.2018.2853729](https://doi.org/10.1109/TRO.2018.2853729). The initial alignment of Section V, used by `fix_velocity.py`. [P]
 
 ## State of this chapter
 
@@ -185,7 +191,7 @@ Marks follow the course convention: **[I]** implemented here, **[R]** re-run her
 |---|---|
 | 8.1 what the sensors measure | written; IMU frame from the dataset's calibration chain |
 | 8.2 error models | N1 and X1 pass; biases measured against the reference, no stationary segment exists; Allan deviation of the residual only |
-| 8.3 integration and drift | **D1 fails** (slope 1.28), cause tested (initial velocity from the reference; slope 2.17 once removed) |
+| 8.3 integration and drift | **D1 fails** (slope 1.28), cause tested (initial velocity from the reference; slope 2.17 once removed). With the velocity from the inertial data before each start (`fix_velocity.py`), D1 passes unchanged (slope 1.78) |
 | 8.4 what can be ignored | written, with numbers for this rig |
 | Exercises | answers checked by hand or read from the run |
 | Re-run from a clean clone of commit `68f9226` | both result files byte-identical; 48 tests pass |
