@@ -56,4 +56,6 @@ Chapter 1 is written, with its three figures. One figure fails an acceptance tes
 
 [Chapter 4](04-rotations-and-frames.md) is written, with a small transform library and its property tests. Its interpolation lab fails a check written before the run, for a measured reason.
 
-Chapters 5 to 42 are specified in the [outline](toc.md) and not yet written.
+[Chapter 5](05-geometry-of-3d-data.md) labels every point of the survey as planar, edge, thin or vegetated, and later chapters report errors by those labels. The thin label failed its synthetic test at a 3 cm cylinder. The thresholds were not retuned on the test scene, and the chapter states what each label actually covers.
+
+Chapters 6 to 42 are specified in the [outline](toc.md) and not yet written.
