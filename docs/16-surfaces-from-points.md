@@ -128,4 +128,4 @@ Marks follow the course convention: **[I]** implemented here, **[R]** re-run her
 | Lab | R1, A1, M1, M2 and M3 pass. M3 passed after three failures, each with its cause found and recorded |
 | Figure | Figure 16.1 |
 | Exercises | answers 1–3 checked by hand, 4 marked as expected |
-| Re-run from a clean clone of commit `e320659` | smoke and full scores identical in every digit to the first run, and the diagnostic byte-identical. Only the timings differ. M1, M2, M3 and A1 pass; Poisson printed "bad average roots" on 10 squares (1 to 11 each); 69 tests pass |
+| Re-run from a clean clone of commit `e320659` | smoke and full scores identical in every digit to the first run, and the diagnostic byte-identical. Only the timings differ. M1, M2, M3 and A1 pass. Poisson printed "bad average roots" on 10 squares, 1 to 11 each. 69 tests pass |
