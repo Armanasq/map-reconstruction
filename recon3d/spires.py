@@ -20,6 +20,19 @@ T_BASE_LIDAR[:3, :3] = Rotation.from_quat([0, 0, 1, 0]).as_matrix()
 T_BASE_LIDAR[:3, 3] = [0, 0, 0.124]
 
 
+def _t(v):
+    T = np.eye(4); T[:3, :3] = Rotation.from_quat(v[3:]).as_matrix(); T[:3, 3] = v[:3]; return T
+
+
+# config/sensor.yaml of the official dataset tools (github.com/ori-drs/oxford_spires_dataset), t_xyz then q_xyzw.
+# T_a_b maps points of frame b into frame a.
+T_CAM0_LIDAR = _t([0.00035060884033447846, -0.079574053851818, -0.053826061545697405,
+                   0.5034725628949727, 0.5003337192107279, -0.4947539264483171, 0.5013981452864594])
+T_CAM0_IMU = _t([-0.0008544600980918986, 0.005115741648037186, -0.06898747851173177,
+                 0.0042909719518877815, -0.7085293318962699, 0.705668106144218, 0.0005453193252705428])
+T_BASE_IMU = T_BASE_LIDAR @ np.linalg.inv(T_CAM0_LIDAR) @ T_CAM0_IMU
+
+
 def seq_dir(key):
     return ROOT / "sequences" / SEQ[key]
 
