@@ -76,4 +76,6 @@ Chapter 1 is written, with its three figures. One figure fails an acceptance tes
 
 [Chapter 14](14-motion-distortion-and-de-skewing.md) de-skews every sweep with the pose at each return's own time and measures what cheaper approximations cost. The setting is chosen without the survey, and per-return wins on both measures used. The survey, opened once afterwards, gives it a precision at 5 cm of 0.825 against 0.689 for one pose per sweep.
 
-Chapters 15 to 42 are specified in the [outline](toc.md) and not yet written.
+[Chapter 15](15-accumulating-a-point-cloud-map.md) puts every return of the walk into one map, 172 million points at 1 cm. Against the survey it has a precision of 0.807 and a recall of 0.910 at 5 cm. Three per cent of the map lies more than 20 cm off, mostly along façades. Outlier removal trades recall for precision without removing most of it, and the chapter's two attempts to explain it are reported with their failed checks.
+
+Chapters 16 to 42 are specified in the [outline](toc.md) and not yet written.
