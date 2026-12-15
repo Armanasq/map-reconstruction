@@ -185,11 +185,11 @@ The full run took 2 min 52 s on the course's compute server with 16 processes, w
 
 Marks follow the course convention: **[I]** implemented here, **[R]** re-run here, **[P]** discussed from the source.
 
-- Efron, B. and Tibshirani, R. J. (1993). *An Introduction to the Bootstrap*. Chapman & Hall. [P]
-- Künsch, H. R. (1989). The jackknife and the bootstrap for general stationary observations. *Annals of Statistics* 17(3), 1217–1241. The block bootstrap. [P]
-- Lahiri, S. N. (2003). *Resampling Methods for Dependent Data*. Springer. Spatial blocks. [P]
-- Roberts, D. R. et al. (2017). Cross-validation strategies for data with temporal, spatial, hierarchical, or phylogenetic structure. *Ecography* 40(8), 913–929. [P]
-- Cohen, J. (1988). *Statistical Power Analysis for the Behavioral Sciences*, 2nd ed. Lawrence Erlbaum. [P]
+- Efron, B. and Tibshirani, R. J. (1993). *An Introduction to the Bootstrap*. Chapman & Hall. [doi:10.1201/9780429246593](https://doi.org/10.1201/9780429246593). [P]
+- Künsch, H. R. (1989). The jackknife and the bootstrap for general stationary observations. *Annals of Statistics* 17(3), 1217–1241. [doi:10.1214/aos/1176347265](https://doi.org/10.1214/aos/1176347265). Resampling blocks of consecutive observations with replacement. [P]
+- Lahiri, S. N. (2003). *Resampling Methods for Dependent Data*. Springer. [doi:10.1007/978-1-4757-3803-2](https://doi.org/10.1007/978-1-4757-3803-2). Chapter 12, spatial data. [P]
+- Roberts, D. R. et al. (2017). Cross-validation strategies for data with temporal, spatial, hierarchical, or phylogenetic structure. *Ecography* 40(8), 913–929. [doi:10.1111/ecog.02881](https://doi.org/10.1111/ecog.02881). Blocking by space for dependent data. It also warns that blocks can overstate the error when the target is interpolation between nearby points, which is the case for a map scored against a survey of the same place. [P]
+- Cohen, J. (1988). *Statistical Power Analysis for the Behavioral Sciences*, 2nd ed. Lawrence Erlbaum. [doi:10.4324/9780203771587](https://doi.org/10.4324/9780203771587). Power analysis. [P]
 
 ## State of this chapter
 
