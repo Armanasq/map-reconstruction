@@ -160,7 +160,7 @@ SPIRES_ROOT=<dataset root> python -W error -m labs.ch13.floor runs/ch13/floor
 python labs/ch13/chart.py runs/ch13
 ```
 
-The full run took 2 min 52 s on the course's compute server with 16 processes, with a peak of 8.1 GB. The bootstrap is seeded, so its standard errors are reproducible to the last digit. Values to compare:
+The full run took 2 min 52 s on the course's compute server with 16 processes, with a peak of 8.1 GB. The records of the published run are in `results/ch13/`. The bootstrap is seeded, so its standard errors are reproducible to the last digit. Values to compare:
 
 | File and key | Value |
 |---|---|
@@ -199,3 +199,4 @@ Marks follow the course convention: **[I]** implemented here, **[R]** re-run her
 | 13.5–13.7 | written |
 | Lab | N1 passes, one pair only (see the lab section) |
 | Exercises | answers checked by hand |
+| Re-run from a clean clone of commit `6d52ac4` | smoke and full outputs byte-identical; 59 tests pass |
