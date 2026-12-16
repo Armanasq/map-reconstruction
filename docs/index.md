@@ -84,4 +84,6 @@ Chapter 1 is written, with its three figures. One figure fails an acceptance tes
 
 [Chapter 18](18-truncated-signed-distance-fusion.md) averages short ramps of signed distance around every return and meshes the zero crossing, with the projective distance and with the straight-line distance VDBFusion uses. On the whole walk both fused meshes raise precision from 0.553 to 0.593 and lower recall from 0.905 to 0.842, a worse trade than Chapter 17's return-count filter. The straight-line distance fails the plane check, 2.1 mm against 2 mm, by its own geometry.
 
-Chapters 19 to 42 are specified in the [outline](toc.md) and not yet written.
+[Chapter 19](19-vdbfusion-on-spires.md) runs the published VDBFusion library on the walk with the settings of its own Newer College example. Its minimum weight trades recall for precision: at 5 cm with duplicates removed the mesh scores precision 0.838 and recall 0.770, against 0.553 and 0.905 for the voxel means, and vegetation and thin structures lose more than half their recall. Keeping every return or only the first return moves both scores by 0.01 to 0.05.
+
+Chapters 20 to 42 are specified in the [outline](toc.md) and not yet written.
