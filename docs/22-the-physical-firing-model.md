@@ -241,3 +241,4 @@ The lab reads only the raw sweeps. The full run took 7 minutes 24 s on the cours
 | 22.10 | no-echo term left out of the main model, decided before the run |
 | Lab | M1–M4, D1 and D2 pass on the smoke and the full run. The pulse width read from the smallest separation in Section 22.4 is not supported by all sweeps: 39 pairs lie closer, and their cause was not tested |
 | Figures | Figure 22.1, light and dark |
+| Re-run from a clean clone of commit `4aad779` | smoke and full results identical in every digit to the first run; only timings differ. Records in `results/ch22` |
