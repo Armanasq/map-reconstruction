@@ -86,4 +86,6 @@ Chapter 1 is written, with its three figures. One figure fails an acceptance tes
 
 [Chapter 19](19-vdbfusion-on-spires.md) runs the published VDBFusion library on the walk with the settings of its own Newer College example. Its minimum weight trades recall for precision: at 5 cm with duplicates removed the mesh scores precision 0.838 and recall 0.770, against 0.553 and 0.905 for the voxel means, and vegetation and thin structures lose more than half their recall. Keeping every return or only the first return moves both scores by 0.01 to 0.05.
 
-Chapters 20 to 42 are specified in the [outline](toc.md) and not yet written.
+[Chapter 20](20-error-against-the-number-of-observations.md) fuses one region with 1/32 to all of the sweeps under four simulated conditions and the real returns. Under static geometry with range noise the error over a fixed footprint falls with a slope of −0.37 in log-log. A 2 cm range bias flattens it, and so do the real returns, which reach only −0.09 while precision falls from 0.86 to 0.63. Keeping every return, Huber weights, keyframes only and a count filter before fusion leave the slope unchanged; the count filter and keyframes raise precision at the full walk, and Part F is held to beating them.
+
+Chapters 21 to 42 are specified in the [outline](toc.md) and not yet written.
