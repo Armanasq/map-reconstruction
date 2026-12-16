@@ -387,12 +387,16 @@ def prepare(root, out, smoke, rng, ref18):
     return sqs, cnt, own_ret, ref_ret, region_
 
 
+def chapter18_records(runs, tag):
+    """Chapter 18's records: from the run directory, or from results/ when Chapter 18 has not been run here."""
+    r = Path(runs) / f"ch18/fusion/{tag}/fusion.json"
+    return json.loads((r if r.exists() else Path(__file__).resolve().parents[2] / f"results/ch18/fusion/{tag}/fusion.json").read_text())
+
+
 def main(runs, smoke):
     tag_ = "smoke" if smoke else "full"; root = Path(runs) / "ch20/obs"; out = root / tag_; out.mkdir(parents=True, exist_ok=True)
     nb = 200 if smoke else 2000; rng = np.random.default_rng(2000); A.init(); M.init(out)
-    r18 = Path(runs) / f"ch18/fusion/{tag_}/fusion.json"                 # Chapter 18's records, run copy or results/
-    r18 = r18 if r18.exists() else Path(__file__).resolve().parents[2] / f"results/ch18/fusion/{tag_}/fusion.json"
-    ref18 = json.loads(r18.read_text())
+    ref18 = chapter18_records(runs, tag_)                             # Chapter 18's records, run copy or results/
     with RunRecord(out, dict(smoke=smoke, levels=LEVELS, conds=CONDS, methods=METHODS, sigma=SIGMA, bias=BIAS, pose=[POSE_T, POSE_R],
                              walkers=[NW, WR, WV, WT], huber=HUBER, keyframe_m=KEYFRAME, min_sweeps=MINSW, resamples=nb),
                    [S.tls_path("kb04"), S.seq_dir("kb04") / "raw/lidar-clouds.zip"]) as rec:
