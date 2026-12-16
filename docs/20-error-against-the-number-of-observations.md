@@ -153,7 +153,7 @@ python -W error -m labs.ch20.diag_a1 runs
 python labs/ch20/chart.py runs
 ```
 
-The lab needs Chapter 18's records and Chapter 1's survey. The published full run took 4 hours 53 minutes on the course's compute server with two fusions at a time and the largest ones alone, and peaked at 19.1 GB. The smoke run takes 12 minutes.
+The lab reads the survey from the dataset, and Chapter 18's records from its run directory, or from `results/ch18` when Chapter 18 has not been run. The published full run took 4 hours 53 minutes on the course's compute server with two fusions at a time and the largest ones alone, and peaked at 19.1 GB. The smoke run takes 12 minutes.
 
 | File and key | Value |
 |---|---|

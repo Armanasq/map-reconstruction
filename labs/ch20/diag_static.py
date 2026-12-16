@@ -19,7 +19,7 @@ import labs.ch20.obs as O
 
 def main(runs, smoke):
     tag = "smoke" if smoke else "full"; root = Path(runs) / "ch20/obs"; out = root / tag
-    ref18 = json.loads((Path(runs) / f"ch18/fusion/{tag}/fusion.json").read_text()); A.init(); M.init(out)
+    ref18 = O.chapter18_records(runs, tag); A.init(); M.init(out)
     sqs, cnt, *_ = O.prepare(root, out, smoke, np.random.default_rng(2000), ref18); q0 = max(sqs, key=lambda q: cnt.get(q, 0))
     O.G["diag"] = True; res = {}
     rows = np.nonzero(O.in_square(q0) & O.G["dedup"])[0]; Pq = O.G["P"][rows]; Oq = O.G["O"][O.G["g"][rows]]

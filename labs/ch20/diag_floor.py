@@ -30,7 +30,7 @@ def to_plane(tree, X, Q, k=16, r=0.10):
 
 def main(runs, smoke):
     tag = "smoke" if smoke else "full"; root = Path(runs) / "ch20/obs"; out = root / tag
-    ref18 = json.loads((Path(runs) / f"ch18/fusion/{tag}/fusion.json").read_text()); A.init(); M.init(out)
+    ref18 = O.chapter18_records(runs, tag); A.init(); M.init(out)
     sqs, cnt, *_ = O.prepare(root, out, smoke, np.random.default_rng(2000), ref18); q0 = max(sqs, key=lambda q: cnt.get(q, 0))
     Gs = O.G["survey"]; lo = np.array(q0) * M.TILE; inq = np.all((Gs[:, :2] >= lo) & (Gs[:, :2] < lo + M.TILE), 1)
     rng = np.random.default_rng(21); held = inq & (rng.random(len(Gs)) < 0.01); rest = Gs[~held]; tr = cKDTree(rest)
