@@ -90,4 +90,6 @@ Chapter 1 is written, with its three figures. One figure fails an acceptance tes
 
 [Chapter 22](22-the-physical-firing-model.md) writes down the model Part F fits: the probability that a firing reports nothing, one echo or a first and a last echo, given surface elements with existence, backscatter and transmittance, a receiver that merges close pulses, and foreground and clutter. The probabilities sum to one, by proof and by a separate sampler. On all 6,828 sweeps the nearer echo of a pair is stamped first in all but 6 of 8.5 million pairs, and every pair of identical range has identical intensity.
 
-Chapter 21 is being run and is published next. Chapters 23 to 42 are specified in the [outline](toc.md) and not yet written.
+[Chapter 24](24-range-error-and-identifiability.md) asks which systematic range errors the walk can identify without the survey. The incidence term and the offset cannot be separated when every surface has a free position, so only the scale and their difference are estimated. The scale's first estimate, 0.016, came from noise in the regressor, an errors-in-variables bias that a known answer built around the pipeline could not catch. Corrected, the scale is 0.0010 ± 0.0004 and the offset difference 3.66 ± 0.03 cm under the reference poses. With free poses the scale's variance grows 3,752-fold, because a small rotation looks like a scale error.
+
+Chapters 21 and 23 are being run and are published next. Chapters 25 to 42 are specified in the [outline](toc.md) and not yet written.
