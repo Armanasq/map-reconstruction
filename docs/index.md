@@ -88,4 +88,6 @@ Chapter 1 is written, with its three figures. One figure fails an acceptance tes
 
 [Chapter 20](20-error-against-the-number-of-observations.md) fuses one region with 1/32 to all of the sweeps under four simulated conditions and the real returns. Under static geometry with range noise the error over a fixed footprint falls with a slope of −0.37 in log-log. A 2 cm range bias flattens it, and so do the real returns, which reach only −0.09 while precision falls from 0.86 to 0.63. Keeping every return, Huber weights, keyframes only and a count filter before fusion leave the slope unchanged; the count filter and keyframes raise precision at the full walk, and Part F is held to beating them.
 
-Chapters 21 to 42 are specified in the [outline](toc.md) and not yet written.
+[Chapter 22](22-the-physical-firing-model.md) writes down the model Part F fits: the probability that a firing reports nothing, one echo or a first and a last echo, given surface elements with existence, backscatter and transmittance, a receiver that merges close pulses, and foreground and clutter. The probabilities sum to one, by proof and by a separate sampler. On all 6,828 sweeps the nearer echo of a pair is stamped first in all but 6 of 8.5 million pairs, and every pair of identical range has identical intensity.
+
+Chapter 21 is being run and is published next. Chapters 23 to 42 are specified in the [outline](toc.md) and not yet written.
