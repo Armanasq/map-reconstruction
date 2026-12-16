@@ -154,7 +154,7 @@ The first smoke run passed every check, and showed two things the checks did not
 
 The second thing was a prediction written in the lab before the smoke run: that the extra mesh would reproduce Chapter 18's smoke mesh, about 1.10 million triangles. It had 816,832. `diag_mesh.py` tested why. On the sphere the library and Chapter 18 give the same 7,650 vertices. On the smoke sweeps, Chapter 18's own fusion meshed under the rule that all eight voxels of a cube must be updated gives 819,861 triangles, against 1,099,588 under its edge rule, which closes 99 % of the gap. The difference is the meshing rule, not the fusion. VDBFusion also evaluates each voxel at its centre, $(i + \tfrac12)v$, while OpenVDB's ray traversal steps through cells centred at $iv$, so the voxels a ray updates are offset by half a voxel from the ones it passes through. The lab records this and does not test what it costs.
 
-The first full run stopped in the export with a corrupt read of the sweep archive. The export's worker processes were forked from a parent that had the archive open and shared its file handle. `diag_race.py` reads the same 80 sweeps three ways: serially, with workers sharing the parent's handle, and with each worker opening the archive itself. With the shared handle, 71 of 80 reads failed, and 69 on a second run. With a handle per worker, none failed. The export now opens the archive in each worker, the smoke run was repeated, and the full run was started again.
+The first full run stopped in the export with a corrupt read of the sweep archive. The export's worker processes were forked from a parent that had the archive open and shared its file handle. `diag_race.py` reads the same 80 sweeps three ways: serially, with workers sharing the parent's handle, and with each worker opening the archive itself. With the shared handle, 71 of 80 reads failed, 69 on a second run and 59 in the clean-clone run. With a handle per worker, none failed. The export now opens the archive in each worker, the smoke run was repeated, and the full run was started again.
 
 V1, V2, A1, A2 and R1 pass on the smoke and the full run, with no warnings.
 
@@ -167,7 +167,7 @@ VDB_PYTHON=<python 3.10 with vdbfusion 0.1.6> SPIRES_ROOT=<dataset root> python 
 VDB_PYTHON=<python 3.10 with vdbfusion 0.1.6> SPIRES_ROOT=<dataset root> python -W error -m labs.ch19.vdb runs/ch19/vdb runs/ch01 runs/ch05/classify/full
 SPIRES_ROOT=<dataset root> python -W error -m labs.ch19.errmesh runs docs/assets/ch19
 VDB_PYTHON=<python 3.10 with vdbfusion 0.1.6> SPIRES_ROOT=<dataset root> python -W error -m labs.ch19.grow runs docs/assets/ch19
-python -W error -m labs.ch19.diag_mesh
+VDB_PYTHON=<python 3.10 with vdbfusion 0.1.6> SPIRES_ROOT=<dataset root> python -W error -m labs.ch19.diag_mesh runs/ch19/diag_mesh
 python -W error -m labs.ch19.diag_race
 python labs/ch19/chart.py runs
 ```
@@ -214,3 +214,4 @@ Marks follow the course convention: **[I]** implemented here, **[R]** re-run her
 | Lab | V1, V2, A1, A2 and R1 pass on the smoke and the full run. The prediction about the extra mesh failed, and `diag_mesh.py` found the meshing rule as the cause. The first full run stopped on a shared file handle, found by `diag_race.py` and fixed |
 | Figures | Figure 19.1, light and dark. Figure 19.2, animated. Figure 19.3, light and dark, and one image per catalogued cell |
 | Exercises | answers 1–4 checked by hand, 5 marked as expected |
+| Re-run from a clean clone of commit `305a34b` | smoke and full scores, pairs, class recalls, the catalogue and the growing map identical in every digit to the first run, and the 5 cm mesh byte for byte. Only timings and memory peaks differ: the full lab took 121 minutes against 116. V1, V2, A1, A2, R1, E1, E2, E3, G1 and G2 pass. `diag_mesh.py` gives the same counts and `diag_race.py` fails 59 of 80 shared-handle reads and none with a handle per worker. 74 tests pass |
