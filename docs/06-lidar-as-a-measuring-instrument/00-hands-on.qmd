@@ -1,0 +1,199 @@
+---
+title: "Hands-on: read the QT64 against its manual and measure its noise"
+subtitle: "Chapter 6 · LiDAR as a measuring instrument"
+---
+
+```{python}
+#| include: false
+exec(open("../_setup.py").read())
+```
+
+A LiDAR's manual makes claims you can check from its own output: where each channel points, when it fires, which echo comes first, and how precise a range is. This page checks four of them on the raw sweeps of Keble College 04, with the manual's tables typed into `labs/ch06/firing.py`. Every output was printed by the cell above it on the course machine.
+
+```{mermaid}
+flowchart TD
+  S["one raw sweep<br/>(sensor frame)"] --> A["group returns into<br/>(ring, azimuth) slots"]
+  A --> B["elevation per ring<br/>vs design table"]
+  A --> C["firing time per ring<br/>vs timing table"]
+  A --> D["two echoes in a slot<br/>which is nearer?"]
+  S --> E["returns on surveyed walls<br/>→ range noise"]
+```
+
+## Step 1. Slots: one firing of one channel {#ch06-step-slots}
+
+The QT64 has 64 channels stacked vertically and turns 0.6° between firings, 600 firings per turn at 10 Hz. In dual-return mode one firing can give two echoes. `slots` sorts a sweep by ring and azimuth and gives each (ring, azimuth) pair an id:
+
+```{python}
+from recon3d import spires as SP
+from labs.ch06.firing import slots, ELEV, DT
+
+sweeps = SP.Sweeps("kb04")
+a = sweeps[3000]
+ring, az, r, t, it, p, sid = slots(a)
+per_slot = np.bincount(sid)
+print(f"{len(r)} returns in {per_slot.size} slots; "
+      f"echoes per slot: {dict(zip(*np.unique(per_slot, return_counts=True)))}")
+print(f"possible slots: 64 rings x 600 firings = {64 * 600}")
+steps = np.diff(az)[(np.diff(ring) == 0) & (np.diff(sid) == 1)]
+print(f"median azimuth step between firings of one ring: {np.median(steps):.3f} deg (manual 0.6)")
+```
+
+Every occupied slot holds exactly two echoes. Many of the pairs are the same point written twice, which is why Chapter 1 removes them with `dual_duplicate_mask`.
+
+## Step 2. Where does each channel point? {#ch06-step-elev}
+
+The elevation of a return is $\operatorname{atan2}(z, \sqrt{x^2+y^2})$. If the ring field is the channel number minus one, each ring's median elevation should match the manual's design table:
+
+```{python}
+#| label: fig-ch06-hands-elev
+#| fig-cap: "Median elevation of each ring's returns in sweep 3000 minus the manual's design elevation for that channel. The difference is smooth in the channel number, the signature of the unit's own angle calibration, not of noise."
+elev = np.degrees(np.arctan2(p[:, 2], np.hypot(p[:, 0], p[:, 1])))
+far = r > 1.0
+med = np.array([np.median(elev[(ring == k) & far]) if np.any((ring == k) & far) else np.nan
+                for k in range(64)])
+diff = med - ELEV
+print(f"rings with returns beyond 1 m: {np.isfinite(med).sum()} of 64")
+print(f"difference from design: {np.nanmin(diff):+.3f} to {np.nanmax(diff):+.3f} deg")
+plt.plot(np.arange(1, 65), diff, "o-", ms=3)
+plt.axhline(0, c="k", lw=0.8)
+for lim in (-0.3, 0.3):
+    plt.axhline(lim, ls=":", c="#f47230")
+plt.xlabel("channel (ring + 1)"); plt.ylabel("measured - design (deg)"); plt.show()
+```
+
+The lab's check F1 asked for every ring within 0.3° (dotted lines) and failed, by 0.48° at the bottom over the whole recording. The lab's cause test found the same elevation per ring at every range, so the offset is a fixed angle per channel. The manual says each unit ships with its own angle-correction file that departs from the design table, and that file is not in the dataset (Section 6.2).
+
+## Step 3. When does each channel fire? {#ch06-step-timing}
+
+Within one firing round the 64 channels fire one after another, at the offsets the manual lists (2.31 µs for channel 1 to 136.45 µs for channel 64). Each return's timestamp should carry that offset. Find, for every return, the latest ring-0 firing at or before it, and take the time since:
+
+```{python}
+#| label: fig-ch06-hands-timing
+#| fig-cap: "Time from the ring-0 firing of the same round to each ring's firing, measured from timestamps (dots) and from the manual's table (line)."
+t0 = np.sort(np.unique(t[ring == 0]))
+j = np.searchsorted(t0, t, side="right") - 1
+ok = j >= 0
+lag = (t[ok] - t0[j[ok]]) * 1e6                     # microseconds
+lag_med = np.array([np.median(lag[ring[ok] == k]) for k in range(64)])
+manual = DT - DT[0]
+print(f"largest difference from the manual: {np.abs(lag_med - manual).max():.2f} us")
+plt.plot(np.arange(1, 65), lag_med, "o", ms=3, label="timestamps")
+plt.plot(np.arange(1, 65), manual, "-", label="manual")
+plt.xlabel("channel"); plt.ylabel("us after channel 1"); plt.legend(); plt.show()
+```
+
+`side="right"` matters here. At a Unix time of $1.7\times10^9$ s a float64 resolves about 0.24 µs, so "the latest ring-0 time before $t + 1$ ns" is the same as "before $t$" and picks the previous round. The lab's first run of this check failed on ring 0 for exactly that reason.
+
+## Step 4. Which echo is nearer? {#ch06-step-echo}
+
+The manual says dual return means first and last echo. Where the two echoes of a slot differ by more than 10 cm, the earlier-stamped one should be the nearer:
+
+```{python}
+#| label: fig-ch06-hands-sep
+#| fig-cap: "Separation between the two echoes of a firing, for the pairs that differ at all. Most pairs are identical; of the rest, separations under a metre dominate: an edge, a leaf, a window frame."
+two = np.nonzero(per_slot == 2)[0]
+st = np.searchsorted(sid, two)
+e1, e2 = st, st + 1
+dr = np.abs(r[e1] - r[e2])
+d10 = dr > 0.10
+first = np.where(t[e1] <= t[e2], e1, e2)[d10]
+second = np.where(t[e1] <= t[e2], e2, e1)[d10]
+print(f"{len(two)} pairs; identical (under 0.1 mm): {np.mean(dr < 1e-4):.1%}; "
+      f"differing by more than 10 cm: {d10.sum()}")
+print(f"earlier-stamped echo is the nearer one in {np.mean(r[first] < r[second]):.2%} of those")
+plt.hist(dr[dr > 1e-4], bins=np.logspace(-4, 2, 60))
+plt.xscale("log"); plt.xlabel("separation (m)"); plt.ylabel("pairs"); plt.show()
+```
+
+## Step 5. Range noise on surveyed walls {#ch06-step-noise}
+
+The manual gives a range precision of 2 cm (1σ, typical). To measure it, compare returns with the survey on flat surfaces only, where the survey's own surface is known to a few millimetres.
+
+The recipe follows `labs/ch06/noise.py`:
+
+1. Put 10 sweeps around sweep 3000 (every fourth from 2980 to 3016) into the world frame with the reference trajectory
+2. Match each return to its nearest survey point, and keep it if that point is labelled planar (Chapter 5) and lies within 15 cm
+3. Take the signed distance along the survey normal, with the normal turned towards the sensor
+4. Subtract the median in each 0.5 m cell of each sweep, which removes pose error (it moves a whole patch together)
+5. Convert to range noise: divide by the cosine of the incidence angle, then take a robust standard deviation, $1.4826 \times$ MAD
+
+```{python}
+from scipy.spatial import cKDTree
+from recon3d import geom
+from labs.ch01.build_data import load_tls
+from labs.ch05.classify import voxel_first
+from labs.ch06.noise import robust_sd
+
+ts, T = SP.tum(SP.seq_dir("kb04") / "processed/trajectory/gt-tum.txt")
+D = [SP.deskew(sweeps[i], ts, T) for i in range(2980, 3020, 4)]
+allp = np.concatenate([d["p"] for d in D])
+sv, _, _ = load_tls(allp.min(0) - 1, allp.max(0) + 1)
+sv = sv[voxel_first(sv, 0.04)]
+tree = cKDTree(sv)
+lam, nrm, cnt = geom.local_pca(sv, tree)
+planar = geom.label(lam, cnt, flat=0.004, thin=0.02, scatter=0.4) == 1
+print(f"{len(sv):,} survey points, {planar.mean():.0%} planar")
+
+rows = []
+for k, d in enumerate(D):
+    dq, j = tree.query(d["p"], workers=-1)
+    m = planar[j] & (dq < 0.15)
+    beam = d["p"][m] - d["o"][m]
+    rng_m = np.linalg.norm(beam, axis=1); u = beam / rng_m[:, None]
+    n = nrm[j[m]] * -np.sign((u * nrm[j[m]]).sum(1))[:, None]
+    res = ((d["p"][m] - sv[j[m]]) * n).sum(1)
+    cosi = np.abs((u * n).sum(1))
+    cell = np.floor(sv[j[m]] / 0.5).astype(np.int64)
+    rows.append((res, cosi, rng_m, cell, np.full(len(res), k)))
+res, cosi, rng_m, cell, sw = (np.concatenate(c) for c in zip(*rows))
+key = np.c_[cell, sw]
+_, inv, cnt_ = np.unique(key, axis=0, return_inverse=True, return_counts=True)
+med = np.array([np.median(res[inv == g]) for g in range(cnt_.size)])
+ok = cnt_[inv] >= 10
+centred = (res - med[inv])[ok]
+print(f"{ok.sum():,} returns on planar survey in {(cnt_ >= 10).sum()} patches")
+```
+
+```{python}
+#| label: fig-ch06-hands-noise
+#| fig-cap: "Range noise (robust standard deviation along the beam) against range, from returns on flat surveyed surfaces at incidence below 30 degrees. The dashed line is the manual's 2 cm."
+inc_ok = cosi[ok] > np.cos(np.radians(30))
+edges = [1, 2, 4, 6, 10, 15, 25]
+mid, sd = [], []
+for r0, r1 in zip(edges[:-1], edges[1:]):
+    b = inc_ok & (rng_m[ok] >= r0) & (rng_m[ok] < r1)
+    if b.sum() >= 200:
+        mid.append((r0 + r1) / 2); sd.append(robust_sd(centred[b] / cosi[ok][b]) * 100)
+        print(f"{r0:3d}-{r1:<3d} m: {b.sum():6d} returns, range noise {sd[-1]:.2f} cm")
+b = inc_ok & (rng_m[ok] >= 2) & (rng_m[ok] < 10)
+print(f"2-10 m, incidence < 30 deg: {robust_sd(centred[b] / cosi[ok][b]) * 100:.2f} cm "
+      f"(the lab's check N1 asks for 1 to 3 cm)")
+plt.plot(mid, sd, "o-")
+plt.axhline(2, ls="--", c="k")
+plt.xlabel("range (m)"); plt.ylabel("range noise (cm)"); plt.ylim(0, None); plt.show()
+```
+
+Only two range bins have the 200 returns the lab requires. Near this spot the flat surfaces closer than 6 m, mostly ground, are seen at more than 30° incidence. So the "2-10 m" line is in effect a 6-10 m value, and 10 sweeps from one place are a small sample of the walk. The lab's full run used every 20th sweep of the recording, 342 in all, and gives the fuller picture (`results/ch06/noise/full/noise.json`, incidence below 15°):
+
+| range | 1-2 m | 2-4 m | 4-6 m | 6-10 m | 10-15 m | 15-25 m |
+|---|---|---|---|---|---|---|
+| range noise (cm) | 1.25 | 1.23 | 1.20 | 1.07 | 0.87 | 0.80 |
+| median intensity | 255 | 255 | 247 | 217 | 169 | 112 |
+
+Both say the same thing: the noise is about 1 cm, half the manual's typical 2 cm, and it falls with range rather than rising. The intensity row shows the near returns saturated at 255. The lab's check N1 (1 to 3 cm at 2-10 m) passed with 1.20 cm, and its arithmetic check N2 confirmed the estimator: adding 3 cm of Gaussian noise raised the estimate to 3.17 cm, against 3.23 cm predicted.
+
+::: {.callout-tip appearance="simple"}
+## Predict before you change it
+
+Leave out step 4, the per-patch centring. Will the noise estimate go up or down, and why? Try it: replace `centred` with `res[ok]`.
+:::
+
+## Run the full labs {#ch06-step-full}
+
+```bash
+python -m labs.ch06.firing runs/ch06/firing --smoke && python -m labs.ch06.firing runs/ch06/firing
+python -m labs.ch06.noise runs/ch01 runs/ch05/classify/full/labels.npz runs/ch06/noise --smoke
+python -m labs.ch06.noise runs/ch01 runs/ch05/classify/full/labels.npz runs/ch06/noise
+```
+
+The firing lab reads every 20th sweep of the recording. Its results are in `results/ch06/firing/full/firing.json`; F1 failed as step 2 shows, and F2 to F4 passed.

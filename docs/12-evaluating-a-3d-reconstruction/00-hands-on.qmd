@@ -1,0 +1,165 @@
+---
+title: "Hands-on: score a map against the survey, and test the score"
+subtitle: "Chapter 12 · Evaluating a 3D reconstruction"
+---
+
+```{python}
+#| include: false
+exec(open("../_setup.py").read())
+```
+
+A score is only useful if you know what moves it. This page computes the dataset's own metrics for a small map, checks them by hand and against the dataset's evaluation code, then moves the map by known amounts and changes the reference region to see how each number responds. Every output was printed by the cell above it on the course machine.
+
+```{mermaid}
+flowchart LR
+  M["map:<br/>30 de-skewed sweeps"] --> P["crop to the survey's box,<br/>1 cm voxels"]
+  G["survey"] --> D
+  P --> D["nearest-neighbour<br/>distances, both ways"]
+  D --> S["accuracy, completeness,<br/>precision, recall, F"]
+  S --> T1["shift the map:<br/>does precision fall as predicted?"]
+  S --> T2["change the reference region:<br/>does recall change?"]
+```
+
+## Step 1. The metrics on six points {#ch12-step-hand}
+
+Two sets: a reconstruction $\mathcal R$ and a reference $\mathcal G$. For each point of one set, take the distance to the nearest point of the other. Accuracy is the mean distance from $\mathcal R$ to $\mathcal G$, completeness the mean from $\mathcal G$ to $\mathcal R$. Precision at $\tau$ is the share of $\mathcal R$ closer than $\tau$ to $\mathcal G$; recall the share of $\mathcal G$ closer than $\tau$ to $\mathcal R$; F is their harmonic mean.
+
+On a line: $\mathcal R = \{0, 1, 5\}$ and $\mathcal G = \{0.02, 1.1, 2\}$ (metres). By hand, with $\tau = 0.2$:
+
+| point | nearest in the other set | distance | under 0.2? |
+|---|---|---|---|
+| R: 0 | 0.02 | 0.02 | yes |
+| R: 1 | 1.1 | 0.1 | yes |
+| R: 5 | 2 | 3.0 | no |
+| G: 0.02 | 0 | 0.02 | yes |
+| G: 1.1 | 1 | 0.1 | yes |
+| G: 2 | 1 | 1.0 | no |
+
+So precision is 2/3, recall 2/3, F 2/3, accuracy $(0.02+0.1+3)/3 = 1.04$ and completeness $(0.02+0.1+1)/3 = 0.3733$. The course's `recon3d.metrics` must give the same:
+
+```{python}
+from recon3d import metrics
+
+R = np.array([[0, 0, 0], [1, 0, 0], [5, 0, 0]], float)
+G = np.array([[0.02, 0, 0], [1.1, 0, 0], [2, 0, 0]], float)
+s = metrics.scores(metrics.distances(R, G), metrics.distances(G, R), thresholds=(0.2,))
+print({k: round(v, 4) for k, v in s.items() if k != "at"}, s["at"]["0.2"])
+```
+
+Note what the example already shows. The one stray reconstruction point at 5 m dominates accuracy but costs precision only one point in three. Means are fragile; shares at a threshold are not.
+
+## Step 2. A small map {#ch12-step-map}
+
+Thirty sweeps from the middle of the walk, every 10th from sweep 3000 to 3290, de-skewed with the reference trajectory, then the official preprocessing: crop to the survey's bounding box and keep one point per 1 cm voxel (Open3D's `voxel_down_sample`).
+
+```{python}
+import open3d as o3d
+from recon3d import spires as SP
+from recon3d.pcd import read_pcd, xyz
+
+ts, T = SP.tum(SP.seq_dir("kb04") / "processed/trajectory/gt-tum.txt")
+sw = SP.Sweeps("kb04")
+idx = range(3000, 3300, 10)
+M = np.concatenate([SP.deskew(sw[i][~SP.dual_duplicate_mask(sw[i])], ts, T)["p"] for i in idx])
+tls = read_pcd(SP.tls_path("kb04"))
+Gall = xyz(tls)
+pc = o3d.geometry.PointCloud(o3d.utility.Vector3dVector(M))
+box = o3d.geometry.AxisAlignedBoundingBox(Gall.min(0), Gall.max(0))
+X = np.asarray(pc.crop(box).voxel_down_sample(voxel_size=0.01).points)
+print(f"{len(M):,} returns from {len(idx)} sweeps -> {len(X):,} points after crop and 1 cm voxels")
+print(f"survey: {len(Gall):,} points")
+```
+
+## Step 3. Score it {#ch12-step-score}
+
+The reference for recall matters, so start with the survey near the map: survey points inside the map's box, padded by 1 m.
+
+```{python}
+lo, hi = X.min(0) - 1, X.max(0) + 1
+Gm = Gall[np.all((Gall >= lo) & (Gall <= hi), 1)]
+d_acc = metrics.distances(X, Gall)           # map -> whole survey
+d_cmp = metrics.distances(Gm, X)             # survey near the map -> map
+s = metrics.scores(d_acc, d_cmp)
+print(f"survey points in the map's box: {len(Gm):,}")
+print(f"accuracy {s['accuracy'] * 100:.2f} cm, completeness {s['completeness'] * 100:.2f} cm")
+for t, v in s["at"].items():
+    print(f"tau = {float(t) * 100:4.0f} cm: precision {v['precision']:.3f}, "
+          f"recall {v['recall']:.3f}, F {v['f_score']:.3f}")
+```
+
+## Step 4. Agree with the dataset's own code {#ch12-step-official}
+
+The dataset's repository has its evaluation in `oxspires_tools/eval.py`. Load it from a clone (commit b456e1e) and compute the same numbers:
+
+```{python}
+import importlib.util, os
+from pathlib import Path
+
+repo = Path(os.environ.get("OXSPIRES_REPO", Path.home() / "oxford_spires_dataset"))
+spec = importlib.util.spec_from_file_location("oxspires_eval", repo / "oxspires_tools/eval.py")
+ev = importlib.util.module_from_spec(spec); spec.loader.exec_module(ev)
+worst = 0.0
+for t in (0.03, 0.05, 0.1, 0.2):
+    off = ev.get_recon_metrics_from_dist(d_acc, d_cmp, precision_threshold=t, recall_threshold=t)
+    ours = s["at"][str(t)]
+    worst = max(worst, abs(off["precision"] - ours["precision"]), abs(off["recall"] - ours["recall"]),
+                abs(off["f1_score"] - ours["f_score"]))
+print("official keys:", sorted(off))
+print(f"largest difference from recon3d.metrics: {worst:.1e}")
+```
+
+## Step 5. Move the map by a known amount {#ch12-step-shift}
+
+Shift the whole map along $x$ by 1 to 20 cm. Precision must fall, and how fast it falls depends on the scene: a wall facing $x$ moves away from its survey by the full shift, a wall parallel to $x$ slides along itself and does not move away at all. Measure it on a million sampled map points:
+
+::: {.callout-tip appearance="simple"}
+## Predict before you run
+
+The map's precision at 5 cm is 0.873. After a 5 cm shift along $x$, will it be above or below 0.5?
+:::
+
+```{python}
+#| label: fig-ch12-hands-shift
+#| fig-cap: "Precision of the 30-sweep map at 5 and 10 cm against a shift of the whole map along x."
+from scipy.spatial import cKDTree
+
+rng = np.random.default_rng(0)
+Xs = X[rng.choice(len(X), min(1_000_000, len(X)), replace=False)]
+tree = cKDTree(Gall)
+shifts = [0, 0.01, 0.02, 0.05, 0.10, 0.20]
+P5, P10 = [], []
+for d in shifts:
+    dist = tree.query(Xs + [d, 0, 0], workers=-1)[0]
+    P5.append((dist < 0.05).mean()); P10.append((dist < 0.10).mean())
+    print(f"shift {d * 100:4.0f} cm: precision at 5 cm {P5[-1]:.3f}, at 10 cm {P10[-1]:.3f}")
+plt.plot(np.array(shifts) * 100, P5, "o-", label="precision at 5 cm")
+plt.plot(np.array(shifts) * 100, P10, "o-", label="precision at 10 cm")
+plt.xlabel("shift along x (cm)"); plt.ylabel("precision"); plt.ylim(0, 1); plt.legend(); plt.show()
+```
+
+A 5 cm error of the whole map costs much less than "half the points beyond 5 cm", because only surfaces facing the direction of the error move away from the survey. The lab's check G1 predicted each point's distance after a shift from the local survey plane and found the prediction low by 0.027 at 10 cm, mostly on points whose survey neighbourhood is not planar.
+
+## Step 6. Recall depends on what you call the reference {#ch12-step-region}
+
+The survey covers the whole college. A map from 30 sweeps sees a small part of it. Recall against the whole survey therefore measures coverage of the college, not the quality of the map. Compare three references:
+
+```{python}
+path = T[:, :3, 3]
+near_path = cKDTree(path[:, :2]).query(Gall[:, :2], distance_upper_bound=15, workers=-1)[0] < 15
+for name, ref in (("whole survey", Gall), ("survey in the map's box", Gm),
+                  ("survey within 15 m of the whole walk", Gall[near_path])):
+    r = (metrics.distances(ref, X) < 0.05).mean()
+    print(f"{name:38s} {len(ref):>12,} points, recall at 5 cm {r:.3f}")
+```
+
+Each number is correct for its question, and the three questions differ. A results table that reports recall without saying against what cannot be compared with another.
+
+## Run the full lab {#ch12-step-full}
+
+```bash
+OXSPIRES_REPO=<clone of oxford_spires_dataset> python -m labs.ch12.evaluate runs/ch12/evaluate "$OXSPIRES_REPO" --smoke
+OXSPIRES_REPO=<clone of oxford_spires_dataset> python -m labs.ch12.evaluate runs/ch12/evaluate "$OXSPIRES_REPO"
+python -m labs.ch12.diag_g1 runs/ch12/diag_g1
+```
+
+Results: `results/ch12/evaluate/full/evaluate.json`. E0 (two survey readers) and E1 (official metrics within 1e-12) passed; G1 failed, and `labs/ch12/diag_g1.py` holds its cause test.

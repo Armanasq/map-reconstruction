@@ -1,0 +1,195 @@
+---
+title: "Hands-on: check the environment and test code on a known answer"
+subtitle: "Chapter 2 · Tools and the working environment"
+---
+
+```{python}
+#| include: false
+exec(open("../_setup.py").read())
+```
+
+This page does two things every later chapter depends on. It checks that your environment has the package versions the course was run with, and it tests a piece of the course's code, the signed-distance fusion of Chapter 1, on a scene whose answer is known exactly: a sphere of radius 1 m. Every output below was printed by the cell above it on the course machine. No dataset is needed.
+
+```{mermaid}
+flowchart LR
+  A["1. versions<br/>against the lock"] --> B["2. scan a<br/>sphere"]
+  B --> C["3. fuse and<br/>mesh"]
+  C --> D["4. measure<br/>against R = 1 m"]
+  D --> E["5. negative<br/>control"]
+  E --> F["6. voxel size<br/>sweep"]
+  F --> G["7. run record"]
+```
+
+## Step 1. Compare your versions with the lock file {#ch02-step-versions}
+
+`configs/conda-linux-64.lock` pins every package of the environment. Read the versions it pins for the packages the labs use and compare them with what Python actually imports:
+
+```{python}
+import importlib.metadata as md
+from labs.ch02.env_compare import lock_versions
+
+lock = lock_versions()
+for name in ("numpy", "scipy", "scikit-image", "open3d", "matplotlib"):
+    have = md.version(name)
+    print(f"{name:14s} lock {lock.get(name, '-'):10s} installed {have:12s}",
+          "ok" if lock.get(name) == have.split("+")[0] else "DIFFERS")
+```
+
+A line that says `DIFFERS` is not necessarily an error, but every number in the course was produced with the locked versions. Chapter 2.1 shows a solver that silently picked numpy 1.26 when the environment file had no lower bound.
+
+## Step 2. Scan a sphere {#ch02-step-scan}
+
+The scene is a sphere of radius $R = 1$ m with an off-grid centre, seen from the 12 corners of an icosahedron 4 m away. Each ray ends exactly on the sphere, so the input has no noise at all and any error in the result comes from the code.
+
+```{python}
+#| label: fig-ch02-hands-scan
+#| fig-cap: "The 60,000 synthetic returns seen from above (1 in 10 drawn), coloured by the scanner position they came from. Black crosses are the 12 scanner positions."
+from labs.ch02 import sphere as SPH
+
+rng = np.random.default_rng(0)
+O = SPH.origins()                              # 12 scanner positions
+o, p = map(np.concatenate,
+           zip(*(SPH.scan(org, 5000, rng) for org in O)))
+print(o.shape, p.shape)
+print("distance of every end point from the centre:",
+      f"{np.abs(np.linalg.norm(p - SPH.C, axis=1) - SPH.R).max():.1e} m off 1 m")
+
+plt.figure(figsize=(5, 5))
+plt.scatter(p[::10, 0], p[::10, 1], c=np.repeat(np.arange(12), 5000)[::10],
+            s=0.5, cmap="tab20")
+plt.plot(O[:, 0], O[:, 1], "kx")
+plt.gca().set(aspect="equal", xlabel="x (m)", ylabel="y (m)"); plt.show()
+```
+
+## Step 3. Fuse and mesh {#ch02-step-fuse}
+
+`tsdf` averages a truncated signed distance along each ray into 5 cm voxels, as Chapter 1 did for the real sweeps, and `mesh_from` extracts the zero surface with marching cubes. The truncation is three voxels.
+
+```{python}
+from labs.ch01.facade import tsdf, mesh_from
+
+v, tau = 0.05, 0.15
+lo, hi = SPH.C - (SPH.R + tau + 2 * v), SPH.C + (SPH.R + tau + 2 * v)
+D, W, _ = tsdf(o, p, lo, hi, v, tau)          # distance and weight grids
+verts, faces = mesh_from(D, W, lo, v)
+verts = verts.astype(np.float64)
+print("grid", D.shape, "voxels observed:", int((W > 0).sum()))
+print(len(verts), "vertices,", len(faces), "triangles")
+```
+
+## Step 4. Measure against the known radius {#ch02-step-measure}
+
+Two measures, written in `labs/ch02/sphere.py` before the lab was first run. S1 fits a sphere with a free centre and compares its radius with 1 m. S2 uses the known centre and takes the median of the radial error $e_i = \lVert \mathbf x_i - \mathbf c\rVert - R$ over the vertices.
+
+```{python}
+m = SPH.measure(verts, v)
+print(f"fitted radius error   {m['fit_err_m'] * 1000:6.2f} mm  "
+      f"S1 (<= v/2 = 25 mm): {m['fit_err_m'] <= v / 2}")
+print(f"median |radial error| {m['median_abs_m'] * 1000:6.2f} mm  "
+      f"S2 (<= v/10 = 5 mm): {m['median_abs_m'] <= v / 10}")
+print(f"mean radial error     {m['mean_m'] * 1000:+6.2f} mm")
+```
+
+```{python}
+#| label: fig-ch02-hands-error
+#| fig-cap: "Radial error of every mesh vertex at 5 cm voxels. The surface sits a few millimetres outside the true sphere on average."
+e = np.linalg.norm(verts - SPH.C, axis=1) - SPH.R
+plt.hist(e * 1000, bins=80)
+plt.axvline(0, color="k", lw=1)
+plt.xlabel("radial error (mm)"); plt.ylabel("vertices"); plt.show()
+```
+
+::: {.callout-tip appearance="simple"}
+## Predict before you run step 5
+
+S1 and S2 both pass at 5 cm. Suppose the mesh were shifted by half a voxel, $(v/2)(1,1,1)$, a classic off-by-half bug in voxel indexing. Which of the two checks would notice?
+:::
+
+## Step 5. A negative control {#ch02-step-control}
+
+A check that cannot fail tests nothing. Shift the same mesh by half a voxel and measure again:
+
+```{python}
+bad = SPH.measure(verts + v / 2, v)
+print(f"shifted: fit error {bad['fit_err_m'] * 1000:.2f} mm  S1 passes: "
+      f"{bad['fit_err_m'] <= v / 2}")
+print(f"shifted: median |e| {bad['median_abs_m'] * 1000:.2f} mm  S2 passes: "
+      f"{bad['median_abs_m'] <= v / 10}")
+```
+
+S1 passes on the shifted mesh. A sphere fit with a free centre moves its centre with the mesh and cannot see a translation, so S1 alone would have let the bug through. S2 catches it. That is why the lab has a negative control, S3, that requires the shifted mesh to fail S2.
+
+## Step 6. Change the voxel size {#ch02-step-sweep}
+
+Repeat steps 3 and 4 at 2, 5, 10 and 20 cm, with the truncation kept at three voxels:
+
+```{python}
+#| label: fig-ch02-hands-sweep
+#| fig-cap: "Median radial error against voxel size, with the S2 limit of v/10. The error grows faster than the voxel size, and crosses the limit between 5 and 10 cm."
+rows = []
+for v in (0.02, 0.05, 0.10, 0.20):
+    tau = 3 * v
+    lo, hi = SPH.C - (SPH.R + tau + 2 * v), SPH.C + (SPH.R + tau + 2 * v)
+    D, W, _ = tsdf(o, p, lo, hi, v, tau)
+    m = SPH.measure(mesh_from(D, W, lo, v)[0].astype(np.float64), v)
+    rows.append((v, m["median_abs_m"]))
+    print(f"v = {v * 100:4.0f} cm   median |e| = {m['median_abs_m'] * 1000:6.2f} mm"
+          f"   S2: {m['median_abs_m'] <= v / 10}")
+vv, ee = np.array(rows).T
+plt.loglog(vv * 100, ee * 1000, "o-", label="median |e|")
+plt.loglog(vv * 100, vv * 100, ":", label="S2 limit, v/10")
+plt.xlabel("voxel size (cm)"); plt.ylabel("mm"); plt.legend(); plt.show()
+```
+
+Two things in this table need explaining. S2 fails at 10 and 20 cm, as it did in the lab's full run (11.5 and 44.3 mm, in `results/ch02/sphere/full/sphere.json`). The failure was not waived; Section 2.6 traces it to rays that meet the sphere at a grazing angle, whose distance along the ray overstates the distance to the surface.
+
+S2 also fails at 2 cm here, where the full run passed with 0.85 mm. The only difference is the number of rays: 5,000 per scanner here, 40,000 in the lab. Spread over the sphere's 12.6 m², 60,000 rays give about two rays per 2 cm voxel face, so each voxel's average rests on very few distances. That is a hypothesis, so test it before believing it. The rule, written before running the next cell: if 40,000 rays per scanner bring the 2 cm error under 2 mm and near the lab's 0.85 mm, ray density is the cause.
+
+```{python}
+o8, p8 = map(np.concatenate,
+             zip(*(SPH.scan(org, 40000, np.random.default_rng(0)) for org in O)))
+v, tau = 0.02, 0.06
+lo, hi = SPH.C - (SPH.R + tau + 2 * v), SPH.C + (SPH.R + tau + 2 * v)
+D, W, _ = tsdf(o8, p8, lo, hi, v, tau)
+m = SPH.measure(mesh_from(D, W, lo, v)[0].astype(np.float64), v)
+print(f"{len(p8):,} rays at 2 cm: median |e| = {m['median_abs_m'] * 1000:.2f} mm, "
+      f"S2: {m['median_abs_m'] <= v / 10}")
+```
+
+With eight times the rays the error drops to 0.85 mm, the full run's figure, so the hypothesis holds: ray density, not the code, made 2 cm fail. The lesson for every later chapter: a check that passes or fails depends on the amount of data as well as the code, so a smoke run with less data can fail where the full run passes, and the reverse. Each failure still needs its cause found.
+
+## Step 7. Record what produced a result {#ch02-step-record}
+
+Every lab writes a `run.json` beside its outputs with `RunRecord`: the git commit and whether the working tree was clean, the configuration and its hash, the inputs' hashes, the machine and the package versions. Make one for a run of your own:
+
+```{python}
+import json, tempfile
+from recon3d.runrec import RunRecord
+
+out = tempfile.mkdtemp()
+with RunRecord(out, {"voxel": 0.05, "rays_per_origin": 5000}) as rec:
+    rec.extra["median_abs_mm"] = round(rows[1][1] * 1000, 3)
+from pathlib import Path
+r = json.loads(Path(out, "run.json").read_text())
+print(sorted(r))
+print("status:", r["status"], "| config hash:", r["config"]["sha256"][:12])
+print("numpy in the record:", r["machine"]["packages"]["numpy"])
+```
+
+## Run the full lab {#ch02-step-full}
+
+The lab runs the same steps with 40,000 rays per scanner, smoke run first:
+
+```bash
+python -m labs.ch02.sphere runs/ch02 --smoke    # 5 cm only, a few seconds
+python -m labs.ch02.sphere runs/ch02            # four voxel sizes, about a minute
+```
+
+Expected result, from the published run:
+
+| voxel | median \|e\| | fitted radius error | S1 | S2 | S3 |
+|---|---|---|---|---|---|
+| 2 cm | 0.85 mm | 0.47 mm | pass | pass | pass |
+| 5 cm | 3.09 mm | 2.91 mm | pass | pass | pass |
+| 10 cm | 11.47 mm | 11.48 mm | pass | FAIL | pass |
+| 20 cm | 44.25 mm | 47.71 mm | pass | FAIL | pass |
