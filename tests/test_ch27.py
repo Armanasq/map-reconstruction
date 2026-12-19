@@ -53,3 +53,35 @@ def test_point_to_plane_recovers_a_known_transform():
     p = room(); T = moved(); src = (p - T[:3, 3]) @ T[:3, :3]
     S, Tt = R.cloud(src, 0.1), R.cloud(p, 0.1); t, r = R.err(T, R.local("p2l", S, Tt, np.eye(4)))
     assert t < 0.01 and r < 0.1
+
+
+def test_numpy_icp_hand_example():
+    from labs.ch27 import icp
+    P = np.array([[0, 0, 0], [2, 0, 0], [0, 1, 0.]]); Q = np.array([[1, 1, 0], [1, 3, 0], [0, 1, 0.]])
+    R, t = icp.kabsch(P, Q)
+    assert np.allclose(R, [[0, -1, 0], [1, 0, 0], [0, 0, 1]], atol=1e-12) and np.allclose(t, [1, 1, 0], atol=1e-12)
+
+
+def test_numpy_p2l_matches_open3d():
+    """Independent answer: Open3D's point-to-plane ICP on the same room, same start, same correspondence distance."""
+    import open3d as o3d
+    from scipy.spatial.transform import Rotation
+    from labs.ch27 import icp
+    rng = np.random.default_rng(3)
+    g = np.linspace(-4, 4, 41)
+    a, b = np.meshgrid(g, g)
+    walls = [np.c_[a.ravel(), b.ravel(), np.full(a.size, -1.5)], np.c_[a.ravel(), np.full(a.size, 4.0), b.ravel() * .4],
+             np.c_[np.full(a.size, 4.0), a.ravel(), b.ravel() * .4], np.c_[np.full(a.size, -3.0), a.ravel(), b.ravel() * .4]]
+    tgt = np.vstack(walls) + rng.normal(0, 0.005, (4 * a.size, 3))
+    Tk = np.eye(4); Tk[:3, :3] = Rotation.from_rotvec(np.radians(3) * np.array([.3, .2, .93]) / np.linalg.norm([.3, .2, .93])).as_matrix(); Tk[:3, 3] = [.24, -.15, .1]
+    src = (tgt - Tk[:3, 3]) @ Tk[:3, :3]
+    T, _ = icp.icp_p2l(src, tgt, iters=60, maxd=1.0)
+    S = o3d.geometry.PointCloud(o3d.utility.Vector3dVector(src)); Tt = o3d.geometry.PointCloud(o3d.utility.Vector3dVector(tgt))
+    Tt.normals = o3d.utility.Vector3dVector(icp.normals(tgt))
+    reg = o3d.pipelines.registration
+    To = reg.registration_icp(S, Tt, 1.0, np.eye(4), reg.TransformationEstimationPointToPlane(), reg.ICPConvergenceCriteria(max_iteration=60)).transformation
+    for A in (T, To):
+        D = np.linalg.inv(Tk) @ A
+        assert np.linalg.norm(D[:3, 3]) < 1e-3 and np.degrees(np.linalg.norm(Rotation.from_matrix(D[:3, :3]).as_rotvec())) < 0.01
+    D = np.linalg.inv(To) @ T
+    assert np.linalg.norm(D[:3, 3]) < 1e-4

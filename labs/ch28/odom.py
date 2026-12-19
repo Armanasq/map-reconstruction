@@ -44,6 +44,11 @@ History: the first smoke run passed O1 (0.155 m), O2 (4.4 cm, 0.09 deg) and O3, 
 rules written before each run): converged-but-jittering refuted (49.7 %); a low cap refuted (with 100 iterations 40 %
 still at the cap); switching correspondences supported (frozen after 10 iterations, all 300 sweeps stop on the
 threshold). The matches are now held after 10 iterations; the smoke was run again.
+History: the full run (6,827 sweeps) passed O3 but its prediction failed badly: ATE none 24.6 m, cv 29.8 m, cvi
+14.6 m; KISS-ICP 11.5 m. All stay within 0.5 m of the reference for 240 s and then jump by metres within half a second
+(diag_turns.py: fast turns refuted as the main cause; both odometries carry about 2 deg/s of rotation error). The
+oracle variant stopped on NaN reference poses inside a sweep (RuntimeWarning in voxel_down): a defect of the control,
+open. Cause of the drift: open.
 """
 import json, os, sys, time
 from pathlib import Path
