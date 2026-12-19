@@ -1,0 +1,119 @@
+---
+title: "Hands-on: compute what one firing reports, check it by sampling, test it on the recording"
+subtitle: "Chapter 22 · The physical firing model"
+---
+
+```{python}
+#| include: false
+exec(open("../_setup.py").read())
+```
+
+One laser firing can report nothing, one echo or two. Which one, and at what range, depends on what lies along the beam: an opaque wall, a glass pane, the leaves of a hedge. This page builds the probabilities of Section 22.7 for small scenes, checks them by hand and against an independent sampler, and then tests two of the model's assumptions on all 6,828 sweeps of the recording. Every output was printed by the cell above it on the course machine.
+
+```{mermaid}
+flowchart LR
+  S["elements on the beam:<br/>range r, existence e,<br/>backscatter b, transmittance t"] --> X["enumerate which exist,<br/>foreground, clutter"]
+  X --> D["signal of each return<br/>→ detection probability"]
+  D --> W["waveform = sum of pulses<br/>→ local maxima = echoes"]
+  W --> P["P(none), P(one), P(two)<br/>and the range densities"]
+```
+
+## Step 1. One opaque element, by hand {#ch22-step-hand}
+
+A wall exists with probability $e$; if it does, its return is detected with probability $p = \Phi\left(\frac{\ln S - \ln S_0}{s}\right)$, where $S = b c / r^2$. The firing reports nothing unless the wall exists and is detected:
+
+$$
+P(\text{nothing}) = 1 - e\,p .
+$$
+
+Take $e = 0.7$, $b = 0.02$, $c = 0.9$ and $r = 8$ m, with the lab's $S_0 = 10^{-4}$ and $s = 0.5$. Then $S = 0.02 \times 0.9 / 64 = 2.81 \times 10^{-4}$ and $p = \Phi(\ln 2.81 / 0.5) = \Phi(2.068) = 0.981$, so $P(\text{nothing}) = 1 - 0.7 \times 0.981 = 0.313$.
+
+```{python}
+from labs.ch22 import firing_model as FM
+
+K = 4
+wall = dict(r=np.array([8.0]), e=np.array([0.7]), b=np.array([0.02]), t=np.array([0.0]), c=np.array([0.9]),
+            w=np.ones((1, K)), a=np.full(K, 1 / K), pf=0.0, bf=0.1, tf=0.0, pc=0.0)
+S = 0.02 * 0.9 / 8 ** 2
+print(f"signal {S:.3e}, detection probability {FM.pdet(S):.4f}")
+P, one, two = FM.exact(wall)
+print(f"exact: none {P[0]:.4f}, one {P[1]:.4f}, two {P[2]:.4f}; by hand {1 - 0.7 * FM.pdet(S):.4f}")
+```
+
+## Step 2. When do two returns make two echoes? {#ch22-step-merge}
+
+The receiver sees a sum of pulses, each a Gaussian of standard deviation $\sigma_p$ in range, and reports each local maximum. Two equal pulses at $\pm\Delta/2$ make one maximum while $\Delta \le 2\sigma_p$, and two beyond it: at the midpoint the second derivative of $e^{-(x-\Delta/2)^2/2\sigma_p^2} + e^{-(x+\Delta/2)^2/2\sigma_p^2}$ changes sign exactly at $\Delta = 2\sigma_p$.
+
+```{python}
+#| label: fig-ch22-hands-merge
+#| fig-cap: "The waveform of two equal pulses (σp = 15.5 cm) at three separations, with the echoes the receiver reports marked. At 2σp = 31 cm they merge into one."
+x = np.linspace(-0.8, 0.8, 801)
+fig, axs = plt.subplots(1, 3, figsize=(10, 2.8), sharey=True)
+for ax, dlt in zip(axs, (0.25, 0.31, 0.40)):
+    r = np.array([-dlt / 2, dlt / 2]); h = np.ones(2)
+    f = (h[:, None] * np.exp(-(x - r[:, None]) ** 2 / (2 * FM.SP ** 2))).sum(0)
+    pk = FM.echoes(r, h)
+    ax.plot(x, f); ax.plot(pk, [np.interp(p, x, f) for p in pk], "o")
+    ax.set_title(f"Δ = {dlt * 100:.0f} cm: {len(pk)} echo(es)"); ax.set_xlabel("range (m)")
+plt.tight_layout(); plt.show()
+```
+
+## Step 3. Three scenes {#ch22-step-scenes}
+
+A dark wall at 8 m, a glass pane at 8 m in front of a wall at 10 m, and a hedge of three leaf layers 40 cm apart, each layer covering half the footprint:
+
+```{python}
+ex = FM.examples()
+for k, v in ex.items():
+    print(f"{k:16s} none {v['none']:.4f}  one {v['one']:.4f}  two {v['two']:.4f}  "
+          f"mean one-echo range {v['one_mean_m']:.3f} m")
+```
+
+The glass reflects so little that most firings report only the wall behind it, at 10 m. The hedge nearly always gives two echoes, its first and last layers. The pulses of its three layers, 40 cm apart, do not merge.
+
+::: {.callout-tip appearance="simple"}
+## Predict before you run step 4
+
+The exact probabilities come from enumerating every case. A sampler draws one case at a time. With 100,000 draws, how far apart should the two be for a class with probability 0.6?
+:::
+
+## Step 4. An independent check by sampling {#ch22-step-sample}
+
+The sampler in the lab is written separately: it draws existence, foreground, clutter and detections, builds the waveform on a grid and finds peaks by parabola fitting. Compare its class frequencies with the exact probabilities by a chi-square test:
+
+```{python}
+from scipy import stats
+
+rng = np.random.default_rng(22)
+F = FM.random_firing(rng)
+P, one, two = FM.exact(F)
+cls, ones = FM.sample(F, 100_000, np.random.default_rng(1))
+chi = stats.chisquare(cls[P > 0], P[P > 0] * cls.sum())
+print(f"{len(F['r'])} elements at {np.round(F['r'], 2)} m")
+print("exact  ", np.round(P, 4))
+print("sampled", np.round(cls / cls.sum(), 4), f" chi-square p = {chi.pvalue:.3f}")
+print(f"one standard error at p = 0.6: {np.sqrt(0.6 * 0.4 / 1e5):.4f}")
+```
+
+## Step 5. Two assumptions, tested on the recording {#ch22-step-recording}
+
+The model assumes that the receiver keeps echo order (the first-stamped echo is the nearer) and that a coinciding pair is one echo reported twice. Both can be checked on the raw slots of any sweep:
+
+```{python}
+st = FM.sweep_stats(3000)
+print(f"sweep 3000: {st['returns']:,} returns, {st['pairs']:,} slots with two echoes")
+print(f"pairs with identical range: {st['same']:,}, of which identical intensity: {st['same_it']:,}")
+print(f"pairs more than 10 cm apart: {st['diff']:,}, earlier-stamped nearer: {st['diff_first_nearer']:,}")
+print(f"pairs 0.1 mm to 25 cm apart: {st['close']}; smallest separation {st['min_sep'] * 100:.1f} cm")
+```
+
+Over all 6,828 sweeps the lab found 198,354,796 two-echo slots. Every identical pair had identical intensity (D2), and of the 8,494,704 pairs more than 10 cm apart, all but 6 had the earlier echo nearer (D1, 0.9999993). Only 39 pairs lay between 0.1 mm and 25 cm apart, the smallest 1.2 cm. That is too close for two merged pulses, so half the smallest separation does not estimate $\sigma_p$, and the lab records the 39 pairs as unexplained.
+
+## Run the full lab {#ch22-step-full}
+
+```bash
+WORKERS=8 python -W error -m labs.ch22.firing_model runs/ch22/firing --smoke
+WORKERS=8 python -W error -m labs.ch22.firing_model runs/ch22/firing
+```
+
+All six checks passed (M1–M4, D1, D2). Results: `results/ch22/firing/full/firing_model.json`.

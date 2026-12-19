@@ -1,0 +1,160 @@
+---
+title: "Hands-on: the fisheye model, undistortion and two calibrations"
+subtitle: "Chapter 7 · Cameras"
+---
+
+```{python}
+#| include: false
+exec(open("../_setup.py").read())
+```
+
+The rig carries three fisheye cameras. This page opens one image, projects and unprojects with the dataset's calibration, undistorts the image to a pinhole view, measures how straight real edges come out, and compares the dataset's calibration with a second, independent one. Every output was printed by the cell above it on the course machine.
+
+```{mermaid}
+flowchart LR
+  Y["cam0.yaml<br/>(Kalibr)"] --> M["Fisheye model<br/>θ → θ_d"]
+  I["one image<br/>from images.zip"] --> U["undistort to<br/>a pinhole view"]
+  M --> U
+  U --> E["edge chains<br/>→ straightness"]
+  M --> C["compare with<br/>COLMAP's model"]
+```
+
+## Step 1. The equidistant model {#ch07-step-model}
+
+A pinhole camera puts a ray at angle $\theta$ from the optical axis at distance $f\tan\theta$ from the image centre, which goes to infinity at 90°. A fisheye puts it at $f\,\theta_d$ with
+
+$$
+\theta_d = \theta\,(1 + k_1\theta^2 + k_2\theta^4 + k_3\theta^6 + k_4\theta^8),
+$$ {#eq-ch07-hands-equidistant}
+
+so the image radius grows almost linearly with the angle. Read the calibration of camera 0 and compare the two mappings:
+
+```{python}
+#| label: fig-ch07-hands-model
+#| fig-cap: "Distance from the principal point against the angle of the ray, for camera 0's fisheye model and for a pinhole of the same focal length. The dotted line is the image's half-diagonal."
+from recon3d.camera import Fisheye
+from recon3d.spires import ROOT
+
+cam = Fisheye.from_yaml(ROOT / "calibration/cam0.yaml")
+print(f"f = ({cam.fx:.2f}, {cam.fy:.2f}) px, c = ({cam.cx:.2f}, {cam.cy:.2f}) px, "
+      f"image {cam.w} x {cam.h}")
+print("k =", cam.k)
+th = np.radians(np.linspace(0, 100, 201))
+plt.plot(np.degrees(th), cam.fx * cam.theta_d(th), label="fisheye, f θ_d")
+tp = th[th < np.radians(75)]
+plt.plot(np.degrees(tp), cam.fx * np.tan(tp), label="pinhole, f tan θ")
+plt.axhline(np.hypot(cam.w, cam.h) / 2, ls=":", c="k")
+plt.xlabel("angle from the optical axis (deg)"); plt.ylabel("image radius (px)")
+plt.ylim(0, 1600); plt.legend(); plt.show()
+corner = cam.unproject([[0, 0]])[0]
+print(f"the image corner sees a ray {np.degrees(np.arccos(corner[2])):.1f} deg off the axis")
+```
+
+## Step 2. Project and unproject {#ch07-step-roundtrip}
+
+`project` takes points in the camera frame to pixels. `unproject` goes back, from a pixel to a unit ray, by Newton's method on $\theta_d(\theta) = |m|$, since the polynomial has no closed-form inverse. A round trip over the whole image is a check you can always run:
+
+```{python}
+u, v = np.meshgrid(np.arange(0, cam.w, 10), np.arange(0, cam.h, 10))
+uv = np.c_[u.ravel(), v.ravel()].astype(float)
+rays = cam.unproject(uv)
+back = cam.project(rays)
+print(f"{len(uv)} pixels; rays unit length: {np.allclose(np.linalg.norm(rays, axis=1), 1)}")
+print(f"largest round-trip error: {np.abs(back - uv).max():.2e} px")
+```
+
+## Step 3. Open an image and undistort it {#ch07-step-undistort}
+
+The images are JPEGs inside `raw/images.zip`. Read one from the middle of the walk without unpacking the archive, then build the pinhole view: for each pixel of the new image, `pinhole_map` gives the fisheye pixel to sample, and `map_coordinates` interpolates it.
+
+```{python}
+#| label: fig-ch07-hands-undistort
+#| fig-cap: "One camera-0 image as recorded (left) and resampled to a pinhole view of focal length 500 px (right). Straight edges of the buildings bend in the fisheye image and straighten in the pinhole view."
+import io, zipfile
+from PIL import Image
+from scipy import ndimage
+from recon3d.spires import seq_dir
+
+z = zipfile.ZipFile(seq_dir("kb04") / "raw/images.zip")
+names = sorted(n for n in z.namelist() if n.startswith("cam0/") and n.endswith(".jpg"))
+name = names[len(names) // 2]
+im = np.asarray(Image.open(io.BytesIO(z.read(name))).convert("RGB"), dtype=np.float64) / 255
+print(f"{len(names)} images from camera 0; showing {name.split('/')[-1]}, shape {im.shape}")
+
+src = cam.pinhole_map(500, 1000, 750)          # (750, 1000, 2) source pixel per target pixel
+pin = np.stack([ndimage.map_coordinates(im[..., ch], [src[..., 1], src[..., 0]], order=1)
+                for ch in range(3)], -1)
+fig, ax = plt.subplots(1, 2, figsize=(11, 4))
+ax[0].imshow(im); ax[0].set_title("fisheye")
+ax[1].imshow(np.clip(pin, 0, 1)); ax[1].set_title("pinhole, f = 500 px")
+for a in ax:
+    a.axis("off")
+plt.tight_layout(); plt.show()
+```
+
+A pinhole view keeps a narrower field: at 500 px over 1000 px width it covers $2\arctan(500/500) = 90°$ horizontally, while the fisheye image spans more than that.
+
+## Step 4. How straight are real edges? {#ch07-step-edges}
+
+A straight line in space projects to a great circle on the sphere of rays. So unproject the pixels of an edge, fit the plane through the origin that best contains the rays (the smallest singular vector), and take the RMS angle of the rays from that plane, times $f$ to put it in pixels. `labs/ch07/lines.py` does this for chains of Canny edges:
+
+```{python}
+#| label: fig-ch07-hands-chains
+#| fig-cap: "Edge chains found in the image (colours), each at least 150 px long once undistorted."
+from labs.ch07.lines import chains, straight, raw_rms
+
+gray = im @ [0.299, 0.587, 0.114]
+ch = chains(gray, cam)
+s_raw = np.array([raw_rms(q) for q in ch])
+s_cal = np.array([straight(cam, q) for q in ch])
+print(f"{len(ch)} chains")
+print(f"median RMS off a straight line in the raw image: {np.median(s_raw):.2f} px")
+print(f"median RMS off a great circle with the calibration: {np.median(s_cal):.2f} px")
+plt.figure(figsize=(6, 4.5))
+plt.imshow(gray, cmap="gray")
+for q in ch:
+    plt.plot(q[:, 0], q[:, 1], ".", ms=0.6)
+plt.axis("off"); plt.show()
+```
+
+The calibrated measure is smaller, and it does not fall to zero: not every edge in a college is a straight line in space (arches, tree branches, the curve of a lawn), and the Canny chain wanders by a pixel or so along a real edge.
+
+::: {.callout-tip appearance="simple"}
+## Predict before you read on
+
+Could you calibrate $k_1$ by choosing the value that makes these chains straightest? The lab tried it; think about what a change of 0.01 in $k_1$ does to a ray at 60°, then read the next step.
+:::
+
+## Step 5. Two calibrations of the same camera {#ch07-step-two}
+
+The dataset ships two independent estimates of each camera's intrinsics: Kalibr's, from a calibration target, and COLMAP's self-calibration from the sequence itself. Map every 20th pixel to a ray with Kalibr's model and back to a pixel with COLMAP's. If both were right, the pixel would not move:
+
+```{python}
+#| label: fig-ch07-hands-c2
+#| fig-cap: "How far a pixel moves when its Kalibr ray is projected with COLMAP's model of camera 0 (left) and of camera 1 (right)."
+from labs.ch07.lines import colmap_cams
+
+col = colmap_cams(seq_dir("kb04") / "processed/colmap/transforms_colmap.json")
+u, v = np.meshgrid(np.arange(0, 1440, 20), np.arange(0, 1080, 20))
+g = np.c_[u.ravel(), v.ravel()].astype(float)
+fig, axs = plt.subplots(1, 2, figsize=(10, 3.6))
+for c, ax in zip((0, 1), axs):
+    k = Fisheye.from_yaml(ROOT / f"calibration/cam{c}.yaml")
+    d = np.linalg.norm(col[c].project(k.unproject(g)) - g, axis=1)
+    print(f"cam{c}: 95th percentile {np.percentile(d, 95):.2f} px, max {d.max():.2f} px; "
+          f"principal points differ by ({col[c].cx - k.cx:+.1f}, {col[c].cy - k.cy:+.1f}) px")
+    im_ = ax.imshow(d.reshape(u.shape), extent=(0, 1440, 1080, 0), vmin=0, vmax=8)
+    ax.set_title(f"cam{c}")
+fig.colorbar(im_, ax=axs, label="px"); plt.show()
+```
+
+The lab's check C2 asked for the 95th percentile within 3 px on every camera. It failed on cam1 (3.85 px) and cam2 (6.15 px) over the 30-image run. Swapping in Kalibr's principal point for COLMAP's, and keeping everything else of COLMAP's model, brings the three cameras to 0.55, 1.69 and 0.77 px. Most of the disagreement is where the two calibrations place the optical centre: cam2's differ by 5.7 px horizontally.
+
+## Run the full lab {#ch07-step-full}
+
+```bash
+python -m labs.ch07.lines runs/ch07/lines --smoke     # 2 images per camera
+python -m labs.ch07.lines runs/ch07/lines             # 30 images per camera
+```
+
+Results: `results/ch07/lines/full/lines.json`. The withdrawn check C1, the $k_1$ scan, is explained in the lab's docstring: on 300 synthetic straight lines through the cam0 model the score changes by only 0.025 px across $k_1 \pm 0.03$, far too little to resolve a tolerance of 0.005.

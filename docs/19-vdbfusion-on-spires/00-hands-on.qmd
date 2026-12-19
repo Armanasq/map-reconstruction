@@ -1,0 +1,144 @@
+---
+title: "Hands-on: run VDBFusion, check it on a sphere, and compare it with your own fusion"
+subtitle: "Chapter 19 · VDBFusion on Spires"
+---
+
+```{python}
+#| include: false
+exec(open("../_setup.py").read())
+```
+
+VDBFusion (Vizzo et al. 2022) is a TSDF library on a sparse OpenVDB grid. Its Python wheel exists only for Python 3.10, so the course runs it in a separate environment and talks to it through files. This page does exactly that: it writes rays to a file, runs the library on them, reads the mesh back, checks it on the sphere of Chapter 2, and compares it with Chapter 18's own fusion of the same real returns. Every output was printed by the cell above it on the course machine.
+
+```{mermaid}
+flowchart LR
+  A["rays: P, O, G<br/>(npz)"] --> B["labs.ch19.integrate<br/>in the vdbfusion env"]
+  B --> C["mesh: V, T<br/>(npz) + stats (json)"]
+  C --> D["sphere:<br/>radial error"]
+  C --> E["real patch:<br/>vs Chapter 18 fusion"]
+```
+
+## Step 1. Run the library in its own environment {#ch19-step-env}
+
+`labs/ch19/integrate.py` needs only numpy and vdbfusion. Point `VDB_PYTHON` at the Python of the environment that has them (setup: `pip install vdbfusion==0.1.6` in a Python 3.10 environment):
+
+```{python}
+import json, os, subprocess, tempfile
+from pathlib import Path
+
+VDB_PYTHON = os.environ.get("VDB_PYTHON", str(Path.home() / "micromamba/envs/vdb310/bin/python"))
+print(subprocess.run([VDB_PYTHON, "-c", "import sys, vdbfusion, numpy; print(sys.version.split()[0], numpy.__version__)"],
+                     capture_output=True, text=True).stdout.strip())
+
+work = Path(tempfile.mkdtemp())
+
+def vdb(P, O, v, min_weight, fill_holes, G=None):
+    """Integrate rays P (end points) from O (one origin per group G) and return the mesh."""
+    f = work / "rays.npz"
+    np.savez(f, P=P, O=O, **({} if G is None else {"G": G}))
+    out = work / "mesh.npz"
+    r = subprocess.run([VDB_PYTHON, "-m", "labs.ch19.integrate", "--rays", str(f), str(out), str(v),
+                        str(min_weight), "1" if fill_holes else "0"], capture_output=True, text=True, cwd=os.getcwd())
+    assert r.returncode == 0, r.stderr
+    z = np.load(out)
+    return z["V"], z["T"], json.loads(out.with_suffix(".json").read_text())
+```
+
+## Step 2. The sphere, with and without hole filling {#ch19-step-sphere}
+
+The sphere of Chapter 2: radius 1 m, twelve scanner positions 4 m away, exact hits. Each ray is its own group, with its own origin:
+
+```{python}
+#| label: fig-ch19-hands-sphere
+#| fig-cap: "Radial error of the mesh vertices of the sphere fused by VDBFusion at 5 cm, with hole filling on and off (minimum weight 0). Hole filling adds vertices far inside the sphere."
+from labs.ch02 import sphere as SPH
+
+rng = np.random.default_rng(0)
+o, p = map(np.concatenate, zip(*(SPH.scan(org, 40000, rng) for org in SPH.origins())))
+for fill in (True, False):
+    V, Tr, st = vdb(p, o, 0.05, 0.0, fill)
+    e = np.linalg.norm(V - SPH.C, axis=1) - SPH.R
+    print(f"fill_holes={fill!s:5}: {st['triangles']:7,} triangles, median |e| {np.median(np.abs(e)) * 1000:.2f} mm, "
+          f"mean e {e.mean() * 1000:+.2f} mm, 99th pct |e| {np.percentile(np.abs(e), 99) * 1000:.1f} mm")
+    plt.hist(np.clip(e * 1000, -60, 20), bins=80, alpha=0.6, log=True, label=f"fill_holes={fill}")
+plt.xlabel("radial error (mm, clipped to [-60, 20])"); plt.ylabel("vertices"); plt.legend(); plt.show()
+```
+
+Hole filling moves the median error from 2.46 to 4.11 mm, and the mean from +2.38 to −48.7 mm, with a 99th percentile of 164 mm against 7.6 mm. Hole filling meshes cubes that contain voxels no ray updated, which here are voxels inside the sphere, and their default value puts surface where there is none. The lab found this in its first smoke run and changed the setting of its comparison mesh to holes not filled before the full run.
+
+## Step 3. The same real returns through both fusions {#ch19-step-real}
+
+Take the 10 m square of Chapter 18's hands-on page: 100 sweeps, returns within the square and its 0.4 m halo. VDBFusion integrates one origin per call, so group the returns by timestamp; each group gets the sensor position at that time:
+
+```{python}
+from recon3d import spires as SP
+from labs.ch14.deskew import returns, world
+from labs.ch18 import fusion as F
+
+ts, T = SP.tum(SP.seq_dir("kb04") / "processed/trajectory/gt-tum.txt")
+sw = SP.Sweeps("kb04")
+Pw, Ow, Tw = [], [], []
+for i in range(3000, 3100):
+    pp, t, r = returns(sw[i])
+    w = world(pp, t, ts, T, "point"); oo = (SP.interp(ts, T, t) @ SP.T_BASE_LIDAR)[:, :3, 3]
+    ok = np.isfinite(w[:, 0]); Pw.append(w[ok]); Ow.append(oo[ok]); Tw.append(t[ok])
+Pw, Ow, Tw = np.concatenate(Pw), np.concatenate(Ow), np.concatenate(Tw)
+c = SP.interp(ts, T, [sw.t[3050]])[0][:3, 3]
+lo_k = np.floor((c[:2] - 5) / F.V).astype(np.int64); hi_k = lo_k + 200
+m = np.all((Pw[:, :2] >= lo_k * F.V - F.HALO) & (Pw[:, :2] < hi_k * F.V + F.HALO), 1)
+P, O, tt = Pw[m], Ow[m], Tw[m]
+order = np.argsort(tt, kind="stable"); P, O, tt = P[order], O[order], tt[order]
+_, G = np.unique(tt, return_inverse=True)
+O_g = np.zeros((G.max() + 1, 3)); O_g[G] = O
+print(f"{len(P):,} returns in {G.max() + 1:,} groups of one timestamp")
+
+meshes = {}
+V, Tr, st = vdb(P, O_g, 0.05, 0.0, False, G=G)
+meshes["VDBFusion, min weight 0, no filling"] = (V, Tr)
+print(f"VDBFusion: {st['triangles']:,} triangles in {st['integrate_s']} s")
+V10, T10, st10 = vdb(P, O_g, 0.05, 10.0, True, G=G)
+meshes["VDBFusion, Newer College settings"] = (V10, T10)
+print(f"VDBFusion with min weight 10 and holes filled: {st10['triangles']:,} triangles")
+key, D, W, _ = F.fuse(O, P, "euclid", lo_k - 1, hi_k + 1)
+Ve, Fe = F.mesh(key, D, W, lo_k, hi_k)
+meshes["Chapter 18, euclid"] = (Ve, Fe)
+print(f"Chapter 18 fusion, same distance rule: {len(Fe):,} triangles")
+```
+
+VDBFusion's mesh covers the whole volume it touched, halo included, while Chapter 18's covers the square only, so compare them inside the square. They also differ in one rule: VDBFusion meshes a cube only if all eight of its corner voxels were updated, Chapter 18 only if the two voxels of every edge the surface crosses were. The lab's `diag_mesh.py` found that difference when its prediction of the triangle count failed.
+
+```{python}
+from scipy.spatial import cKDTree
+from recon3d.pcd import read_pcd, xyz
+from labs.ch16.surfaces import sample
+
+G_s = xyz(read_pcd(SP.tls_path("kb04")))
+in_sq = lambda X: np.all((X[:, :2] >= lo_k * F.V) & (X[:, :2] < hi_k * F.V), 1)
+ref = G_s[in_sq(G_s) & (G_s[:, 2] < c[2] + 15)]
+tg = cKDTree(G_s)
+rng = np.random.default_rng(19)
+for name, (V_, T_) in meshes.items():
+    X = sample(V_, T_, rng, spacing=0.02); X = X[in_sq(X)]
+    prec = np.mean(tg.query(X, workers=-1)[0] < 0.05)
+    rec = np.mean(cKDTree(X).query(ref, workers=-1)[0] < 0.05)
+    print(f"{name:36s} {len(X):9,} samples in the square  precision {prec:.3f}  recall {rec:.3f}")
+```
+
+Within the square, the library and Chapter 18's code agree on precision to 0.003 (0.976 and 0.979) and differ in recall, 0.945 against 0.899, although Chapter 18's rule for meshing a cube is the looser one. The gap must come from another difference between the two implementations, and this one square cannot isolate which. The Newer College settings trade recall for precision: 0.816 and 0.985.
+
+::: {.callout-tip appearance="simple"}
+## Predict before you read the lab's table
+
+The Newer College settings require 10 updates per voxel before it is meshed. On the whole walk, half the returns are identical dual-return copies (Chapter 11). Will keeping or removing those copies change what that threshold lets through?
+:::
+
+## Run the full lab {#ch19-step-full}
+
+```bash
+export VDB_PYTHON=<python 3.10 with vdbfusion 0.1.6>
+python -m labs.ch19.vdb runs/ch19/vdb runs/ch01 runs/ch05/classify --smoke
+python -m labs.ch19.vdb runs/ch19/vdb runs/ch01 runs/ch05/classify
+python -m labs.ch19.diag_mesh runs/ch19/diag_mesh
+```
+
+The full lab fuses every covered return at 5 and 10 cm, with all returns, with duplicates removed and with first returns only. Results: `results/ch19/vdb/full/vdb.json`.

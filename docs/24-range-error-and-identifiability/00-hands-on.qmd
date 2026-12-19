@@ -1,0 +1,126 @@
+---
+title: "Hands-on: which range errors can the walk itself measure?"
+subtitle: "Chapter 24 · Range error and identifiability"
+---
+
+```{python}
+#| include: false
+exec(open("../_setup.py").read())
+```
+
+A lidar's range can be off by a scale (a fraction of the range), an offset (the same at every range) and a term that grows at grazing incidence. Can these be estimated from the returns alone, with no survey, by asking that returns from the same flat surface agree? This page finds flat patches in real sweeps, builds the design matrix, shows that one of the three terms cannot be separated from another, and shows a bias that hides in the obvious regressor. Every output was printed by the cell above it on the course machine.
+
+```{mermaid}
+flowchart LR
+  R["returns<br/>(100 sweeps)"] --> P["flat 0.5 m patches:<br/>normal n, centre c"]
+  P --> Y["residual along the normal<br/>y = n·(p − c)"]
+  Y --> X["design: scale κ, offset b,<br/>incidence c, one offset per patch"]
+  X --> K{"rank?"}
+  K -- "2 of 3" --> F["fit κ and b − c"]
+```
+
+## Step 1. The model {#ch24-step-model}
+
+A return at range $\rho$ along unit direction $\mathbf u$ from origin $\mathbf o$ is reported at $\rho + \kappa\rho + b + c\,(1/|\cos\theta| - 1)$, where $\theta$ is the angle between the beam and the surface normal $\mathbf n$. Its distance from the patch's plane, measured along the normal, is then
+
+$$
+y = h_s + (\mathbf n\cdot\mathbf u)\left(\kappa\rho + b + c\left(\frac{1}{|\mathbf n\cdot\mathbf u|} - 1\right)\right) + \varepsilon ,
+$$ {#eq-ch24-hands-model}
+
+with $h_s$ a free offset for patch $s$, since the plane is fitted to the same returns.
+
+Expand the incidence term by hand: $c\,(\mathbf n\cdot\mathbf u)(1/|\mathbf n\cdot\mathbf u| - 1) = c\,\operatorname{sign}(\mathbf n\cdot\mathbf u) - c\,(\mathbf n\cdot\mathbf u)$. A patch seen from one side has a constant sign, so the first part is absorbed by $h_s$. The second part is the offset's column, $(\mathbf n\cdot\mathbf u)\,b$, with the opposite sign. Only $b - c$ can be estimated.
+
+## Step 2. Flat patches in real returns {#ch24-step-patches}
+
+```{python}
+from recon3d import spires as SP
+from labs.ch14.deskew import returns, world
+from labs.ch24 import rangeerr as RE
+
+ts, T = SP.tum(SP.seq_dir("kb04") / "processed/trajectory/gt-tum.txt")
+sw = SP.Sweeps("kb04")
+Ps, Os = [], []
+for i in range(3000, 3100):
+    pp, t, r = returns(sw[i])
+    w = world(pp, t, ts, T, "point"); oo = (SP.interp(ts, T, t) @ SP.T_BASE_LIDAR)[:, :3, 3]
+    ok = np.isfinite(w[:, 0]); Ps.append(w[ok]); Os.append(oo[ok])
+P, O = np.concatenate(Ps), np.concatenate(Os)
+pid, n, c, vs = RE.patches(P)
+on = pid >= 0
+print(f"{len(P):,} returns; {vs['voxels']:,} voxels of {RE.VOX} m, {vs['planar']:,} planar patches "
+      f"holding {on.sum():,} returns ({on.mean():.0%})")
+```
+
+A voxel counts as planar if it holds at least 50 points, is thinner than 1.5 cm and spreads more than 10 cm in both in-plane directions.
+
+## Step 3. The design has rank 2 {#ch24-step-rank}
+
+```{python}
+y, X, rho, nu = RE.design(P[on], O[on], pid[on], n, c)
+use = np.abs(nu) >= RE.MAXINC                              # leave out incidence beyond 80 degrees
+y, X, rho, nu, pp = y[use], X[use], rho[use], nu[use], pid[on][use]
+gs = np.unique(pp * 2 + (nu > 0), return_inverse=True)[1].ravel()   # one offset per patch and side
+Xc = RE.center(X, gs, gs.max() + 1)
+sv = np.linalg.svd(Xc / np.linalg.norm(Xc, axis=0), compute_uv=False)
+print("singular values of the scaled design (kappa, b, c):", np.array2string(sv, precision=3))
+print("rank:", np.linalg.matrix_rank(Xc / np.linalg.norm(Xc, axis=0)))
+```
+
+The third singular value is zero to rounding: the $b$ and $c$ columns are the same column with opposite signs once each patch's mean is removed. No amount of data fixes that. Only a measurement that sees one surface at two incidences, with a known offset between them, could.
+
+::: {.callout-tip appearance="simple"}
+## Predict before you run step 4
+
+The regressor for $\kappa$ needs the range. The measured range is at hand. If the returns carry 1.5 cm of noise along the beam, will a fit that uses the measured range recover a true $\kappa = -0.002$?
+:::
+
+## Step 4. A hidden bias in the obvious regressor {#ch24-step-eiv}
+
+Build returns with a known answer on the real geometry: move each return onto its patch's plane along its own beam, then add a scale error $\kappa = -0.002$, an offset $b = 1$ cm and 1.5 cm of range noise. Fit with the measured range as regressor, and with the range to the plane, $\rho_{\text{plane}} = \mathbf n\cdot(\mathbf c - \mathbf o)/(\mathbf n\cdot\mathbf u)$, which carries no noise:
+
+```{python}
+rng = np.random.default_rng(24)
+Pu, Ou = P[on][use], O[on][use]
+u = (Pu - Ou) / np.linalg.norm(Pu - Ou, axis=1)[:, None]
+nn, cc = n[pp], c[pp]
+rp = (nn * (cc - Ou)).sum(1) / (nn * u).sum(1)             # range to the plane along this beam
+kappa, b = -0.002, 0.01
+rho_meas = rp * (1 + kappa) + b + rng.normal(0, 0.015, len(rp))
+Psyn = Ou + rho_meas[:, None] * u
+ysyn = (nn * (Psyn - cc)).sum(1)
+nus = (nn * u).sum(1)
+for name, reg in (("measured range", rho_meas), ("range to the plane", rp)):
+    X2 = np.stack([nus * reg, nus], 1)
+    beta, se, sig, cond, _ = RE.fit(ysyn, X2, gs, gs.max() + 1, 50, rng)
+    print(f"{name:19s}: kappa {beta[0]:+.5f} (se {se[0]:.5f}), b {beta[1] * 100:+.3f} cm (se {se[1] * 100:.3f})"
+          f"   truth -0.00200, +1.000 cm")
+```
+
+With the measured range, the noise sits in both $y$ and the regressor, and the fit attributes part of it to $\kappa$: the errors-in-variables bias the lab's first smoke run fell into (`labs/ch24/diag_eiv.py` predicted it at 0.00878 and observed 0.00880). With the range to the plane, the truth comes back within its standard error.
+
+## Step 5. The real fit {#ch24-step-real}
+
+```{python}
+X2 = X[:, :2]                                              # kappa and b - c, with the range to the plane
+beta, se, sig, cond, _ = RE.fit(y, X2, gs, gs.max() + 1, 100, np.random.default_rng(2400))
+print(f"kappa {beta[0]:+.4f} (se {se[0]:.4f}); b - c {beta[1] * 100:+.2f} cm (se {se[1] * 100:.2f}); "
+      f"residual {sig * 100:.2f} cm; condition number {cond:.2f}")
+```
+
+These 100 sweeps give $\kappa = -0.0015$ and $b - c = 4.78$ cm. On Chapter 20's 50 m region (19.1 million returns on 3,383 patches) the lab measured $\kappa = 0.0010$ (se 0.0004) and $b - c = 3.66$ cm (se 0.03 cm). Its synthetic known answers C1b and C1c came back within their criteria, and C1, written for three terms before the rank was known, is recorded as failed. The two fits disagree by many times their standard errors, so the estimate depends on which part of the walk it is fitted to. Something the model leaves out varies along the walk; step 6 shows one candidate.
+
+## Step 6. What free poses would do {#ch24-step-poses}
+
+Every estimate above trusts the reference poses. If each sweep's pose were estimated together with $\kappa$ and $b$, a sweep shifted along its own viewing direction looks like an offset, and a sweep scaled about its origin looks like $\kappa$. The lab measured how much the variance grows when six pose parameters per sweep are free, on 2 million returns over 3,344 sweeps: 3,752 times for $\kappa$ and 3.1 times for $b - c$. The scale error cannot be told apart from pose error on this walk.
+
+## Run the full lab {#ch24-step-full}
+
+```bash
+python -W error -m labs.ch24.rangeerr runs --smoke
+python -W error -m labs.ch24.rangeerr runs
+python -m labs.ch24.diag_eiv runs
+python -m labs.ch24.diag_refit runs
+```
+
+Results: `results/ch24/rangeerr/full/rangeerr.json`.

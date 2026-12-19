@@ -1,0 +1,136 @@
+---
+title: "Hands-on: does the error fall as more sweeps are fused?"
+subtitle: "Chapter 20 · Error against the number of observations"
+---
+
+```{python}
+#| include: false
+exec(open("../_setup.py").read())
+```
+
+Averaging $n$ independent measurements shrinks random error as $1/\sqrt n$. Fusion averages, so a map should get better as more sweeps go in, until something that does not average away takes over. This page measures the curve on a synthetic plane under three kinds of error, where the answer is known, and then on real sweeps. Every output was printed by the cell above it on the course machine.
+
+```{mermaid}
+flowchart TD
+  A["plane z = 13 mm,<br/>fused at n = 3 … 100 returns per column"] --> B["noise only:<br/>slope −1/2"]
+  A --> C["+ range bias 2 cm:<br/>floor at the bias"]
+  A --> D["+ pose error of 10 sweeps:<br/>more returns do not help"]
+  R["real sweeps, 1/16 … all"] --> E["what does the<br/>real curve do?"]
+```
+
+## Step 1. The law to test {#ch20-step-law}
+
+A voxel holding the mean of $n$ distances with independent noise $\sigma$ along the normal has an error with standard deviation $\sigma/\sqrt n$. For a normal distribution the median of $|e|$ is $0.6745$ standard deviations, so
+
+$$
+\operatorname{median}|e| \approx 0.6745\,\frac{\sigma}{\sqrt{n}}, \qquad \log \operatorname{median}|e| = \text{const} - \tfrac12 \log n .
+$$ {#eq-ch20-hands-law}
+
+On a log-log plot, error against observations is a line of slope $-1/2$. A bias $b$ shared by all observations adds a floor: the error tends to $|b|$, and the slope goes to 0.
+
+## Step 2. The synthetic plane under three errors {#ch20-step-synthetic}
+
+Chapter 18's plane: $z = 13$ mm, seen from 3 m above, 1 cm range noise, fused with the projective rule at 5 cm. Vary the number of returns, and add either a 2 cm range bias or a per-sweep error, where each block of 1,600 returns (a "sweep") is shifted together by $N(0, 2\text{ cm})$ vertically:
+
+```{python}
+#| label: fig-ch20-hands-synthetic
+#| fig-cap: "Median vertex error of the fused plane against returns per 5 cm column, for three kinds of error. Noise alone falls close to the -1/2 line (dashed); a range bias stays at its size; a pose error shared by the returns of each of 10 sweeps levels off near the mean of those 10 errors."
+from labs.ch18 import fusion as F
+
+lo, hi = np.array([-40, -40]), np.array([40, 40])
+
+def fused_error(o, p):
+    key, D, W, _ = F.fuse(o, p, "proj")
+    Vt, Ft = F.mesh(key, D, W, lo, hi)
+    v = Vt[np.unique(Ft)]; v = v[np.all(np.abs(v[:, :2]) < 1.5, 1)]
+    return np.median(np.abs(v[:, 2] - 0.013))
+
+per_col = np.array([3, 6, 12, 25, 50, 100])
+res = {"noise": [], "bias 2 cm": [], "pose, 10 sweeps": []}
+DZ = np.random.default_rng(7).normal(0, 0.02, 10)   # one vertical pose error per sweep
+for n_col in per_col:
+    n = int(n_col * 6400)                          # 6,400 columns of 5 cm on the 4 x 4 m plane
+    rng = np.random.default_rng(int(n_col))
+    o, p = F.plane(rng, n=n)
+    u = (p - o) / np.linalg.norm(p - o, axis=1)[:, None]
+    res["noise"].append(fused_error(o, p))
+    res["bias 2 cm"].append(fused_error(o, p + 0.02 * u))
+    dz = DZ[np.arange(n) % 10]                     # the same 10 sweeps at every level
+    res["pose, 10 sweeps"].append(fused_error(o + np.c_[0 * dz, 0 * dz, dz], p + np.c_[0 * dz, 0 * dz, dz]))
+for k, e in res.items():
+    e = np.array(e)
+    slope = np.polyfit(np.log(per_col), np.log(e), 1)[0]
+    print(f"{k:15s} " + "  ".join(f"{x * 1000:6.2f}" for x in e) + f"  mm   slope {slope:+.2f}")
+    plt.loglog(per_col, e * 1000, "o-", label=k)
+print(f"mean of the 10 sweep errors: {abs(DZ.mean()) * 1000:.2f} mm")
+plt.loglog(per_col, 0.6745 * 10 / np.sqrt(per_col), "--", c="k", label="0.6745 σ/√n")
+plt.xlabel("returns per 5 cm column"); plt.ylabel("median |error| (mm)"); plt.legend(); plt.show()
+```
+
+Noise alone falls with slope −0.55, close to −1/2. At 3 returns per column it lies above $0.6745\,\sigma/\sqrt n$, 4.61 against 3.89 mm, and it meets the line by 100. The 2 cm bias gives 16.7 mm at every level: a range error along slanted rays moves the plane by the bias times the cosine of the angle to the normal, and averaging cannot remove what every return shares. The pose curve does the same for a reason that is easy to miss: each of the 10 sweeps moves all its returns together, so a voxel's mean carries the mean of the 10 sweep errors however many returns each sweep adds. The curve levels off at 4.6 mm, near the 4.05 mm mean of the 10 errors, with slope −0.15. Only more sweeps would reduce it.
+
+::: {.callout-tip appearance="simple"}
+## Predict before you run step 3
+
+Real sweeps carry range noise, a little bias, pose error from the reference trajectory, people walking past, and surfaces the survey did not see. Which of the three synthetic curves will the real one look like?
+:::
+
+## Step 3. Real sweeps {#ch20-step-real}
+
+Fuse a 10 m square from 400 consecutive sweeps, then from every 2nd, 4th, 8th and 16th of them, and measure the median distance from the mesh vertices to the survey:
+
+```{python}
+#| label: fig-ch20-hands-real
+#| fig-cap: "Median distance from the mesh vertices to the survey against the number of sweeps fused, for a 10 m square of the real walk: over all vertices, and over the vertices in the 5 cm cells the sparsest mesh already covered."
+from scipy.spatial import cKDTree
+from recon3d import spires as SP
+from recon3d.pcd import read_pcd, xyz
+from labs.ch14.deskew import returns, world
+
+ts, T = SP.tum(SP.seq_dir("kb04") / "processed/trajectory/gt-tum.txt")
+sw = SP.Sweeps("kb04")
+c = SP.interp(ts, T, [sw.t[3200]])[0][:3, 3]
+lo_k = np.floor((c[:2] - 5) / F.V).astype(np.int64); hi_k = lo_k + 200
+data = {}
+for i in range(3000, 3400):
+    pp, t, r = returns(sw[i])
+    w = world(pp, t, ts, T, "point"); oo = (SP.interp(ts, T, t) @ SP.T_BASE_LIDAR)[:, :3, 3]
+    m = np.isfinite(w[:, 0]) & np.all((w[:, :2] >= lo_k * F.V - F.HALO) & (w[:, :2] < hi_k * F.V + F.HALO), 1)
+    data[i] = (oo[m], w[m])
+G = xyz(read_pcd(SP.tls_path("kb04"))); tg = cKDTree(G)
+real, foot = [], None
+for k in (16, 8, 4, 2, 1):
+    ids = list(range(3000, 3400, k))
+    O = np.concatenate([data[i][0] for i in ids]); P = np.concatenate([data[i][1] for i in ids])
+    key, D, W, _ = F.fuse(O, P, "proj", lo_k - 1, hi_k + 1)
+    Vt, Ft = F.mesh(key, D, W, lo_k, hi_k)
+    v = Vt[np.unique(Ft)]
+    cells = {tuple(x) for x in np.floor(v / 0.05).astype(np.int64)}
+    if foot is None:
+        foot = cells                                  # the footprint of the sparsest mesh
+    in_foot = np.array([tuple(x) in foot for x in np.floor(v / 0.05).astype(np.int64)])
+    d = tg.query(v, workers=-1)[0]
+    real.append((len(ids), np.median(d), np.median(d[in_foot])))
+    print(f"{len(ids):3d} sweeps: {len(P):9,} returns, {len(Ft):8,} triangles, median distance "
+          f"{np.median(d) * 1000:5.1f} mm over all vertices, {np.median(d[in_foot]) * 1000:5.1f} mm on the fixed footprint")
+n_sw, e, ef = np.array(real).T
+for name, y in (("all vertices", e), ("fixed footprint", ef)):
+    print(f"slope, {name}: {np.polyfit(np.log(n_sw), np.log(y), 1)[0]:+.3f}")
+plt.loglog(n_sw, e * 1000, "o-", label="all vertices")
+plt.loglog(n_sw, ef * 1000, "o-", label="fixed footprint")
+plt.xlabel("sweeps fused"); plt.ylabel("median distance to survey (mm)"); plt.legend(); plt.show()
+```
+
+Sixteen times more sweeps leave the median distance at about 20 mm, and it even creeps up, slope +0.02 over all vertices and on the fixed footprint, the cells the sparsest mesh already covered. More sweeps also give fewer triangles here, 86,175 against 100,216, so the extra sweeps do not add surface either. Like the bias and pose curves, whatever limits this square is shared by the sweeps.
+
+The lab measured both over a 50 m by 50 m region (73.9 million returns). On the fixed footprint the real slope was −0.093 (standard error 0.008) against −0.373 for the simulated static scene, −0.381 for the simulated per-sweep pose error and −0.036 for the simulated range bias. The real curve falls far more slowly than averaging predicts, closer to the bias curve than to the noise curve. Over all vertices the real error rose, slope +0.181. Section 20.4 attributes the off-survey returns to causes.
+
+## Run the full lab {#ch20-step-full}
+
+```bash
+OBS_WORKERS=2 python -W error -m labs.ch20.obs runs --smoke
+OBS_WORKERS=2 python -W error -m labs.ch20.obs runs
+python -m labs.ch20.pairs runs
+```
+
+The lab's check S1 required the simulated static slope within $[-0.6, -0.4]$ and failed at −0.606 (cause test `diag_s1.py`: at 32 sweeps the low counts add crossings); S3 required the bias floor within 5 mm and failed at 6.85 mm. Both are recorded as failed in Section 20.6.

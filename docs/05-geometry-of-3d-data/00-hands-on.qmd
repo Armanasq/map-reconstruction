@@ -1,0 +1,190 @@
+---
+title: "Hands-on: neighbours, local shape and filters on the survey"
+subtitle: "Chapter 5 · Geometry of 3D data"
+---
+
+```{python}
+#| include: false
+exec(open("../_setup.py").read())
+```
+
+Most of what later chapters do to a point cloud starts with one question about each point: who are its neighbours, and what shape do they make? This page answers it on a piece of the laser survey of Keble College, then uses the answer to label structure, to check the labels against colour, and to see what the common cleaning filters remove. Every output was printed by the cell above it on the course machine.
+
+```{mermaid}
+flowchart LR
+  A["survey crop<br/>4 cm voxels"] --> B["k-d tree<br/>neighbours"]
+  B --> C["covariance of<br/>32 neighbours"]
+  C --> D["eigenvalues<br/>→ label"]
+  D --> E["check with<br/>colour"]
+  D --> F["outlier filters<br/>per label"]
+  D --> G["downsampling<br/>per label"]
+```
+
+## Step 1. A piece of the survey {#ch05-step-crop}
+
+Cut a 30 m by 30 m box around the place the sensor stood at sweep 3000 and keep the first point in each 4 cm voxel, as the course's survey file `tls.npz` was made:
+
+```{python}
+from recon3d import spires as SP
+from labs.ch01.build_data import load_tls
+from labs.ch05.classify import voxel_first
+
+ts, T = SP.tum(SP.seq_dir("kb04") / "processed/trajectory/gt-tum.txt")
+centre = SP.interp(ts, T, [SP.Sweeps("kb04").t[3000]])[0][:3, 3]
+lo, hi = centre - [15, 15, 5], centre + [15, 15, 20]
+pts, rgb, n_all = load_tls(lo, hi)
+keep = voxel_first(pts, 0.04)
+x, col = pts[keep], rgb[keep]
+print(f"survey: {n_all:,} points in all, {len(pts):,} in the box, "
+      f"{len(x):,} after 4 cm voxels")
+```
+
+## Step 2. Neighbours with a k-d tree {#ch05-step-kdtree}
+
+A k-d tree answers "the $k$ nearest points" in about $\log N$ steps instead of $N$. Build one, query it, and check one answer by brute force: a tree that returns a wrong neighbour now and then would corrupt every feature built on it.
+
+```{python}
+import time
+from scipy.spatial import cKDTree
+
+t0 = time.perf_counter(); tree = cKDTree(x); t_build = time.perf_counter() - t0
+rng = np.random.default_rng(0)
+q = x[rng.choice(len(x), 1000, replace=False)] + rng.uniform(-0.1, 0.1, (1000, 3))
+t0 = time.perf_counter(); d_tree, _ = tree.query(q); t_query = time.perf_counter() - t0
+t0 = time.perf_counter()
+d_brute = np.array([np.sqrt(((x - p) ** 2).sum(1)).min() for p in q[:50]])
+t_brute = (time.perf_counter() - t0) / 50
+print(f"build {t_build:.2f} s; query {t_query / 1000 * 1e6:.1f} us per point; "
+      f"brute force {t_brute * 1e3:.1f} ms per point")
+print("tree equals brute force on 50 queries, bit for bit:",
+      np.array_equal(d_tree[:50], d_brute))
+```
+
+## Step 3. The shape of a neighbourhood {#ch05-step-pca}
+
+Take each point's 32 nearest neighbours within 25 cm and form their covariance $C$. Its eigenvalues $\lambda_1 \ge \lambda_2 \ge \lambda_3$ are the variances along three perpendicular axes, and their square roots $s_1 \ge s_2 \ge s_3$ are standard deviations in metres. Their pattern tells the shape:
+
+| shape | $s_1$ | $s_2$ | $s_3$ |
+|---|---|---|---|
+| plane (wall, ground) | large | large | noise, a few mm |
+| line (pole, wire, rail) | large | small | small |
+| scatter (leaves) | similar | similar | similar |
+| edge or corner | large | large | between |
+
+```{python}
+#| label: fig-ch05-hands-s3
+#| fig-cap: "The smallest standard deviation s3 of each point's 32 neighbours. The tall peak at a few millimetres is flat surface; the long tail is edges, corners and vegetation. The dashed line is the planar threshold of 4 mm, chosen on a synthetic scene."
+from recon3d import geom
+
+lam, normal, n = geom.local_pca(x, tree)
+s = np.sqrt(lam)
+print(f"median s1 {np.median(s[:, 0]) * 100:.1f} cm, s2 {np.median(s[:, 1]) * 100:.1f} cm, "
+      f"s3 {np.median(s[:, 2]) * 1000:.1f} mm")
+plt.hist(np.clip(s[:, 2] * 1000, 0, 60), bins=120)
+plt.axvline(4, ls="--", c="k")
+plt.xlabel("s3 (mm, 60 = 60 or more)"); plt.ylabel("points"); plt.show()
+```
+
+## Step 4. Label each point {#ch05-step-label}
+
+`geom.label` turns the three numbers into a label, in this order of precedence: thin if $s_2 < 2$ cm and $s_1 \ge 2.5\,s_2$; planar if $s_3 < 4$ mm; vegetated if $\lambda_3/\lambda_1 \ge 0.4$; edge otherwise. The three thresholds were chosen on a synthetic scene in `labs/ch05/classify.py`, not on the survey.
+
+```{python}
+#| label: fig-ch05-hands-labels
+#| fig-cap: "The survey crop labelled by local shape, seen from above (left) and in a vertical slice 2 m thick through the centre (right). Grey planar, blue edge, orange thin, green vegetated."
+lab = geom.label(lam, n, flat=0.004, thin=0.02, scatter=0.4)
+for c, name in geom.NAMES.items():
+    print(f"{name:11s} {np.mean(lab == c):6.1%}")
+
+COL = {1: "#b5b0a6", 2: "#257de0", 4: "#00b894", 3: "#f47230"}
+fig, ax = plt.subplots(1, 2, figsize=(10, 4.4))
+sl = np.abs(x[:, 1] - centre[1]) < 1.0
+for c in (1, 2, 4, 3):                      # planar first, the rest on top
+    m = lab == c
+    ax[0].scatter(x[m, 0] - centre[0], x[m, 1] - centre[1], s=0.05, c=COL[c])
+    m = m & sl
+    ax[1].scatter(x[m, 0] - centre[0], x[m, 2] - centre[2], s=0.3, c=COL[c],
+                  label=geom.NAMES[c])
+ax[0].set(aspect="equal", xlabel="east (m)", ylabel="north (m)")
+ax[1].set(aspect="equal", xlabel="east (m)", ylabel="up (m)")
+ax[1].legend(markerscale=12, fontsize=8, loc="upper right")
+plt.tight_layout(); plt.show()
+```
+
+More than half the points come out as edge, not planar. The figure shows where: the lawn at the upper right is blue almost everywhere, while the paved path beside it is grey. Grass is not flat to 4 mm, so its neighbourhoods fail the planar test without being a corner. The lab profiled that class over the whole survey: a quarter of it has $s_3$ below 8 mm, so not far over the 4 mm threshold, and 22 % has a normal within 25° of vertical, ground that is not quite flat at 4 mm. Section 5.4 discusses what the rest holds.
+
+## Step 5. Check the labels with something they did not use {#ch05-step-exg}
+
+The survey has no reference labels. Colour is an independent signal: the labels never saw it, and leaves are green. The excess-green index $\text{ExG} = 2g - r - b$ of normalised colour should be higher on points labelled vegetated:
+
+```{python}
+rgbn = col / np.maximum(col.sum(1, keepdims=True), 1)
+exg = 2 * rgbn[:, 1] - rgbn[:, 0] - rgbn[:, 2]
+for c in (1, 2, 3, 4):
+    print(f"{geom.NAMES[c]:10s} median ExG {np.median(exg[lab == c]):+.3f}  "
+          f"({(lab == c).sum():,} points)")
+gap = np.median(exg[lab == 4]) - np.median(exg[lab == 1])
+print(f"vegetated minus planar: {gap:+.3f} (the lab's check R2 asks for at least +0.05)")
+```
+
+## Step 6. What the cleaning filters remove {#ch05-step-filters}
+
+Two filters appear in almost every point-cloud pipeline. Statistical outlier removal drops a point whose mean distance to its 16 neighbours is more than two standard deviations above the average. Radius outlier removal drops a point with fewer than 8 neighbours within 10 cm. Both treat sparseness as error. Count what each removes from each class:
+
+::: {.callout-tip appearance="simple"}
+## Predict before you run
+
+Which class will lose the largest share: planar, edge, thin or vegetated?
+:::
+
+```{python}
+dk, _ = tree.query(x, k=17, workers=-1)
+md = dk[:, 1:].mean(1)
+sor = md > md.mean() + 2 * md.std()
+ror = np.array([len(i) for i in tree.query_ball_point(x, 0.10, workers=-1)]) - 1 < 8
+for c in (1, 2, 3, 4):
+    m = lab == c
+    print(f"{geom.NAMES[c]:10s} statistical removes {sor[m].mean():6.1%}, "
+          f"radius removes {ror[m].mean():6.1%}")
+```
+
+Both filters remove about three quarters of the thin class and under 3 % of every other. A pole or a wire has few neighbours because it is thin, not because it is noise. Vegetation, which one might expect to suffer, loses barely more than walls: at 4 cm voxels a bush is dense enough to have its 8 neighbours. Later chapters that measure completeness against the survey therefore never filter the survey this way.
+
+## Step 7. Downsampling keeps surfaces and lines at different rates {#ch05-step-voxel}
+
+Keeping one point per voxel of size $v$ thins a surface sampled every 4 cm to about $(4/v)^2$ of its points and a line to about $4/v$. Predict, then count:
+
+```{python}
+for v in (0.10, 0.20):
+    kept = np.zeros(len(x), bool); kept[voxel_first(x, v)] = True
+    pred_plane, pred_line = (0.04 / v) ** 2, 0.04 / v
+    print(f"v = {v * 100:.0f} cm: planar keeps {kept[lab == 1].mean():5.1%} "
+          f"(predicted {pred_plane:5.1%}), thin keeps {kept[lab == 3].mean():5.1%} "
+          f"(predicted {pred_line:5.1%})")
+```
+
+## Step 8. Distance from a point to a triangle {#ch05-step-triangle}
+
+Scoring a mesh against points needs the closest point on each triangle. `geom.point_triangle` decides which of seven regions the point projects into: the face, one of three edges or one of three corners (Ericson 2005, Section 5.1.5). Check it by hand on the triangle $(0,0,0), (1,0,0), (0,1,0)$:
+
+```{python}
+A, B, C = np.array([0., 0, 0]), np.array([1., 0, 0]), np.array([0., 1, 0])
+P = np.array([[0.2, 0.2, 1.0],      # above the face: drops straight down
+              [0.6, 0.6, 0.0],      # beyond the long edge: closest is (0.5, 0.5, 0)
+              [2.0, -1.0, 0.0],     # beyond corner B
+              [-1.0, 0.5, 0.3]])    # beyond edge AC
+hand = np.array([[0.2, 0.2, 0], [0.5, 0.5, 0], [1, 0, 0], [0, 0.5, 0]])
+got = geom.point_triangle(P, *(np.tile(v, (4, 1)) for v in (A, B, C)))
+print(got)
+print("equals the hand answers:", np.allclose(got, hand))
+```
+
+## Run the full labs {#ch05-step-full}
+
+```bash
+python -m labs.ch05.classify runs/ch01 runs/ch05/classify --smoke
+python -m labs.ch05.classify runs/ch01 runs/ch05/classify
+python -m labs.ch05.geometry runs/ch01 runs/ch05/classify/full/labels.npz runs/ch05/geometry
+```
+
+The full run labels all 15.7 million points of the survey file. Its check T1 failed: the thin class reached a recall of 0.65 on the test scene against 0.85 required, because the 2 cm threshold chosen on the training scene was one of several tied values there. The docstring of `labs/ch05/classify.py` gives the cause test, and the threshold was not changed after seeing the test scene.

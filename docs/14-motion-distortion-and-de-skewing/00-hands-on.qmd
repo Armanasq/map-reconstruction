@@ -1,0 +1,155 @@
+---
+title: "Hands-on: de-skew a sweep six ways and judge them without the survey"
+subtitle: "Chapter 14 · Motion distortion and de-skewing"
+---
+
+```{python}
+#| include: false
+exec(open("../_setup.py").read())
+```
+
+A sweep takes 0.1 s, and the person carrying the sensor keeps walking and turning. Each return must be put into the world with the pose at its own time. This page tests that on a synthetic sweep with a known answer, measures how far the cheaper approximations land from it on a real sweep, and then chooses between them using only the data, the way Chapter 14's lab did before it looked at the survey. Every output was printed by the cell above it on the course machine.
+
+```{mermaid}
+flowchart TD
+  A["returns with<br/>per-return times"] --> M{"which pose<br/>for each return?"}
+  M --> S1["one pose<br/>(sweep median)"]
+  M --> S2["K time bins"]
+  M --> S3["constant velocity<br/>(first to last)"]
+  M --> S4["the pose at<br/>its own time"]
+  S1 & S2 & S3 & S4 --> C1["displacement<br/>from per-return"]
+  S1 & S2 & S3 & S4 --> C2["agreement of<br/>consecutive sweeps"]
+  S1 & S2 & S3 & S4 --> C3["agreement with the<br/>dataset's de-skewed clouds"]
+```
+
+## Step 1. A known answer {#ch14-step-d0}
+
+Build a sweep you know the answer to: a wall 10 m away, seen from a base moving at 1.2 m/s and turning at 45°/s, each return taken somewhere in a 0.1 s window. Transform the wall into the sensor at each return's time, then de-skew it back. Per-return poses must return every point exactly, because slerp and linear interpolation are exact for constant rates:
+
+```{python}
+from labs.ch14.deskew import d0, world, returns, all_methods, METHODS
+
+r = d0()
+print(f"per-return pose: largest error {r['point_max_error_m']:.1e} m")
+print(f"one pose per sweep: largest error {r['single_max_error_m'] * 100:.1f} cm")
+```
+
+## Step 2. Pick a demanding real sweep {#ch14-step-pick}
+
+Motion distortion grows with how fast the sensor turns. From the reference trajectory, find the sweep during which the rig turned most:
+
+```{python}
+from scipy.spatial.transform import Rotation
+from recon3d import spires as SP
+
+ts, T = SP.tum(SP.seq_dir("kb04") / "processed/trajectory/gt-tum.txt")
+sw = SP.Sweeps("kb04")
+t_mid = sw.t + 0.05
+G0, G1 = SP.interp(ts, T, sw.t), SP.interp(ts, T, sw.t + 0.1)
+ok = np.isfinite(G0[:, 0, 0]) & np.isfinite(G1[:, 0, 0])
+turn = np.full(len(sw.t), np.nan)
+turn[ok] = np.degrees(np.linalg.norm(Rotation.from_matrix(
+    np.einsum("nji,njk->nik", G0[ok, :3, :3], G1[ok, :3, :3])).as_rotvec(), axis=1))
+i = int(np.nanargmax(turn))
+print(f"median turn per sweep {np.nanmedian(turn):.2f} deg; largest {turn[i]:.2f} deg, at sweep {i}")
+```
+
+## Step 3. Six ways to place the same returns {#ch14-step-methods}
+
+`world(p, t, ts, T, method)` places sensor-frame returns `p` with times `t` using one of the methods:
+
+| method | pose used for a return at time $t$ |
+|---|---|
+| `single` | the pose at the sweep's median time, for every return |
+| `binsK` | the pose at the centre of the return's time bin, $K$ equal bins |
+| `cv` | interpolated between the poses at the sweep's first and last return |
+| `point` | the pose at $t$ itself |
+
+Place sweep $i$ every way and measure how far each method puts a return from where `point` puts it, by range:
+
+```{python}
+#| label: fig-ch14-hands-disp
+#| fig-cap: "Median distance of each return from its per-return position, against range, for the sweep that turned most (16.4° in 0.1 s). One pose per sweep errs by decimetres to metres at range; constant velocity and fine time bins by centimetres to decimetres."
+p, t, rng_ = returns(sw[i])
+W, ok = all_methods(p, t, ts, T)
+rr = rng_[ok]
+bands = [1, 5, 10, 20, 40, 60]
+mid = [(a + b) / 2 for a, b in zip(bands[:-1], bands[1:])]
+print("returns per band:", [int(((rr >= a) & (rr < b)).sum()) for a, b in zip(bands[:-1], bands[1:])])
+for m in METHODS:
+    if m == "point":
+        continue
+    d = np.linalg.norm(W[m] - W["point"], axis=1)
+    med = [np.median(d[(rr >= a) & (rr < b)]) if np.any((rr >= a) & (rr < b)) else np.nan
+           for a, b in zip(bands[:-1], bands[1:])]
+    print(f"{m:7s} " + "  ".join(f"{a}-{b} m: {x * 100:6.2f} cm" for a, b, x in zip(bands[:-1], bands[1:], med)))
+    plt.semilogy(mid, np.array(med) * 100, "o-", label=m)
+plt.xlabel("range (m)"); plt.ylabel("median displacement (cm)"); plt.legend(ncol=2); plt.show()
+```
+
+The displacement of `single` grows with range, because a rotation error moves a point by angle times range. At 1 to 5 m, where most returns are, $K$ time bins divide it by about $K$: 18.0 cm becomes 8.5, 3.3, 1.6 and 0.65 cm for 2, 5, 10 and 25 bins. Farther out the medians do not fall in step, and some rise with more bins. A band beyond 20 m holds few returns, often from one or two walls, so its median depends on where those returns' times fall within their bins. Constant velocity (`cv`) lands close to 10 bins on this sweep, better in some bands and worse in others. It assumes the turn rate stays constant through the 0.1 s, and the per-return poses show by how much it does not.
+
+```{python}
+#| label: fig-ch14-hands-overlay
+#| fig-cap: "Returns of the same sweep within 20 m, seen from above, placed with one pose (orange) and with a pose per return (blue). Where the rig turned during the sweep, walls double."
+near = rr < 20
+plt.figure(figsize=(6, 6))
+plt.scatter(*W["single"][near, :2].T, s=0.3, c="#f47230", label="one pose")
+plt.scatter(*W["point"][near, :2].T, s=0.3, c="#257de0", label="pose per return")
+plt.gca().set(aspect="equal", xlabel="x (m)", ylabel="y (m)")
+plt.legend(markerscale=15); plt.show()
+```
+
+## Step 4. Judge the methods without the survey {#ch14-step-judge}
+
+The survey is reserved for evaluation, so the choice of method must come from the data. Two measures need no ground truth:
+
+1. Consecutive sweeps see the same walls 0.1 s apart. The better the de-skew, the closer the returns of sweep $i+1$ lie to those of sweep $i$
+2. The dataset ships its own de-skewed clouds, made by VILENS with its own odometry. A method that agrees with an independent pipeline is less likely to share its errors with the reference trajectory
+
+```{python}
+from scipy.spatial import cKDTree
+
+p1, t1, r1 = returns(sw[i + 1])
+W1, ok1 = all_methods(p1, t1, ts, T)
+n0, n1 = rr <= 20, r1[ok1] <= 20
+for m in METHODS:
+    d = cKDTree(W[m][n0]).query(W1[m][n1], workers=-1)[0]
+    print(f"{m:7s} sweep i+1 to sweep i: median {np.median(d) * 1000:6.1f} mm")
+```
+
+```{python}
+import re, zipfile
+from recon3d.pcd import read_pcd, xyz
+
+zv = zipfile.ZipFile(SP.seq_dir("kb04") / "processed/vilens-slam/undist-clouds.zip")
+vn = sorted(n for n in zv.namelist() if n.endswith(".pcd"))
+tv = np.array([int(a) + int(b) * 1e-9 for a, b in (re.search(r"cloud_(\d+)_(\d+)\.pcd", n).groups() for n in vn)])
+k = int(np.argmin(np.abs(tv - sw.t[i])))
+j = int(np.searchsorted(sw.t, tv[k]) - 1)                # the raw sweep this cloud was made from
+V = xyz(read_pcd(zv.read(vn[k])))
+pj, tj, rj = returns(sw[j])
+Wj, okj = all_methods(pj, tj, ts, T)
+Gr = np.linalg.inv(SP.interp(ts, T, [tv[k]])[0])         # world -> base frame at the cloud's time
+tree = cKDTree(V)
+print(f"VILENS cloud {vn[k].split('/')[-1]} ({len(V):,} points) <-> raw sweep {j}")
+for m in METHODS:
+    d = tree.query(Wj[m] @ Gr[:3, :3].T + Gr[:3, 3], workers=-1)[0]
+    print(f"{m:7s} median distance to the VILENS cloud {np.median(d) * 1000:6.1f} mm")
+```
+
+::: {.callout-tip appearance="simple"}
+## Predict before you read the lab's choice
+
+The lab's rule, written before running: choose the method with the lowest median on both measures, and `point` if they disagree. From the two tables above, which method would this sweep choose?
+:::
+
+## Step 5. What the lab found {#ch14-step-lab}
+
+The lab ran both measures over every covered sweep and the 724 VILENS clouds, wrote its choice to `decision.json`, and only then scored the methods once against the survey. Both measures chose `point`, the pose per return, and it is the setting for the rest of the course. The survey then confirmed it: precision at 5 cm rose by 0.136 over one pose per sweep (23 paired standard errors, check V1) and by 0.253 over the 50 ms late control (31 standard errors, V2). Against the VILENS clouds, `point` had a median distance of 4.5 mm and beat `single` on 99.7 % of clouds (D2). Results: `results/ch14/deskew/full/deskew.json`.
+
+```bash
+python -m labs.ch14.deskew runs/ch14/deskew --smoke
+python -m labs.ch14.deskew runs/ch14/deskew
+python -m labs.ch14.diag_g2 runs/ch14/diag_g2
+```
