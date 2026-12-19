@@ -3,14 +3,16 @@
     python labs/ch01/chart.py SWEEP_JSON
 
 SWEEP_JSON is fig/sweep.json from fig_data.py (sweep). The output replaces the text between
-<!-- generated:NAME --> and <!-- /generated:NAME --> in docs/01-what-3d-map-reconstruction-is.md.
+<!-- generated:NAME --> and <!-- /generated:NAME --> in docs/01-what-3d-map-reconstruction-is/.
 Series colours are validated categorical slots 1 and 2 (light and dark). The light orange is below 3:1 on the paper,
 so every series carries a direct label and the values are in the table.
 """
 import json, re, sys
 from pathlib import Path
 
-DOC = Path(__file__).resolve().parents[2] / "docs/01-what-3d-map-reconstruction-is.md"
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from recon3d.docpages import ChapterDoc  # noqa: E402
+DOC = ChapterDoc("01-what-3d-map-reconstruction-is")
 SEQ_BLUE = ["#9dc8f7", "#84b9f3", "#6aabf1", "#519ced", "#338ced", "#257de0", "#2370cd", "#1b64be", "#1757ac", "#0f4a96", "#0e3d7e"]
 NO_SURVEY = "#bdbab3"
 

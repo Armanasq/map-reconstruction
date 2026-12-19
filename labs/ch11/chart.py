@@ -4,7 +4,7 @@
 
 RUNS_CH11 holds survey/full/{survey.json, occupancy.npy}. Writes docs/assets/ch11/occupancy.webp and occupancy-dark.webp (share of firing
 slots without a return, by ring and 3 deg azimuth sector, over all sweeps; the course's sequential blue ramp, lighter
-for fewer empty slots) and fills the tables of docs/11-reading-the-data-correctly.md.
+for fewer empty slots) and fills the tables of docs/11-reading-the-data-correctly/.
 """
 import json, sys
 from pathlib import Path
@@ -14,7 +14,9 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 from labs.ch01.chart import put, themed                           # noqa: E402
 
-DOC = ROOT / "docs/11-reading-the-data-correctly.md"
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from recon3d.docpages import ChapterDoc  # noqa: E402
+DOC = ChapterDoc("11-reading-the-data-correctly")
 
 
 def figure(occ, dst):

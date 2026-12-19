@@ -5,7 +5,7 @@
 RUNS_DIR holds ch15/accumulate/full/{accumulate.json, map_far.npz}. Writes docs/assets/ch15/far.webp and far-dark.webp (map points more
 than 20 cm from the survey, seen from above, in 0.5 m cells, split by how many sweeps put a return in their 10 cm voxel;
 the course's sequential blue ramp, darker for more points; the walked path in orange) and fills the tables of
-docs/15-accumulating-a-point-cloud-map.md. Needs SPIRES_ROOT for the trajectory.
+docs/15-accumulating-a-point-cloud-map/. Needs SPIRES_ROOT for the trajectory.
 """
 import json, sys
 from pathlib import Path
@@ -15,7 +15,9 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 from labs.ch01.chart import put, themed                           # noqa: E402
 
-DOC = ROOT / "docs/15-accumulating-a-point-cloud-map.md"
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from recon3d.docpages import ChapterDoc  # noqa: E402
+DOC = ChapterDoc("15-accumulating-a-point-cloud-map")
 
 
 def figure(p, nsw, path, dst):

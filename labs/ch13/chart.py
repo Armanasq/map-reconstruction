@@ -1,4 +1,4 @@
-"""Write the Chapter 13 chart (inline SVG) and tables into docs/13-experiments-statistics-and-reproducibility.md.
+"""Write the Chapter 13 chart (inline SVG) and tables into docs/13-experiments-statistics-and-reproducibility/.
 
     python labs/ch13/chart.py RUNS_CH13
 
@@ -14,7 +14,9 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 from labs.ch01.chart import put                                     # noqa: E402
 
-DOC = ROOT / "docs/13-experiments-statistics-and-reproducibility.md"
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from recon3d.docpages import ChapterDoc  # noqa: E402
+DOC = ChapterDoc("13-experiments-statistics-and-reproducibility")
 
 
 def se_chart(d):

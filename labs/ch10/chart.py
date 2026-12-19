@@ -1,4 +1,4 @@
-"""Write the Chapter 10 tables into docs/10-the-oxford-spires-dataset.md.
+"""Write the Chapter 10 tables into docs/10-the-oxford-spires-dataset/.
 
     python labs/ch10/chart.py RUNS_CH10
 
@@ -12,7 +12,9 @@ sys.path.insert(0, str(ROOT))
 from labs.ch01.chart import put                                     # noqa: E402
 from labs.ch10.inventory import TABLE3                              # noqa: E402
 
-DOC = ROOT / "docs/10-the-oxford-spires-dataset.md"
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from recon3d.docpages import ChapterDoc  # noqa: E402
+DOC = ChapterDoc("10-the-oxford-spires-dataset")
 SHORT = lambda k: k[11:].replace("-college", "").replace("observatory-quarter", "obs. quarter").replace("-palace", "").replace("christ-church", "christ church").replace("-", " ").title()
 
 

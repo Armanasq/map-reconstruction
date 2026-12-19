@@ -1,4 +1,4 @@
-"""Write the Chapter 12 chart (inline SVG) and tables into docs/12-evaluating-a-3d-reconstruction.md.
+"""Write the Chapter 12 chart (inline SVG) and tables into docs/12-evaluating-a-3d-reconstruction/.
 
     python labs/ch12/chart.py RUNS_CH12
 
@@ -12,7 +12,9 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 from labs.ch01.chart import put                                     # noqa: E402
 
-DOC = ROOT / "docs/12-evaluating-a-3d-reconstruction.md"
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from recon3d.docpages import ChapterDoc  # noqa: E402
+DOC = ChapterDoc("12-evaluating-a-3d-reconstruction")
 
 
 def shift(d):

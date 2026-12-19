@@ -5,7 +5,7 @@
 RUNS_DIR holds ch16/surfaces/full/surfaces.json and ch16/diag/diag_points.json. Writes docs/assets/ch16/scores.webp and scores-dark.webp
 (left: each surface's precision and recall minus the control's, with 95 % intervals from the paired block bootstrap;
 right: the control's precision against the number of sweeps, each voxel counted once and weighted by its returns) and
-fills the scores table of docs/16-surfaces-from-points.md. Colours: the first two slots of the course's categorical order.
+fills the scores table of docs/16-surfaces-from-points/. Colours: the first two slots of the course's categorical order.
 """
 import json, sys
 from pathlib import Path
@@ -14,7 +14,9 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 from labs.ch01.chart import put, themed                                      # noqa: E402
 
-DOC = ROOT / "docs/16-surfaces-from-points.md"
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from recon3d.docpages import ChapterDoc  # noqa: E402
+DOC = ChapterDoc("16-surfaces-from-points")
 NAMES = dict(points="5 cm voxels (control)", poisson="Poisson", poisson_trim="Poisson, trimmed", bpa="ball pivoting", visibility="visibility")
 
 

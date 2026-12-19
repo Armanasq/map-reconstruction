@@ -1,4 +1,4 @@
-"""Write the Chapter 6 charts (inline SVG) and tables into docs/06-lidar-as-a-measuring-instrument.md.
+"""Write the Chapter 6 charts (inline SVG) and tables into docs/06-lidar-as-a-measuring-instrument/.
 
     python labs/ch06/chart.py RUNS_CH06
 
@@ -12,7 +12,9 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 from labs.ch01.chart import put                                     # noqa: E402
 
-DOC = ROOT / "docs/06-lidar-as-a-measuring-instrument.md"
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from recon3d.docpages import ChapterDoc  # noqa: E402
+DOC = ChapterDoc("06-lidar-as-a-measuring-instrument")
 
 
 def rings(f):

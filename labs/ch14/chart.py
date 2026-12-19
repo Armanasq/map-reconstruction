@@ -1,4 +1,4 @@
-"""Write the Chapter 14 chart (inline SVG) and tables into docs/14-motion-distortion-and-de-skewing.md.
+"""Write the Chapter 14 chart (inline SVG) and tables into docs/14-motion-distortion-and-de-skewing/.
 
     python labs/ch14/chart.py RUNS_CH14
 
@@ -12,7 +12,9 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 from labs.ch01.chart import put                                     # noqa: E402
 
-DOC = ROOT / "docs/14-motion-distortion-and-de-skewing.md"
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from recon3d.docpages import ChapterDoc  # noqa: E402
+DOC = ChapterDoc("14-motion-distortion-and-de-skewing")
 NAMES = dict(single="one pose per sweep", bins2="2 time bins", bins5="5 time bins", bins10="10 time bins", bins25="25 time bins",
              cv="constant velocity", point="pose per return", late50="pose per return, 50 ms late")
 

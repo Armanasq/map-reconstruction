@@ -1,0 +1,111 @@
+---
+title: "1.4 Representations"
+subtitle: "Chapter 1. What 3D map reconstruction is"
+---
+
+A representation is a choice of what $\mathcal S$ is allowed to be. Each choice makes some questions cheap and others impossible.
+
+## Explicit representations {#explicit-representations}
+
+**Point set.** $\mathcal P = \{\mathbf p_i\}_{i=1}^N$. A point set is what the sensor gives, and it is the representation of the survey used as the reference here. It has no connectivity, normals, inside or outside. Two points 2 cm apart may lie on the same wall or on a wall and the lamp in front of it. Without more information, the point set cannot tell which.
+
+**Surfels.** Each element is a small oriented disc $(\mathbf p_i, \mathbf n_i, r_i)$: a centre, a normal and a radius. Surfels add orientation and extent to points. They render well and stay easy to update, but they still leave the topology unstated.
+
+**Triangle mesh.** A mesh is a pair $\mathcal M = (V, F)$ of vertices $V \subset \mathbb R^3$ and triangular faces $F$, defining a piecewise-linear surface. It is the usual end product, because it answers everything a CAD tool asks: area, normals, inside and outside, and the distance from any point. Its weakness is incremental update. Merging new measurements into a mesh means re-deciding its connectivity.
+
+## Implicit representations {#implicit-representations}
+
+**Occupancy.** Space is divided into cells $c$, and each cell holds the probability $o_c = P(c \text{ is occupied})$. Updates are additive in the log-odds:
+
+$$
+\ell_c = \log\frac{o_c}{1-o_c}.
+$$
+
+Under independence assumptions examined in Chapter 17, a new measurement adds a term to $\ell_c$. An occupancy grid states free space explicitly, which navigation needs. It represents surfaces only to within a cell.
+
+**Signed distance field.** A function $f:\mathbb R^3 \to \mathbb R$ gives the distance to the nearest surface, positive in front and negative behind. The surface is its zero level set:
+
+$$
+\mathcal S = f^{-1}(0) = \{\mathbf x : f(\mathbf x) = 0\}.
+$$
+
+A true distance function satisfies the eikonal equation $\lVert\nabla f\rVert = 1$ almost everywhere, and its gradient at the surface is the normal.
+
+Stored on a grid and evaluated between grid points by interpolation, $f$ locates the surface far more finely than the grid spacing. A grid of 5 cm can place a wall to a few millimetres, because the zero crossing is interpolated, not snapped to a cell.
+
+In practice $f$ is stored only near surfaces, clipped to $[-\tau, \tau]$: the *truncated* signed distance field, or TSDF. Chapter 18 derives why averaging truncated distances from many sweeps is a least-squares estimate of the surface position.
+
+**Radiance field.** A pair of functions defined everywhere:
+
+- a density $\sigma(\mathbf x) \ge 0$
+- a colour $\mathbf c(\mathbf x, \mathbf d)$ that depends on the viewing direction
+
+Along a camera ray $\mathbf x(t) = \mathbf o + t\mathbf d$, the rendered colour is the volume-rendering integral:
+
+$$
+C(\mathbf o,\mathbf d) = \int_{t_n}^{t_f} T(t)\,\sigma(\mathbf x(t))\,\mathbf c(\mathbf x(t),\mathbf d)\,\mathrm dt,
+\qquad
+T(t) = \exp\!\Big(-\!\int_{t_n}^{t}\sigma(\mathbf x(s))\,\mathrm ds\Big).
+$$
+
+$T(t)$ is the probability that light travels from $t_n$ to $t$ unblocked. Nothing in this formulation requires $\sigma$ to concentrate on a thin surface. A radiance field can reproduce images with density smeared through space, which is why its geometry has to be extracted and checked separately (Chapter 35).
+
+**Gaussians.** The scene is a set of anisotropic Gaussians
+
+$$
+G_i(\mathbf x) = \exp\!\big(-\tfrac12(\mathbf x-\boldsymbol\mu_i)^\top\boldsymbol\Sigma_i^{-1}(\mathbf x-\boldsymbol\mu_i)\big),
+$$
+
+each with an opacity and a view-dependent colour, rendered by projecting the Gaussians to the image and blending them front to back. This is explicit and fast to render. It inherits the radiance field's indifference to where exactly the surface is (Chapter 36).
+
+## What each one costs: a calculation {#what-each-one-costs-a-calculation}
+
+Representations differ most sharply in how their memory grows with resolution. A dense grid over a region of volume $V$ at cell size $v$ holds $V/v^3$ cells.
+
+Take the survey of Keble College, cut to 40 m around the walk. Its points fit in a box of 274 × 259 × 79 m, so $V = 5.6\times10^{6}\,\text{m}^3$. At $v = 5$ cm a dense grid over that box holds
+
+$$
+\frac{5.6\times 10^{6}}{(0.05)^3} = 4.5\times 10^{10}\ \text{cells}.
+$$
+
+At 8 bytes per cell (a distance and a weight, as single-precision floats), that is 358 GB. Halving the cell size multiplies it by eight.
+
+A dense grid also pays for the extremes of the data. Of the survey's points, 98.9 % lie in a band 28 m tall. The box is 79 m tall because 194 points lie more than 5 m above that band, the highest 43 m above it, and the grid allocates every cell up to them.
+
+The surfaces themselves are two-dimensional. A TSDF only needs the cells within $\tau$ of a surface of area $A$:
+
+$$
+N_\text{band} \approx \frac{A}{v^2}\cdot\frac{2\tau}{v} .
+$$
+
+That count grows as $v^{-3}$ through the band term, but it is proportional to the surface area, not the volume.
+
+Sparse structures exploit exactly this. A hashed voxel grid, or the VDB tree used in Chapter 19, allocates memory only where surfaces are. For a site like Keble, most of the volume is air above the lawns.
+
+**Measured on the survey.** The survey's points fall in $1.08\times10^{7}$ of the $4.5\times10^{10}$ cells, 0.024 %. Taking that count as $A/v^2$ and $\tau = 15$ cm, so $2\tau/v = 6$, the band holds about $6.5\times10^{7}$ cells, or 0.52 GB. That is about 690 times less than the dense grid over the same box.
+
+## Summary {#summary}
+
+| Representation | Surface | Free space | Appearance | Memory grows with | Incremental update | Chapters |
+|---|---|---|---|---|---|---|
+| point set | sampled | no | per point | number of samples | append | 15 |
+| surfels | sampled, oriented | no | per element | number of elements | merge nearby elements | 15 |
+| mesh | continuous | inside/outside, if closed | texture | surface complexity | hard | 16, 18 |
+| occupancy | to within a cell | yes | no | volume, or surface if sparse | add log-odds | 17 |
+| (T)SDF | sub-cell, interpolated | near surfaces | optional | surface band if sparse | weighted average | 18–26 |
+| radiance field | not directly | implicit in density | yes | network or grid size | retraining | 35 |
+| Gaussians | not directly | implicit | yes | number of Gaussians | optimisation | 36 |
+
+<figure class="plate">
+<div class="panels">
+<div><img src="../assets/ch01/fig1-2-points.webp" width="1000" height="892" loading="lazy" alt="A doorway with steps in a stone façade, drawn as a dense cloud of grey points, with a bush on each side of the door."><span class="label">Points, 2.0 million returns (Chapter 15)</span></div>
+<div><img src="../assets/ch01/fig1-2-occ.webp" width="1000" height="892" loading="lazy" alt="The same doorway built from small grey cubes, the occupied 10 cm cells. Windows and the door opening are clear; parts of the bushes and ground are missing."><span class="label">Occupancy, 10 cm cells (Chapter 17)</span></div>
+<div><img src="../assets/ch01/fig1-2-tsdf.webp" width="1000" height="892" loading="lazy" alt="The points again, cut by a horizontal plane at chest height. Along the wall the plane shows a red band behind the surface and a blue band in front."><span class="label">Signed distance, a slice 1.4 m above the ground (Chapter 18)</span></div>
+<div><img src="../assets/ch01/fig1-2-mesh.webp" width="1000" height="892" loading="lazy" alt="The same doorway as a smooth grey surface. Window recesses and steps are sharp, and the bushes are lumpy."><span class="label">Mesh, the zero level set (Chapters 16 and 18)</span></div>
+<div class="span2"><img src="../assets/ch01/fig1-2-slice.webp" width="1280" height="880" loading="lazy" alt="The slice seen from above as a grid of coloured squares. A dark line runs along the wall and into the door reveals, with red on the wall side and blue on the open side. Below it, in the open, a loose scatter of red and blue squares."><span class="label">The slice from above, 8 m wide and 5.5 m deep, seen from the same side: the wall at the top, the open quadrangle below</span></div>
+</div>
+<!-- generated:fig1-2-key -->
+<svg class="key" viewBox="0 0 560 56" role="img" aria-label="Colour key: signed distance from red, 15 cm behind a surface, through light grey at the surface, to blue, 15 cm in front; flat pale grey, not observed; dark line, the zero level set."><defs><linearGradient id="divk"><stop offset="0" stop-color="#ec4647"/><stop offset=".5" stop-color="#efefef"/><stop offset="1" stop-color="#2370cd"/></linearGradient></defs><rect x="20" y="16" width="300" height="12" fill="url(#divk)"/><line class="grid" x1="20.0" x2="20.0" y1="30" y2="34"/><text class="tick" x="20.0" y="47" text-anchor="middle">−15</text><line class="grid" x1="170.0" x2="170.0" y1="30" y2="34"/><text class="tick" x="170.0" y="47" text-anchor="middle">0</text><line class="grid" x1="320.0" x2="320.0" y1="30" y2="34"/><text class="tick" x="320.0" y="47" text-anchor="middle">+15</text><text class="tick" x="330" y="26">cm, behind / in front</text><rect x="440" y="16" width="12" height="12" fill="#e4e4e4"/><text class="tick" x="458" y="26">not observed</text></svg>
+<!-- /generated:fig1-2-key -->
+<figcaption><b>Figure 1.2.</b> One 8 m section of a Keble façade, a doorway with steps, in four representations. All four come from the same 2.0 million de-skewed returns of the whole walk, and each is a minimal version of the method of the chapter named under it. <b>Points</b> keep every return, people walking past included. <b>Occupancy</b> keeps the 19,547 cells whose log-odds ends above zero: each return adds 0.85 to its cell, and each ray that passes through a cell takes 0.4 away. <b>Signed distance</b> is shown as one horizontal slice. Red is behind a surface, blue is in front, and the dark line is where the field changes sign. Flat grey cells are those no return came within 15 cm of. Seen from above, the line follows the wall, turns into the door reveals and wraps the bush. The loose scatter 1.2 m or more in front of the wall was not there when the survey was made: of the 164 returns in it, 99.4 % have no survey point within 50 cm. <b>Mesh</b> is the zero level set of the signed distance, 98,057 vertices. This figure fails one of its acceptance tests (see "State of this chapter"). Code: <code>labs/ch01/facade.py</code>, <code>diag_facade.py</code>, <code>publish.py</code>.</figcaption>
+</figure>

@@ -4,7 +4,7 @@
 
 RUNS_DIR holds ch20/obs/full/obs.json and pairs.json. Writes docs/assets/ch20/obs.webp and obs-dark.webp (left: median error over
 the fixed footprint against the number of sweeps for the five conditions; right: the same for the real returns and
-the four methods) and fills the tables of docs/20-error-against-the-number-of-observations.md. Colours: the
+the four methods) and fills the tables of docs/20-error-against-the-number-of-observations/. Colours: the
 course's three validated categorical slots in fixed order, then the secondary and muted inks; every series also has
 its own marker shape.
 """
@@ -15,7 +15,9 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 from labs.ch01.chart import put, themed                                      # noqa: E402
 
-DOC = ROOT / "docs/20-error-against-the-number-of-observations.md"
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from recon3d.docpages import ChapterDoc  # noqa: E402
+DOC = ChapterDoc("20-error-against-the-number-of-observations")
 CONDS = dict(static="1 static", walkers="2 walkers", bias="3 range bias", pose="4 pose error", real="5 real returns")
 METHODS = dict(real="baseline (duplicates removed)", every="every return", keyframes="keyframes only", huber="Huber weights",
                countfilter="count filter")

@@ -1,4 +1,4 @@
-"""Write the Chapter 5 chart (inline SVG) and tables into docs/05-geometry-of-3d-data.md and copy Figure 5.1.
+"""Write the Chapter 5 chart (inline SVG) and tables into docs/05-geometry-of-3d-data/ and copy Figure 5.1.
 
     python labs/ch05/chart.py RUNS_CH05
 
@@ -12,7 +12,9 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 from labs.ch01.chart import put                                     # noqa: E402
 
-DOC = ROOT / "docs/05-geometry-of-3d-data.md"
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from recon3d.docpages import ChapterDoc  # noqa: E402
+DOC = ChapterDoc("05-geometry-of-3d-data")
 CLS = ("planar", "edge", "thin", "vegetated", "all")
 
 
