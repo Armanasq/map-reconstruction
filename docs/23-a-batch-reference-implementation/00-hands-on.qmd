@@ -1,0 +1,163 @@
+---
+title: "Hands-on: fit the firing model on a scene whose answer is known"
+subtitle: "Chapter 23 · A batch reference implementation and synthetic validation"
+---
+
+```{python}
+#| include: false
+exec(open("../_setup.py").read())
+```
+
+The batch fit of this chapter is checked on data drawn from the model itself, where every parameter is known. This page builds that scene, sums one firing's likelihood over every pattern of which elements exist, checks a gradient against finite differences, shows the one place where the likelihood is not smooth, and reads the lab's records to show where the search stops. Every output was printed by the cell above it on the course machine.
+
+```{mermaid}
+flowchart LR
+  S["scene: 8 materials,<br/>2,172 elements"] --> G["generator 1:<br/>draw each firing's<br/>events from the model"]
+  G --> E["E-step: sum over<br/>existence patterns,<br/>foreground, detections"]
+  E --> B["bound L"]
+  B --> M["M-steps: elements,<br/>then globals,<br/>accept only if L rises"]
+  M --> E
+  B --> C["checks B1-B4<br/>against the truth"]
+```
+
+## Step 1. The scene and its events {#ch23-step-scene}
+
+The smoke scene has three sensor positions in front of a stone wall with a glass window, a room wall behind it, a hedge of three porous layers and a bin. `B.scene` lays the 0.5 m elements and draws their true offsets, backscatters and transmittances; `B.simulate` fires 64 channels over a half circle from each position and draws what each firing reports, with the same seed as the lab:
+
+```{python}
+from labs.ch23 import batch as B
+
+rng = np.random.default_rng(2300)
+P, off, tr, pl = B.scene(rng)
+o, u = B.firings(True)
+B._init(P, off, pl, o, u, None)
+th = dict(d=tr["d"], lb=tr["lb"], lt=tr["lt"], **B.TRUTH)
+obs = B.simulate(o, u, th, tr["z"], rng)
+B._init(P, off, pl, o, u, obs)
+names = [p["name"] for p in P]
+print("materials:", names)
+print("elements:", len(tr["d"]), " firings:", len(o))
+print("firings with no / one / two echoes:", np.bincount([c for c, *_ in obs], minlength=3).tolist())
+```
+
+The lab's smoke record `results/ch23/smoke.batch.json` lists the same three counts, so this is the lab's scene. A firing is a cone of 4 sub-rays (Chapter 22), and the cone can cross several elements:
+
+```{python}
+cr = B.crossings(o, u, th["d"])
+m = np.array([len(c) for c in cr])
+print({k: int((m == k).sum()) for k in range(7)})
+print("skipped (more than", B.MMAX, "elements):", int((m > B.MMAX).sum()))
+```
+
+## Step 2. One firing, every existence pattern {#ch23-step-firing}
+
+Take a firing that passes the glass and reports two echoes. Its cone crosses three elements: the glass, a stone-wall element at the edge of the window, and the room wall behind.
+
+```{python}
+f = [f for f, c in enumerate(cr) if len(c) == 3 and obs[f][0] == 2
+     and [names[pl[x[0]]] for x in c] == ["glass", "stone wall", "room wall"]][0]
+c = cr[f]
+print("events:", [round(float(v), 3) for v in obs[f]])
+print("elements:", [(x[0], names[pl[x[0]]], round(x[3], 2)) for x in c])
+print("true existence:", [bool(tr["z"][x[0]]) for x in c])
+```
+
+The first number is the echo count and the next two are the ranges. 14.46 m is the room wall. 1.15 m is nothing in the scene: a foreground object or clutter, which the model allows with probabilities `pf` and `pc`. `B.firing` returns the log-probability of these events for each of the $2^3$ patterns $z$ of which elements exist. It sums out the foreground position, the detection of each return and the clutter, exactly. With a prior existence probability of 0.9 per element, the posterior over patterns is the prior times the likelihood, normalised:
+
+```{python}
+zs, logp, per = B.firing(c, obs[f], th, True)
+prior = np.prod(np.where(zs, 0.9, 0.1), axis=1)
+post = prior * np.exp(logp); post /= post.sum()
+for z, lp, pr, po in zip(zs.astype(int).tolist(), logp, prior, post):
+    print(z, f"log p {lp:8.3f}   prior {pr:.3f}   posterior {po:.4f}")
+```
+
+Predict before you read the table: the stone-wall element is in the window's hole, so its true $z$ is 0. Every pattern with $z = 1$ for it should be nearly impossible, whatever the prior says. It is. Six patterns share the same value, −10.525. In each of them nothing can return the 14.46 m echo: either there is no room wall, or an opaque stone-wall element stands in front of it. The glass, $z = (1,0,1)$, takes 0.877. Without the glass, $(0,0,1)$ keeps 0.123, because the glass lets 81 % of the light through both ways (its true transmittance is 0.9), so the room wall's echo looks almost the same either way.
+
+## Step 3. A gradient against finite differences {#ch23-step-gradient}
+
+The M-step needs $\partial L/\partial d$ for every element's offset. The lab derives it by hand (Section 23.3). Check one, the glass offset, against a central difference:
+
+```{python}
+j, h = c[0][0], 1e-6
+
+def L_of(dj):
+    d2 = th["d"].copy(); d2[j] = dj
+    c2 = B.crossings(o[[f]], u[[f]], d2)[0]
+    z2, lp2, _ = B.firing(c2, obs[f], dict(th, d=d2), False)
+    return float((np.prod(np.where(z2, 0.9, 0.1), axis=1) * lp2).sum())
+
+analytic = sum(q * pz[0].get(("d", j), 0.0) for q, pz in zip(prior, per))
+numeric = (L_of(th["d"][j] + h) - L_of(th["d"][j] - h)) / (2 * h)
+print(f"analytic {analytic:.6f}   numeric {numeric:.6f}")
+```
+
+## Step 4. Where the likelihood jumps {#ch23-step-jump}
+
+The full run's check B2 failed on one parameter out of 60. The cause test found the reason, and it fits in one firing. An element moves along its normal by its offset $d$; a sub-ray belongs to it only while the sub-ray's hit point lies inside the element's 0.5 m cell. Firing 56 and ground element 526 were found by scanning every seventh firing for one whose sub-rays change cell when an element it crosses moves by 5 mm either way. Move that element through a range of offsets and count its sub-rays:
+
+```{python}
+#| label: fig-ch23-hands-jump
+#| fig-cap: "The contribution of one firing to the bound as one ground element moves along its normal. Each step is a sub-ray entering the element's cell; between steps the curve is smooth."
+f2, j2 = 56, 526
+print("firing", f2, "element", j2, names[pl[j2]], "events", [round(float(v), 3) for v in obs[f2]])
+s_grid = np.linspace(-0.005, 0.005, 201); Ls, inside = [], []
+for s in s_grid:
+    d2 = th["d"].copy(); d2[j2] += s
+    c2 = B.crossings(o[[f2]], u[[f2]], d2)[0]
+    z2, lp2, _ = B.firing(c2, obs[f2], dict(th, d=d2), False)
+    Ls.append(float((np.prod(np.where(z2, 0.9, 0.1), axis=1) * lp2).sum()))
+    inside.append(sum(int(x[1].sum()) for x in c2 if x[0] == j2))
+Ls, inside = np.array(Ls), np.array(inside)
+for k in np.nonzero(np.diff(inside))[0]:
+    print(f"between {1e3 * s_grid[k]:+.2f} and {1e3 * s_grid[k + 1]:+.2f} mm: sub-rays {inside[k]} -> {inside[k + 1]}, L {Ls[k]:.3f} -> {Ls[k + 1]:.3f}")
+plt.plot(1e3 * s_grid, Ls, lw=1.6)
+plt.xlabel("offset change of element 526 (mm)"); plt.ylabel("firing's contribution to L"); plt.show()
+```
+
+A central difference that straddles one of those steps measures the step, divided by $2\times10^{-6}$. The cause test `labs/ch23/diag_b2.py` found exactly this in 10 of the 322 firings reaching the failing element. Without them the analytic and numeric gradients agree to $8\times10^{-11}$ relative:
+
+```{python}
+import json
+from pathlib import Path
+d = json.loads(Path("results/ch23/diag_b2.full.json").read_text())
+print("firings", d["firings"], " with a jump:", len(d["jumping"]), set(r["switch"] for r in d["jumping"]))
+print("numeric, all firings:  ", round(d["numeric_all"], 1))
+print("numeric, without jumps:", round(d["numeric_without_jumps"], 6))
+print("analytic, same firings:", round(d["analytic_without_jumps"], 6))
+```
+
+B2 stays failed, as written before the run. The cause is a property of the model, and the gradient code is right where the bound is smooth.
+
+## Predict before you run step 5
+
+The bound at the true parameters is 71,447 in the smoke scene. A maximum of the bound is at least that high, since the truth is one of the points the search can reach. Will a fit started from the data reach it?
+
+## Step 5. Where the search stops {#ch23-step-search}
+
+```{python}
+#| label: fig-ch23-hands-bound
+#| fig-cap: "The bound over the 150 iterations of the smoke fit, from the lab's default start and from the true parameters, against the bound at the truth."
+runs = {"default start": "smoke", "start at the truth": "smoke_truth"}
+for lab, key in runs.items():
+    r = json.loads(Path(f"results/ch23/{key}.batch.json").read_text())
+    b = np.array(r["B1"]["bounds"]); x = np.linspace(0, r["iterations"], len(b))
+    plt.plot(x[b > 60000], b[b > 60000], lw=1.6, label=lab)
+    print(f"{lab:20s} final bound {b[-1]:9.1f}   B3 {r['B3']['PASS']}   transmittance within 3 se {r['B3']['lt']['share_within_3se']:.1%}")
+plt.axhline(71447.26, color="#4a4741", lw=1, ls="--", label="bound at the truth")
+plt.xlabel("iteration"); plt.ylabel("bound"); plt.legend(); plt.show()
+```
+
+Existence is held fixed for the first 10 iterations (`EPS_BURN` in `batch.py`), so both curves jump at iteration 10. Before that the truth-start curve sits below the truth's bound. That run starts with existence at 0.99 or 0.01, while the bound at the truth was computed with existence at exactly 1 or 0. The default start is below 60,000 until iteration 10, off the plot. From the truth, the fit climbs above the truth's bound and passes B3. From the data it stops 1,637 lower, and B3 fails. The failure is in the search, not in the model or the error bars. The full scene repeats it: 207,033 against 210,319 at the truth.
+
+## Run the full lab {#ch23-step-full}
+
+```bash
+python -W error -m labs.ch23.fast --smoke                  # F1, F2b: the compiled E-step against the reference
+python -W error -m labs.ch23.batch runs/ch23 --smoke       # 3 positions, about 2 h on 20 workers
+python -W error -m labs.ch23.batch runs/ch23               # 9 positions, about 7 h
+CH23_START=truth python -W error -m labs.ch23.batch runs/ch23 --smoke
+python -m labs.ch23.diag_b2 runs/ch23/diag_b2.json         # the B2 cause test
+```
+
+Set `WORKERS` to the number of cores. Section 23.6 has the full tables and the State page lists every check.

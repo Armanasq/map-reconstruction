@@ -60,6 +60,16 @@ truth gave a negative variance (RuntimeWarning under -W error). The B3 standard 
 (eigen-directions above 1e-12 of the largest), the same computation G1 already used; on every smoke element with a
 well-conditioned matrix (condition number below 1e10, 545 of 581) it equals the inverse to 2.2e-8 relative (checked
 before the rerun); it differs only where the condition number exceeds 1e12. The criterion is unchanged.
+History (full run, 150 iterations, 6.8 h): B1 PASS; B2 FAIL on one of 60 parameters (offset of element 2103:
+analytic -47,942, central difference -32,707,220). Cause test diag_b2.py (rule in its docstring): supported. In 10 of
+the 322 firings reaching the element a sub-ray enters or leaves the element's cell between d - 1e-6 and d + 1e-6, so L
+jumps inside the difference; without those firings the analytic gradient agrees to 8e-11 relative. L is not
+differentiable where a sub-ray meets a cell edge; the analytic value is the derivative of the smooth piece. B2 stays
+failed as written. diag_edge.py: the jumps are systematic at the start, where every offset is 0: 86 of 164,883
+smoke sub-ray memberships change for a 1e-6 m move (stone wall, front hedge layer), none for -1e-6 m at the true offsets. B3 FAIL (offsets within 3 se for 96 % of 1,057 elements, log backscatter 82 %, transmittance 49 % of
+104; existence right for 95.4 %); B4 FAIL (clutter probability +5.2 se, incidence term -6.5 se; the other four within
+2 se). The fit's bound, 207,033, is 3,286 below the bound at the true parameters (210,319): the search ends short of
+the maximum, so B3 and B4 do not test the estimator's error bars.
 History: smoke 13 (E-pass refreshed after existence steps): B1 PASS (no fall in 600 recorded bounds), B2 PASS. Bound
 69,810 at the 150-iteration cap, still rising by about 0.02 per iteration, against the truth start's 70,208. B3 FAIL
 (offsets 94.6 %, existence 95.2 %, backscatter 77.3 %, transmittance 72.4 %); B4 FAIL (pc +3.3, offset -3.0,
