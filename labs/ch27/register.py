@@ -17,8 +17,8 @@ within 1.0 m:
  gicp  generalised ICP (Segal et al. 2009); covariances from 20 neighbours
  ndt   point-to-distribution NDT (Biber and Strasser 2003; Magnusson 2009), written here (ndt()): 1 m cells of the
        target with at least 6 points, damped Gauss-Newton on the score
- fpfh  global: FPFH features (Rusu et al. 2009) on 0.5 m voxels, radius 2.5 m, RANSAC (Fischler and Bolles 1981) with
-       edge-length and distance checkers, 100,000 iterations, then p2l refinement from its result
+ fpfh  global: FPFH features (Rusu et al. 2009) on 0.5 m voxels, radius 2.5 m, mutual nearest matches, RANSAC
+       (Fischler and Bolles 1981) with an edge-length check, 100,000 samples, seed 2701 (fpfh()), then p2l refinement
 Initial guesses. The reference relative pose composed with a perturbation: a translation of 0, 0.25, 0.5, 1, 2 or 4 m
 in a random direction, or a rotation of 0, 5, 10, 20, 45 or 90 deg about a random axis through the sensor; 8 draws per
 level and pair (smoke: 2), seed 2700. fpfh ignores the guess, so it runs once per pair.
@@ -50,8 +50,14 @@ History: the smoke run passed K1 (all local methods within 0.6 mm and 0.005 deg,
 diag_k2b.py and diag_k2c.py: a pull towards zero motion refuted; per-pose reference error as the main part refuted;
 non-convergence, the correspondence distance, the voxel size and the de-skewing all refuted as causes of p2l's own
 triangle inconsistency, which stays at 0.19-0.30 deg and equals the disagreement with the reference over 40 pairs
-(0.27-0.29 deg). The disagreement is the registration's own random error; the 4-pair smoke median overstated it.
+(0.27-0.29 deg). Correction (19 Dec): the triangle does not equal the disagreement; with independent errors it puts
+one registration's error near 0.12 deg (0.08 deg per axis), so about 0.17 deg per axis of the 0.285 deg belongs to the
+reference's relative pose, which does not grow with separation. The 4-pair smoke median was a high draw.
 K2 stays failed for the smoke run; the full run is decided by the same criterion.
+History: the first full run passed K1, K2 (0.285 deg over 60 pairs) and K3 (115,200 trials). Its fpfh K1 error
+(7.6 mm) differed from the smoke run's (18.8 mm): Open3D 0.20's RANSAC gave different answers for the same input and
+the same seed (o3d.utility.random.seed), with one thread or many, so a rerun could not reproduce it. RANSAC is now
+written here with a fixed generator; FPFH features still come from Open3D. Smoke and full were run again.
 """
 import json, os, sys, time
 from concurrent.futures import ProcessPoolExecutor
@@ -160,15 +166,43 @@ def local(name, S, Tt, T0, ndt=None):
     return reg.registration_icp(S, Tt, MAXD, T0, est, crit).transformation
 
 
-def fpfh(S, Tt):
+def kabsch(P, Q):
+    """R, t minimising sum |R P_i + t - Q_i|^2 (Arun et al. 1987), batched over a leading axis."""
+    p, q = P.mean(-2, keepdims=True), Q.mean(-2, keepdims=True)
+    U, _, Vt = np.linalg.svd(np.swapaxes(P - p, -1, -2) @ (Q - q))
+    d = np.sign(np.linalg.det(np.swapaxes(Vt, -1, -2) @ np.swapaxes(U, -1, -2)))
+    D = np.zeros(U.shape); D[..., 0, 0] = 1; D[..., 1, 1] = 1; D[..., 2, 2] = d
+    R = np.swapaxes(Vt, -1, -2) @ D @ np.swapaxes(U, -1, -2)
+    return R, q[..., 0, :] - np.einsum("...ij,...j->...i", R, p[..., 0, :])
+
+
+def fpfh(S, Tt, seed=2701, iters=100000, batch=5000):
+    """FPFH (Open3D) on 0.5 m voxels, mutual nearest neighbours in feature space, then RANSAC written here with a fixed
+    generator (Open3D 0.20's RANSAC is not reproducible even with its seed set, History): 3 matches per sample, an
+    edge-length check (ratio >= 0.9, as Open3D's CorrespondenceCheckerBasedOnEdgeLength), inliers within 0.75 m;
+    the best hypothesis is refitted on its inliers."""
     def feat(c):
         d = c.voxel_down_sample(VOX_G); d.estimate_normals(o3d.geometry.KDTreeSearchParamHybrid(radius=1.0, max_nn=30))
-        return d, reg.compute_fpfh_feature(d, o3d.geometry.KDTreeSearchParamHybrid(radius=5 * VOX_G, max_nn=100))
-    (sd, sf), (td, tf) = feat(S), feat(Tt); th = 1.5 * VOX_G
-    r = reg.registration_ransac_based_on_feature_matching(sd, td, sf, tf, True, th, reg.TransformationEstimationPointToPoint(False), 3,
-                                                          [reg.CorrespondenceCheckerBasedOnEdgeLength(0.9), reg.CorrespondenceCheckerBasedOnDistance(th)],
-                                                          reg.RANSACConvergenceCriteria(100000, 0.999))
-    return r.transformation
+        f = reg.compute_fpfh_feature(d, o3d.geometry.KDTreeSearchParamHybrid(radius=5 * VOX_G, max_nn=100))
+        return np.asarray(d.points), np.asarray(f.data).T
+    (ps, fs), (pt, ft) = feat(S), feat(Tt); th = 1.5 * VOX_G
+    a = cKDTree(ft).query(fs)[1]; b = cKDTree(fs).query(ft)[1]; i = np.nonzero(b[a] == np.arange(len(a)))[0]
+    P, Q = ps[i], pt[a[i]]; rng = np.random.default_rng(seed); best, bestn = None, -1
+    if len(P) < 3:
+        return np.eye(4)
+    for _ in range(iters // batch):
+        k = rng.integers(0, len(P), (batch, 3)); A, B = P[k], Q[k]
+        ea = np.linalg.norm(A - A[:, [1, 2, 0]], axis=2); eb = np.linalg.norm(B - B[:, [1, 2, 0]], axis=2)
+        ok = np.all(np.minimum(ea, eb) >= 0.9 * np.maximum(ea, eb), axis=1) & (ea.min(1) > 1e-6)
+        if not ok.any():
+            continue
+        R, t = kabsch(A[ok], B[ok]); r = np.einsum("bij,nj->bni", R, P) + t[:, None] - Q[None]
+        n = (np.einsum("bni,bni->bn", r, r) < th * th).sum(1); j = int(np.argmax(n))
+        if n[j] > bestn:
+            bestn, best = int(n[j]), (R[j], t[j])
+    R, t = best; inl = np.linalg.norm(P @ R.T + t - Q, axis=1) < th
+    R, t = kabsch(P[inl][None], Q[inl][None]); T = np.eye(4); T[:3, :3] = R[0]; T[:3, 3] = t[0]
+    return T
 
 
 def information(S, Tt, T):

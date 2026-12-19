@@ -1,0 +1,35 @@
+---
+title: "27.2 Iterating: ICP and its variants"
+subtitle: "Chapter 27 · Point-cloud registration"
+---
+
+Iterative closest point alternates the two halves of the problem (Besl and McKay 1992). Guess the correspondences as nearest neighbours under the current pose, solve for the pose, repeat. Each step cannot increase the point-to-point cost, so the iteration converges. It converges to the nearest local minimum, which is the whole story of Section 27.3.
+
+Point-to-plane has no closed form, but linearising the rotation, $R \approx I + [\boldsymbol\omega]_\times$, turns each step into a 6 × 6 linear system (Low 2004):
+
+$$
+\sum_i \mathbf a_i \mathbf a_i^\top \, \boldsymbol\xi = -\sum_i \mathbf a_i\, r_i, \qquad \mathbf a_i = \begin{bmatrix} \mathbf p_i \times \mathbf n_i \\ \mathbf n_i \end{bmatrix}, \quad r_i = (\mathbf p_i - \mathbf q_i)\cdot\mathbf n_i ,
+$$
+
+with $\boldsymbol\xi = (\boldsymbol\omega, \mathbf t)$. The row $\mathbf a_i$ comes from one line of calculus. A small left rotation $\boldsymbol\omega$ and shift $\mathbf v$ move $\mathbf p_i$ to $\mathbf p_i + \boldsymbol\omega \times \mathbf p_i + \mathbf v$, so the residual changes by $(\boldsymbol\omega \times \mathbf p_i)\cdot\mathbf n_i + \mathbf v\cdot\mathbf n_i = (\mathbf p_i \times \mathbf n_i)\cdot\boldsymbol\omega + \mathbf n_i\cdot\mathbf v$, by the cyclic rule of the triple product. In code the step is five lines:
+
+```{.python filename="labs/ch27/icp.py"}
+def p2l_step(S, Q, N):
+    r = np.einsum("ij,ij->i", S - Q, N)                 # r_i = (s_i - q_i) . n_i
+    A = np.hstack([np.cross(S, N), N])                  # rows a_i = (s_i x n_i, n_i)
+    x = np.linalg.solve(A.T @ A, -A.T @ r)              # eq-p2l-step
+    T = np.eye(4); T[:3, :3] = Rotation.from_rotvec(x[:3]).as_matrix(); T[:3, 3] = x[3:]
+    return T
+```
+
+`icp_p2l` in the same file wraps it in the loop: move the source by the current estimate, match each point to its nearest target point within 1 m, take one step, and stop when the step is below $10^{-6}$. On the K1 sweep of Section 27.6 this 40-line version lands 0.54 mm and 0.0022° from the known motion after 6 iterations, against 0.53 mm and 0.0011° for Open3D's point-to-plane. `tests/test_ch27.py` holds the two within 0.1 mm of each other on a synthetic room. The step turns $\boldsymbol\omega$ into a rotation with the exponential map rather than with $I + [\boldsymbol\omega]_\times$, because the second is not a rotation matrix.
+
+Keep that matrix $A = \sum \mathbf a_i \mathbf a_i^\top$ in mind: it is the information the geometry carries about the pose, and Section 27.3 reads degeneracy from it.
+
+Rusinkiewicz and Levoy (2001) split ICP into six choices: which points to use, how to match them, how to weight the pairs, which to reject, which error to minimise and how. Most of the practical difference between implementations lives in the rejection step. Three settings of this lab belong to it and change the results more than the choice between the cost functions above:
+
+- the maximum correspondence distance, 1 m here. A pair further apart is ignored. Too small, and a large initial error leaves too few pairs to pull the pose; too large, and pairs from different surfaces bias the minimum
+- the voxel size of the downsampling, 0.2 m. It sets the number of points and how evenly they cover near and far surfaces. A raw sweep has most of its points within 10 m
+- the stopping rule, 60 iterations or a relative change below $10^{-6}$
+
+Pomerleau et al. (2015) review the variants against one another, and their tables are the place to look before inventing a new one.
