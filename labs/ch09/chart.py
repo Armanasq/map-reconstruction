@@ -1,4 +1,4 @@
-"""Write the Chapter 9 chart (inline SVG) and tables into docs/09-calibration-and-time-synchronisation.md.
+"""Write the Chapter 9 chart (inline SVG) and tables into docs/09-calibration-and-time-synchronisation/.
 
     python labs/ch09/chart.py RUNS_CH09
 
@@ -12,7 +12,9 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 from labs.ch01.chart import put                                     # noqa: E402
 
-DOC = ROOT / "docs/09-calibration-and-time-synchronisation.md"
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from recon3d.docpages import ChapterDoc  # noqa: E402
+DOC = ChapterDoc("09-calibration-and-time-synchronisation")
 NAME = {"cam0": "front (cam0)", "cam1": "left (cam1)", "cam2": "right (cam2)"}
 
 

@@ -5,7 +5,7 @@
 RUNS_DIR holds ch18/fusion/full/fusion.json. Writes docs/assets/ch18/fusion.webp and fusion-dark.webp (left: median
 error of the mesh on the two known-answer surfaces, sphere and plane, for each distance, with the criteria; right:
 precision and recall of each fused mesh minus the control, and proj minus euclid, 95 % intervals from the paired block
-bootstrap) and fills the table of docs/18-truncated-signed-distance-fusion.md. Colours: categorical slots 1 and 2 in
+bootstrap) and fills the table of docs/18-truncated-signed-distance-fusion/. Colours: categorical slots 1 and 2 in
 the course's order.
 """
 import json, sys
@@ -15,7 +15,9 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 from labs.ch01.chart import put, themed                                      # noqa: E402
 
-DOC = ROOT / "docs/18-truncated-signed-distance-fusion.md"
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from recon3d.docpages import ChapterDoc  # noqa: E402
+DOC = ChapterDoc("18-truncated-signed-distance-fusion")
 KINDS = (("euclid", "straight-line distance"), ("proj", "projective distance"))
 
 

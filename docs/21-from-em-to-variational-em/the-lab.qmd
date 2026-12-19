@@ -1,0 +1,51 @@
+---
+title: "The lab"
+subtitle: "Chapter 21. Mathematical foundations: from EM to variational EM"
+---
+
+`labs/ch21/em.py` refits the voxels of Chapter 20's region, the 2 × 2 block of 25 m squares with the most returns. Each 5 cm voxel holds the signed distances, within 15 cm, of every real return that Chapter 18's projective fusion sends to it: 712,839,375 distances in 14.7 million voxels. Five estimates of each voxel's surface offset $\mu_v$ are compared:
+
+- gauss, the weighted mean of Section 21.7, which is Chapter 18's fusion
+- mix, a Gaussian plus a uniform outlier component on $(-15, 15)$ cm, fitted by EM with a shared outlier share $\pi$
+- t, a Student-t with a shared $\nu$, fitted by ECM with the Newton step for $\nu$ checked
+- vb, the mixture with priors, fitted by mean-field variational EM
+- online, the mixture fitted in one pass over the sweeps in time order
+
+$\sigma$ is fixed at 2 cm, the precision the QT64's manual gives, for every model except vb, which has a prior on it. The first smoke run showed why: with $\sigma$ free, the likelihood is unbounded (Section 21.3). Each fitted voxel grid is meshed and scored as in Chapter 18, with precision and recall at 5 cm and paired standard errors from a bootstrap over 10 m blocks.
+
+```bash
+python -W error -m labs.ch21.em runs --smoke     # 60 sweeps, 12.0 million distances, 18 minutes, 4.2 GB
+python -W error -m labs.ch21.em runs             # all sweeps, 3 h 53 min, 26.6 GB
+python -W error -m labs.ch21.diag_split runs     # cause test for the run-to-run differences of Section 21.3
+```
+
+The E-step runs on 8 threads. The voxels are sorted once and cut into 64 fixed blocks at voxel boundaries, and each block's sums are computed with `np.add.reduceat`. The blocks do not depend on the thread count, so neither do the results. On 4 million synthetic distances this gave the same iterations and log-likelihoods as the first, single-threaded version, to $10^{-15}$, and ran 1.4 to 5.6 times faster.
+
+The checks, written before the first run, all pass on the full run:
+
+| check | what it tests | full run |
+|---|---|---|
+| K1 | EM and ECM recover a synthetic mixture ($\mu$ 13 mm, $\sigma$ 10 mm, $\pi$ 0.8) and a t ($\nu$ 4) | $\mu$ 12.95 mm, $\sigma$ 10.03 mm, $\pi$ 0.802; $\nu$ 4.006 |
+| K2 | gauss equals Chapter 18's fused value in every voxel to $10^{-9}$ m | $6\times10^{-16}$ m |
+| K3 | log-likelihood (EM, ECM) and bound (VB) never fall, synthetic and real | never fell |
+| O1 | streaming Gaussian equals the batch mean to $10^{-12}$ m | $5\times10^{-16}$ m |
+| A1 | distances counted equal Chapter 18's total weight | 712,839,375 both |
+| R1 | gauss triangles per square equal Chapter 18's | equal in all four |
+
+The full-run results, against gauss:
+
+| model | precision | recall | median vertex error | Δ precision | Δ recall |
+|---|---|---|---|---|---|
+| gauss | 0.6287 | 0.8602 | 35.9 mm | | |
+| mix | 0.6109 | 0.8763 | 38.6 mm | −0.0178 (0.0011) | +0.0161 (0.0022) |
+| t | 0.6178 | 0.8707 | 37.6 mm | −0.0109 (0.0006) | +0.0105 (0.0014) |
+| vb | 0.6067 | 0.8717 | 45.4 mm | −0.0220 (0.0011) | +0.0115 (0.0016) |
+| online | 0.5270 | 0.8544 | 54.1 mm | −0.1017 (0.0086) | −0.0058 (0.0039) |
+
+The robust models trade precision for recall. A likely mechanism, not tested here: they do not remove points from the map, they move a voxel's offset towards the majority of its distances. That places surface in voxels where the average had been pulled off by a few far distances. Some of that new surface is real (recall rises by 1 to 1.6 points), and some is not. Mix, t and vb also make 6 to 15 % more triangles than gauss. Before the run the lab predicted that mix and t would each change precision and recall by less than 0.01, based on Chapter 20's Huber result (precision unchanged, recall +0.0034). That prediction failed for both models, on both measures.
+
+The fitted shares tell the same story. The mixture puts 62 to 75 % of the distances in the Gaussian component, depending on the square. The t fits $\nu$ between 1.4 and 1.9, a tail far heavier than a Gaussian's. At $\sigma$ = 2 cm, between 25 and 38 % of the distances look like outliers to the model. A uniform component describes them crudely, since second surfaces and mixed pixels sit at particular distances rather than spread evenly over 30 cm.
+
+None of the EM, ECM or variational fits met the tolerance of $10^{-10}$ in relative log-likelihood. Every one stopped at the cap of 300 iterations, in every square. The bound was still rising at the cap, consistent with the slow linear rate of Section 21.3 when the hidden variables hold most of the information. The online fit, a single pass, is the extreme case of stopping early, and it is the worst by far.
+
+The variational posterior for $\mu$ is too narrow. On 1,000 synthetic voxels of 20 distances each, its 95 % interval covered the truth 92.2 % of the time, as predicted before the run: mean-field factorisation ignores the dependence between $\mu_v$ and the shared $\pi$. Newton's method for $\nu$ started from 200 lowered the likelihood once and ran to $\nu$ = 0.05 without the step check. With the check, the likelihood never fell and $\nu$ reached 4.006.

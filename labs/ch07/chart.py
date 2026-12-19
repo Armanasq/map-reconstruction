@@ -1,4 +1,4 @@
-"""Write the Chapter 7 chart (inline SVG) and tables into docs/07-cameras.md and copy Figure 7.1.
+"""Write the Chapter 7 chart (inline SVG) and tables into docs/07-cameras/ and copy Figure 7.1.
 
     python labs/ch07/chart.py RUNS_CH07
 
@@ -12,7 +12,9 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 from labs.ch01.chart import put                                     # noqa: E402
 
-DOC = ROOT / "docs/07-cameras.md"
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from recon3d.docpages import ChapterDoc  # noqa: E402
+DOC = ChapterDoc("07-cameras")
 DK = [round(-0.03 + 0.005 * i, 3) for i in range(13)]
 
 

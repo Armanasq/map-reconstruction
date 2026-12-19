@@ -10,7 +10,7 @@ run on the raw recordings and scored against a terrestrial laser survey of the s
 **Read it at <https://armanasq.github.io/map-reconstruction/>.**
 
 The course is written for researchers and engineers who know linear algebra, probability and Python, and nothing yet
-about 3D reconstruction. The [outline](docs/toc.md) has 42 chapters in ten parts. Chapters 1 to 22 and 24 are published,
+about 3D reconstruction. The [outline](docs/toc/index.qmd) has 42 chapters in ten parts. Chapters 1 to 22 and 24 are published,
 Chapter 2 without its VDBFusion build. The other chapters are specified in the outline and published one at a time, each when its acceptance tests have run.
 
 ## Quick start
@@ -23,14 +23,14 @@ micromamba activate recon3d
 python -m pytest tests                                         # known-answer tests, no data needed
 ```
 
-Then download the data a chapter needs and follow its "Run it yourself" section. [Setup](docs/setup.md) covers the
+Then download the data a chapter needs and follow its "Run it yourself" section. [Setup](docs/setup/index.qmd) covers the
 requirements, Blender for the figures and the dataset download.
 
 ## Layout
 
 | Folder | Contents |
 |---|---|
-| `docs/` | the course text (the site) and its figures |
+| `docs/` | the course text, a Quarto website with one folder per chapter and one page per section, and its figures |
 | `recon3d/` | code shared by all chapters |
 | `labs/chNN/` | the runnable work of each chapter: data runs, acceptance tests, figures |
 | `tests/` | known-answer tests |

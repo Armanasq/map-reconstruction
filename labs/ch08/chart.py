@@ -1,4 +1,4 @@
-"""Write the Chapter 8 chart (inline SVG) and tables into docs/08-inertial-sensing.md.
+"""Write the Chapter 8 chart (inline SVG) and tables into docs/08-inertial-sensing/.
 
     python labs/ch08/chart.py RUNS_CH08
 
@@ -12,7 +12,9 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 from labs.ch01.chart import put                                     # noqa: E402
 
-DOC = ROOT / "docs/08-inertial-sensing.md"
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from recon3d.docpages import ChapterDoc  # noqa: E402
+DOC = ChapterDoc("08-inertial-sensing")
 H_ = [1, 2, 5, 10]
 
 

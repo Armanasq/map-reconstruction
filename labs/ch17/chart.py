@@ -6,7 +6,7 @@ RUNS_DIR holds ch17/baseline/full/baseline.json and ch17/diag/diag_incidence.jso
 and carve-dark.webp (left: share of control points carving removes, by incidence angle, on the smoke sweeps; right:
 precision, recall and the recall of each survey class for three filters that remove the same number of points, each
 minus the control, 95 % intervals from the paired block bootstrap) and fills the tables of
-docs/17-occupancy-and-free-space.md. Colours: categorical slots 1 to 3 in the course's order.
+docs/17-occupancy-and-free-space/. Colours: categorical slots 1 to 3 in the course's order.
 """
 import json, sys
 from pathlib import Path
@@ -15,7 +15,9 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 from labs.ch01.chart import put, themed                                      # noqa: E402
 
-DOC = ROOT / "docs/17-occupancy-and-free-space.md"
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from recon3d.docpages import ChapterDoc  # noqa: E402
+DOC = ChapterDoc("17-occupancy-and-free-space")
 BINS = (("0_45", "0–45°"), ("45_60", "45–60°"), ("60_75", "60–75°"), ("75_90", "75–90°"))
 
 

@@ -4,7 +4,7 @@
 
 RUNS_DIR holds ch19/vdb/full/vdb.json. Writes docs/assets/ch19/vdb.webp and vdb-dark.webp (left: precision and recall
 of each VDBFusion mesh minus the control, 95 % intervals from the paired block bootstrap; right: recall by structure
-class for the control and three meshes) and fills the tables of docs/19-vdbfusion-on-spires.md. Colours: categorical
+class for the control and three meshes) and fills the tables of docs/19-vdbfusion-on-spires/. Colours: categorical
 slots 1 to 3 in the course's order, and the muted ink for the control.
 """
 import json, sys
@@ -14,7 +14,9 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 from labs.ch01.chart import put, themed                                      # noqa: E402
 
-DOC = ROOT / "docs/19-vdbfusion-on-spires.md"
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from recon3d.docpages import ChapterDoc  # noqa: E402
+DOC = ChapterDoc("19-vdbfusion-on-spires")
 INPUT = dict(every="every return", dedup="duplicates removed", first="first return only")
 NAMES = {f"vdb{v}_{k}": f"{v} cm, {lab}" for v in (5, 10) for k, lab in INPUT.items()}
 NAMES["vdb5_dedup_w0"] = "5 cm, duplicates removed, minimum weight 0, no hole filling"

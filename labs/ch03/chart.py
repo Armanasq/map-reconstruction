@@ -1,4 +1,4 @@
-"""Write the Chapter 3 charts (inline SVG + tables) into docs/03-mathematical-toolkit.md and the sparsity figure into
+"""Write the Chapter 3 charts (inline SVG + tables) into docs/03-mathematical-toolkit/ and the sparsity figure into
 docs/assets/ch03/.
 
     python labs/ch03/chart.py RUNS_CH03
@@ -13,7 +13,9 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 from labs.ch01.chart import put                                     # noqa: E402
 
-DOC = ROOT / "docs/03-mathematical-toolkit.md"
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from recon3d.docpages import ChapterDoc  # noqa: E402
+DOC = ChapterDoc("03-mathematical-toolkit")
 
 
 def pow10(k):

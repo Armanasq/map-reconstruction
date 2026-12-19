@@ -1,4 +1,4 @@
-"""Write the Chapter 2 lab chart (inline SVG + table) into docs/02-tools-and-environment.md.
+"""Write the Chapter 2 lab chart (inline SVG + table) into docs/02-tools-and-environment/.
 
     python labs/ch02/chart.py SPHERE_JSON
 
@@ -12,7 +12,9 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from labs.ch01.chart import put                                     # noqa: E402
 
-DOC = Path(__file__).resolve().parents[2] / "docs/02-tools-and-environment.md"
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from recon3d.docpages import ChapterDoc  # noqa: E402
+DOC = ChapterDoc("02-tools-and-environment")
 
 
 def chart(rows):

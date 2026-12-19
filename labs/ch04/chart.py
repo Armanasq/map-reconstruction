@@ -1,4 +1,4 @@
-"""Write the Chapter 4 charts (inline SVG + tables) into docs/04-rotations-and-frames.md and copy Figure 4.2.
+"""Write the Chapter 4 charts (inline SVG + tables) into docs/04-rotations-and-frames/ and copy Figure 4.2.
 
     python labs/ch04/chart.py RUNS_CH04
 
@@ -13,7 +13,9 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 from labs.ch01.chart import put                                     # noqa: E402
 
-DOC = ROOT / "docs/04-rotations-and-frames.md"
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from recon3d.docpages import ChapterDoc  # noqa: E402
+DOC = ChapterDoc("04-rotations-and-frames")
 
 
 def yaw(r):

@@ -1,0 +1,40 @@
+---
+title: "3.5 Robust estimation"
+subtitle: "Chapter 3. Mathematical toolkit"
+---
+
+The tails of Figure 3.1 come from real returns, and a least-squares fit gives each of them a pull proportional to its residual. An M-estimator replaces the square by a loss $\rho$ that grows more slowly. The Huber loss is quadratic up to $k s$ and linear beyond it,
+
+$$\rho(r) = \begin{cases} \tfrac12 r^2 & |r| \le ks \\ ks\,|r| - \tfrac12 (ks)^2 & |r| > ks\end{cases},$$
+
+with a scale $s$ and $k = 1.345$, the value at which the estimate keeps 95 % of the least-squares efficiency when the noise is Gaussian. The derivative $\psi = \rho'$ is the influence of one residual on the estimate. For Huber it is capped at $ks$.
+
+Iteratively reweighted least squares solves the Huber problem by alternation. Weight each point by $w_i = \min(1, ks/|r_i|)$, solve the weighted total least squares of Section 3.2, recompute the residuals, repeat. The loss is convex in the residuals, so this and a direct minimisation of the Huber objective should reach the same plane. Check R1 required it within $10^{-6}$ rad and $10^{-6}$ m. The direct minimiser is BFGS with the analytic gradient over two angles of the normal and the offset.
+
+| Data | IRLS iterations | BFGS iterations | angle between the two normals |
+|---|---:|---:|---:|
+| 1,000 points, 10 % outliers | 17 | 8 | $1.5\times10^{-8}$ rad |
+| 1,000 points, 50 % outliers | 212 | 16 | 0 |
+| wall cell of Figure 3.1, $s$ = robust scale | 15 | 10 | $1.5\times10^{-8}$ rad |
+
+R1 passes on all three. It did not on the first smoke run. With finite-difference gradients BFGS stopped on "precision loss" 6.6 μrad from the IRLS answer, and a Nelder–Mead restart from that point reached the IRLS normal with a lower objective. The analytic gradient fixed it. IRLS costs more iterations as the share of down-weighted points grows. Each iteration is one weighted plane fit, linear in the number of points, so the count matters less than it looks.
+
+**What Huber does not remove (check R2, failed).** The synthetic set has 1,000 points with 2 cm noise on $z = 0$, and 10 % of them replaced by outliers 0.1 to 1 m in front of the plane, all on one side. The criterion, written before the run, wanted the Huber offset within three standard deviations of the bound $\sigma/\sqrt{N_\text{in}} = 0.67$ mm. It came out at 3.44 mm, 5.1 standard deviations. Total least squares was at 54.6 mm.
+
+The criterion was wrong, not the code. Huber caps each outlier's influence at $ks$, but a hundred capped pulls in the same direction still move the estimate. The influence function predicts the shift: with $m$ outliers among $n_\text{in}$ inliers,
+
+$$\delta \approx \frac{m}{n_\text{in}} \cdot \frac{ks}{2\Phi(k)-1} = \frac{100}{900}\cdot\frac{1.345 \times 0.02}{0.8213} = 3.64 \text{ mm},$$
+
+where $2\Phi(k)-1$ is the share of inliers inside the quadratic zone. The measured 3.44 mm is within 6 % of it. R2 stays in the record as failed.
+
+A loss whose influence falls back to zero removes the bias. The SLAM Handbook lists such redescending losses next to Huber, Tukey's biweight among them, and warns that they are not convex, so the solver needs a start near the answer (Carlone et al., 2026, Sec. 3.3). `labs/ch03/fix_robust.py` runs the biweight on the R2 set itself, starting from the Huber plane, with $c = 4.685$, the constant that keeps 95 % efficiency under Gaussian noise. Its cut-off, $cs$ = 9.4 cm, lies below the nearest outlier. All 100 outliers end with zero weight, and the offset is −0.16 mm, a quarter of a bound standard deviation. A fit to the 900 points known to be inliers gives −0.08 mm. Both checks written before that run passed. R2 itself stays failed, because it is a statement about Huber.
+
+**Half the points wrong (check R3, passed).** With 50 % one-sided outliers the Huber offset was 116 mm, total least squares 287 mm. The docstring's prediction that the Huber bias would level off near $ks = 2.7$ cm was also wrong. The estimate sits where the capped pulls from both sides balance, and with equal numbers on each side that point lies inside the band of outliers. Check R3 asked only for more than ten bound standard deviations of error, and that held.
+
+RANSAC takes a different route. Draw three points, fit the plane through them, count the points within a threshold (5 cm here), keep the best plane, then refit by total least squares on its inliers. If a fraction $w$ of the points are inliers, $N$ draws contain at least one all-inlier sample with probability $p$ when
+
+$$N = \frac{\log(1-p)}{\log(1-w^3)}.$$
+
+The lab updates $N$ from the best inlier fraction found so far, with $p = 0.999$. At 50 % outliers the best sample had 491 inliers out of 1,000, so $N = \log(0.001)/\log(1-0.491^3) = 54.8$, and the run took 55 draws. At 10 % outliers it took 7 ($w = 0.858$, $N = 6.9$). The offset after the refit was 1.46 mm in both cases, within the 3-standard-deviation criterion. RANSAC pays for this with an assumption: a threshold that separates inliers from outliers. With the 2 cm noise of the synthetic set a 5 cm threshold is 2.5 σ and keeps about 99 % of the inliers. On real data the threshold has to come from a measured noise level, which is one reason Chapter 6 measures it.
+
+On the wall, Huber turned the normal from 0.456° to 0.379° away from the survey, still more than four bound standard deviations. The median offset of 2.6 cm is a shift of the bulk of the returns, not a few far ones, and no loss that only down-weights large residuals removes a shift of the bulk.
