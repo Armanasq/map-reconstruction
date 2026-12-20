@@ -49,6 +49,19 @@ History: the full run (6,827 sweeps) passed O3 but its prediction failed badly: 
 (diag_turns.py: fast turns refuted as the main cause; both odometries carry about 2 deg/s of rotation error). The
 oracle variant stopped on NaN reference poses inside a sweep (RuntimeWarning in voxel_down): a defect of the control,
 open. Cause of the drift: open.
+History (19 Dec): diag_offset.py refuted a clock offset (cv's best shift is 0; median 1 s rotation disagreement
+0.31 deg over the first 240 s). Against the integrated gyro (independent), the reference's rotation per sweep agrees to
+a median 0.06 deg; cv's disagrees by 0.19 deg before 240 s and 0.59 deg after, so the per-sweep error is the odometry's.
+The oracle crash: the reference does not cover the point times of the first and last sweeps (2 of 6,827), giving NaN
+points. Those sweeps are now de-skewed with the constant-velocity twist and counted (oracle_fallback).
+Cause test H_deskew, rule written before the oracle's full run: the oracle differs from cv only in de-skewing. If the
+oracle's full-walk ATE is below 1 m and none of its 0.5 s windows is off the reference by more than 1 m or 5 deg,
+de-skewing with the constant-velocity twist is supported as the cause of the jumps; if the oracle also jumps (ATE above
+5 m), it is refuted and the cause lies in registration or the map; in between, undecided.
+Result: the oracle's full run (6,827 sweeps, 2 of them de-skewed with cv as fallback, 117 min) ends at ATE 16.38 m
+(drift 14.0 % per 100 m): H_deskew refuted. Chapter 29's lio_cv, which keeps constant-velocity de-skewing but adds the
+IMU's prediction and the inertial factors, ends at 0.381 m. The cause of the jumps is therefore not de-skewing; which
+of the prediction and the fusion removes them is not separated by a test.
 """
 import json, os, sys, time
 from pathlib import Path
@@ -62,6 +75,7 @@ from recon3d import spires as SP
 from recon3d.pcd import xyz
 from recon3d.runrec import RunRecord
 
+FALLBACK = []                                                            # oracle sweeps de-skewed with cv (History)
 KEY = "kb04"; VOX_S = 0.5; VOX_M = 1.0; MAXPTS = 20; MAXD = 1.0; HUBER = 0.1; ITERS = 30; KNN = 8; RMAX_MAP = 80.0; HOLD = 10
 
 
@@ -148,9 +162,12 @@ def run(variant, idx, sw, ref=None, log=print):
         if len(p) < 1000:
             continue
         t0 = float(np.median(tau))
-        if variant == "oracle":
-            G = SP.interp(ref[0], ref[1], tau) @ SP.T_BASE_LIDAR; G0 = SP.interp(ref[0], ref[1], [t0])[0] @ SP.T_BASE_LIDAR
+        G = SP.interp(ref[0], ref[1], tau) @ SP.T_BASE_LIDAR if variant == "oracle" else None
+        if variant == "oracle" and np.isfinite(G).all():
+            G0 = SP.interp(ref[0], ref[1], [t0])[0] @ SP.T_BASE_LIDAR
             rel = np.linalg.inv(G0) @ G; ps = np.einsum("nij,nj->ni", rel[:, :3, :3], p) + rel[:, :3, 3]
+        elif variant == "oracle":                                          # sweep not covered by the reference (History)
+            ps = deskew(p, tau, t0, xi); FALLBACK.append(i)
         else:
             ps = deskew(p, tau, t0, xi if variant in ("cv", "cvi") else None)
         src = voxel_down(ps, VOX_S)
@@ -237,7 +254,8 @@ def main(out, smoke, variants):
             np.savetxt(out / f"{v}-tum.txt", np.c_[ts, Tb[:, :3, 3], Rotation.from_matrix(Tb[:, :3, :3]).as_quat()], fmt="%.9f")
             sc = score(ts, Tb, ref); expect = sum(1 for i in idx if len(sweep_points(sw[i])[0]) >= 1000) if smoke else None
             res[v] = dict(score=sc, seconds=time.time() - t0, poses=len(ts), O3_expected=expect, O3=None if expect is None else bool(expect == len(ts)),
-                          iterations=dict(median=float(np.median(run.iters)), at_cap=int(sum(i >= ITERS for i in run.iters))))
+                          iterations=dict(median=float(np.median(run.iters)), at_cap=int(sum(i >= ITERS for i in run.iters))),
+                          oracle_fallback=len(FALLBACK) if v == "oracle" else None)
             print(v, "ATE", round(sc["ate_m"], 3), {L: (round(d["mean_t_pct"], 2) if d["mean_t_pct"] is not None else None) for L, d in sc["drift"].items()}, "s", round(time.time() - t0), flush=True)
         (out / f"odom_{'_'.join(variants)}.json").write_text(json.dumps(res, indent=1))
 
