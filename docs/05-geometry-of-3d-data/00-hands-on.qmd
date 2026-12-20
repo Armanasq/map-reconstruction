@@ -8,7 +8,7 @@ subtitle: "Chapter 5 · Geometry of 3D data"
 exec(open("../_setup.py").read())
 ```
 
-Most of what later chapters do to a point cloud starts with one question about each point: who are its neighbours, and what shape do they make? This page answers it on a piece of the laser survey of Keble College, then uses the answer to label structure, to check the labels against colour, and to see what the common cleaning filters remove. Every output was printed by the cell above it on the course machine.
+Most of what later chapters do to a point cloud starts with one question about each point: who are its neighbours, and what shape do they make? This page answers it on a piece of the laser survey of Keble College, then uses the answer to label structure, to check the labels against colour, and to see what the common cleaning filters remove. You write the downsampling, the neighbourhood covariance and the labelling rule yourself, and each is checked against the course library on the same points. Every output was printed by the cell above it on the course machine.
 
 ```{mermaid}
 flowchart LR
@@ -22,22 +22,30 @@ flowchart LR
 
 ## Step 1. A piece of the survey {#ch05-step-crop}
 
-Cut a 30 m by 30 m box around the place the sensor stood at sweep 3000 and keep the first point in each 4 cm voxel, as the course's survey file `tls.npz` was made:
+Cut a 30 m by 30 m box around the place the sensor stood at sweep 3000. Reading the survey and the trajectory is plumbing. The downsampling is yours: keep the first point in each 4 cm voxel, as the course's survey file `tls.npz` was made. A point's voxel is its coordinates divided by the voxel size and rounded down; `np.unique` with `return_index` finds the first point of each distinct voxel.
 
 ```{python}
 from recon3d import spires as SP
 from labs.ch01.build_data import load_tls
-from labs.ch05.classify import voxel_first
+from labs.ch05 import classify as CL
+
+def voxel_first(p, v):
+    k = np.floor(p / v).astype(np.int64)                         # <1>
+    _, i = np.unique(k, axis=0, return_index=True)
+    return np.sort(i)                                            # <2>
 
 ts, T = SP.tum(SP.seq_dir("kb04") / "processed/trajectory/gt-tum.txt")
 centre = SP.interp(ts, T, [SP.Sweeps("kb04").t[3000]])[0][:3, 3]
 lo, hi = centre - [15, 15, 5], centre + [15, 15, 20]
 pts, rgb, n_all = load_tls(lo, hi)
 keep = voxel_first(pts, 0.04)
+print("your voxel_first equals the lab's:", np.array_equal(keep, CL.voxel_first(pts, 0.04)))
 x, col = pts[keep], rgb[keep]
 print(f"survey: {n_all:,} points in all, {len(pts):,} in the box, "
       f"{len(x):,} after 4 cm voxels")
 ```
+1. `floor`, not `astype(int)`: truncation rounds −0.3 up to 0 and would put the voxels on either side of zero together
+2. `np.unique` returns the indices in the order of the sorted voxel keys; sorting them keeps the points in their original order
 
 ## Step 2. Neighbours with a k-d tree {#ch05-step-kdtree}
 
@@ -71,12 +79,35 @@ Take each point's 32 nearest neighbours within 25 cm and form their covariance $
 | scatter (leaves) | similar | similar | similar |
 | edge or corner | large | large | between |
 
+The mean of the $n$ neighbours $\mathbf p_j$ is $\boldsymbol\mu$, and $C = \frac1n\sum_j (\mathbf p_j - \boldsymbol\mu)(\mathbf p_j - \boldsymbol\mu)^\top$. A neighbour farther than 25 cm does not count, so $n$ can be less than 32. The eigenvector of the smallest eigenvalue is the direction of least spread: the surface normal. Write it for all points at once, with the tree from Step 2, in chunks so the arrays stay small:
+
+```{python}
+def local_pca(x, tree, k=32, radius=0.25, chunk=500_000):
+    lam = np.zeros((len(x), 3)); nrm = np.zeros((len(x), 3)); cnt = np.zeros(len(x), np.int32)
+    for s in range(0, len(x), chunk):
+        d, i = tree.query(x[s:s + chunk], k=k, distance_upper_bound=radius, workers=-1)
+        ok = np.isfinite(d); i = np.where(ok, i, 0); w = ok.astype(float); n = w.sum(1)   # <1>
+        P = tree.data[i]
+        mu = (P * w[..., None]).sum(1) / np.maximum(n, 1)[:, None]
+        Q = (P - mu[:, None]) * w[..., None]                                          # <2>
+        C = np.einsum("nki,nkj->nij", Q, Q) / np.maximum(n, 1)[:, None, None]
+        e, v = np.linalg.eigh(C)                                                      # <3>
+        lam[s:s + chunk] = np.maximum(e[:, ::-1], 0); nrm[s:s + chunk] = v[:, :, 0]; cnt[s:s + chunk] = n
+    return lam, nrm, cnt
+```
+1. A neighbour beyond the radius comes back with distance `inf` and an index one past the end. It gets weight 0, and its index is replaced by 0 so that the lookup does not fail
+2. Zeroing the missing neighbours' rows removes them from the sum
+3. `eigh` is for symmetric matrices and returns ascending eigenvalues; `[:, ::-1]` makes them descending, and column 0 of `v` belongs to the smallest. Rounding can give an eigenvalue of −1e-20 for a flat patch; the `maximum` clips it so its square root is not NaN
+
 ```{python}
 #| label: fig-ch05-hands-s3
 #| fig-cap: "The smallest standard deviation s3 of each point's 32 neighbours. The tall peak at a few millimetres is flat surface; the long tail is edges, corners and vegetation. The dashed line is the planar threshold of 4 mm, chosen on a synthetic scene."
 from recon3d import geom
 
-lam, normal, n = geom.local_pca(x, tree)
+lam, normal, n = local_pca(x, tree)
+lam_l, normal_l, n_l = geom.local_pca(x, tree)
+print(f"your local_pca and the lab's on {len(x):,} points: eigenvalues differ by at most {np.abs(lam - lam_l).max():.1e} m^2, "
+      f"neighbour counts equal: {np.array_equal(n, n_l)}, normals parallel to 1e-9 on {(np.abs(np.abs((normal * normal_l).sum(1)) - 1) < 1e-9).sum():,}")
 s = np.sqrt(lam)
 print(f"median s1 {np.median(s[:, 0]) * 100:.1f} cm, s2 {np.median(s[:, 1]) * 100:.1f} cm, "
       f"s3 {np.median(s[:, 2]) * 1000:.1f} mm")
@@ -87,13 +118,28 @@ plt.xlabel("s3 (mm, 60 = 60 or more)"); plt.ylabel("points"); plt.show()
 
 ## Step 4. Label each point {#ch05-step-label}
 
-`geom.label` turns the three numbers into a label, in this order of precedence: thin if $s_2 < 2$ cm and $s_1 \ge 2.5\,s_2$; planar if $s_3 < 4$ mm; vegetated if $\lambda_3/\lambda_1 \ge 0.4$; edge otherwise. The three thresholds were chosen on a synthetic scene in `labs/ch05/classify.py`, not on the survey.
+Turn the three numbers into a label, in this order of precedence: thin if $s_2 < 2$ cm and $s_1 \ge 2.5\,s_2$; planar if $s_3 < 4$ mm; vegetated if $\lambda_3/\lambda_1 \ge 0.4$; edge otherwise. A point with fewer than 10 neighbours stays unlabelled. The three thresholds were chosen on a synthetic scene in `labs/ch05/classify.py`, not on the survey. Precedence is easiest to write backwards: assign the weakest label first and let each stronger rule overwrite it.
+
+```{python}
+NAMES = {0: "unlabelled", 1: "planar", 2: "edge", 3: "thin", 4: "vegetated"}
+
+def label(lam, n, flat=0.004, thin=0.02, scatter=0.4):
+    s = np.sqrt(lam); out = np.full(len(lam), 2, np.uint8)               # edge unless a rule says otherwise
+    out[lam[:, 2] / np.maximum(lam[:, 0], 1e-30) >= scatter] = 4        # <1>
+    out[s[:, 2] < flat] = 1
+    out[(s[:, 1] < thin) & (s[:, 0] >= 2.5 * s[:, 1])] = 3
+    out[n < 10] = 0
+    return out
+
+lab = label(lam, n)
+print(f"your labels and the lab's agree on {(lab == geom.label(lam_l, n_l, 0.004, 0.02, 0.4)).sum():,} of {len(lab):,} points")
+```
+1. The `maximum` guards against a neighbourhood whose points all coincide, where $\lambda_1 = 0$
 
 ```{python}
 #| label: fig-ch05-hands-labels
 #| fig-cap: "The survey crop labelled by local shape, seen from above (left) and in a vertical slice 2 m thick through the centre (right). Grey planar, blue edge, orange thin, green vegetated."
-lab = geom.label(lam, n, flat=0.004, thin=0.02, scatter=0.4)
-for c, name in geom.NAMES.items():
+for c, name in NAMES.items():
     print(f"{name:11s} {np.mean(lab == c):6.1%}")
 
 COL = {1: "#b5b0a6", 2: "#257de0", 4: "#00b894", 3: "#f47230"}
@@ -104,7 +150,7 @@ for c in (1, 2, 4, 3):                      # planar first, the rest on top
     ax[0].scatter(x[m, 0] - centre[0], x[m, 1] - centre[1], s=0.05, c=COL[c])
     m = m & sl
     ax[1].scatter(x[m, 0] - centre[0], x[m, 2] - centre[2], s=0.3, c=COL[c],
-                  label=geom.NAMES[c])
+                  label=NAMES[c])
 ax[0].set(aspect="equal", xlabel="east (m)", ylabel="north (m)")
 ax[1].set(aspect="equal", xlabel="east (m)", ylabel="up (m)")
 ax[1].legend(markerscale=12, fontsize=8, loc="upper right")
@@ -121,7 +167,7 @@ The survey has no reference labels. Colour is an independent signal: the labels 
 rgbn = col / np.maximum(col.sum(1, keepdims=True), 1)
 exg = 2 * rgbn[:, 1] - rgbn[:, 0] - rgbn[:, 2]
 for c in (1, 2, 3, 4):
-    print(f"{geom.NAMES[c]:10s} median ExG {np.median(exg[lab == c]):+.3f}  "
+    print(f"{NAMES[c]:10s} median ExG {np.median(exg[lab == c]):+.3f}  "
           f"({(lab == c).sum():,} points)")
 gap = np.median(exg[lab == 4]) - np.median(exg[lab == 1])
 print(f"vegetated minus planar: {gap:+.3f} (the lab's check R2 asks for at least +0.05)")
@@ -144,7 +190,7 @@ sor = md > md.mean() + 2 * md.std()
 ror = np.array([len(i) for i in tree.query_ball_point(x, 0.10, workers=-1)]) - 1 < 8
 for c in (1, 2, 3, 4):
     m = lab == c
-    print(f"{geom.NAMES[c]:10s} statistical removes {sor[m].mean():6.1%}, "
+    print(f"{NAMES[c]:10s} statistical removes {sor[m].mean():6.1%}, "
           f"radius removes {ror[m].mean():6.1%}")
 ```
 
@@ -156,7 +202,7 @@ Keeping one point per voxel of size $v$ thins a surface sampled every 4 cm to ab
 
 ```{python}
 for v in (0.10, 0.20):
-    kept = np.zeros(len(x), bool); kept[voxel_first(x, v)] = True
+    kept = np.zeros(len(x), bool); kept[voxel_first(x, v)] = True       # your function from Step 1
     pred_plane, pred_line = (0.04 / v) ** 2, 0.04 / v
     print(f"v = {v * 100:.0f} cm: planar keeps {kept[lab == 1].mean():5.1%} "
           f"(predicted {pred_plane:5.1%}), thin keeps {kept[lab == 3].mean():5.1%} "
@@ -165,7 +211,7 @@ for v in (0.10, 0.20):
 
 ## Step 8. Distance from a point to a triangle {#ch05-step-triangle}
 
-Scoring a mesh against points needs the closest point on each triangle. `geom.point_triangle` decides which of seven regions the point projects into: the face, one of three edges or one of three corners (Ericson 2005, Section 5.1.5). Check it by hand on the triangle $(0,0,0), (1,0,0), (0,1,0)$:
+Scoring a mesh against points needs the closest point on each triangle. This one is the course library's, and here you check it rather than write it: `geom.point_triangle` decides which of seven regions the point projects into: the face, one of three edges or one of three corners (Ericson 2005, Section 5.1.5). Check it by hand on the triangle $(0,0,0), (1,0,0), (0,1,0)$:
 
 ```{python}
 A, B, C = np.array([0., 0, 0]), np.array([1., 0, 0]), np.array([0., 1, 0])
@@ -178,6 +224,32 @@ got = geom.point_triangle(P, *(np.tile(v, (4, 1)) for v in (A, B, C)))
 print(got)
 print("equals the hand answers:", np.allclose(got, hand))
 ```
+
+## Step 9. Your turn: how much of "edge" is ground? {#ch05-step-yourturn}
+
+Step 4's text quotes the lab's profile of the edge class over the whole survey: 22 % of it has a normal within 25° of vertical. Measure the same share in this crop with your normals from Step 3, and the same share for the planar class. Predict first: higher or lower than 22 % here, where the crop holds a lawn?
+
+```python
+up = ...                                    # gap 1: angle between each normal and the vertical, in degrees
+for c in (1, 2):
+    m = lab == c
+    print(f"{NAMES[c]:7s}: {...:.1%} within 25 deg of vertical")   # gap 2
+```
+
+::: {.callout-note collapse="true"}
+## Solution and its output
+
+```{python}
+up = np.degrees(np.arccos(np.clip(np.abs(normal[:, 2]), 0, 1)))     # the sign of a normal is arbitrary
+for c in (1, 2):
+    m = lab == c
+    print(f"{NAMES[c]:7s}: {np.mean(up[m] < 25):.1%} within 25 deg of vertical, "
+          f"{np.mean(up[m] > 65):.1%} within 25 deg of horizontal ({m.sum():,} points)")
+```
+
+In this crop 27.3 % of the edge points have a normal within 25° of vertical, more than the 22 % the lab found over the whole survey. Half of them, 50.9 %, face sideways like a wall. The planar class splits almost evenly: 41.7 % ground-like and 45.2 % wall-like. Whether the extra ground-like edge points here are the lawn of Step 4's figure was not tested; to test it, map the edge points with a near-vertical normal and see where they fall.
+
+:::
 
 ## Run the full labs {#ch05-step-full}
 

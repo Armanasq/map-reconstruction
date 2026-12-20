@@ -1,0 +1,73 @@
+---
+title: "30.5 The lab"
+subtitle: "Chapter 30 · Loop closure and pose-graph optimisation"
+---
+
+`labs/ch30/loops.py` closes loops within one walk; `labs/ch30/sessions.py` aligns Keble College 03 to 04. Nothing from the reference or the survey enters either estimate; both are read afterwards to score.
+
+```bash
+python -W error -m labs.ch30.loops runs/ch30 results/ch29/full/lio-tum.txt --smoke --name lio    # first 300 s
+python -W error -m labs.ch30.loops runs/ch30 results/ch29/full/lio-tum.txt --name lio            # whole walk
+python -W error -m labs.ch30.loops runs/ch30 results/ch28/full/cv-tum.txt --name cv
+python -W error -m labs.ch30.sessions runs/ch30/sessions --traj lio TUM_03 TUM_04 [--smoke]
+```
+
+The kb03 trajectory comes from Chapter 29's `lio.py --seq kb03`. On that sequence its checks pass as on kb04 (L1 0.044°, L2 2e-8, L3 1.26 cm and 0.08°), and its ATE is 0.379 m over 283 m.
+
+## Checks within one walk
+
+| Check | Criterion | cv, 300 s | lio, 300 s | lio, whole walk | cv, whole walk |
+|---|---|---|---|---|---|
+| C1 | a constructed square walked four times, solved from 4.7 m off: within 1 cm of the truth | 8e-12 m | 8e-12 m | 8e-12 m | 8e-12 m |
+| C2 | accepted loops against the reference: median ≤ 5 cm and 0.5°, ≥ 95 % within 0.5 m / 5° | 14.1 cm, 0.44°: FAIL | 1.67 cm, 0.16°: PASS | 1.68 cm, 0.16°, 166 loops: PASS | 14.5 cm, 0.54°, 66 loops: FAIL |
+| C3 | 20 false loops added: GNC's ATE within 10 % | 0.876 m both: PASS | 0.073 m both: PASS | 0.125 m both: PASS | 29.36 m both: PASS |
+| C4 | every sweep gets a pose | PASS | PASS | 6,827: PASS | 6,827: PASS |
+
+The first smoke run, on the cv trajectory with every factor free to be switched off, also failed C3. Graduated non-convexity switched off 16 of 372 odometry factors and kept 12 of the 20 false loops, ending 28.6 m off. The cause test (`diag_c3.py`) supported both explanations, and the fix declares the prior and the odometry factors known inliers, so only loops can be rejected. With that, C3 passes on every input.
+
+C2 fails on the LiDAR-only input. The cause test (`diag_c2.py`) registered the same loops three ways:
+
+| Submaps placed with | Median loop error |
+|---|---|
+| the cv odometry | 14.1 cm |
+| single sweeps, no submap | 7.0 cm |
+| the reference's relative poses | 2.6 cm |
+
+That left the blur hypothesis undecided by its rule. A second test with a rule written before it, submaps built from Chapter 29's LiDAR-inertial trajectory, gave 1.67 cm: supported. C2 stays failed for the cv input, and its cause is the blur of its submaps by that odometry.
+
+## Scores
+
+| Input | Trajectory | ATE (m) | Drift per 100 m (%) | Precision at 10 cm | Recall at 10 cm |
+|---|---|---|---|---|---|
+| lio, whole walk | odometry | 0.353 | 0.40 | 0.418 | 0.683 |
+| | GNC | 0.125 | 0.32 | 0.499 | 0.769 |
+| | LM | 0.125 | 0.32 | | |
+| | LM + 20 false loops | 41.51 | 46.1 | | |
+| cv, whole walk | odometry | 29.83 | 16.8 | 0.008 | 0.048 |
+| | GNC | 29.36 | 16.4 | 0.009 | 0.055 |
+| | LM | 26.92 | | | |
+| | LM + 20 false loops | 42.46 | | | |
+
+Distances in the map scores are capped at 1 m, which leaves precision and recall at 5 and 10 cm unchanged: the lio smoke run, re-run with the cap, reproduced all ten of its recorded map scores exactly. Without the cap the cv map, up to 58 m from the survey, had kept its nearest-neighbour queries running for 10 hours. The map is every 5th sweep, 0.1 m voxels, placed after one rigid alignment of the trajectory to the reference. Precision is against the whole survey, recall against the survey within 15 m of the path.
+
+Predictions written before the runs:
+
+1. ATE after loop closure below half the input's: held for lio (0.353 → 0.125 m); failed for cv (29.83 → 29.36 m).
+2. Precision at 10 cm rises: held for lio (0.418 → 0.499) and, barely, for cv (0.008 → 0.009), whose map after one rigid alignment hardly meets the survey at all.
+3. Plain LM with 20 false loops is worse than GNC with them: held for both (41.5 against 0.125 m; 42.5 against 29.4 m).
+
+On cv, plain LM without false loops does better than GNC (26.9 against 29.4 m). The difference between the two on this input was not tested further.
+
+## Two sessions
+
+Keble College 03 is aligned to 04 from loops between them, keyframes every 2 m. The smoke run uses the first 120 s of 03.
+
+| Check | Criterion | VILENS, smoke | LiDAR-inertial, smoke | LiDAR-inertial, full |
+|---|---|---|---|---|
+| S1 | estimated $T_{43}$ against the composition of each session's alignment to its reference: within 0.3 m and 1° | 0.277 m, 2.47°: FAIL | 1.36 m, 2.27°: FAIL | 0.69 m, 2.27°: FAIL |
+| S2 | verified loops against the references' relative poses: median ≤ 5 cm and 0.5° | 5.04 cm, 2.18°: FAIL | 3.15 cm, 0.30°: PASS | 1.88 cm, 0.17°: PASS |
+| S3 | at least 10 verified loops | 9: FAIL | 14: PASS | 94: PASS |
+
+With the dataset's VILENS trajectories (poses at 2.7 Hz in 03 and 1.1 Hz in 04 on average), every check failed. The cause test (`diag_s2.py`) ran the same pipeline on the reference trajectories and got S2 1.99 cm and 0.18° over 16 loops, supporting the blur of the submaps by the VILENS poses. Each session's own LiDAR-inertial trajectory then fixed S2 and S3 with the criteria unchanged.
+
+S1 still fails. The cause test (`diag_s1.py`) rebuilt every loop's estimate of $T_{43}$ with the loop's own relative pose replaced by the references' relative pose. On the full run, that loop-free estimate lies 4.0 cm and 0.17° from the lab's estimate and 0.72 m and 2.26° from S1's reference transform: supported, and the same on the smoke run (5.0 cm against 1.33 m). The loops agree with the references. What differs is what S1 compares: one transform per session fitted to the whole walk, against poses at the few places where the sessions meet. At those places each trajectory's local error (up to 1.34 m for kb04, Chapter 28's hands-on) enters $T_{43}$ directly. The robust mean keeps 13 of the 94 loops, and the loop-free version keeps the same number. S1 stays failed; a criterion that measures the alignment itself would compare at the loop places, and was not written before the run.

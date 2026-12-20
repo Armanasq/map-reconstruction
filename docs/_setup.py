@@ -8,6 +8,7 @@ while not (root / "recon3d").is_dir():
     root = root.parent
 os.chdir(root); sys.path.insert(0, str(root))
 os.environ.setdefault("SPIRES_ROOT", "data/spires")
+os.environ.setdefault("GLOG_minloglevel", "1")   # COLMAP's informational log lines (warnings and errors still print)
 warnings.simplefilter("error")            # a warning is a finding, as in every lab of the course
 # except those the notebook machinery raises about itself (ipykernel warns at shutdown about its own API)
 warnings.filterwarnings("default", module="(ipykernel|jupyter_client|IPython|zmq|tornado|traitlets)")

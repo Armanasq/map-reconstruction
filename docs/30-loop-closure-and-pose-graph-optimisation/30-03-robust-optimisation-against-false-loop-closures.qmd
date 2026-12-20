@@ -1,0 +1,28 @@
+---
+title: "30.3 Robust optimisation against false loop closures"
+subtitle: "Chapter 30 · Loop closure and pose-graph optimisation"
+---
+
+One wrong loop in a least-squares pose graph is enough to bend the whole map: @eq-ch30-pg gives every edge a quadratic cost, so a loop that is 20 m wrong pulls with the force of a 20 m error. Verification (Section 30.1) catches most wrong loops. The optimiser has to survive the rest.
+
+## Robust costs and their switches
+
+Replace the quadratic cost of each loop edge by a function $\rho$ that grows more slowly for large residuals. Black and Rangarajan (1996) showed that such a robust cost is the same as a quadratic cost with a weight $w_{ij} \in [0, 1]$ per edge and a penalty for switching the weight off. Several schemes for pose graphs are instances of that duality:
+
+- switchable constraints give each loop a switch variable that the optimiser estimates with the poses (Sünderhauf and Protzel 2012)
+- dynamic covariance scaling is the closed-form solution for that switch (Agarwal et al. 2013)
+- max-mixtures let each edge choose between a narrow inlier and a broad outlier component (Olson and Agarwal 2013)
+
+The truncated least squares cost is the extreme case: quadratic up to a threshold $\bar c$, constant beyond it. An edge either counts fully or not at all:
+
+$$
+\rho(r) = \min(r^2, \bar c^2).
+$$ {#eq-ch30-tls}
+
+It is not convex, and a local solver started from the odometry can be caught by the wrong set of inliers. Graduated non-convexity (Yang et al. 2020) starts from a convex surrogate of $\rho$ and makes it less convex step by step, re-estimating the weights at each step. It needs no initial guess of which edges are inliers. gtsam implements it as `GncLMOptimizer`.
+
+## What may be rejected
+
+GNC as implemented treats every factor as a possible outlier unless it is told otherwise. On the lab's graph that mattered. Twenty false loops were added between keyframes more than 20 m apart, each claiming the two were in the same place. GNC then switched off 16 of the 372 odometry factors and kept 12 of the false loops, and the ATE went from 0.62 m to 28.6 m. With the prior and the odometry declared known inliers (`setKnownInliers`), all 20 false loops were rejected and the ATE did not change at the fourth decimal (`labs/ch30/diag_c3.py`).
+
+Declaring the odometry inliers has a price on this input. Without false loops, GNC had switched off two odometry factors. Against the reference, they are 1.37 m and 1.19 m wrong, eight times the median odometry edge. Cutting them let the loops pull the map together: ATE 0.62 m against the odometry's 0.88 m. With the odometry fixed as inliers, GNC rejects 7 of the 40 verified loops, and the ATE stays at 0.876 m. A robust optimiser only chooses which measurements to believe; it cannot correct an odometry edge it has been told to trust. The remedy is better odometry, or odometry weights that match its errors. Section 30.5 runs the lab on Chapter 29's LiDAR–inertial odometry as well.

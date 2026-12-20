@@ -186,7 +186,7 @@ def fpfh(S, Tt, seed=2701, iters=100000, batch=5000):
         f = reg.compute_fpfh_feature(d, o3d.geometry.KDTreeSearchParamHybrid(radius=5 * VOX_G, max_nn=100))
         return np.asarray(d.points), np.asarray(f.data).T
     (ps, fs), (pt, ft) = feat(S), feat(Tt); th = 1.5 * VOX_G
-    a = cKDTree(ft).query(fs)[1]; b = cKDTree(fs).query(ft)[1]; i = np.nonzero(b[a] == np.arange(len(a)))[0]
+    a = cKDTree(ft).query(fs, workers=-1)[1]; b = cKDTree(fs).query(ft, workers=-1)[1]; i = np.nonzero(b[a] == np.arange(len(a)))[0]
     P, Q = ps[i], pt[a[i]]; rng = np.random.default_rng(seed); best, bestn = None, -1
     if len(P) < 3:
         return np.eye(4)

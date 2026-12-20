@@ -43,7 +43,13 @@ def seq_dir(key):
 
 
 def tls_path(key):
-    return ROOT / "ground_truth_map" / SITE[key[:2]] / "merged-cloud-1cm.pcd"
+    """The site's 1 cm survey. Observatory Quarter publishes it without colour under another name; its header's
+    VIEWPOINT rotation is not applied (tested in Chapter 40: the reference poses lie 1.67 m from the survey as stored)."""
+    d = ROOT / "ground_truth_map" / SITE[key[:2]]
+    for name in ("merged-cloud-1cm.pcd", "merged-clouds-1cm-no-colour.pcd"):
+        if (d / name).exists():
+            return d / name
+    return d / "merged-cloud-1cm.pcd"
 
 
 def tum(path):

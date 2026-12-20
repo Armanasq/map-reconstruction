@@ -8,7 +8,7 @@ subtitle: "Chapter 2 · Tools and the working environment"
 exec(open("../_setup.py").read())
 ```
 
-This page does two things every later chapter depends on. It checks that your environment has the package versions the course was run with, and it tests a piece of the course's code, the signed-distance fusion of Chapter 1, on a scene whose answer is known exactly: a sphere of radius 1 m. Every output below was printed by the cell above it on the course machine. No dataset is needed.
+This page does two things every later chapter depends on. It checks that your environment has the package versions the course was run with, and it tests a piece of the course's code, the signed-distance fusion of Chapter 1, on a scene whose answer is known exactly: a sphere of radius 1 m. You write the scene's scanner and the two measures yourself; the fusion is the code under test. Every output below was printed by the cell above it on the course machine. No dataset is needed.
 
 ```{mermaid}
 flowchart LR
@@ -16,8 +16,9 @@ flowchart LR
   B --> C["3. fuse and<br/>mesh"]
   C --> D["4. measure<br/>against R = 1 m"]
   D --> E["5. negative<br/>control"]
-  E --> F["6. voxel size<br/>sweep"]
-  F --> G["7. run record"]
+  E --> X["6. your turn:<br/>centre check"]
+  X --> F["7. voxel size<br/>sweep"]
+  F --> G["8. run record"]
 ```
 
 ## Step 1. Compare your versions with the lock file {#ch02-step-versions}
@@ -39,20 +40,47 @@ A line that says `DIFFERS` is not necessarily an error, but every number in the 
 
 ## Step 2. Scan a sphere {#ch02-step-scan}
 
-The scene is a sphere of radius $R = 1$ m with an off-grid centre, seen from the 12 corners of an icosahedron 4 m away. Each ray ends exactly on the sphere, so the input has no noise at all and any error in the result comes from the code.
+The scene is a sphere of radius $R = 1$ m with an off-grid centre $\mathbf c$, seen from the 12 corners of an icosahedron 4 m away. You write the scanner, because a known-answer test is only as good as the scene it is built on. Each ray ends exactly on the sphere, so the input has no noise at all and any error in the result comes from the code under test.
+
+A ray from origin $\mathbf o$ in unit direction $\mathbf u$ reaches $\mathbf o + t\mathbf u$. It meets the sphere where $\lVert \mathbf o + t\mathbf u - \mathbf c\rVert^2 = R^2$. With $q = (\mathbf c - \mathbf o)\cdot\mathbf u$ and $d = \lVert\mathbf c - \mathbf o\rVert$ this is the quadratic $t^2 - 2qt + d^2 - R^2 = 0$, whose nearer root is
+
+$$t = q - \sqrt{q^2 - (d^2 - R^2)} .$$
+
+The directions are drawn uniformly over the cone that just contains the sphere, whose half-angle has $\cos\theta_\text{max} = \sqrt{1 - (R/d)^2}$. Uniform in solid angle means uniform in $\cos\theta$, not in $\theta$.
+
+```{python}
+from labs.ch02 import sphere as SPH
+R, C = SPH.R, SPH.C                              # 1 m and the off-grid centre
+
+def scan(o, n, rng):
+    w = C - o; d = np.linalg.norm(w); w /= d
+    a = np.cross(w, [0, 0, 1] if abs(w[2]) < 0.9 else [1, 0, 0]); a /= np.linalg.norm(a)
+    b = np.cross(w, a)                                                   # <1>
+    ct = rng.uniform(np.sqrt(1 - (R / d) ** 2), 1, n)                    # <2>
+    st = np.sqrt(1 - ct ** 2); ph = rng.uniform(0, 2 * np.pi, n)
+    u = ct[:, None] * w + (st * np.cos(ph))[:, None] * a + (st * np.sin(ph))[:, None] * b
+    q = (C - o) @ u.T
+    t = q - np.sqrt(np.maximum(q ** 2 - (d ** 2 - R ** 2), 0))           # <3>
+    return np.repeat(o[None], n, 0), o + t[:, None] * u
+```
+1. `w` points at the centre; `a` and `b` complete it to a right-handed frame. The cross product is taken with the z axis unless `w` is nearly vertical, where that would be close to zero
+2. Uniform in $\cos\theta$ between the cone's edge and 1
+3. Rays at the very edge of the cone just graze the sphere; rounding can make the root's argument a hair below zero, and the `maximum` stops that giving NaN
+
+Plumbing: `SPH.origins()` gives the 12 scanner positions. Scan 5,000 rays from each, and check your scanner two ways. The known answer: every end point should be 1 m from the centre. The lab's `scan`, fed the same random generator, should give the same points.
 
 ```{python}
 #| label: fig-ch02-hands-scan
 #| fig-cap: "The 60,000 synthetic returns seen from above (1 in 10 drawn), coloured by the scanner position they came from. Black crosses are the 12 scanner positions."
-from labs.ch02 import sphere as SPH
-
-rng = np.random.default_rng(0)
 O = SPH.origins()                              # 12 scanner positions
-o, p = map(np.concatenate,
-           zip(*(SPH.scan(org, 5000, rng) for org in O)))
+rng = np.random.default_rng(0)
+o, p = map(np.concatenate, zip(*(scan(org, 5000, rng) for org in O)))
+rng = np.random.default_rng(0)
+o_lab, p_lab = map(np.concatenate, zip(*(SPH.scan(org, 5000, rng) for org in O)))
 print(o.shape, p.shape)
 print("distance of every end point from the centre:",
-      f"{np.abs(np.linalg.norm(p - SPH.C, axis=1) - SPH.R).max():.1e} m off 1 m")
+      f"{np.abs(np.linalg.norm(p - C, axis=1) - R).max():.1e} m off 1 m")
+print(f"your scan and the lab's: largest difference {np.abs(p - p_lab).max():.1e} m over {len(p):,} rays")
 
 plt.figure(figsize=(5, 5))
 plt.scatter(p[::10, 0], p[::10, 1], c=np.repeat(np.arange(12), 5000)[::10],
@@ -63,13 +91,13 @@ plt.gca().set(aspect="equal", xlabel="x (m)", ylabel="y (m)"); plt.show()
 
 ## Step 3. Fuse and mesh {#ch02-step-fuse}
 
-`tsdf` averages a truncated signed distance along each ray into 5 cm voxels, as Chapter 1 did for the real sweeps, and `mesh_from` extracts the zero surface with marching cubes. The truncation is three voxels.
+This step runs the code under test, so it is not yours to write here: `tsdf` averages a truncated signed distance along each ray into 5 cm voxels, as Chapter 1 did for the real sweeps, and `mesh_from` extracts the zero surface with marching cubes. The truncation is three voxels. Chapters 16 and 18 build both from scratch.
 
 ```{python}
 from labs.ch01.facade import tsdf, mesh_from
 
 v, tau = 0.05, 0.15
-lo, hi = SPH.C - (SPH.R + tau + 2 * v), SPH.C + (SPH.R + tau + 2 * v)
+lo, hi = C - (R + tau + 2 * v), C + (R + tau + 2 * v)
 D, W, _ = tsdf(o, p, lo, hi, v, tau)          # distance and weight grids
 verts, faces = mesh_from(D, W, lo, v)
 verts = verts.astype(np.float64)
@@ -79,10 +107,34 @@ print(len(verts), "vertices,", len(faces), "triangles")
 
 ## Step 4. Measure against the known radius {#ch02-step-measure}
 
-Two measures, written in `labs/ch02/sphere.py` before the lab was first run. S1 fits a sphere with a free centre and compares its radius with 1 m. S2 uses the known centre and takes the median of the radial error $e_i = \lVert \mathbf x_i - \mathbf c\rVert - R$ over the vertices.
+Two measures, written in `labs/ch02/sphere.py` before the lab was first run. Write both.
+
+S1 fits a sphere with a free centre and compares its radius with 1 m. Expanding $\lVert\mathbf x - \mathbf c\rVert^2 = R^2$ gives $2\mathbf x\cdot\mathbf c + (R^2 - \lVert\mathbf c\rVert^2) = \lVert\mathbf x\rVert^2$, which is linear in the four unknowns $(\mathbf c, k)$ with $k = R^2 - \lVert\mathbf c\rVert^2$. One least-squares solve gives them, and $R = \sqrt{k + \lVert\mathbf c\rVert^2}$.
+
+S2 uses the known centre and takes the median of the radial error $e_i = \lVert \mathbf x_i - \mathbf c\rVert - R$ over the vertices.
 
 ```{python}
-m = SPH.measure(verts, v)
+def fit_sphere(x):
+    A = np.c_[2 * x, np.ones(len(x))]                                    # <1>
+    s = np.linalg.lstsq(A, (x ** 2).sum(1), rcond=None)[0]
+    return float(np.sqrt(s[3] + s[:3] @ s[:3])), s[:3]                   # radius, centre
+
+def measure(x, v):
+    e = np.linalg.norm(x - C, axis=1) - R                                # <2>
+    return dict(fit_err_m=abs(fit_sphere(x)[0] - R),
+                median_abs_m=float(np.median(np.abs(e))), mean_m=float(e.mean()))
+```
+1. One row per vertex: $[2x, 2y, 2z, 1]$. The right-hand side is $\lVert\mathbf x\rVert^2$
+2. `C` and `R` are the true centre and radius: S2 is allowed to know them, S1 is not
+
+Check both against two known answers before trusting them on the mesh: the noise-free scan points of Step 2 lie exactly on the sphere, so the fit should return 1 m and the radial errors should be zero. Then check against the lab's `measure` on the mesh:
+
+```{python}
+r_fit, c_fit = fit_sphere(p)
+print(f"fit on the scan points: radius {r_fit:.12f} m, centre off by {np.linalg.norm(c_fit - C):.1e} m")
+m, m_lab = measure(verts, v), SPH.measure(verts, v)
+print("yours and the lab's on the mesh:",
+      ", ".join(f"{k} differ by {abs(m[k] - m_lab[k]):.1e}" for k in m))
 print(f"fitted radius error   {m['fit_err_m'] * 1000:6.2f} mm  "
       f"S1 (<= v/2 = 25 mm): {m['fit_err_m'] <= v / 2}")
 print(f"median |radial error| {m['median_abs_m'] * 1000:6.2f} mm  "
@@ -93,7 +145,7 @@ print(f"mean radial error     {m['mean_m'] * 1000:+6.2f} mm")
 ```{python}
 #| label: fig-ch02-hands-error
 #| fig-cap: "Radial error of every mesh vertex at 5 cm voxels. The surface sits a few millimetres outside the true sphere on average."
-e = np.linalg.norm(verts - SPH.C, axis=1) - SPH.R
+e = np.linalg.norm(verts - C, axis=1) - R
 plt.hist(e * 1000, bins=80)
 plt.axvline(0, color="k", lw=1)
 plt.xlabel("radial error (mm)"); plt.ylabel("vertices"); plt.show()
@@ -110,7 +162,7 @@ S1 and S2 both pass at 5 cm. Suppose the mesh were shifted by half a voxel, $(v/
 A check that cannot fail tests nothing. Shift the same mesh by half a voxel and measure again:
 
 ```{python}
-bad = SPH.measure(verts + v / 2, v)
+bad = measure(verts + v / 2, v)
 print(f"shifted: fit error {bad['fit_err_m'] * 1000:.2f} mm  S1 passes: "
       f"{bad['fit_err_m'] <= v / 2}")
 print(f"shifted: median |e| {bad['median_abs_m'] * 1000:.2f} mm  S2 passes: "
@@ -119,9 +171,35 @@ print(f"shifted: median |e| {bad['median_abs_m'] * 1000:.2f} mm  S2 passes: "
 
 S1 passes on the shifted mesh. A sphere fit with a free centre moves its centre with the mesh and cannot see a translation, so S1 alone would have let the bug through. S2 catches it. That is why the lab has a negative control, S3, that requires the shifted mesh to fail S2.
 
-## Step 6. Change the voxel size {#ch02-step-sweep}
+## Step 6. Your turn: a check that sees the shift {#ch02-step-yourturn}
 
-Repeat steps 3 and 4 at 2, 5, 10 and 20 cm, with the truncation kept at three voxels:
+S1 is blind to a translation because the centre is free. But `fit_sphere` also returns the fitted centre. Turn it into a check: compare the fitted centre with the true one, on the mesh and on the shifted mesh, against a limit of $v/10$. Predict first: how far should the shifted mesh's fitted centre move? (Hand calculation: the shift is $(v/2)(1,1,1)$.)
+
+```python
+for name, x in (("mesh", verts), ("shifted", verts + v / 2)):
+    _, c = fit_sphere(x)
+    off = ...                                   # gap 1: distance of the fitted centre from C
+    print(f"{name}: centre off by {off * 1000:.2f} mm, passes: {...}")   # gap 2
+```
+
+::: {.callout-note collapse="true"}
+## Solution and its output
+
+```{python}
+for name, x in (("mesh", verts), ("shifted", verts + v / 2)):
+    _, c = fit_sphere(x)
+    off = np.linalg.norm(c - C)
+    print(f"{name}: centre off by {off * 1000:.2f} mm, passes: {off <= v / 10}")
+print(f"hand calculation for the shift: (v/2) sqrt(3) = {v / 2 * np.sqrt(3) * 1000:.2f} mm")
+```
+
+The fitted centre of the mesh is 0.11 mm from the true one, and it passes. The shifted mesh's centre is 43.21 mm away and fails, against 43.30 mm from the hand calculation; the two differ by about the mesh's own centre offset. So a free-centre fit can catch the shift after all, if you check the part of its answer that the shift moves. S1 compares only the radius, which a translation leaves unchanged. This check is not one of the lab's criteria; the lab uses S2 and the negative control S3 for the same purpose.
+
+:::
+
+## Step 7. Change the voxel size {#ch02-step-sweep}
+
+Repeat steps 3 and 4 at 2, 5, 10 and 20 cm, with your `measure`, with the truncation kept at three voxels:
 
 ```{python}
 #| label: fig-ch02-hands-sweep
@@ -129,9 +207,9 @@ Repeat steps 3 and 4 at 2, 5, 10 and 20 cm, with the truncation kept at three vo
 rows = []
 for v in (0.02, 0.05, 0.10, 0.20):
     tau = 3 * v
-    lo, hi = SPH.C - (SPH.R + tau + 2 * v), SPH.C + (SPH.R + tau + 2 * v)
+    lo, hi = C - (R + tau + 2 * v), C + (R + tau + 2 * v)
     D, W, _ = tsdf(o, p, lo, hi, v, tau)
-    m = SPH.measure(mesh_from(D, W, lo, v)[0].astype(np.float64), v)
+    m = measure(mesh_from(D, W, lo, v)[0].astype(np.float64), v)
     rows.append((v, m["median_abs_m"]))
     print(f"v = {v * 100:4.0f} cm   median |e| = {m['median_abs_m'] * 1000:6.2f} mm"
           f"   S2: {m['median_abs_m'] <= v / 10}")
@@ -147,18 +225,18 @@ S2 also fails at 2 cm here, where the full run passed with 0.85 mm. The only dif
 
 ```{python}
 o8, p8 = map(np.concatenate,
-             zip(*(SPH.scan(org, 40000, np.random.default_rng(0)) for org in O)))
+             zip(*(scan(org, 40000, np.random.default_rng(0)) for org in O)))
 v, tau = 0.02, 0.06
-lo, hi = SPH.C - (SPH.R + tau + 2 * v), SPH.C + (SPH.R + tau + 2 * v)
+lo, hi = C - (R + tau + 2 * v), C + (R + tau + 2 * v)
 D, W, _ = tsdf(o8, p8, lo, hi, v, tau)
-m = SPH.measure(mesh_from(D, W, lo, v)[0].astype(np.float64), v)
+m = measure(mesh_from(D, W, lo, v)[0].astype(np.float64), v)
 print(f"{len(p8):,} rays at 2 cm: median |e| = {m['median_abs_m'] * 1000:.2f} mm, "
       f"S2: {m['median_abs_m'] <= v / 10}")
 ```
 
 With eight times the rays the error drops to 0.85 mm, the full run's figure, so the hypothesis holds: ray density, not the code, made 2 cm fail. The lesson for every later chapter: a check that passes or fails depends on the amount of data as well as the code, so a smoke run with less data can fail where the full run passes, and the reverse. Each failure still needs its cause found.
 
-## Step 7. Record what produced a result {#ch02-step-record}
+## Step 8. Record what produced a result {#ch02-step-record}
 
 Every lab writes a `run.json` beside its outputs with `RunRecord`: the git commit and whether the working tree was clean, the configuration and its hash, the inputs' hashes, the machine and the package versions. Make one for a run of your own:
 

@@ -8,7 +8,7 @@ subtitle: "Chapter 27 · Point-cloud registration"
 exec(open("../_setup.py").read())
 ```
 
-Registration finds the rigid motion that puts one point cloud on another. This page solves it in closed form for three matched points by hand, runs a 40-line point-to-plane ICP on a real sweep with a known answer, registers real pairs of sweeps, measures how far from the answer ICP can start, and finally starts with no guess at all. Every output was printed by the cell above it on the course machine.
+Registration finds the rigid motion that puts one point cloud on another. On this page you write the closed form for matched points and check it by hand, then write point-to-plane ICP yourself and run it on a real sweep with a known answer, against the course's version and Open3D's, registers real pairs of sweeps, measures how far from the answer ICP can start, and finally starts with no guess at all. Every output was printed by the cell above it on the course machine.
 
 ```{mermaid}
 flowchart LR
@@ -18,27 +18,85 @@ flowchart LR
   I --> T["relative pose"]
 ```
 
-## Step 1. Three matched points, by hand {#ch27-step-hand}
+## Step 1. Write the closed form for matched points {#ch27-step-hand}
 
-Source $P = \{(0,0,0), (2,0,0), (0,1,0)\}$, target $Q = \{(1,1,0), (1,3,0), (0,1,0)\}$. The edge from the first to the second point is $(2,0,0)$ in $P$ and $(0,2,0)$ in $Q$: a quarter turn about $z$. The rotation $R_z(90°)$ maps $(0,0,0)$ to itself, so $t = (1,1,0)$, and indeed $R_z(90°)\,(0,1,0) + t = (-1,0,0) + (1,1,0) = (0,1,0)$. Kabsch (Arun et al. 1987) gets the same from the SVD of the cross-covariance of the centred points:
+Given matched points $\mathbf p_i \leftrightarrow \mathbf q_i$, the rotation and translation minimising $\sum_i \lVert R\mathbf p_i + \mathbf t - \mathbf q_i\rVert^2$ come from the SVD of the cross-covariance of the centred points (Arun et al. 1987, the Kabsch solution). With $H = \sum_i (\mathbf p_i - \bar{\mathbf p})(\mathbf q_i - \bar{\mathbf q})^\top = U\Sigma V^\top$:
+
+$$R = V\,\operatorname{diag}\big(1, 1, \det(VU^\top)\big)\,U^\top, \qquad \mathbf t = \bar{\mathbf q} - R\bar{\mathbf p}.$$
 
 ```{python}
-from labs.ch27 import icp
+def kabsch(P, Q):
+    p, q = P.mean(0), Q.mean(0)
+    U, _, Vt = np.linalg.svd((P - p).T @ (Q - q))                     # <1>
+    D = np.diag([1.0, 1.0, np.sign(np.linalg.det(Vt.T @ U.T))])      # <2>
+    R = Vt.T @ D @ U.T
+    return R, q - R @ p
+```
+1. `(P - p).T @ (Q - q)` is $H$, a 3 x 3 matrix. NumPy returns $V^\top$ as `Vt`.
+2. Without this sign the solution can be a reflection, which happens for flat or noisy point sets.
 
+Check it by hand. Source $P = \{(0,0,0), (2,0,0), (0,1,0)\}$, target $Q = \{(1,1,0), (1,3,0), (0,1,0)\}$. The edge from the first to the second point is $(2,0,0)$ in $P$ and $(0,2,0)$ in $Q$: a quarter turn about $z$. The rotation $R_z(90°)$ maps $(0,0,0)$ to itself, so $\mathbf t = (1,1,0)$, and indeed $R_z(90°)\,(0,1,0) + \mathbf t = (-1,0,0) + (1,1,0) = (0,1,0)$.
+
+```{python}
 P = np.array([[0, 0, 0], [2, 0, 0], [0, 1, 0.]])
 Q = np.array([[1, 1, 0], [1, 3, 0], [0, 1, 0.]])
-R, t = icp.kabsch(P, Q)
+R, t = kabsch(P, Q)
 print("R =", np.round(R, 6).tolist())
 print("t =", np.round(t, 6).tolist())
 print("residuals:", np.round(np.linalg.norm(P @ R.T + t - Q, axis=1), 12))
 ```
 
-## Step 2. ICP on a sweep with a known answer {#ch27-step-known}
+## Step 2. Write point-to-plane ICP {#ch27-step-p2l}
 
-Real sweeps never come with a true relative pose. So make one: take a sweep, move a copy by 0.3 m and 3° about a fixed axis, add 1 cm of independent noise to both, and register the copy back. `icp.icp_p2l` repeats three things: match each source point to its nearest target point within 1 m, take one Gauss-Newton step on the point-to-plane residuals $(\mathbf s_i - \mathbf q_i)\cdot\mathbf n_i$, stop when the step is tiny. Open3D's point-to-plane ICP runs on the same clouds as a second implementation:
+Real clouds come without matches. ICP guesses them: move the source by the current estimate, match each source point to its nearest target point, improve the estimate, repeat. Point-to-plane ICP (Chen and Medioni 1992) improves it by making each source point lie on the plane of its match, with the residual
+
+$$r_i = (\mathbf s_i - \mathbf q_i)\cdot\mathbf n_i .$$
+
+Under a small rotation $\boldsymbol\omega$ and translation $\mathbf v$, $\mathbf s_i \to \mathbf s_i + \boldsymbol\omega\times\mathbf s_i + \mathbf v$, so $r_i$ changes by $(\mathbf s_i \times \mathbf n_i)\cdot\boldsymbol\omega + \mathbf n_i\cdot\mathbf v$. Each point gives one row $(\mathbf s_i \times \mathbf n_i,\ \mathbf n_i)$ of the Jacobian $A$, and one Gauss-Newton step solves $A^\top A\,\mathbf x = -A^\top\mathbf r$.
 
 ```{python}
+from scipy.spatial import cKDTree
 from scipy.spatial.transform import Rotation
+
+def p2l_step(S, Q, N):
+    r = np.einsum("ij,ij->i", S - Q, N)
+    A = np.hstack([np.cross(S, N), N])                                       # <1>
+    x = np.linalg.solve(A.T @ A, -A.T @ r)
+    T = np.eye(4); T[:3, :3] = Rotation.from_rotvec(x[:3]).as_matrix(); T[:3, 3] = x[3:]   # <2>
+    return T
+```
+1. One row per matched point: three columns for the rotation, three for the translation.
+2. The small rotation $\boldsymbol\omega$ is applied as a proper rotation of angle $\lVert\boldsymbol\omega\rVert$, so the estimate stays a rigid motion.
+
+The target's normals come from its points: for each, the eigenvector of the smallest eigenvalue of the scatter of its 20 nearest neighbours.
+
+```{python}
+def normals(Q, k=20):
+    _, idx = cKDTree(Q).query(Q, k)
+    X = Q[idx] - Q[idx].mean(1, keepdims=True)
+    return np.linalg.eigh(np.einsum("nki,nkj->nij", X, X))[1][:, :, 0]
+
+def icp_p2l(src, tgt, T0=np.eye(4), iters=60, maxd=1.0, tol=1e-6):
+    tree, N, T = cKDTree(tgt), normals(tgt), T0.copy()
+    for it in range(iters):
+        S = src @ T[:3, :3].T + T[:3, 3]
+        d, j = tree.query(S, distance_upper_bound=maxd)                      # <1>
+        ok = np.isfinite(d)
+        dT = p2l_step(S[ok], tgt[j[ok]], N[j[ok]])
+        T = dT @ T                                                           # <2>
+        if np.linalg.norm(Rotation.from_matrix(dT[:3, :3]).as_rotvec()) + np.linalg.norm(dT[:3, 3]) < tol:
+            break
+    return T, it + 1
+```
+1. A source point with no target point within 1 m gets distance `inf` and takes no part in the step.
+2. The increment was computed on points already moved by `T`, so it is applied on the left.
+
+## Step 3. Run it on a sweep with a known answer {#ch27-step-known}
+
+Real sweeps never come with a true relative pose. So make one: take a sweep, move a copy by 0.3 m and 3° about a fixed axis, add 1 cm of independent noise to both, and register the copy back. Plumbing: `RG.sweep` reads and de-skews a sweep, `RG.cloud` thins it to 0.2 m voxels as an Open3D cloud. Then three registrations of the same clouds: yours, the course's `labs/ch27/icp.py`, and Open3D's point-to-plane ICP, a second implementation written by other people:
+
+```{python}
+from labs.ch27 import icp
 from labs.ch27 import register as RG
 
 RG._init()
@@ -49,21 +107,71 @@ ax = np.array([.3, .2, .93]); ax /= np.linalg.norm(ax)
 Tk = np.eye(4); Tk[:3, :3] = Rotation.from_rotvec(np.radians(3) * ax).as_matrix(); Tk[:3, 3] = [.24, -.15, .1]
 tgt = p + rng.normal(0, 0.01, p.shape)
 src = (p - Tk[:3, 3]) @ Tk[:3, :3] + rng.normal(0, 0.01, p.shape)
-S_, T_ = RG.cloud(src, RG.VOX), RG.cloud(tgt, RG.VOX)   # 0.2 m voxels, normals from 20 neighbours
-T, n = icp.icp_p2l(np.asarray(S_.points), np.asarray(T_.points))
+S_, T_ = RG.cloud(src, RG.VOX), RG.cloud(tgt, RG.VOX)
+Sp, Tp = np.asarray(S_.points), np.asarray(T_.points)
+Ty, ny = icp_p2l(Sp, Tp)
+Tc, nc = icp.icp_p2l(Sp, Tp)
 To3 = RG.local("p2l", S_, T_, np.eye(4))
-print(f"{len(p):,} points, {len(S_.points):,} after 0.2 m voxels")
-for name, X in (("ours", T), ("Open3D", To3)):
+print(f"{len(p):,} points, {len(Sp):,} after 0.2 m voxels")
+for name, X in (("yours", Ty), ("course", Tc), ("Open3D", To3)):
     e = RG.err(Tk, X)
     print(f"{name:7s} translation error {e[0] * 1000:.2f} mm, rotation error {e[1]:.4f} deg")
-print(f"ours took {n} iterations")
+print(f"iterations: yours {ny}, the course's {nc}; largest difference between the two matrices {np.abs(Ty - Tc).max():.1e}")
 ```
 
-Both land within a millimetre of a 30 cm motion. The rotation errors differ by a thousandth of a degree; the two implementations estimate normals and decide when to stop in different ways. `python labs/ch27/exercise.py` asks you to write `kabsch` and `p2l_step` yourself and compares them with these numbers.
+Your ICP and the course's are the same computation: 6 iterations each, and the two matrices are identical to the last bit. Against the known motion both are 0.54 mm and 0.0022° off. Open3D, written by other people, lands 0.53 mm and 0.0011° off. All three land within a millimetre of a 30 cm motion. The rotation errors differ by a thousandth of a degree; Open3D estimates normals and decides when to stop in its own way. `python labs/ch27/exercise.py` runs the same comparison from the command line.
 
-## Step 3. Real pairs of sweeps {#ch27-step-pairs}
+## Step 4. Your turn: point-to-point instead {#ch27-step-p2p}
 
-Now register sweep $i$ to sweep $i+1$ (0.1 s later) and to sweep $i+10$ (1 s later), each from two guesses: the reference relative pose, and the identity. Compare with the reference:
+The older form of ICP (Besl and McKay 1992) asks each source point to land on its match, not on its plane, and solves each step with your `kabsch`. Write that loop and run it on the same clouds.
+
+Predict first: will point-to-point need more or fewer iterations than point-to-plane's to reach the same tolerance, and will it end closer to the known motion?
+
+```python
+def icp_p2p(src, tgt, T0=np.eye(4), iters=200, maxd=1.0, tol=1e-6):
+    tree, T = cKDTree(tgt), T0.copy()
+    for it in range(iters):
+        S = src @ T[:3, :3].T + T[:3, 3]
+        d, j = tree.query(S, distance_upper_bound=maxd)
+        ok = np.isfinite(d)
+        R, t = ...                                   # gap 1: the closed-form step on the matches
+        dT = ...                                     # gap 2: R and t as a 4x4 increment
+        T = dT @ T
+        if np.linalg.norm(Rotation.from_matrix(dT[:3, :3]).as_rotvec()) + np.linalg.norm(dT[:3, 3]) < tol:
+            break
+    return T, it + 1
+```
+
+::: {.callout-note collapse="true"}
+## Solution and its output
+
+```{python}
+def icp_p2p(src, tgt, T0=np.eye(4), iters=200, maxd=1.0, tol=1e-6):
+    tree, T = cKDTree(tgt), T0.copy()
+    for it in range(iters):
+        S = src @ T[:3, :3].T + T[:3, 3]
+        d, j = tree.query(S, distance_upper_bound=maxd)
+        ok = np.isfinite(d)
+        R, t = kabsch(S[ok], tgt[j[ok]])
+        dT = np.eye(4); dT[:3, :3] = R; dT[:3, 3] = t
+        T = dT @ T
+        if np.linalg.norm(Rotation.from_matrix(dT[:3, :3]).as_rotvec()) + np.linalg.norm(dT[:3, 3]) < tol:
+            break
+    return T, it + 1
+
+Tq, nq = icp_p2p(Sp, Tp)
+for name, X, k in (("point-to-point", Tq, nq), ("point-to-plane", Ty, ny)):
+    e = RG.err(Tk, X)
+    print(f"{name:15s} {k:3d} iterations, translation error {e[0] * 1000:.2f} mm, rotation error {e[1]:.4f} deg")
+```
+
+Point-to-point needs 19 iterations against 6 for point-to-plane, and on this test it ends closer to the known motion: 0.23 mm and 0.0003° against 0.54 mm and 0.0022°. Both errors are far below the 1 cm noise of the clouds. Why point-to-point ends closer here is not tested on this page. On real pairs the question that matters is how far from the answer each can start, which Section 27.3 measures for both.
+
+:::
+
+## Step 5. Real pairs of sweeps {#ch27-step-pairs}
+
+Now register sweep $i$ to sweep $i+1$ (0.1 s later) and to sweep $i+10$ (1 s later), each from two guesses: the reference relative pose, and the identity. From here on the page uses the lab's `RG.local`, which runs Open3D's point-to-plane ICP, the implementation Step 3 checked yours against. Compare with the reference:
 
 ```{python}
 for k in (1, 10):
@@ -77,15 +185,15 @@ for k in (1, 10):
           f" | from identity: {b[0] * 100:.1f} cm {b[1]:.2f} deg | the two results differ by {c[0] * 100:.3g} cm")
 ```
 
-At $k = 1$ both guesses reach the same optimum, 2.2 cm and 0.27° from the reference. That gap is not a failure of ICP alone: the reference is itself accurate to about 1 to 2 cm, and Section 27.3 separates the two with a triangle of three registrations. At $k = 10$ the identity is 1.25 m from the answer, and ICP from there stops 9.5 cm and 1° away from the optimum it reaches from the reference.
+At $k = 1$ both guesses reach the same optimum, 2.2 cm and 0.27° from the reference. That gap is not a failure of ICP alone: the reference is itself accurate to about 1 to 2 cm, and Section 27.3 separates the two with a triangle of three registrations. At $k = 10$ the identity is 1.25 m from the answer, and ICP from there stops 9.5 cm away from the optimum it reaches from the reference, and 0.81° from the reference against 0.25°.
 
 ::: {.callout-tip appearance="simple"}
-## Predict before you run step 4
+## Predict before you run step 6
 
 From the reference pose shifted by 0.25, 0.5, 1, 2 and 4 m in a random direction, how often will ICP return to the same optimum (within 5 cm and 0.5°)? Will the rate fall smoothly with the shift?
 :::
 
-## Step 4. How far from the answer can ICP start? {#ch27-step-basin}
+## Step 6. How far from the answer can ICP start? {#ch27-step-basin}
 
 ```{python}
 #| label: fig-ch27-hands-basin
@@ -111,7 +219,7 @@ plt.xlabel("distance of the start from the reference (m)"); plt.ylabel("share re
 
 With 8 starts a share has a standard error up to 0.18, so the bumps beyond 1 m are noise. The lab ran 480 starts per cell (60 pairs, 8 draws) to measure the basin to about ±0.02; Section 27.3 gives its curves for all four local methods.
 
-## Step 5. No guess at all {#ch27-step-global}
+## Step 7. No guess at all {#ch27-step-global}
 
 FPFH describes each point by a histogram of the angles between its normal and its neighbours' normals (Rusu et al. 2009). Matching descriptors gives candidate pairs, most of them wrong; RANSAC draws three pairs at a time, solves Kabsch, and keeps the motion most pairs agree with. Then ICP refines:
 
@@ -127,7 +235,7 @@ print(f"after ICP: {e_ref[0] * 1000:.3f} mm, {e_ref[1]:.5f} deg from ICP's optim
 print(f"{time.time() - t0:.1f} s")
 ```
 
-The global step alone is good to 14 cm and 0.6°, well inside the 0.5 to 1 m basin of step 4, and the refinement then lands on the same optimum as ICP started from the reference.
+The global step alone is good to 14 cm and 0.6°, well inside the 0.5 to 1 m basin of step 6, and the refinement then lands on the same optimum as ICP started from the reference.
 
 ## Run the full lab {#ch27-step-full}
 

@@ -23,7 +23,7 @@ flowchart LR
 
 ## Step 1. A 5 cm map that remembers where it was seen from {#ch16-step-map}
 
-Surface methods need to know which side of a surface the sensor was on. So each 5 cm voxel keeps the mean position of its returns, the mean sensor origin of those returns, and their count. Take 20 s of the walk and a 20 m square around its middle:
+Surface methods need to know which side of a surface the sensor was on. So each 5 cm voxel keeps the mean position of its returns, the mean sensor origin of those returns, and their count. Take 20 s of the walk and a 20 m square around its middle. The placing of returns is Chapter 14's and the voxel means are Chapter 15's, applied here to the origins as well; nothing in this cell is new.
 
 ```{python}
 from recon3d import spires as SP
@@ -51,23 +51,50 @@ O = np.stack([np.bincount(inv, Org[:, j]) for j in range(3)], 1) / n[:, None]
 print(f"{len(W):,} returns in the square -> {len(P):,} voxels of 5 cm")
 ```
 
-## Step 2. Normals that point at the sensor {#ch16-step-normals}
+## Step 2. Write normals that point at the sensor {#ch16-step-normals}
 
-A normal from a local plane fit has no sign: $\mathbf n$ and $-\mathbf n$ fit equally well. Poisson needs every normal to point out of the solid, and for a scanned surface "out" is towards the sensor that saw it. Flip each normal so that $\mathbf n \cdot (\mathbf o - \mathbf p) > 0$:
+A surface's normal at a point is the direction in which its neighbours spread least. Take the 20 nearest voxels (the point among them), centre them, and form the 3 × 3 scatter matrix $C = \sum_k (\mathbf q_k - \bar{\mathbf q})(\mathbf q_k - \bar{\mathbf q})^\top$. The normal is the eigenvector of its smallest eigenvalue.
+
+That normal has no sign: $\mathbf n$ and $-\mathbf n$ fit equally well. Poisson needs every normal to point out of the solid, and for a scanned surface "out" is towards the sensor that saw it. Flip each normal so that $\mathbf n \cdot (\mathbf o - \mathbf p) > 0$, with $\mathbf o$ the voxel's mean sensor origin.
+
+```{python}
+from scipy.spatial import cKDTree
+
+def oriented_normals(P, O, k=20):
+    _, nb = cKDTree(P).query(P, k=k, workers=-1)
+    Q = P[nb] - P[nb].mean(1, keepdims=True)                  # <1>
+    C = np.einsum("nki,nkj->nij", Q, Q)                       # <2>
+    N = np.linalg.eigh(C)[1][:, :, 0]                         # <3>
+    N[np.einsum("ij,ij->i", N, O - P) < 0] *= -1              # <4>
+    return N
+```
+1. `P[nb]` has shape (points, 20, 3): each point's neighbourhood, centred on its own mean.
+2. One scatter matrix per point, all at once: the sum over `k` of outer products.
+3. `eigh` returns eigenvalues in ascending order, so column 0 of the eigenvectors belongs to the smallest.
+4. The sign flip: a normal pointing away from the sensor is turned round.
+
+The lab computes its normals with Open3D's `estimate_normals` (20 neighbours) and the same flip. Compare: the two should point the same way, up to rounding, wherever the smallest eigenvalue is well separated from the next.
 
 ```{python}
 from labs.ch16 import surfaces as M
 
-pc = M.normals(P, O)
-N = np.asarray(pc.normals)
-print("normals facing their sensor:", np.mean(np.einsum("ij,ij->i", N, O - P) > 0))
+N = oriented_normals(P, O)
+N_lab = np.asarray(M.normals(P, O).normals)
+cos = np.einsum("ij,ij->i", N, N_lab)
+print(f"normals facing their sensor: {np.mean(np.einsum('ij,ij->i', N, O - P) > 0):.4f}")
+print(f"your normals and the lab's: within 0.1 deg on {(cos > np.cos(np.radians(0.1))).sum():,} of {len(N):,} voxels; "
+      f"opposite signs on {(cos < 0).sum():,}; smallest cosine {cos.min():.6f}")
 ```
+
+Every one of the 506,218 normals agrees with the lab's to within 0.1°, with the same sign, and every one faces its sensor. The smallest cosine prints as 1.000000: on this square the two computations agree everywhere.
 
 ## Step 3. Three surfaces {#ch16-step-methods}
 
 1. Poisson (Kazhdan and Hoppe 2013) finds an indicator function whose gradient matches the normals and takes a level set of it. It always closes the surface, so it invents surface where there were no points; trimming removes triangles with a vertex more than 10 cm from any point
 2. Ball pivoting (Bernardini et al. 1999) rolls balls of 5, 10 and 20 cm over the points and adds a triangle wherever a ball rests on three of them. It invents nothing and leaves holes
 3. The visibility method (after Jancosek and Pajdla 2014) tetrahedralises the points, marks every tetrahedron a sensor ray crosses as empty and the ones just behind each point as full, and cuts between them with a minimum s-t cut
+
+The first two are Open3D's; the third is the lab's (`labs/ch16/surfaces.py`, function `visibility`, about 35 lines), and Section 16.4 derives it. All three take the voxels with the lab's normals. This cell only runs them.
 
 ```{python}
 import time
@@ -82,20 +109,39 @@ meshes["poisson_trim"] = M.trim(*meshes["poisson"], P)
 print(f"poisson_trim keeps {len(meshes['poisson_trim'][1]):,} triangles")
 ```
 
-## Step 4. Score them, with the points as the control {#ch16-step-score}
+## Step 4. Write the mesh sampler, then score {#ch16-step-score}
 
-Sample each mesh every 2 cm and score the samples like any point set: precision against the survey at 5 cm, recall against the survey in the square. The control is the 5 cm points themselves. A surface that does not beat its own input has added nothing but shape:
+A mesh is scored like a point set once it is turned into one: points spread evenly over its triangles, about one per 2 cm × 2 cm of area. A triangle of area $A$ gets $\lfloor A / s^2 + u \rfloor$ points with $u$ uniform in $[0, 1)$, which is $A / s^2$ on average (stochastic rounding). A uniform point in the triangle $(\mathbf a, \mathbf b, \mathbf c)$ is $\mathbf a + r_1(\mathbf b - \mathbf a) + r_2(\mathbf c - \mathbf a)$ with $r_1, r_2$ uniform, folded back when $r_1 + r_2 > 1$.
 
 ```{python}
-from scipy.spatial import cKDTree
+def sample_mesh(V, F, rng, s=0.02):
+    a, b, c = V[F[:, 0]], V[F[:, 1]], V[F[:, 2]]
+    area = 0.5 * np.linalg.norm(np.cross(b - a, c - a), axis=1)        # <1>
+    n = np.floor(area / s ** 2 + rng.random(len(F))).astype(np.int64)
+    t = np.repeat(np.arange(len(F)), n)                                # <2>
+    r1, r2 = rng.random(len(t)), rng.random(len(t))
+    f = r1 + r2 > 1; r1[f], r2[f] = 1 - r1[f], 1 - r2[f]               # <3>
+    return a[t] + r1[:, None] * (b[t] - a[t]) + r2[:, None] * (c[t] - a[t])
+```
+1. Half the length of the cross product of two edges.
+2. The triangle index of every sample: triangle `i` repeated `n[i]` times.
+3. A pair with $r_1 + r_2 > 1$ lies in the other half of the parallelogram the two edges span; reflecting it lands it in the triangle with the same uniform density.
+
+With the same random seed, your sampler and the lab's must give the same points. Then score each set: precision against the survey at 5 cm, recall against the survey in the square. The control is the 5 cm points themselves. A surface that does not beat its own input has added nothing but shape:
+
+```{python}
 from recon3d.pcd import read_pcd, xyz
+
+V, F = meshes["poisson_trim"]
+mine, lab = sample_mesh(V, F, np.random.default_rng(16)), M.sample(V, F, np.random.default_rng(16))
+print(f"your sampler and the lab's: {len(mine):,} and {len(lab):,} samples, identical: {np.array_equal(mine, lab)}")
 
 G = xyz(read_pcd(SP.tls_path("kb04")))
 Gs = G[np.all(np.abs(G[:, :2] - c[:2]) < 10, 1) & (G[:, 2] > P[:, 2].min() - 1) & (G[:, 2] < P[:, 2].max() + 1)]
 tg = cKDTree(G)
 rng = np.random.default_rng(16)
 sets = {"points (control)": P}
-sets.update({k: M.sample(V, F, rng) for k, (V, F) in meshes.items()})
+sets.update({k: sample_mesh(V, F, rng) for k, (V, F) in meshes.items()})
 print(f"survey points in the square: {len(Gs):,}")
 res = {}
 for k, X in sets.items():
@@ -120,6 +166,40 @@ plt.tight_layout(); plt.show()
 ```
 
 Untrimmed Poisson scores 0.409 in precision: it closes the surface across open courtyard and sky, and every invented triangle is sampled. Trimmed at 10 cm from the points, the same mesh reaches 0.866 against the control's 0.847, with recall unchanged at 0.830. Ball pivoting and the visibility method lose both precision and recall on this corner. This is one square; Section 16.5 gives the paired differences over the whole walk.
+
+## Step 5. Your turn: how far to trim Poisson {#ch16-step-trim}
+
+The lab trims Poisson's triangles with a vertex more than 10 cm from any voxel. That distance is a choice. Write the trim and try 5, 10, 20 and 40 cm. Predict first: as the distance grows, which moves more, precision or recall?
+
+```python
+V, F = meshes["poisson"]
+dv = cKDTree(P).query(V, workers=-1)[0]            # each vertex's distance to the nearest voxel
+for d in (0.05, 0.10, 0.20, 0.40):
+    Ft = ...                                       # gap 1: triangles whose three vertices are all within d
+    X = sample_mesh(V, Ft, np.random.default_rng(16))
+    prec = ...                                     # gap 2: precision at 5 cm against the survey
+    rec = np.mean(cKDTree(X).query(Gs, workers=-1)[0] < 0.05)
+    print(f"trim {d * 100:3.0f} cm: {len(Ft):8,} triangles, precision {prec:.3f}, recall {rec:.3f}")
+```
+
+::: {.callout-note collapse="true"}
+## Solution and its output
+
+```{python}
+V, F = meshes["poisson"]
+dv = cKDTree(P).query(V, workers=-1)[0]
+print(f"10 cm trim equals the lab's: {np.array_equal(F[~(dv > 0.10)[F].any(1)], meshes['poisson_trim'][1])}")
+for d in (0.05, 0.10, 0.20, 0.40):
+    Ft = F[(dv[F] <= d).all(1)]
+    X = sample_mesh(V, Ft, np.random.default_rng(16))
+    prec = np.mean(tg.query(X, workers=-1)[0] < 0.05)
+    rec = np.mean(cKDTree(X).query(Gs, workers=-1)[0] < 0.05)
+    print(f"trim {d * 100:3.0f} cm: {len(Ft):8,} triangles, precision {prec:.3f}, recall {rec:.3f}")
+```
+
+Your 10 cm trim keeps exactly the lab's triangles. Precision moves more: from 0.898 at 5 cm to 0.801 at 40 cm, while recall rises only from 0.805 to 0.840, and most of that rise comes before 20 cm. Each step outwards adds triangles that Poisson placed farther from any return, so the trim distance is a direct trade of invented surface for coverage. On this square the 10 cm the lab uses is the last distance at which the mesh is more precise than its points (0.847). How the lab chose 10 cm is not tested on this page.
+
+:::
 
 ::: {.callout-tip appearance="simple"}
 ## Predict before you read the lab's numbers

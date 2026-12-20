@@ -1,0 +1,350 @@
+---
+title: "Hands-on: find loops, verify them, close them"
+subtitle: "Chapter 30 · Loop closure and pose-graph optimisation"
+---
+
+```{python}
+#| include: false
+exec(open("../_setup.py").read())
+```
+
+Chapter 28's odometry drifts. This page takes its trajectory over the first five minutes of the walk. You write the place descriptor that finds places the walker visited twice and the Gauss–Newton solver that corrects the trajectory with a pose graph, and check both against the lab and gtsam. Then you make the solver survive deliberately false loops. Every output was printed by the cell above it on the course machine.
+
+```{mermaid}
+flowchart LR
+  O["odometry<br/>(Chapter 28)"] --> K["keyframes<br/>1 m or 15 deg"]
+  K --> S["submaps<br/>5 sweeps, levelled"]
+  S --> C["Scan Context<br/>candidates"]
+  C --> V["FPFH + ICP<br/>verification"]
+  V --> G["pose graph<br/>GNC"]
+  K --> G
+  G --> X["corrected<br/>trajectory"]
+  X --> M["map against<br/>the survey"]
+```
+
+## Step 1. The odometry and its keyframes {#ch30-step-kf}
+
+Plumbing first: read Chapter 28's odometry for the first 300 s, pick a keyframe every metre or 15° (`LP.keyframes`), score the odometry against the reference and plot it. Nothing in this cell is the method.
+
+```{python}
+#| label: fig-ch30-hands-odometry
+#| fig-cap: "The first 300 s of Chapter 28's constant-velocity odometry (keyframes as dots), after one rigid alignment to the reference, from top."
+from labs.ch28 import odom as O
+from labs.ch29 import lio as L
+from labs.ch30 import loops as LP
+from recon3d import spires as SP
+
+ref = SP.tum(SP.seq_dir("kb04") / "processed/trajectory/gt-tum.txt"); sw = SP.Sweeps("kb04")
+tb, Tb = SP.tum("results/ch28/full/cv-tum.txt"); k = tb < tb[0] + 300; tb, Tb = tb[k], Tb[k]; Xs = Tb @ SP.T_BASE_LIDAR
+sid = np.searchsorted(sw.t, tb, "right") - 1
+kf = LP.keyframes(tb, Xs)
+print(f"{len(tb)} poses over {tb[-1] - tb[0]:.0f} s, {len(kf)} keyframes")
+s = O.score(tb, Tb, ref); print(f"odometry ATE {s['ate_m']:.3f} m over {s['path_m']:.0f} m")
+G = SP.interp(ref[0], ref[1], tb)[:, :3, 3]; ok = np.isfinite(G[:, 0]); R, t = O.umeyama(G[ok], Tb[ok, :3, 3])
+q = Tb[:, :3, 3] @ R.T + t
+plt.plot(G[:, 0], G[:, 1], color="0.6", lw=4, label="reference")
+plt.plot(q[:, 0], q[:, 1], lw=1.2, label="odometry"); plt.plot(q[kf, 0], q[kf, 1], ".", ms=3, label="keyframes")
+plt.axis("equal"); plt.xlabel("x (m)"); plt.ylabel("y (m)"); plt.legend(); plt.show()
+```
+
+## Step 2. Write the place descriptor {#ch30-step-sc}
+
+Each keyframe's submap (its sweep and two on either side, levelled with the IMU so that $z$ points up) becomes a Scan Context: the plane around the sensor cut into 20 rings out to 40 m and 60 sectors of 6°, each bin keeping the height of its highest point. Heights are counted from 3 m below the sensor, so that an empty bin (0) is lower than any real one.
+
+```{python}
+NR, NS, RMAX = 20, 60, 40.0
+
+def scan_context(p):
+    r = np.linalg.norm(p[:, :2], axis=1)
+    az = np.arctan2(p[:, 1], p[:, 0]) % (2 * np.pi)                  # <1>
+    m = r < RMAX
+    ring = np.minimum((r[m] / RMAX * NR).astype(int), NR - 1)
+    sector = np.minimum((az[m] / (2 * np.pi) * NS).astype(int), NS - 1)
+    D = np.zeros((NR, NS))
+    np.maximum.at(D, (ring, sector), p[m, 2] + 3.0)                  # <2>
+    D[D < 0] = 0
+    return D
+```
+1. Azimuth folded to 0..2π so that sector 0 starts at the sensor's $x$ axis
+2. `np.maximum.at` keeps the largest value per bin even when many points fall into the same bin; plain `D[ring, sector] = ...` would keep whichever point came last
+
+Two descriptors are compared column by column (@eq-ch30-scd). A heading change rotates the columns, so the second descriptor is tried at every column shift and the best shift is kept; it is also a first guess of the heading difference.
+
+```{python}
+def sc_distance(A, B):
+    best = (np.inf, 0)
+    for s in range(NS):
+        Bs = np.roll(B, s, axis=1)
+        na, nb = np.linalg.norm(A, axis=0), np.linalg.norm(Bs, axis=0)
+        m = (na > 0) & (nb > 0)                                       # <1>
+        if m.sum() < 3:
+            continue
+        d = 1 - np.mean((A[:, m] * Bs[:, m]).sum(0) / (na[m] * nb[m]))   # <2>
+        if d < best[0]:
+            best = (d, s)
+    return best
+```
+1. Only columns that are non-empty in both count: an empty column has no direction to compare
+2. One minus the mean cosine similarity of the paired columns
+
+Build three submaps with the lab's plumbing: a keyframe, the keyframe the lab matched it with, and one 20 m away. Then describe them with your functions.
+
+```{python}
+#| label: fig-ch30-hands-sc
+#| fig-cap: "Scan Context descriptors (rings by sectors, height of the highest point) of a keyframe, the earlier keyframe it was matched with, and an unrelated keyframe."
+import json
+from pathlib import Path
+rec = json.loads(Path("results/ch30/smoke/cv/loops.json").read_text())
+LP._init("kb04", tb, Xs, sid, L.load_imu())
+a, b = rec["loops"][len(rec["loops"]) // 2]["a"], rec["loops"][len(rec["loops"]) // 2]["b"]
+far = next(j for j in kf if np.linalg.norm(Xs[j, :3, 3] - Xs[a, :3, 3]) > 20)
+sub = {j: LP.submap(j) for j in (a, b, far)}; sc = {j: scan_context(sub[j][0]) for j in sub}
+fig, ax = plt.subplots(1, 3, figsize=(9, 2.6))
+for axi, (j, name) in zip(ax, ((a, f"keyframe at {tb[a] - tb[0]:.0f} s"), (b, f"match at {tb[b] - tb[0]:.0f} s"), (far, f"other at {tb[far] - tb[0]:.0f} s"))):
+    axi.imshow(sc[j], aspect="auto", cmap="viridis"); axi.set_title(name, fontsize=9); axi.set_xlabel("sector"); axi.set_ylabel("ring")
+plt.tight_layout(); plt.show()
+for j in (b, far):
+    d, shift = sc_distance(sc[a], sc[j]); print(f"distance to the keyframe at {tb[j] - tb[0]:3.0f} s: {d:.3f} (best column shift {shift})")
+```
+
+The matched pair is below the lab's 0.3 threshold; the unrelated keyframe is not. Check your two functions against the lab's on the same three submaps:
+
+```{python}
+for j in (a, b, far):
+    print(f"keyframe {j}: descriptors differ by at most {np.abs(sc[j] - LP.scan_context(sub[j][0])).max():.1e} m")
+for j in (b, far):
+    (d1, s1), (d2, s2) = sc_distance(sc[a], sc[j]), LP.sc_distance(LP.scan_context(sub[a][0]), LP.scan_context(sub[j][0]))
+    print(f"pair ({a}, {j}): distance yours {d1:.6f}, lab {d2:.6f}; shift yours {s1}, lab {s2}")
+```
+
+## Step 3. Verify the candidate {#ch30-step-verify}
+
+A small descriptor distance is only a candidate. Verifying it is Chapter 27's registration, so here the lab's `verify` does it: it registers the two submaps from scratch (FPFH and RANSAC, then point-to-plane ICP) and reports the share of points that land within 0.2 m of the other submap. The reference's relative pose of the same two keyframes says how good the answer is:
+
+```{python}
+from labs.ch27 import register as RG
+LP._G["sub"] = sub
+_, _, T, fit = LP.verify((a, b, 0))
+Gk = SP.interp(ref[0], ref[1], tb[[a, b]]) @ SP.T_BASE_LIDAR
+print(f"fit {fit:.2f} (accepted at 0.60 or more)")
+print("error against the reference: %.3f m, %.2f deg" % RG.err(np.linalg.inv(Gk[1]) @ Gk[0], T))
+D = np.linalg.inv(Xs[b]) @ Xs[a]
+print("odometry's own idea of the same relative pose: %.3f m, %.2f deg off" % RG.err(np.linalg.inv(Gk[1]) @ Gk[0], D))
+```
+
+The loop is accepted (fit 0.77), but its relative pose is 15.2 cm and 2.13° from the reference's, further than the odometry's own estimate of the same relative pose (13.5 cm, 1.71°). That is check C2's failure on this input in one example; Section 30.5 traces it to the blur of the submaps by the odometry that built them.
+
+## Step 4. Write the pose arithmetic {#ch30-step-se3}
+
+The graph's residual (@eq-ch30-pg) is $\mathbf e_{ij} = \operatorname{Log}(Z_{ij}^{-1} X_i^{-1} X_j)$: the pose that is left over when the measurement is taken off the estimate, written as six numbers. gtsam's `BetweenFactorPose3` uses the full logarithm of $SE(3)$, rotation first, so yours must too. For a pose with rotation $R$ (rotation vector $\boldsymbol\omega$, angle $\theta$) and translation $\mathbf t$:
+
+$$\operatorname{Log}(T) = \big(\boldsymbol\omega,\; V^{-1}\mathbf t\big), \qquad V^{-1} = I - \tfrac12 [\boldsymbol\omega]_\times + \Big(\frac{1}{\theta^2} - \frac{1 + \cos\theta}{2\theta\sin\theta}\Big)[\boldsymbol\omega]_\times^2,$$
+
+and $\operatorname{Exp}$ is its inverse, with $V = I + \frac{1-\cos\theta}{\theta^2}[\boldsymbol\omega]_\times + \frac{\theta - \sin\theta}{\theta^3}[\boldsymbol\omega]_\times^2$.
+
+```{python}
+def skew(x):
+    return np.array([[0, -x[2], x[1]], [x[2], 0, -x[0]], [-x[1], x[0], 0]])
+
+def se3_log(T):
+    R, t = T[:3, :3], T[:3, 3]
+    th = np.arccos(np.clip((np.trace(R) - 1) / 2, -1, 1))
+    v = np.array([R[2, 1] - R[1, 2], R[0, 2] - R[2, 0], R[1, 0] - R[0, 1]])   # <1>
+    w = 0.5 * v if th < 1e-8 else th / (2 * np.sin(th)) * v
+    K = skew(w)
+    Vi = np.eye(3) - 0.5 * K + (0 if th < 1e-8 else (1 / th**2 - (1 + np.cos(th)) / (2 * th * np.sin(th)))) * K @ K
+    return np.r_[w, Vi @ t]
+
+def se3_exp(xi):
+    w, u = xi[:3], xi[3:]; th = np.linalg.norm(w); K = skew(w)
+    A, B, C = (1, 0.5, 1 / 6) if th < 1e-8 else (np.sin(th) / th, (1 - np.cos(th)) / th**2, (th - np.sin(th)) / th**3)   # <2>
+    T = np.eye(4); T[:3, :3] = np.eye(3) + A * K + B * K @ K; T[:3, 3] = (np.eye(3) + B * K + C * K @ K) @ u
+    return T
+```
+1. The antisymmetric part of $R$ is $\sin\theta$ times the unit axis; scaling by $\theta / (2\sin\theta)$ gives the rotation vector
+2. The three coefficients and their limits at $\theta \to 0$, so a zero rotation does not divide by zero
+
+Check them on a real relative pose, one odometry step of the keyframes, against gtsam:
+
+```{python}
+import gtsam
+z = np.load("results/ch30/smoke/cv/loops.npz"); kf_, Xk = z["kf"], z["Xk"]   # plumbing: the lab's keyframe poses and loops
+acc = [(int(i), int(j), T) for (i, j), T in zip(z["loops"], z["T"])]
+D = np.linalg.inv(Xk[10]) @ Xk[11]
+print("Log, yours - gtsam:", f"{np.abs(se3_log(D) - gtsam.Pose3.Logmap(gtsam.Pose3(D))).max():.1e}")
+print("Exp(Log(D)) - D:   ", f"{np.abs(se3_exp(se3_log(D)) - D).max():.1e}")
+print(f"{len(Xk)} keyframes, {len(acc)} verified loops")
+```
+
+## Step 5. Write the Gauss–Newton solver {#ch30-step-gn}
+
+Each factor contributes a whitened residual $\mathbf r = \mathbf e / \boldsymbol\sigma$, with the lab's $\boldsymbol\sigma$ of 0.5° and 5 cm. Gauss–Newton linearises every residual in a small change $\boldsymbol\delta$ of each pose, applied on the right, $X \leftarrow X \operatorname{Exp}(\boldsymbol\delta)$, and solves
+
+$$\Big(\sum J^\top J\Big)\,\boldsymbol\delta = -\sum J^\top \mathbf r .$$
+
+The Jacobian $J$ of one factor is 6 by 12, for its two poses. Here it is taken by central differences: slow, but it cannot have a wrong sign.
+
+```{python}
+SIG = np.r_[np.radians([0.5] * 3), [0.05] * 3]
+
+def residual(Xi, Xj, Z):
+    return se3_log(np.linalg.inv(Z) @ np.linalg.inv(Xi) @ Xj) / SIG
+
+def jacobian(Xi, Xj, Z, h=1e-5):
+    J = np.zeros((6, 12))
+    for k in range(6):
+        d = np.zeros(6); d[k] = h; Ep, Em = se3_exp(d), se3_exp(-d)
+        J[:, k] = (residual(Xi @ Ep, Xj, Z) - residual(Xi @ Em, Xj, Z)) / (2 * h)       # <1>
+        J[:, 6 + k] = (residual(Xi, Xj @ Ep, Z) - residual(Xi, Xj @ Em, Z)) / (2 * h)
+    return J
+
+def factors(Xk, loops):
+    odo = [(i - 1, i, np.linalg.inv(Xk[i - 1]) @ Xk[i]) for i in range(1, len(Xk))]      # <2>
+    return odo + [(b, a, T) for a, b, T in loops]                                        # <3>
+```
+1. A forward difference with the same step left the solver's steps stuck near $5\times10^{-5}$ in a first try; the central difference's error is of order $h^2$
+2. Odometry factors: each consecutive pair's relative pose, as the odometry measured it
+3. A loop $(a, b, T)$ gives the pose of $a$ in $b$'s frame, so it is a factor from $b$ to $a$
+
+```{python}
+def gauss_newton(Xk, loops, iters=6, keep=lambda f, r: True):
+    n = len(Xk); X = Xk.copy(); fac = factors(Xk, loops)
+    for it in range(iters):
+        H = np.zeros((6 * n, 6 * n)); g = np.zeros(6 * n); cost = 0.0
+        for f, (i, j, Z) in enumerate(fac):
+            r = residual(X[i], X[j], Z)
+            if not keep(f, r):                                                    # <1>
+                continue
+            J = jacobian(X[i], X[j], Z); s = np.r_[6 * i:6 * i + 6, 6 * j:6 * j + 6]
+            H[np.ix_(s, s)] += J.T @ J; g[s] += J.T @ r; cost += r @ r
+        H[:6, :6] += np.eye(6) / 1e-8; g[:6] += se3_log(np.linalg.inv(Xk[0]) @ X[0]) / 1e-8   # <2>
+        dx = np.linalg.solve(H, -g)
+        X = np.array([X[i] @ se3_exp(dx[6 * i:6 * i + 6]) for i in range(n)])
+        print(f"iteration {it}: cost {cost:.7f}, largest step {np.abs(dx).max():.1e}")
+    return X
+
+def total_cost(X, loops):
+    c = sum(residual(X[i], X[j], Z) @ residual(X[i], X[j], Z) for i, j, Z in factors(Xk, loops))
+    return c + np.sum((se3_log(np.linalg.inv(Xk[0]) @ X[0]) / 1e-4) ** 2)
+
+X_gn = gauss_newton(Xk, acc)
+```
+1. A hook for Step 6: it lets a caller switch a factor off from its residual. Here every factor is kept
+2. The prior that fixes the first pose, with the lab's $10^{-4}$ in every component; without it $H$ is singular, because the factors only constrain relative poses
+
+Now check your solution against the lab's `graph`, which builds the same graph in gtsam and solves it with Levenberg–Marquardt:
+
+```{python}
+X_lab = LP.graph(Xk, acc, False)
+print(f"positions: max difference {np.linalg.norm(X_gn[:, :3, 3] - X_lab[:, :3, 3], axis=1).max() * 1000:.3f} mm")
+print(f"cost at your solution {total_cost(X_gn, acc):.7f}, at the lab's {total_cost(X_lab, acc):.7f}")
+```
+
+The two differ by a fraction of a millimetre, and your solution has the lower cost. That points at the lab's optimiser stopping early under gtsam's default tolerances, not at a different problem. The test: rebuild the same graph in gtsam, solve it with tolerances of $10^{-14}$, and compare again, including gtsam's own value of the cost.
+
+```{python}
+g = gtsam.NonlinearFactorGraph(); v = gtsam.Values(); nm = gtsam.noiseModel.Diagonal.Sigmas(SIG)
+g.add(gtsam.PriorFactorPose3(0, gtsam.Pose3(Xk[0]), gtsam.noiseModel.Diagonal.Sigmas(np.r_[[1e-4] * 6])))
+for i in range(len(Xk)):
+    v.insert(i, gtsam.Pose3(Xk[i]))
+for i, j, Z in factors(Xk, acc):
+    g.add(gtsam.BetweenFactorPose3(i, j, gtsam.Pose3(Z), nm))
+prm = gtsam.LevenbergMarquardtParams(); prm.setRelativeErrorTol(1e-14); prm.setAbsoluteErrorTol(1e-14); prm.setMaxIterations(200)
+res = gtsam.LevenbergMarquardtOptimizer(g, v, prm).optimize(); X_tight = np.array([res.atPose3(i).matrix() for i in range(len(Xk))])
+print(f"positions, yours vs gtsam with tight tolerances: max difference {np.linalg.norm(X_gn[:, :3, 3] - X_tight[:, :3, 3], axis=1).max() * 1000:.4f} mm")
+print(f"cost there: yours {total_cost(X_tight, acc):.7f}, gtsam's own (twice its error) {2 * g.error(res):.7f}")
+```
+
+Given tolerances of $10^{-14}$, gtsam lands within 0.0050 mm of your solution, and its own value of the cost equals yours to the seven decimals printed. So the 0.294 mm gap came from where the lab's optimiser stopped, not from a different problem, and it is far below the 5 cm at which the maps are scored. The cost fell from 37,104 to 1,212 in the first two iterations and changed in the fifth decimal after that.
+
+## Step 6. Your turn: a solver that ignores bad loops {#ch30-step-yours}
+
+Add 20 false loops, each claiming that two keyframes more than 20 m apart are the same place. Make your solver robust with the simplest rule there is: at every iteration, switch off a loop factor whose squared whitened residual $\mathbf r^\top\mathbf r$ is above 16.8, the 99 % point of a chi-square with 6 degrees of freedom. Odometry factors are always kept, as in the lab's GNC. Start from the odometry and count, at the end, how many true and how many false loops are off.
+
+Predict first: will any of the 40 verified loops be switched off too?
+
+```python
+rng = np.random.default_rng(3003); false = []
+while len(false) < 20:
+    i, j = rng.integers(0, len(kf_), 2)
+    if np.linalg.norm(Xk[i, :3, 3] - Xk[j, :3, 3]) > 20:
+        false.append((int(i), int(j), np.eye(4)))
+n_odo = len(Xk) - 1
+keep = lambda f, r: ...                                     # gap 1: odometry always, loops only below 16.8
+X_rob = gauss_newton(Xk, acc + false, iters=4, keep=keep)
+off = [...]                                                 # gap 2: for each loop, is its final r.r above 16.8?
+print(f"switched off: {sum(off[:40])} of 40 verified loops, {sum(off[40:])} of 20 false loops")
+```
+
+::: {.callout-note collapse="true"}
+## Solution and its output
+
+```{python}
+from scipy.stats import chi2
+rng = np.random.default_rng(3003); false = []
+while len(false) < 20:
+    i, j = rng.integers(0, len(kf_), 2)
+    if np.linalg.norm(Xk[i, :3, 3] - Xk[j, :3, 3]) > 20:
+        false.append((int(i), int(j), np.eye(4)))
+print(f"99 % point of chi-square with 6 degrees of freedom: {chi2.ppf(0.99, 6):.1f}")
+n_odo = len(Xk) - 1
+keep = lambda f, r: f < n_odo or r @ r <= 16.8
+X_rob = gauss_newton(Xk, acc + false, iters=4, keep=keep)
+off = [(lambda r: r @ r > 16.8)(residual(X_rob[i], X_rob[j], Z)) for i, j, Z in factors(Xk, acc + false)[n_odo:]]
+print(f"switched off: {sum(off[:40])} of 40 verified loops, {sum(off[40:])} of 20 false loops")
+ate = lambda Xg: O.score(tb, O.to_base(LP.corrected(Xs, kf_, Xg)), ref)["ate_m"]
+print(f"ATE: odometry {ate(Xk):.3f} m, your plain solver without false loops {ate(X_gn):.3f} m, your robust solver with them {ate(X_rob):.3f} m")
+```
+
+All 20 false loops end switched off, and so do 7 of the 40 verified loops: after the solve, their residuals are still more than 16.8 in whitened units, so they disagree with the odometry around them by more than the weights allow. Which of the two is wrong for those 7 was not tested here. The first iteration's cost, 42.5 over the factors kept, against 37,104 for the plain solver in Step 5, shows that almost all of that cost came from loops the rule switches off.
+
+With the false loops, your robust solver gives an ATE of 0.876 m, the same as the lab's GNC in Step 7, and better than your plain solver without any false loops (1.077 m). Section 30.3 explains why GNC does not use a hard cut like this one: it starts from a convex cost and makes it robust step by step, so it needs no first guess of which loops are good. Your rule takes that guess from the residuals at the odometry. Here that guess was good enough.
+
+:::
+
+## Predict before you run step 7
+
+The lab accepted the loops of this stretch and also adds 20 false loops, each claiming that two keyframes 20 m apart are the same place. Plain Levenberg–Marquardt trusts all of them. What happens to the ATE? And with GNC, when the odometry is declared a known inlier?
+
+## Step 7. The lab's solvers against false loops {#ch30-step-graph}
+
+The lab's `graph` builds the same graph in gtsam and solves it with Levenberg–Marquardt, or with GNC (Section 30.3) when asked. Here it gets the 20 false loops too:
+
+```{python}
+rng = np.random.default_rng(3003); false = []
+while len(false) < 20:
+    i, j = rng.integers(0, len(kf_), 2)
+    if np.linalg.norm(Xk[i, :3, 3] - Xk[j, :3, 3]) > 20:
+        false.append((int(i), int(j), np.eye(4)))
+ate = lambda Xg: O.score(tb, O.to_base(LP.corrected(Xs, kf_, Xg)), ref)["ate_m"]   # every sweep placed by its keyframe, then scored
+print(f"{len(acc)} verified loops, 20 false loops")
+print(f"odometry                   ATE {ate(Xk):6.3f} m")
+for name, loops_, gnc in (("LM, verified loops", acc, False), ("GNC, verified loops", acc, True),
+                          ("LM, + 20 false loops", acc + false, False), ("GNC, + 20 false loops", acc + false, True)):
+    print(f"{name:26s} ATE {ate(LP.graph(Xk, loops_, gnc)):6.3f} m")
+```
+
+GNC ignores the false loops completely. It also changes little with the true ones (0.880 → 0.876 m), and plain LM with them is worse than the odometry (1.077 m). The odometry's keyframe-to-keyframe steps are off by a median of 15 cm against the reference, three times the 5 cm the graph is told, and the worst 1 % by more than 1.9 m (Section 30.5); whether that is why the loops move this trajectory so little was not tested. On Chapter 29's LiDAR-inertial trajectory the same graph takes the ATE from 0.353 m to 0.125 m over the whole walk (Section 30.5).
+
+## Step 8. The map before and after {#ch30-step-map}
+
+The lab scores the map built from every fifth sweep against the survey, before and after loop closure:
+
+```{python}
+for k_, v in rec["map"].items():
+    print(f"{k_:9s} {v['points']:>9,} points  precision at 5 cm {v['precision_0.05']:.3f}, at 10 cm {v['precision_0.1']:.3f}"
+          f"  recall at 5 cm {v['recall_0.05']:.3f}, at 10 cm {v['recall_0.1']:.3f}")
+```
+
+Precision at 10 cm moves from 0.384 to 0.388 and recall from 0.728 to 0.731: on this input, loop closure hardly changes the map.
+
+## Run the full lab {#ch30-step-full}
+
+```bash
+python -W error -m labs.ch30.loops runs/ch30 runs/ch28/full/cv-tum.txt --smoke --name cv     # first 300 s
+python -W error -m labs.ch30.loops runs/ch30 runs/ch28/full/cv-tum.txt --name cv             # the whole walk
+python -W error -m labs.ch30.loops runs/ch30 runs/ch29/full/lio-tum.txt --name lio
+python -W error -m labs.ch30.sessions runs/ch30/sessions --traj lio KB03_LIO_TUM runs/ch29/full/lio-tum.txt   # Keble 03 onto 04
+```
+
+Section 30.5 has the results.

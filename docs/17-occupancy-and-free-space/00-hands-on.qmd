@@ -19,33 +19,93 @@ flowchart LR
   C --> D["keep a point if its<br/>voxel ends with L > 0"]
 ```
 
-## Step 1. Which voxels does a ray cross? {#ch17-step-rays}
+## Step 1. Write the ray walk {#ch17-step-rays}
 
-Voxels are 10 cm. A ray from $(0.05, 0.05, 0.05)$ to $(0.35, 0.05, 0.05)$ starts in voxel $(0,0,0)$ and ends in $(3,0,0)$; it crosses $x = 0, 1, 2$ and the end voxel is not free. A diagonal ray to $(0.25, 0.27, 0.05)$ steps in whichever axis reaches its next voxel boundary first: by hand, $(0,0) \to (0,1) \to (1,1) \to (1,2)$, ending in $(2,2)$. `ray_keys` implements the stepping of Amanatides and Woo (1987), as OctoMap's `computeRayKeys` does:
+Voxels are 10 cm. A ray from $(0.05, 0.05, 0.05)$ to $(0.35, 0.05, 0.05)$ starts in voxel $(0,0,0)$ and ends in $(3,0,0)$; it crosses $x = 0, 1, 2$ and the end voxel is not free. A diagonal ray to $(0.25, 0.27, 0.05)$ steps in whichever axis reaches its next voxel boundary first: by hand, $(0,0) \to (0,1) \to (1,1) \to (1,2)$, ending in $(2,2)$.
+
+That rule is the voxel walk of Amanatides and Woo (1987), which OctoMap's `computeRayKeys` uses. Along the unit direction $\mathbf d$, keep for each axis the distance $t_\text{max}$ at which the ray meets that axis's next boundary, and the distance $t_\delta = \text{res} / |d|$ between two boundaries of the axis. Each step moves into the next voxel along the axis with the smallest $t_\text{max}$ and adds $t_\delta$ to it. Stop on reaching the end voxel, or when every next boundary lies beyond the end point.
+
+```{python}
+RES = 0.10
+
+def ray_voxels(o, p, res=RES):
+    o, p = np.asarray(o, float), np.asarray(p, float)
+    cur, end = np.floor(o / res).astype(np.int64), np.floor(p / res).astype(np.int64)
+    if (cur == end).all():
+        return []                                                      # <1>
+    L = np.linalg.norm(p - o); d = (p - o) / L
+    step = np.sign(d).astype(np.int64)
+    tmax, tdel = np.full(3, np.inf), np.full(3, np.inf)
+    for a in range(3):
+        if step[a] != 0:
+            tmax[a] = ((cur[a] + 0.5) * res + step[a] * res * 0.5 - o[a]) / d[a]   # <2>
+            tdel[a] = res / abs(d[a])
+    out = [tuple(cur)]
+    while True:
+        dim = (0 if tmax[0] < tmax[2] else 2) if tmax[0] < tmax[1] else (1 if tmax[1] < tmax[2] else 2)   # <3>
+        cur[dim] += step[dim]; tmax[dim] += tdel[dim]
+        if (cur == end).all() or tmax.min() > L:                       # <4>
+            return out
+        out.append(tuple(cur))
+
+for o, p in (([0.05] * 3, [0.35, 0.05, 0.05]), ([0.05] * 3, [0.25, 0.27, 0.05]), ([0.01] * 3, [0.09] * 3)):
+    print(f"{o} -> {p}: crosses {[list(map(int, v)) for v in ray_voxels(o, p)]}")
+```
+1. A ray that starts and ends in one voxel crosses none: the end voxel is a hit, never free.
+2. The boundary ahead of the start point on axis `a`: the voxel's centre plus half a voxel in the direction of travel. Dividing by $d_a$ turns that distance on the axis into distance along the ray.
+3. OctoMap's tie rule: on equal distances the later axis wins. Ties are rare on real data but exact in hand examples, so the rule has to match to give the same voxels.
+4. The end voxel is not added: it gets a hit instead.
+
+The output is the hand calculation. The number of voxels a ray crosses, counting the start but not the end, equals the Manhattan distance between start and end voxel: one step per boundary.
+
+The lab's `ray_keys` does the same walk for many rays at once, vectorised over rays. Check yours against it on 2,000 real rays of one sweep (plumbing: Chapter 14's `returns` and `world` place the sweep, and each return's sensor origin comes from the same poses):
 
 ```{python}
 from labs.ch17 import carve as C
+from recon3d import spires as SP
+from labs.ch14.deskew import returns, world
 
-for o, p in (([0.05] * 3, [0.35, 0.05, 0.05]), ([0.05] * 3, [0.25, 0.27, 0.05]), ([0.01] * 3, [0.09] * 3)):
-    k, _ = C.ray_keys([o], [p])
-    print(f"{o} -> {p}: crosses {k.tolist()}")
+ts, T = SP.tum(SP.seq_dir("kb04") / "processed/trajectory/gt-tum.txt")
+sw = SP.Sweeps("kb04")
+
+def place_sweep(i):
+    p, t, r = returns(sw[i])
+    w = world(p, t, ts, T, "point"); o = (SP.interp(ts, T, t) @ SP.T_BASE_LIDAR)[:, :3, 3]
+    ok = np.isfinite(w[:, 0]); return o[ok], w[ok]
+
+o1, w1 = place_sweep(3000)
+sel = np.random.default_rng(0).choice(len(w1), 2000, replace=False)
+k_lab, r_lab = C.ray_keys(o1[sel], w1[sel])
+order = np.argsort(r_lab, kind="stable")                 # the lab's keys grouped by ray, walk order kept
+lab_by_ray = np.split(k_lab[order], np.searchsorted(r_lab[order], np.arange(1, len(sel))))
+same = sum([tuple(v) for v in lab_by_ray[j].tolist()] == [tuple(map(int, v)) for v in ray_voxels(o1[sel[j]], w1[sel[j]])]
+           for j in range(len(sel)))
+print(f"your ray walk and the lab's give the same voxels, in the same order, for {same} of {len(sel)} rays "
+      f"({len(k_lab):,} crossings)")
 ```
 
-The third ray stays inside one voxel and crosses none. The number of voxels a ray crosses, counting the start but not the end, equals the Manhattan distance between start and end voxel: one step per boundary.
-
-## Step 2. Log-odds, by hand {#ch17-step-logodds}
+## Step 2. Log-odds, by hand and in code {#ch17-step-logodds}
 
 OctoMap keeps for each voxel the log-odds $L = \log\frac{p}{1-p}$ of being occupied, and adds a fixed amount per observation (Hornung et al. 2013, Eq. 4): $\log\frac{0.7}{0.3} = +0.847$ for a hit, $\log\frac{0.4}{0.6} = -0.405$ for a ray passing through, clamped to $[\log\frac{0.1192}{0.8808}, \log\frac{0.971}{0.029}] = [-2.0, 3.511]$. By hand: five hits give $5 \times 0.847 = 4.24$, clamped to 3.511; three misses after that give $3.511 - 3 \times 0.405 = 2.295$, still occupied. The clamp is what lets a voxel change its mind quickly.
 
 ```{python}
+f32 = lambda q: np.float32(np.log(q / (1 - q)))
+LOCC, LFREE, LMIN, LMAX = f32(0.7), f32(0.4), f32(0.1192), f32(0.971)     # <1>
+
+def update(L, free, occ):
+    L[free] = np.clip(L[free] + LFREE, LMIN, LMAX)                          # <2>
+    L[occ] = np.clip(L[occ] + LOCC, LMIN, LMAX)
+
 L = np.zeros(1, np.float32)
 for _ in range(5):
-    C.update(L, [], [0])
-print("five hits:", L[0])
+    update(L, [], [0])
+print(f"five hits: {L[0]:.4f}")
 for _ in range(3):
-    C.update(L, [0], [])
-print("then three misses:", L[0])
+    update(L, [0], [])
+print(f"then three misses: {L[0]:.4f}")
 ```
+1. Single precision, as OctoMap stores log-odds in a `float`.
+2. `free` and `occ` are index arrays of voxels, each voxel at most once per sweep and never in both; Step 3 builds them.
 
 ::: {.callout-tip appearance="simple"}
 ## Predict before you run step 3
@@ -55,37 +115,44 @@ Without the upper clamp, how many misses would it take to make a voxel hit 50 ti
 
 ## Step 3. Carve a small real map {#ch17-step-carve}
 
-Take 300 consecutive sweeps. The map to filter is 5 cm voxel means (Chapter 16's control). For each sweep in time order: the voxels its rays cross get a miss, the voxels holding its end points get a hit, each voxel once per sweep, and a voxel with an end point in this sweep is never also counted free. Only voxels that hold an end point somewhere in the map are tracked, since free updates elsewhere cannot change the map:
+Take 300 consecutive sweeps. The map to filter is 5 cm voxel means (Chapter 16's control). For each sweep in time order: the voxels its rays cross get a miss, the voxels holding its end points get a hit, each voxel once per sweep, and a voxel with an end point in this sweep is never also counted free. Only voxels that hold an end point somewhere in the map are tracked, since free updates elsewhere cannot change the map. Your `ray_voxels` is too slow in pure Python for 10 million rays, so this step calls the lab's vectorised `ray_keys`, which Step 1 showed gives the same voxels.
 
 ```{python}
-from recon3d import spires as SP
-from labs.ch14.deskew import returns, world
 import labs.ch15.accumulate as A
 
-ts, T = SP.tum(SP.seq_dir("kb04") / "processed/trajectory/gt-tum.txt")
-sw = SP.Sweeps("kb04")
+def sweep_sets(o, w, tracked):
+    occ = np.unique(A.pack(np.floor(w / RES).astype(np.int64)))             # <1>
+    k, _ = C.ray_keys(o, w)
+    free = np.setdiff1d(np.unique(A.pack(k)), occ, assume_unique=True)     # <2>
+    i = np.searchsorted(tracked, free); i[i == len(tracked)] = 0
+    free_i = i[tracked[i] == free]                                         # <3>
+    return free_i, np.searchsorted(tracked, occ), len(k)
+```
+1. `A.pack` turns a voxel's three integers into one 64-bit key (21 bits each), so sets of voxels become sorted integer arrays.
+2. Free this sweep: crossed by some ray, and holding none of this sweep's end points.
+3. Keep only the free voxels that are tracked; `searchsorted` finds where each would sit, and the equality test says whether it is there.
+
+Plumbing: place the 300 sweeps, build the 5 cm map and the tracked voxels. Then run the loop twice in step, once with your `sweep_sets` and `update`, once with the lab's `sweep_update` and `update`:
+
+```{python}
 idx = range(3000, 3300)
-sweeps = []
-for i in idx:
-    p, t, r = returns(sw[i])
-    w = world(p, t, ts, T, "point"); o = (SP.interp(ts, T, t) @ SP.T_BASE_LIDAR)[:, :3, 3]
-    ok = np.isfinite(w[:, 0]); sweeps.append((o[ok], w[ok]))
+sweeps = [place_sweep(i) for i in idx]
 Wall = np.concatenate([w for _, w in sweeps])
 
-# the map: 5 cm voxel means, with return counts
-k5 = np.floor(Wall / 0.05).astype(np.int64)
+k5 = np.floor(Wall / 0.05).astype(np.int64)                 # the map: 5 cm voxel means, with return counts
 _, inv, n5 = np.unique(k5, axis=0, return_inverse=True, return_counts=True)
 inv = inv.ravel()
 P = np.stack([np.bincount(inv, Wall[:, j]) for j in range(3)], 1) / n5[:, None]
 
-# tracked 10 cm voxels: every voxel holding an end point
-tracked = np.unique(A.pack(np.floor(Wall / C.RES).astype(np.int64)))
-Lo = np.zeros(len(tracked), np.float32)
+tracked = np.unique(A.pack(np.floor(Wall / RES).astype(np.int64)))
+Lo, Lo_lab = np.zeros(len(tracked), np.float32), np.zeros(len(tracked), np.float32)
 crossed = 0
 for o, w in sweeps:
-    free_i, occ_i, nk = C.sweep_update(o, w, tracked)
-    C.update(Lo, free_i, occ_i); crossed += nk
-keep = Lo[np.searchsorted(tracked, A.pack(np.floor(P / C.RES).astype(np.int64)))] > 0
+    free_i, occ_i, nk = sweep_sets(o, w, tracked)
+    update(Lo, free_i, occ_i); crossed += nk
+    C.update(Lo_lab, *C.sweep_update(o, w, tracked)[:2])
+print(f"your log-odds and the lab's are equal on {(Lo == Lo_lab).sum():,} of {len(tracked):,} tracked voxels")
+keep = Lo[np.searchsorted(tracked, A.pack(np.floor(P / RES).astype(np.int64)))] > 0
 print(f"{len(Wall):,} returns, {crossed:,} voxel crossings, {len(tracked):,} tracked voxels")
 print(f"map: {len(P):,} points of 5 cm; carving keeps {keep.mean():.1%}")
 ```
@@ -117,17 +184,70 @@ Carving removes far more than moving people: on these 300 sweeps it takes out 30
 
 Removing the same number of points by their return count does better on both measures here, precision 0.783 and recall 0.728. Random removal leaves precision at 0.727, as it should, and costs recall less than carving does.
 
-## Step 5. What the lab found {#ch17-step-lab}
+## Step 5. Your turn: what the clamp buys {#ch17-step-clamp}
 
-On the full walk the lab measured, against the 5 cm control (precision 0.553, recall 0.905):
+Answer the question before Step 3 with your `update`. Hit a voxel 50 times, then pass rays through it until its log-odds drops to 0 or below, once with the clamp and once without it. Predict first: how many misses in each case?
 
-| filter | precision | recall |
-|---|---|---|
-| carving (OctoMap defaults, 10 cm) | 0.655 | 0.767 |
-| remove the voxels with fewest returns, as many points | 0.751 | 0.842 |
-| remove as many points at random | 0.553 | 0.848 |
+```python
+def misses_to_free(clamp):
+    lo, hi = (LMIN, LMAX) if clamp else (-np.inf, np.inf)
+    L = np.zeros(1, np.float32)
+    for _ in range(50):
+        L[:] = ...                                     # gap 1: a hit, clamped to [lo, hi]
+    n = 0
+    while L[0] > 0:
+        L[:] = ...; n += 1                             # gap 2: a miss
+    return n
+
+print(f"with the clamp: {misses_to_free(True)} misses; without: {misses_to_free(False)}")
+```
+
+::: {.callout-note collapse="true"}
+## Solution and its output
+
+```{python}
+def misses_to_free(clamp):
+    lo, hi = (LMIN, LMAX) if clamp else (-np.inf, np.inf)
+    L = np.zeros(1, np.float32)
+    for _ in range(50):
+        L[:] = np.clip(L + LOCC, lo, hi)
+    n = 0
+    while L[0] > 0:
+        L[:] = np.clip(L + LFREE, lo, hi); n += 1
+    return n
+
+print(f"after 50 hits: clamped {min(50 * LOCC, LMAX):.3f}, unclamped {50 * LOCC:.3f}")
+print(f"with the clamp: {misses_to_free(True)} misses; without: {misses_to_free(False)}")
+```
+
+Fifty hits take the unclamped log-odds to 42.365; it then needs 105 misses to fall to zero, ten and a half seconds of a 10 Hz sensor seeing through the voxel every sweep. With the clamp the voxel stops at 3.511 and 9 misses free it. That is the trade the upper clamp makes: a voxel seen for a long time can still be emptied quickly when something leaves, at the price of forgetting how long it was seen.
+
+:::
+
+## Step 6. What the lab found {#ch17-step-lab}
+
+The lab carves the whole walk (every covered sweep, OctoMap's defaults, 10 cm) and runs the same two comparison filters. Its records:
+
+```{python}
+import json
+from pathlib import Path
+cv = json.loads(Path("results/ch17/carve/full/carve.json").read_text())
+bl = json.loads(Path("results/ch17/baseline/full/baseline.json").read_text())
+print(f"K1 {cv['K1']['PASS']} (ray walk), K2 {cv['K2']['PASS']} (log-odds), A1 {cv['A1']['PASS']}: {cv['A1']['rays_cast']:,} rays, {cv['A1']['crossings']:,} crossings")
+for k, name in (("points", "control (5 cm points)"), ("carved", "carving"), ("count", "fewest returns removed"), ("random", "random removal")):
+    x = bl["scores"][k]; print(f"{name:23s} {x['samples']:11,} points  precision {x['precision']:.3f}  recall {x['recall']:.3f}")
+for k in ("thin", "vegetated"):
+    c = cv["classes"][k]; print(f"recall of the survey's {k} class: {c['control']:.3f} -> {c['carved']:.3f} after carving")
+```
 
 A filter that only counts returns beats carving on both measures. Free space does remove passers-by, but most of what carving removes on this walk is sparse, oblique returns, and those are removed more cheaply and with less damage by their count. Carving also costs most where structure is small: recall of the survey's thin class fell from 0.584 to 0.263 and of vegetation from 0.828 to 0.633. Section 17.4 gives the paired standard errors.
+
+## Predict before you run
+
+- On the whole walk, will carving remove a larger or smaller share of the control's points than the 30 % of Step 3?
+- Will random removal lower precision, raise it, or leave it where it was?
+
+## Run the full lab {#ch17-step-full}
 
 ```bash
 python -m labs.ch17.carve runs/ch17/carve runs/ch01 runs/ch05/classify --smoke

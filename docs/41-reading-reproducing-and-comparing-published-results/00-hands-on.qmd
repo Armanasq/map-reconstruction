@@ -1,0 +1,94 @@
+---
+title: "Hands-on: one trajectory, seven scores"
+subtitle: "Chapter 41 · Reading, reproducing and comparing published results"
+---
+
+```{python}
+#| include: false
+exec(open("../_setup.py").read())
+```
+
+This page takes the dataset's VILENS-SLAM trajectory, for which a published number exists, and scores it the ways papers do. It then checks the scoring against a case whose answer is known by hand, and ends with the lab's table for five trajectories. Every output was printed by the cell above it on the course machine.
+
+```{mermaid}
+flowchart LR
+  E["estimate"] --> A["associate<br/>interpolate / nearest"]
+  R["reference"] --> A
+  A --> L["align<br/>SE(3) / Sim(3) / first pose"]
+  L --> S["statistic<br/>RMSE / median"]
+  S --> N["one number"]
+```
+
+## Step 1. Reproduce the published number {#ch41-step-p1}
+
+```{python}
+from labs.ch41 import protocol as PR
+from recon3d import spires as SP
+
+ref = SP.tum(SP.seq_dir("kb04") / "processed/trajectory/gt-tum.txt")
+te, Te = SP.tum(SP.seq_dir("kb04") / "processed/trajectory/vilens-slam-tum.txt")
+print(f"VILENS-SLAM: {len(te)} poses at {1 / np.median(np.diff(te)):.1f} Hz; reference: {len(ref[0])} poses at {1 / np.median(np.diff(ref[0])):.1f} Hz")
+v = PR.variants(ref, te, Te)
+print(f"course protocol (A): ATE {v['A']['ate_m']:.3f} m over {v['A']['poses']} poses; Tao et al. (2025), Table 3: 0.16 m")
+```
+
+## Step 2. The same trajectory, scored seven ways {#ch41-step-variants}
+
+```{python}
+names = dict(A="reference interpolated, SE(3), RMSE", B="Sim(3) alignment", C="nearest timestamp within 0.01 s", D="estimate interpolated at reference times",
+             E="first pose only, no fit", F="median instead of RMSE", G="LiDAR frame instead of base")
+for k, n in names.items():
+    print(f"{k}  {n:42s} {v[k]['ate_m']:6.3f} m  ({v[k]['poses']} poses)")
+```
+
+Five of the other six choices stay within 1.3 cm of the course's 0.155 m. One does not: placing the first pose instead of fitting all of them gives 2.227 m, fourteen times more. The median, 0.142 m, is lower than the RMSE because a few large errors weigh more in a mean of squares.
+
+## Step 3. Where the errors are {#ch41-step-time}
+
+```{python}
+#| label: fig-ch41-hands-time
+#| fig-cap: "Position error of VILENS-SLAM along the walk after least-squares alignment (A) and after placing the first pose only (E)."
+from labs.ch28 import odom as O
+G = SP.interp(ref[0], ref[1], te); ok = np.isfinite(G[:, 0, 0]); g, x = G[ok, :3, 3], Te[ok, :3, 3]
+R, t = O.umeyama(g, x); eA = np.linalg.norm(g - (x @ R.T + t), axis=1)
+i0 = int(np.nonzero(ok)[0][0]); A0 = G[i0] @ np.linalg.inv(Te[i0]); eE = np.linalg.norm(g - np.einsum("ij,njk->nik", A0, Te[ok])[:, :3, 3], axis=1)
+plt.plot(te[ok] - te[ok][0], eA, lw=1.2, label="A: least squares"); plt.plot(te[ok] - te[ok][0], eE, lw=1.2, label="E: first pose")
+plt.yscale("log"); plt.xlabel("s"); plt.ylabel("position error (m)"); plt.legend(fontsize=8); plt.show()
+print(f"E: error {eE[0]:.3f} m at the first pose, {eE[-1]:.2f} m at the last; A: median {np.median(eA):.3f} m, largest {eA.max():.3f} m")
+```
+
+After least squares the error stays between about 2 cm and 33 cm along the whole walk. Placed on its first pose, the trajectory starts exact, rises to about 4 m four times, and falls back between the rises, ending 0.16 m off. Before reading on, think about which kind of error at the first pose would produce that pattern on a walk that loops around a quadrangle; Exercise 3 tests one answer.
+
+## Step 4. A case with a known answer {#ch41-step-p2}
+
+Scale the reference by 1.01 about its centroid, turn it and shift it. A similarity alignment must undo it exactly; a rigid one cannot undo the scale and must leave 1 % of the RMS distance from the centroid:
+
+```{python}
+p2 = PR.check_p2(ref)
+print(f"Sim(3) residual {p2['B_m']:.1e} m; SE(3) residual {p2['A_m']:.6f} m, hand calculation {p2['A_expected_m']:.6f} m; PASS {p2['PASS']}")
+```
+
+## Step 5. Five trajectories {#ch41-step-table}
+
+```{python}
+import json
+r = json.loads(Path("results/ch41/protocol.json").read_text())
+print(f"{'trajectory':24s}" + "".join(f"{k:>8s}" for k in "ABCDEFG"))
+for name, v_ in r["trajectories"].items():
+    print(f"{name:24s}" + "".join(f"{v_[k]['ate_m']:8.3f}" for k in "ABCDEFG"))
+for k in "AF":
+    print(k, "ranking:", " < ".join(r["rankings"][k]))
+```
+
+The order of the five trajectories is the same under every variant but two. Placing the first pose (E) puts the LiDAR-inertial trajectory ahead of VILENS-SLAM, and the median (F) puts it ahead of itself after loop closure: the two have the same median, 0.112 m, and loop closure only removed the large errors. A paper that reports one of these numbers without the protocol leaves its reader unable to tell which ranking it is.
+
+## Predict before you run
+
+- VILENS-SLAM gives a pose about once a second on this walk, the reference twenty times a second. Which variant would you expect to change most if the reference were not interpolated?
+- Loop closure removes large errors and leaves small ones. Which statistic shows its benefit, and which hides it?
+
+## Run the full lab {#ch41-step-full}
+
+```bash
+python -W error -m labs.ch41.protocol runs/ch41
+```

@@ -130,13 +130,11 @@ for check in (False, True):
 On real voxels, the Gaussian mean, the mixture and the $t$ model will give different $\mu_v$. Will the mixture make the map more accurate against the survey, or less?
 :::
 
-## Step 4. Distances that real voxels receive {#ch21-step-real}
+## Step 4. EM for every voxel at once {#ch21-step-real}
 
-Fuse 100 sweeps of a 10 m square with Chapter 18's projective rule, keep every update with its voxel, and look at a voxel that many rays crossed:
+Plumbing first: fuse 100 sweeps of a 10 m square with Chapter 18's projective rule (`F.updates`) and keep every update with the number of its voxel. Nothing in this cell is the method.
 
 ```{python}
-#| label: fig-ch21-hands-voxel
-#| fig-cap: "The signed distances one real 5 cm voxel received, with the Gaussian mean and the mixture's mu marked."
 from recon3d import spires as SP
 from labs.ch14.deskew import returns, world
 from labs.ch18 import fusion as F
@@ -153,19 +151,93 @@ for i in range(3000, 3100):
     Ps.append(w[m]); Os.append(oo[m])
 k, dd, _ = F.updates(np.concatenate(Os), np.concatenate(Ps), "proj")
 key, invv, cnt = np.unique(A.pack(k), return_inverse=True, return_counts=True)
-invv = invv.ravel()
-print(f"{len(dd):,} updates in {len(key):,} voxels; median {np.median(cnt):.0f}, max {cnt.max()} per voxel")
-g = EM.gauss(invv, dd, len(key))
-mx = EM.em_mix(invv, dd, len(key), g, sigma=0.02, free_sigma=False)
-print(f"mixture: shared pi {mx['pi']:.3f}, {mx['iterations']} iterations")
-shift = np.abs(mx["mu"] - g)
+invv = invv.ravel(); nvx = len(key)
+print(f"{len(dd):,} updates in {nvx:,} voxels; median {np.median(cnt):.0f}, max {cnt.max()} per voxel")
+```
+
+In the map every voxel $v$ has its own surface position $\mu_v$, while $\sigma$ and $\pi$ are shared. Step 3 showed why $\sigma$ cannot be left free here, so it is fixed at 2 cm, as in the lab. The E-step is unchanged except that each distance is compared with its own voxel's $\mu_v$. The M-step for $\mu_v$ uses only that voxel's distances:
+
+$$\mu_v = \frac{\sum_{i \in v} r_i d_i}{\sum_{i \in v} r_i}, \qquad \pi = \frac1n \sum_i r_i .$$
+
+```{python}
+def em_voxels(inv, d, nv, mu, sigma=0.02, pi=0.9, iters=300, tol=1e-10):
+    mu = mu.copy(); ll = []
+    for it in range(iters):
+        lg = np.log(pi) - 0.5 * np.log(2 * np.pi * sigma ** 2) - 0.5 * (d - mu[inv]) ** 2 / sigma ** 2   # <1>
+        s = np.logaddexp(lg, np.log1p(-pi) - np.log(2 * T))
+        r = np.exp(lg - s); ll.append(s.sum())
+        R0 = np.bincount(inv, r, nv); R1 = np.bincount(inv, r * d, nv)                                  # <2>
+        ok = R0 > 0; mu[ok] = R1[ok] / R0[ok]                                                            # <3>
+        pi = min(R0.sum() / len(d), 1 - 1e-12)
+        if it and ll[-1] - ll[-2] < tol * abs(ll[-1]):
+            break
+    return mu, pi, r, np.array(ll)
+
+g = np.bincount(invv, dd, nvx) / cnt                     # the Gaussian model: each voxel's plain mean
+mu_y, pi_y, r_y, ll_y = em_voxels(invv, dd, nvx, g)
+print(f"your EM: shared pi {pi_y:.4f}, {len(ll_y)} iterations, log-likelihood never fell: {EM.monotone(ll_y)}")
+```
+1. `mu[inv]` gives each distance its own voxel's current surface position.
+2. `bincount` with weights sums $r_i$ and $r_i d_i$ voxel by voxel.
+3. A voxel whose distances all have $r_i = 0$ would divide by zero; it keeps its old $\mu_v$. The lab does the same.
+
+Now the lab's version on the same updates, with the same start, $\sigma$ and stopping rule. Compare first after a fixed number of iterations, with the stopping rule switched off in both (`tol=-np.inf`), then at convergence:
+
+```{python}
+for n_it in (5, 20):
+    a, pa, _, _ = em_voxels(invv, dd, nvx, g, iters=n_it, tol=-np.inf)
+    EM.MAXIT, EM.TOL = n_it, -np.inf                                           # the lab's iteration cap and tolerance
+    b = EM.em_mix(invv, dd, nvx, g, sigma=0.02, free_sigma=False)
+    EM.MAXIT, EM.TOL = 300, 1e-10
+    dmu = np.abs(a - b["mu"])
+    print(f"after {n_it:2d} iterations: mu_v agree to 1e-9 m in {(dmu < 1e-9).sum():,} of {nvx:,} voxels, "
+          f"largest difference {dmu.max():.1e} m; pi differs by {abs(pa - b['pi']):.1e}")
+mx = EM.em_mix(invv, dd, nvx, g, sigma=0.02, free_sigma=False)
+diff = np.abs(mx["mu"] - mu_y)
+print(f"converged: lab {mx['iterations']} iterations, shared pi {mx['pi']:.4f}; yours {len(ll_y)}, {pi_y:.4f}")
+print(f"mu_v differ by more than 1e-6 m in {(diff > 1e-6).sum()} voxels, by more than 1 cm in {(diff > 0.01).sum()}; largest {diff.max() * 100:.1f} cm")
+```
+
+After 5 iterations your $\mu_v$ and the lab's agree in every voxel to $4.6 \times 10^{-15}$ m: the same arithmetic, with the sums taken in a different order. After 20 iterations 45 voxels differ, by up to 9.2 cm, and the shared $\pi$ by $1.2 \times 10^{-7}$. At convergence the two runs stop at different iterations, 243 and 232; 34 voxels differ by more than 1 cm, the largest by 20.8 cm, and all but 84 agree to $10^{-6}$ m. So the two implementations compute the same thing, and the gap at convergence grows from rounding of order $10^{-15}$ between iterations 5 and 20, in a few voxels. Section 21.3 found the same sensitivity on the lab's own run, and its cause test (`labs/ch21/diag_split.py`) traced it to voxels whose distances support two positions and which switch between them when the shared $\pi$ moves. This page does not repeat that test on these voxels.
+
+```{python}
+#| label: fig-ch21-hands-voxel
+#| fig-cap: "The signed distances one real 5 cm voxel received, with the Gaussian mean and the mixture's mu marked."
+shift = np.abs(mu_y - g)
 print(f"|mixture mu - mean|: median {np.median(shift) * 1000:.2f} mm, 99th pct {np.percentile(shift, 99) * 1000:.1f} mm")
 v = int(np.argmax(cnt * (shift > np.percentile(shift, 90))))
 plt.hist(dd[invv == v] * 1000, bins=40)
 plt.axvline(g[v] * 1000, c="k", label=f"mean {g[v] * 1000:.1f} mm")
-plt.axvline(mx["mu"][v] * 1000, c="#f47230", label=f"mixture {mx['mu'][v] * 1000:.1f} mm")
+plt.axvline(mu_y[v] * 1000, c="#f47230", label=f"mixture {mu_y[v] * 1000:.1f} mm")
 plt.xlabel("signed distance (mm)"); plt.ylabel("updates"); plt.legend(); plt.show()
 ```
+
+Most voxels hardly move: the median shift from the plain mean is 1.52 mm. A few move a lot, 59.3 mm at the 99th percentile. The figure shows the voxel with the most updates among the tenth that moved most.
+
+## Step 5. Your turn: which distances does the mixture call junk? {#ch21-step-junk}
+
+The responsibilities `r_y` from your last E-step say, for every update, how likely it came from the surface. Count the share of updates with $r < 0.5$, that the mixture treats as junk more than as surface, and compare it with $1 - \pi$. Then do the same for the one voxel of the figure.
+
+Predict first: is the share of updates with $r < 0.5$ larger or smaller than $1 - \pi$?
+
+```python
+junk = ...                                       # gap 1: updates the mixture calls junk
+print(f"r < 0.5: {junk.mean():.2%} of all updates; 1 - pi = {1 - pi_y:.2%}")
+print(f"in the voxel of the figure: {...} of {cnt[v]} updates")   # gap 2
+```
+
+::: {.callout-note collapse="true"}
+## Solution and its output
+
+```{python}
+junk = r_y < 0.5
+print(f"r < 0.5: {junk.mean():.2%} of all updates; 1 - pi = {1 - pi_y:.2%}")
+print(f"in the voxel of the figure: {junk[invv == v].sum()} of {cnt[v]} updates")
+```
+
+13.86 % of the updates have $r < 0.5$, fewer than $1 - \pi = 20.20$ %. The two count different things. $1 - \pi$ is the mean of $1 - r$ over all updates, so it counts partial junk: an update with $r = 0.7$ adds 0.3 to it and nothing to the count of $r < 0.5$. In the voxel of the figure, 28 of its 130 updates are more junk than surface.
+
+:::
 
 ## Run the full lab {#ch21-step-full}
 
@@ -175,14 +247,19 @@ EM_THREADS=8 python -W error -m labs.ch21.em runs
 python -m labs.ch21.diag_split runs
 ```
 
-On Chapter 20's 50 m region (712 million updates in 14.7 million voxels), every check passed: the synthetic recoveries (K1), the Gaussian equal to Chapter 18's fusion to $10^{-9}$ m (K2), no fall of any likelihood or bound (K3). The prediction that the robust models would move precision and recall by less than 0.01 failed:
+The lab's records of the full run:
 
-| model | precision | recall | median vertex error | precision vs Gaussian (se) |
-|---|---|---|---|---|
-| Gaussian (Chapter 18's mean) | 0.629 | 0.860 | 35.9 mm | |
-| Gaussian + uniform, EM | 0.611 | 0.876 | 38.6 mm | −0.018 (0.001) |
-| Student $t$, ECME | 0.618 | 0.871 | 37.6 mm | −0.011 (0.001) |
-| variational mixture | 0.607 | 0.872 | 45.4 mm | −0.022 (0.001) |
-| online mixture, one pass | 0.527 | 0.854 | 54.1 mm | −0.102 (0.009) |
+```{python}
+import json
+r = json.loads(Path("results/ch21/em/full/em.json").read_text())
+print(f"updates {r['A1']['updates']:,}; checks K1 {r['K1']['PASS']}, K2 {r['K2']['PASS']} ({r['K2']['max_m']:.1e} m), K3 {r['K3']['PASS']}; "
+      f"VB coverage {r['coverage']['coverage']:.1%}")
+print(f"{'model':8s} {'precision':>9s} {'recall':>7s} {'median error':>13s} {'precision vs Gaussian (se)':>27s}")
+for k, m in r["models"].items():
+    vs = "" if k == "gauss" else f"{m['d_precision']:+.3f} ({m['se_precision']:.3f})"
+    print(f"{k:8s} {m['precision']:9.3f} {m['recall']:7.3f} {m['median_mm']:10.1f} mm {vs:>27s}")
+```
 
-The robust models mesh more surface (recall up by 0.010 to 0.016) and place it slightly worse. Down-weighting the distances far from a voxel's bulk keeps voxels that the mean would have pushed past zero, and the extra surface is less accurate. The variational model's 95 % intervals covered the true $\mu$ in 92.2 % of synthetic voxels, below 95 %, as mean-field approximations are known to be.
+On Chapter 20's 50 m region (712 million updates), every check passed: the synthetic recoveries (K1), the Gaussian equal to Chapter 18's fusion to $10^{-9}$ m (K2), no fall of any likelihood or bound (K3). Here `gauss` is Chapter 18's mean, `mix` the Gaussian plus uniform fitted by EM, `t` the Student $t$ by ECME, `vb` the variational mixture and `online` the mixture fitted in one pass. The prediction that the robust models would move precision and recall by less than 0.01 failed: precision fell by 0.011 to 0.022 for the three batch fits and by 0.102 for the online one.
+
+The three batch fits mesh more surface (recall up by 0.011 to 0.016) and place it slightly worse. Which voxels carry the change is not tested on this page. The variational model's 95 % intervals covered the true $\mu$ in 92.2 % of synthetic voxels, below 95 %, as mean-field approximations are known to be.

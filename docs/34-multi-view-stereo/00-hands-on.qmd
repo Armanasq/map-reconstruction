@@ -1,0 +1,275 @@
+---
+title: "Hands-on: a plane sweep in NumPy, checked against the LiDAR"
+subtitle: "Chapter 34 · Multi-view stereo"
+---
+
+```{python}
+#| include: false
+exec(open("../_setup.py").read())
+```
+
+On this page you write a plane sweep (Section 34.1) in NumPy and compute one depth map on the CPU, at a quarter of the image resolution. You check the sweep on a scene whose depth you know, then against the LiDAR sweep taken at the same moment, and then add the lab's refinement between planes yourself. The lab does the same at full resolution on the GPU for all 1,007 images and fuses the results (Section 34.5).
+
+```{mermaid}
+flowchart LR
+  A["reference image<br/>+ 4 neighbours"] --> B["warp each neighbour<br/>onto 64 depth planes"]
+  B --> C["ZNCC over 7 x 7<br/>windows"]
+  C --> D["best 2 of 4,<br/>best plane"]
+  D --> E["depth map<br/>+ score"]
+  E --> F{"LiDAR depth<br/>same moment"}
+```
+
+## Step 1. Poses in metres and a reference with neighbours {#ch34-step-poses}
+
+Plumbing first; nothing in this cell is the method. The benchmark's COLMAP poses are in an arbitrary scale. The similarity that aligns their centres with the reference trajectory gives metres (no survey is read).
+
+```{python}
+from labs.ch35 import nvs
+
+fr = nvs.frames(); (s, Rm, t), fit = nvs.to_survey(fr)
+print(f"{len(fr)} images; scale {fit['scale']:.4f}, centre RMS {fit['rms_m'] * 100:.2f} cm")
+
+def camera_from_world(f):
+    Rw = Rm @ f["c2w"][:3, :3]; Cw = s * Rm @ f["c2w"][:3, 3] + t
+    T = np.eye(4); T[:3, :3] = Rw.T; T[:3, 3] = -Rw.T @ Cw
+    return T
+
+poses = np.array([camera_from_world(f) for f in fr])
+C = np.array([-P[:3, :3].T @ P[:3, 3] for P in poses]); A = poses[:, 2, :3]
+
+i = 300
+d = np.linalg.norm(C - C[i], axis=1); ang = np.degrees(np.arccos(np.clip(A @ A[i], -1, 1)))
+c = np.nonzero((d >= 0.3) & (d <= 3.0) & (ang < 30))[0]; nb = c[np.argsort(d[c])][:4]
+print(f"reference {i}, camera {fr[i]['cam']}; neighbours {nb.tolist()}")
+print(f"baselines {np.round(d[nb], 2).tolist()} m, axis angles {np.round(ang[nb], 1).tolist()} deg")
+```
+
+The scale of 10.5055 turns the benchmark's units into metres, and the camera centres then sit 1.66 cm (RMS) from the reference trajectory. Image 300 has four neighbours between 0.99 and 2.18 m away, all looking within 4.3° of its own direction: wide enough baselines to triangulate, similar enough views for windows to match.
+
+## Step 2. Quarter resolution {#ch34-step-small}
+
+Averaging 4 × 4 blocks divides the focal length by 4 and moves the principal point by the half-pixel convention: a pixel centre at $u$ becomes $(u + 0.5)/4 - 0.5$.
+
+```{python}
+from PIL import Image
+
+F = 4
+def small(f):
+    g = np.asarray(Image.open(f["path"]).convert("L"), np.float64) / 255
+    h, w = g.shape[0] // F * F, g.shape[1] // F * F
+    g = g[:h, :w].reshape(h // F, F, w // F, F).mean((1, 3))
+    K = f["K"].copy(); K[:2] /= F
+    K[0, 2] = (f["K"][0, 2] + 0.5) / F - 0.5; K[1, 2] = (f["K"][1, 2] + 0.5) / F - 0.5
+    return g, K
+
+ref, Kr = small(fr[i]); H, W = ref.shape; srcs = [small(fr[j]) for j in nb]
+print(f"reference {W} x {H} px, focal length {Kr[0, 0]:.1f} px")
+```
+
+At 250 × 133 px and a focal length of 67 px, a 1 m baseline moves a point at 10 m by about 6.7 px between images, enough to resolve depth.
+
+## Step 3. ZNCC by box filters, checked by hand {#ch34-step-zncc}
+
+The score of Section 34.1 over every 7 × 7 window at once, from five box filters:
+
+```{python}
+from scipy.ndimage import uniform_filter
+
+def zncc(a, b, w=7):
+    ma, mb = uniform_filter(a, w), uniform_filter(b, w)            # <1>
+    cov = uniform_filter(a * b, w) - ma * mb                        # <2>
+    va = uniform_filter(a * a, w) - ma ** 2; vb = uniform_filter(b * b, w) - mb ** 2
+    return cov / np.sqrt(np.maximum(va * vb, 1e-12))               # <3>
+
+rng = np.random.default_rng(0); b = 0.7 * ref + 0.1 + 0.02 * rng.standard_normal(ref.shape)
+Z = zncc(ref, b); y, x = 60, 120
+pa, pb = ref[y - 3:y + 4, x - 3:x + 4].ravel(), b[y - 3:y + 4, x - 3:x + 4].ravel()
+print(f"box filters {Z[y, x]:.6f}, direct {np.corrcoef(pa, pb)[0, 1]:.6f}")
+print(f"gain and offset alone: {zncc(ref, 0.7 * ref + 0.1)[y, x]:.6f}")
+```
+1. `uniform_filter(a, 7)` is the mean of `a` over the 7 × 7 window centred on each pixel, for all pixels at once
+2. Covariance as mean of the product minus product of the means; the variances the same way
+3. The floor of $10^{-12}$ keeps a flat window (variance 0) from dividing by zero; such a window scores 0
+
+The box-filter score equals the direct correlation coefficient of the window to six decimals, and a pure change of gain and offset scores exactly 1. That invariance is why ZNCC tolerates the exposure differences between cameras.
+
+## Predict before you run step 4 {#ch34-predict}
+
+::: {.callout-tip appearance="simple"}
+64 planes uniform in inverse depth from 1 to 100 m are $\Delta(1/z) = 0.99/63 = 0.0157$ m⁻¹ apart. At 5.5 m that is a relative depth step of $z\,\Delta(1/z) = 8.6\,\%$. If the best plane is always the nearest one to the truth, what median relative error do you expect against the LiDAR?
+:::
+
+## Step 4. Write the sweep {#ch34-step-sweep}
+
+For each of 64 depths $z$, every reference pixel's ray is cut at depth $z$, the point is carried into each neighbour with the relative pose and projected, and the neighbour's image is read there (bilinear). If $z$ is the true depth of the pixel, the window around it in the warped neighbour looks like the window in the reference, and the ZNCC is high. Each pixel keeps the mean of its best two neighbours' scores, so that one neighbour that cannot see the point does not spoil it, and the plane with the highest score wins.
+
+```{python}
+from scipy.ndimage import map_coordinates
+
+def sweep(n_planes, srcs):
+    zs = 1 / np.linspace(1.0, 0.01, n_planes)                                           # <1>
+    v, u = np.mgrid[0:H, 0:W]; rays = np.stack([u, v, np.ones_like(u)], -1) @ np.linalg.inv(Kr).T   # <2>
+    S = np.full((n_planes, len(nb), H, W), -1.0)
+    for k, z in enumerate(zs):
+        for m, j in enumerate(nb):
+            T = poses[j] @ np.linalg.inv(poses[i]); g, K = srcs[m]                      # <3>
+            Y = (rays * z) @ T[:3, :3].T + T[:3, 3]
+            uu = K[0, 0] * Y[..., 0] / Y[..., 2] + K[0, 2]; vv = K[1, 1] * Y[..., 1] / Y[..., 2] + K[1, 2]
+            wp = map_coordinates(g, [vv, uu], order=1, mode="constant", cval=np.nan)    # <4>
+            ok = np.isfinite(wp) & (Y[..., 2] > 0)
+            S[k, m] = np.where(uniform_filter(ok.astype(float), 7) > 0.999, zncc(ref, np.where(ok, wp, 0)), -1)   # <5>
+    best2 = np.sort(S, axis=1)[:, -2:].mean(1)                                           # <6>
+    return zs, best2
+
+zs64, vol64 = sweep(64, srcs)
+depth, score = zs64[vol64.argmax(0)], vol64.max(0); keep = score >= 0.5
+print(f"kept {keep.mean():.3f} of pixels (score >= 0.5); median kept depth {np.median(depth[keep]):.2f} m")
+```
+1. Planes uniform in inverse depth from 1 to 100 m: near planes close together, far ones far apart, which spaces them about evenly in pixel shift
+2. `rays` holds $K^{-1}(u, v, 1)^\top$ for every pixel: the point at depth 1 on its ray. Times $z$ it is the point on the plane
+3. `T` carries points from the reference camera's frame to the neighbour's: $T_{j} T_{i}^{-1}$, both camera from world
+4. `map_coordinates` takes (row, column) coordinates; outside the image it returns NaN, which marks the pixel as unseen
+5. A window that is not wholly inside the neighbour scores −1, the worst possible, so it cannot win
+6. Sorting along the neighbour axis and averaging the last two is the mean of the best two scores
+
+84.4 % of the pixels have a best score of at least 0.5, with a median depth of 5.47 m.
+
+```{python}
+#| label: fig-ch34-hands-sweep
+#| fig-cap: "Reference image at quarter resolution, its plane-sweep depth where the score is at least 0.5, and the best score."
+fig, ax = plt.subplots(1, 3, figsize=(10, 2.2))
+ax[0].imshow(ref, cmap="gray"); ax[0].set_title("reference")
+im = ax[1].imshow(np.where(keep, depth, np.nan), cmap="viridis", vmin=1, vmax=40); ax[1].set_title("depth (m)")
+fig.colorbar(im, ax=ax[1], fraction=0.03)
+im = ax[2].imshow(score, cmap="magma", vmin=-0.2, vmax=1); ax[2].set_title("best ZNCC"); fig.colorbar(im, ax=ax[2], fraction=0.03)
+for a in ax:
+    a.axis("off")
+plt.show()
+```
+
+Before trusting the depth map, give the sweep a scene whose depth you know. Make each neighbour's image from the reference image itself, as if everything it sees lay on one plane of the sweep: for every neighbour pixel, intersect its ray with that plane, project the point into the reference image and read the reference there. On that scene the sweep should return the depth of that plane at nearly every pixel it keeps. Try two planes: number 20, at 1.46 m, nearer than two of the neighbours are to the reference camera, and number 50, at 4.67 m, the plane nearest the median depth of Step 4. The cell also counts, for every pixel, how many of the four neighbours see its point on the plane, because a neighbour that stands beyond the plane cannot.
+
+```{python}
+def plane_world(z0):
+    out = []
+    for m, j in enumerate(nb):
+        g, K = srcs[m]; T = poses[j] @ np.linalg.inv(poses[i]); R, t = T[:3, :3], T[:3, 3]
+        v, u = np.mgrid[0:g.shape[0], 0:g.shape[1]]
+        d = np.stack([u, v, np.ones_like(u)], -1) @ np.linalg.inv(K).T @ R           # <1>
+        lam = (z0 + (R.T @ t)[2]) / d[..., 2]                                       # <2>
+        X = lam[..., None] * d - R.T @ t
+        uu = Kr[0, 0] * X[..., 0] / X[..., 2] + Kr[0, 2]; vv = Kr[1, 1] * X[..., 1] / X[..., 2] + Kr[1, 2]
+        out.append((np.nan_to_num(map_coordinates(ref, [vv, uu], order=1, mode="constant", cval=np.nan)), K))   # <3>
+    return out
+
+def n_seeing(z0):                                          # how many neighbours see the plane point of each pixel
+    v, u = np.mgrid[0:H, 0:W]; X = (np.stack([u, v, np.ones_like(u)], -1) @ np.linalg.inv(Kr).T) * z0; n = 0
+    for m, j in enumerate(nb):
+        g, K = srcs[m]; T = poses[j] @ np.linalg.inv(poses[i]); Y = X @ T[:3, :3].T + T[:3, 3]
+        uu = K[0, 0] * Y[..., 0] / Y[..., 2] + K[0, 2]; vv = K[1, 1] * Y[..., 1] / Y[..., 2] + K[1, 2]
+        n = n + ((Y[..., 2] > 0) & (uu >= 0) & (vv >= 0) & (uu < g.shape[1] - 1) & (vv < g.shape[0] - 1))
+    return n
+
+for idx in (20, 50):
+    z0 = zs64[idx]; _, vol_k = sweep(64, plane_world(z0))
+    d_k, keep_k = zs64[vol_k.argmax(0)], vol_k.max(0) >= 0.5; hit = d_k == z0
+    print(f"plane {idx} at {z0:.2f} m: {keep_k.sum():,} pixels kept; {hit[keep_k].mean():.1%} on the true plane, "
+          f"{np.mean(np.abs(np.searchsorted(-1 / zs64, -1 / d_k[keep_k]) - idx) <= 1):.1%} within one plane")
+    nv = n_seeing(z0)
+    for c in range(2, 5):
+        sel = keep_k & (nv == c)
+        if sel.sum():
+            print(f"    seen by {c} of 4 neighbours: {sel.sum():6,} pixels, {hit[sel].mean():.1%} on the true plane")
+```
+1. The neighbour's pixel rays, rotated into the reference frame: $R^\top K^{-1}(u, v, 1)^\top$
+2. A point on that ray is $\lambda\,\mathbf d - R^\top\mathbf t$ in the reference frame. Its depth is $z_0$ when $\lambda d_z - (R^\top\mathbf t)_z = z_0$
+3. Pixels whose point falls outside the reference image become 0, a flat region that cannot score
+
+On plane 50 the sweep returns the true plane at 91.9 % of the pixels it keeps, and lands within one plane of it at 97.1 %. How well it does depends on how many neighbours see the plane: 98.4 % where all four do, 96.7 % where three do, 81.8 % where only two do. Plane 20 is seen by two neighbours at most pixels and never by four, and there the share falls to 67.0 %. So the sweep does what it should where the scene gives it four views; with two views it misses one pixel in five even on a perfect scene. Why two views fare so much worse than three was not tested on this page.
+
+## Step 5. Against the LiDAR {#ch34-step-lidar}
+
+The LiDAR sweep nearest in time, de-skewed with the reference trajectory (Chapter 14), projected into the reference camera:
+
+```{python}
+from recon3d import spires as SP
+
+sw = SP.Sweeps("kb04"); ts, TT = SP.tum(SP.seq_dir("kb04") / "processed/trajectory/gt-tum.txt")
+jj = int(np.argmin(np.abs(sw.t - fr[i]["t"]))); Pl = SP.deskew(sw[jj], ts, TT)["p"]; Pl = Pl[np.isfinite(Pl).all(1)]
+print(f"sweep {jj}, {abs(sw.t[jj] - fr[i]['t']) * 1e3:.0f} ms from the image, {len(Pl):,} returns")
+Y = Pl @ poses[i][:3, :3].T + poses[i][:3, 3]; Y = Y[Y[:, 2] > 0.5]
+uu = Kr[0, 0] * Y[:, 0] / Y[:, 2] + Kr[0, 2]; vv = Kr[1, 1] * Y[:, 1] / Y[:, 2] + Kr[1, 2]
+ok = (uu >= -0.5) & (vv >= -0.5) & (uu < W - 0.5) & (vv < H - 0.5)
+ui, vi, zl = np.round(uu[ok]).astype(int), np.round(vv[ok]).astype(int), Y[ok, 2]
+
+def against_lidar(depth, keep):
+    m = keep[vi, ui]; rel = np.abs(depth[vi[m], ui[m]] - zl[m]) / zl[m]
+    return m.sum(), np.median(rel), np.quantile(rel, 0.9)
+
+for n in (64, 192):
+    zs_n, vol_n = (zs64, vol64) if n == 64 else sweep(n, srcs)
+    if n == 192:
+        zs192, vol192 = zs_n, vol_n                       # kept for Step 6
+    dn, sn = zs_n[vol_n.argmax(0)], vol_n.max(0)
+    k, med, p90 = against_lidar(dn, sn >= 0.5)
+    print(f"{n:3d} planes: {k:,} LiDAR pixels at kept depths, relative error median {med:.3f}, 90th percentile {p90:.3f}")
+```
+
+If the best plane were always the nearest to the truth, the error would be spread evenly between 0 and half a step, and its median would be a quarter step: 2.2 % for 64 planes at 5.5 m, 0.7 % for 192. The measured medians are 4.3 % and 3.3 %, so the plane spacing is not what limits this depth map; tripling the planes removes only 1 percentage point. The lab's full-resolution sweep, with 192 planes and a refinement between them, reached 0.66 % against the LiDAR on its smoke run's 12 images, and 0.2 % on a synthetic plane (check V1, Section 34.5). The page does not test which of the differences (resolution, refinement, the image) accounts for the factor of 5; changing `F` to 2 is the first experiment to try.
+
+## Step 6. Your turn: between the planes {#ch34-step-yours}
+
+The lab does not stop at the best plane. It fits a parabola through the scores of the best plane and its two neighbours, in inverse depth, and moves to the parabola's top: with scores $s_-, s_0, s_+$, the offset in plane steps is
+
+$$\delta = \frac{s_- - s_+}{2\,(s_- - 2 s_0 + s_+)}, \qquad |\delta| \le \tfrac12,$$
+
+used only when the denominator is negative (a peak, not a valley) and the best plane is not the first or the last. Write it for the score volumes of Step 4 and Step 5, and measure both against the LiDAR again.
+
+Predict first: Step 5 found that tripling the planes removed only 1 percentage point of the median error. Will the refinement do better?
+
+```python
+def refine(zs, vol):
+    inv = 1 / zs; step = inv[1] - inv[0]
+    b = vol.argmax(0); s0 = vol.max(0)
+    lo = np.take_along_axis(vol, np.clip(b - 1, 0, len(zs) - 1)[None], 0)[0]
+    hi = np.take_along_axis(vol, np.clip(b + 1, 0, len(zs) - 1)[None], 0)[0]
+    den = lo - 2 * s0 + hi
+    off = ...                     # gap: the offset, 0 where it does not apply, clipped to +-0.5
+    return 1 / (inv[b] + off * step), s0
+
+for n, zs_n, vol_n in ((64, zs64, vol64), (192, zs192, vol192)):
+    dr, sr = refine(zs_n, vol_n)
+    print(n, against_lidar(dr, sr >= 0.5))
+```
+
+::: {.callout-note collapse="true"}
+## Solution and its output
+
+```{python}
+def refine(zs, vol):
+    inv = 1 / zs; step = inv[1] - inv[0]
+    b = vol.argmax(0); s0 = vol.max(0)
+    lo = np.take_along_axis(vol, np.clip(b - 1, 0, len(zs) - 1)[None], 0)[0]
+    hi = np.take_along_axis(vol, np.clip(b + 1, 0, len(zs) - 1)[None], 0)[0]
+    den = lo - 2 * s0 + hi
+    use = (b > 0) & (b < len(zs) - 1) & (den < 0)
+    off = np.clip(np.where(use, 0.5 * (lo - hi) / np.where(use, den, -1.0), 0.0), -0.5, 0.5)
+    return 1 / (inv[b] + off * step), s0
+
+for n, zs_n, vol_n in ((64, zs64, vol64), (192, zs192, vol192)):
+    k_, med, p90 = against_lidar(zs_n[vol_n.argmax(0)], vol_n.max(0) >= 0.5)
+    dr, sr = refine(zs_n, vol_n); k2, med2, p902 = against_lidar(dr, sr >= 0.5)
+    print(f"{n:3d} planes: median {med:.3f} -> {med2:.3f} with the refinement, 90th percentile {p90:.3f} -> {p902:.3f} ({k2:,} LiDAR pixels)")
+```
+
+The refinement helps more than more planes do. With 64 planes it takes the median from 4.3 % to 3.2 %, slightly below the 3.3 % that 192 planes give without it; with 192 planes it reaches 2.8 %. The 90th percentile hardly moves at 192 planes (0.206 to 0.205): the large errors are wrong planes, not positions between planes, and a parabola cannot fix a wrong plane. The lab's full-resolution sweep with the same refinement reached 0.66 % on its smoke run, about four times better than 2.8 %, so the remaining difference is not the spacing of the planes.
+
+:::
+
+## Run the lab {#ch34-step-run}
+
+```bash
+python -W error -m labs.ch34.mvs runs/ch34/mvs --smoke      # GPU environment: 12 reference images
+python -W error -m labs.ch34.mvs runs/ch34/mvs              # all 1,007 images, fusion, scores
+python -W error -m labs.ch34.figures 300 docs/assets/ch34/sweep_300.png
+```

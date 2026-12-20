@@ -1,0 +1,38 @@
+---
+title: "34.6 When your numbers disagree"
+subtitle: "Chapter 34 · Multi-view stereo"
+---
+
+## Two implementations disagree on a window with no texture {#constant-window}
+
+Check V2 compares the box-filter ZNCC of the lab with a direct computation, window by window, at 200 random pixels. On its first run the direct version printed a warning and returned NaN for one pixel: the drawn window was uniform, its variance zero, and ZNCC was 0/0. The box-filter version returned a finite number there, because it divides by $\sqrt{\max(\sigma_a^2\sigma_b^2, 10^{-12})}$. Neither is right; the score is undefined. The check now draws again wherever either window's sum of squares is below $10^{-6}$, with its tolerance unchanged, and it passes at $2.8 \times 10^{-5}$. In the sweep itself such windows still score whatever the guard gives, and a threshold of 0.5 on the score is what keeps them out of the depth map.
+
+## The run that dies after the work is done {#memory}
+
+The full run computed all 1,007 depth maps in about 13 minutes and was then killed at the lab's 20 GiB memory limit, three times, each time later:
+
+| Run | Where it stopped | What fusion held |
+|---|---|---|
+| 1 | merging points | all points as rows of three float64 coordinates, merged by `np.unique` over rows |
+| 2 | merging points | one sorted int64 key per voxel and its point, 32 bytes a point, copied at every merge |
+| 3 | scoring, after fusion | 64 shards of float32 points and keys, 20 bytes a point; 156,976,810 points at 15.0 GB resident |
+
+The third run printed the size of the problem: 202 million consistent pixels, 157 million points after merging in 1 cm voxels. The smoke run's 12 images had kept 184,000 pixels each and the full run kept 201,000 each, so the smoke run predicted the full count to within 9 %, and the memory with it: 157 million float64 points are 3.8 GB, and each copy, region mask and search tree adds as much again. The fourth run frees the depth maps and images before scoring, keeps the cloud in float32 and builds one tree. Each change was checked against the smoke run: the second gave identical results, the third and fourth the same points with scores changed in the sixth decimal by float32 storage.
+
+The fourth run finished, with a peak of 19.0 GiB, a margin of 5 %.
+
+The lesson is to read the smoke run as a budget: multiply its counts by the size of the full run before starting it.
+
+## The sweep that more planes do not improve {#plane-spacing}
+
+On the hands-on page, a quarter-resolution sweep of one image had a median relative error of 4.3 % against the LiDAR with 64 planes and 3.3 % with 192. If the error came from the spacing of the planes, the median would be about a quarter of a step: 2.2 % and 0.7 %. The page did not find the larger source; resolution, refinement between planes and the choice of image all differ between the page and the lab, which reached 0.66 % on its smoke run.
+
+## Higher recall than the published method, lower precision {#vs-openmvs}
+
+The lab's image map has recall 0.743 and precision 0.569 at 5 cm; the paper's OpenMVS on the same images has 0.606 and 0.766. The prediction was that both would be lower. Two differences in the measurement are known and not tested here as causes. The lab scores recall against every 20th survey point within 25 m of a camera and inside the footprint rule of Chapter 35; the paper's protocol defines its own region and sampling. And the lab keeps every fused point at 1 cm, 155 million of them, where OpenMVS filters and densifies its own way. A method that keeps more points with a weaker filter would be expected to move recall up and precision down together, which is the pattern here, but the expectation is not a test. Exercise 3 changes the fusion rule and measures how the two move.
+
+Comparing with a published number is only as good as the match between the two protocols; [Section 12.4](../12-evaluating-a-3d-reconstruction/12-04-recall-on-what-was-observed.qmd) shows how recall depends on which part of the reference is counted. Here the lab reproduces the scoring of Chapters 35 and 36, not the paper's.
+
+## Where this stops {#where-this-stops}
+
+The image map covers 74 % of the surveyed surface within 5 cm, more than the LiDAR map built from every fifth sweep (69 %), but only 57 % of its points lie within 5 cm, against 87 % for the LiDAR. The lab has no PatchMatch propagation, no learned matching (Section 34.3) and no mesh. Chapter 37 asks how the two kinds of points can be combined.

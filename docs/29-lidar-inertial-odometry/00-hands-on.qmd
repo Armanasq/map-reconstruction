@@ -8,7 +8,7 @@ subtitle: "Chapter 29 · LiDAR–inertial odometry"
 exec(open("../_setup.py").read())
 ```
 
-The inertial sensor measures the motion that Chapter 28's odometry had to guess. This page reads it, summarises the samples between two sweeps by hand and with gtsam, checks the gyroscope against the reference, runs a small error-state filter that shows which angles gravity can fix and which it cannot, and then runs the LiDAR–inertial odometry of the lab on a short stretch of the walk. Every output was printed by the cell above it on the course machine.
+The inertial sensor measures the motion that Chapter 28's odometry had to guess. On this page you write the preintegration that summarises the samples between two sweeps and check it against the lab and gtsam, check the gyroscope against the reference with it, write a small error-state filter that shows which angles gravity can fix and which it cannot, and then run the LiDAR–inertial odometry of the lab on a short stretch of the walk. Every output was printed by the cell above it on the course machine.
 
 ```{mermaid}
 flowchart LR
@@ -24,6 +24,8 @@ flowchart LR
 ```
 
 ## Step 1. What the IMU records {#ch29-step-raw}
+
+Plumbing first: `L.load_imu` reads `raw/imu.csv` into time stamps `t`, specific force `a` and angular rate `w`, all in the IMU frame. Nothing in this cell is the method; it only gets the data ready and plots one second of it.
 
 ```{python}
 #| label: fig-ch29-hands-raw
@@ -46,69 +48,161 @@ plt.show()
 
 The specific force is gravity plus the walker's acceleration. Along $z$, the axis that points roughly up, it swings with each step around gravity's 9.81 m/s², with the positive sign of Section 29.1's convention.
 
-## Step 2. One interval, preintegrated twice {#ch29-step-preint}
+## Step 2. Write the rotation exponential {#ch29-step-exp}
 
-Between two sweeps 0.1 s apart lie about 40 samples. `own_preintegration` is @eq-ch29-preint in a few lines; gtsam's `PreintegratedCombinedMeasurements` is an independent implementation. With zero bias they must agree:
+Every gyroscope sample becomes a small rotation: turn by the angle $\lVert\boldsymbol\omega\rVert\Delta t$ about the axis $\boldsymbol\omega / \lVert\boldsymbol\omega\rVert$. Rodrigues' formula turns that rotation vector $\boldsymbol\phi$ into a matrix:
+
+$$\operatorname{Exp}(\boldsymbol\phi) = I + \frac{\sin\theta}{\theta}\,[\boldsymbol\phi]_\times + \frac{1 - \cos\theta}{\theta^2}\,[\boldsymbol\phi]_\times^2, \qquad \theta = \lVert\boldsymbol\phi\rVert,$$
+
+where $[\boldsymbol\phi]_\times$ is the skew matrix with $[\boldsymbol\phi]_\times \mathbf x = \boldsymbol\phi \times \mathbf x$.
 
 ```{python}
-import gtsam
-t0 = t[0] + 100.0
-tt, aa, ww, dt = L.samples(t, a, w, t0, t0 + 0.1)
-R, v, p = L.own_preintegration(aa, ww, dt)
-pim = gtsam.PreintegratedCombinedMeasurements(gtsam.PreintegrationCombinedParams.MakeSharedU(9.81), gtsam.imuBias.ConstantBias())
-for ai, wi, d in zip(aa, ww, dt):
-    pim.integrateMeasurement(ai, wi, d)
-print(len(dt), "samples over", round(float(dt.sum()), 4), "s")
-print("Delta R angle (deg): own", round(np.degrees(np.linalg.norm(gtsam.Rot3.Logmap(gtsam.Rot3(R)))), 5), " gtsam", round(np.degrees(np.linalg.norm(gtsam.Rot3.Logmap(pim.deltaRij()))), 5))
-print("Delta v (m/s): own", np.round(v, 5), " gtsam", np.round(pim.deltaVij(), 5))
-print("Delta p (m):   own", np.round(p, 6), " gtsam", np.round(pim.deltaPij(), 6))
+def skew(x):
+    return np.array([[0, -x[2], x[1]], [x[2], 0, -x[0]], [-x[1], x[0], 0]])
+
+def so3_exp(phi):
+    th = np.linalg.norm(phi); K = skew(phi)
+    if th < 1e-8:
+        return np.eye(3) + K + 0.5 * K @ K                       # <1>
+    return np.eye(3) + np.sin(th) / th * K + (1 - np.cos(th)) / th**2 * K @ K
+
+from scipy.spatial.transform import Rotation
+phi = w[1000] * 0.0025
+print("one sample's rotation, |Exp - scipy| max:", f"{np.abs(so3_exp(phi) - Rotation.from_rotvec(phi).as_matrix()).max():.1e}")
 ```
+1. For a tiny angle the two fractions become 0/0 in floating point; their limits are 1 and 1/2
+
+The last line checks the formula against SciPy's rotation class on one real sample. One sample at 400 Hz turns the sensor by a few thousandths of a degree.
+
+## Step 3. Write the preintegration {#ch29-step-preint}
+
+Between two sweeps 0.1 s apart lie about 40 samples. @eq-ch29-preint sums them in the frame of the first sample, so no pose and no gravity enter. Each step uses the rotation reached so far, $\Delta R_{ik}$, before it is updated:
+
+$$\Delta\mathbf p \mathrel{+}= \Delta\mathbf v\,\Delta t + \tfrac12 \Delta R\,\tilde{\mathbf a}_k\,\Delta t^2, \qquad \Delta\mathbf v \mathrel{+}= \Delta R\,\tilde{\mathbf a}_k\,\Delta t, \qquad \Delta R \leftarrow \Delta R\,\operatorname{Exp}(\tilde{\boldsymbol\omega}_k\,\Delta t).$$
+
+```{python}
+def preintegrate(acc, gyr, dt, ba=np.zeros(3), bg=np.zeros(3)):
+    dR = np.eye(3); dv = np.zeros(3); dp = np.zeros(3)
+    for a_k, w_k, d in zip(acc, gyr, dt):
+        f = dR @ (a_k - ba)                                      # <1>
+        dp = dp + dv * d + 0.5 * f * d * d                       # <2>
+        dv = dv + f * d
+        dR = dR @ so3_exp((w_k - bg) * d)                        # <3>
+    return dR, dv, dp
+
+t0 = t[0] + 100.0
+tt, aa, ww, dt = L.samples(t, a, w, t0, t0 + 0.1)                # <4>
+dR, dv, dp = preintegrate(aa, ww, dt)
+print(len(dt), "samples over", round(float(dt.sum()), 4), "s")
+print("Delta R angle (deg):", round(np.degrees(Rotation.from_matrix(dR).magnitude()), 5))
+print("Delta v (m/s):", np.round(dv, 5), "  Delta p (m):", np.round(dp, 6))
+```
+1. The specific force rotated into the frame of the first sample, with the accelerometer bias removed
+2. Position before velocity: the position step needs the velocity at the start of the sample
+3. Rotation last, so that the two lines above used $\Delta R_{ik}$, not $\Delta R_{i,k+1}$
+4. Plumbing: the samples that cover the interval, with the first and last steps cut at its ends
 
 $\Delta\mathbf v$ is 1.29 m/s along the axis that points roughly up. Gravity alone would contribute $9.81 \times 0.1 \approx 0.98$ m/s of it; the world-frame velocity change, @eq-ch29-relate, subtracts that again with $\mathbf g\,\Delta t_{ij}$.
 
-## Step 3. The gyroscope against the reference {#ch29-step-gyro}
-
-Rotate the gyroscope into the LiDAR frame with the calibration, integrate it between consecutive sweep times, and compare with the reference's rotation over the same interval. This is check L1 of the lab, here on 200 sweeps:
+Now check your summary twice on the same samples: against the lab's `own_preintegration`, and against gtsam's `PreintegratedCombinedMeasurements`, which is an independent implementation. With zero bias all three must agree to rounding.
 
 ```{python}
-sw = SP.Sweeps("kb04"); ref = SP.tum(SP.seq_dir("kb04") / "processed/trajectory/gt-tum.txt")
+import gtsam
+R_lab, v_lab, p_lab = L.own_preintegration(aa, ww, dt)
+pim = gtsam.PreintegratedCombinedMeasurements(gtsam.PreintegrationCombinedParams.MakeSharedU(9.81), gtsam.imuBias.ConstantBias())
+for ai, wi, d in zip(aa, ww, dt):
+    pim.integrateMeasurement(ai, wi, d)
+for name, (R2, v2, p2) in (("lab", (R_lab, v_lab, p_lab)), ("gtsam", (pim.deltaRij().matrix(), pim.deltaVij(), pim.deltaPij()))):
+    print(f"yours vs {name:5s}: max |dR| {np.abs(dR - R2).max():.1e}, max |dv| {np.abs(dv - v2).max():.1e} m/s, max |dp| {np.abs(dp - p2).max():.1e} m")
+```
+
+## Step 4. The gyroscope against the reference {#ch29-step-gyro}
+
+The gyroscope part alone can be checked against the reference trajectory. Rotate each rate into the LiDAR frame with the calibration, $\boldsymbol\omega_L = R_{LI}\,\tilde{\boldsymbol\omega}$, integrate between consecutive sweep times, and compare with the reference's rotation over the same interval, $R_\text{ref} = R_i^\top R_{i+1}$. The error is the angle of $R_\text{ref}^\top \Delta R$. This is check L1 of the lab, here on 200 sweeps.
+
+```{python}
+sw = SP.Sweeps("kb04"); ref = SP.tum(SP.seq_dir("kb04") / "processed/trajectory/gt-tum.txt")   # plumbing
 ok = np.nonzero(np.isfinite(SP.interp(ref[0], ref[1], sw.t)[:, 0, 0]))[0]
 idx = list(range(ok[0] + 1000, ok[0] + 1200))
-r = L.check_L1(sw, idx, (t, a, w), ref)
-print(f"{r['n']} intervals: median {r['median_deg']:.3f} deg, 90th percentile {r['p90_deg']:.3f} deg")
+
+def gyro_errors(idx):
+    R_LI = L.T_LIDAR_IMU[:3, :3]; tk = np.asarray(sw.t)[idx]
+    GL = SP.interp(ref[0], ref[1], tk) @ SP.T_BASE_LIDAR          # <1>
+    err = []
+    for i in range(len(tk) - 1):
+        _, _, wi, dti = L.samples(t, a, w, tk[i], tk[i + 1])
+        dRg, _, _ = preintegrate(np.zeros_like(wi), wi @ R_LI.T, dti)   # <2>
+        R_ref = (np.linalg.inv(GL[i]) @ GL[i + 1])[:3, :3]
+        err.append(np.degrees(Rotation.from_matrix(R_ref.T @ dRg).magnitude()))
+    return np.array(err)
+
+e = gyro_errors(idx); r = L.check_L1(sw, idx, (t, a, w), ref)
+print(f"yours: {len(e)} intervals, median {np.median(e):.3f} deg, 90th percentile {np.percentile(e, 90):.3f} deg")
+print(f"lab:   {r['n']} intervals, median {r['median_deg']:.3f} deg, 90th percentile {r['p90_deg']:.3f} deg")
 ```
+1. The reference gives the pose of the base; the LiDAR's pose is the base's times the calibration
+2. `wi @ R_LI.T` rotates every sample's rate into the LiDAR frame at once. Your `preintegrate` is reused with zero acceleration: only its rotation is wanted
 
 A few hundredths of a degree per sweep, with no bias removed. The rotation angle per sweep of Chapter 28's odometry differed from the gyroscope's by a median of 0.19° in the first 240 s (`labs/ch28/diag_gyro.py`).
 
-## Predict before you run step 4
+## Predict before you run step 5
 
 Gravity tells the filter which way is down. Which angles of the orientation will it keep from drifting, and which will drift as if there were no correction at all?
 
-## Step 4. A filter for orientation only {#ch29-step-eskf}
+## Step 5. Write a filter for orientation only {#ch29-step-eskf}
 
-A minimal error-state filter (Section 29.2) with a 6-number error state: orientation error and gyroscope bias. It propagates with every gyroscope sample and, 20 times a second, corrects with the accelerometer, taking the specific force as gravity with 1 m/s² of noise for the walker's own acceleration. The same loop without the correction is pure gyroscope integration. Both start from the mean specific force of the first 0.5 s and are compared with the reference orientation over 60 s:
+A minimal error-state filter (Section 29.2) with a 6-number error state $\delta\mathbf x = (\delta\boldsymbol\theta, \delta\mathbf b_g)$: orientation error and gyroscope bias. The nominal orientation $R$ is integrated with every gyroscope sample, and the covariance $P$ of the error follows it:
+
+$$R \leftarrow R\,R_d,\quad R_d = \operatorname{Exp}\big((\tilde{\boldsymbol\omega} - \mathbf b_g)\Delta t\big), \qquad P \leftarrow F P F^\top + Q,\quad F = \begin{pmatrix} R_d^\top & -I\,\Delta t \\ 0 & I \end{pmatrix}.$$
+
+```{python}
+qg, qb = (2.26e-4) ** 2 * 400, (8.25e-6) ** 2 * 400          # <1>
+
+def propagate(R, b, P, w_k, dt):
+    Rd = so3_exp((w_k - b) * dt)
+    F = np.block([[Rd.T, -np.eye(3) * dt], [np.zeros((3, 3)), np.eye(3)]])   # <2>
+    P = F @ P @ F.T + np.diag([qg * dt * dt] * 3 + [qb * dt * dt] * 3)
+    return R @ Rd, P
+```
+1. White-noise densities of `calibration/imu.yaml` (Section 29.1), turned into a variance per sample at 400 Hz
+2. A rotation error carried through one step is turned by $R_d^\top$; a bias error adds $-\delta\mathbf b_g\,\Delta t$ to it
+
+The correction treats the specific force as gravity seen in the sensor frame, $\mathbf h(R) = R^\top \mathbf g$ with $\mathbf g = (0, 0, 9.81)$, and the walker's own acceleration as 1 m/s² of noise. A small rotation error $R \leftarrow R\,\operatorname{Exp}(\delta\boldsymbol\theta)$ changes the prediction by $[\mathbf h]_\times\,\delta\boldsymbol\theta$, so $H = ([\mathbf h]_\times \;\; 0)$, and the update is the usual Kalman step:
+
+```{python}
+def correct(R, b, P, f):
+    h = R.T @ np.array([0, 0, 9.81])
+    H = np.hstack([skew(h), np.zeros((3, 3))])
+    K = P @ H.T @ np.linalg.inv(H @ P @ H.T + np.eye(3))         # <1>
+    dx = K @ (f - h)
+    return R @ so3_exp(dx[:3]), b + dx[3:], (np.eye(6) - K @ H) @ P   # <2>
+```
+1. `np.eye(3)` is the measurement noise: 1 m/s² standard deviation on each axis
+2. The error is applied to the nominal state and then forgotten: the orientation by right-multiplication, the bias by addition
+
+The Jacobian $H$ is the line most easily got wrong. Check it against a finite difference on a real orientation: perturb $R$ by a small rotation and see how $R^\top\mathbf g$ moves.
+
+```{python}
+Rt = Rotation.from_rotvec([0.3, -0.2, 1.1]).as_matrix(); g = np.array([0, 0, 9.81]); h = Rt.T @ g
+J = np.column_stack([((Rt @ so3_exp(1e-6 * e_)).T @ g - h) / 1e-6 for e_ in np.eye(3)])
+print(f"[h]x vs finite difference: max difference {np.abs(J - skew(h)).max():.1e}")
+```
+
+Run both versions over 60 s: the full filter, and the same loop without the correction, which is pure gyroscope integration. Both start from the mean specific force of the first 0.5 s and are compared with the reference orientation.
 
 ```{python}
 #| label: fig-ch29-hands-eskf
 #| fig-cap: "Tilt error (the angle between the estimated and the reference up directions) over 60 s, for gyroscope integration alone and for the error-state filter."
-from scipy.spatial.transform import Rotation
-
 ts_, T_ = ref
 k = (t >= ts_[0] + 20) & (t < ts_[0] + 80); tk, ak, wk = t[k], a[k], w[k]
-skew = lambda x: np.array([[0, -x[2], x[1]], [x[2], 0, -x[0]], [-x[1], x[0], 0]])
-qg, qb = (2.26e-4) ** 2 * 400, (8.25e-6) ** 2 * 400          # imu.yaml densities, per sample
 
-def attitude(correct):
-    f = ak[:200].mean(0); R = Rotation.align_vectors([[0, 0, 1.0]], [f / np.linalg.norm(f)])[0].as_matrix()
+def attitude(use_correction):
+    f = ak[:200].mean(0); R = Rotation.align_vectors([[0, 0, 1.0]], [f / np.linalg.norm(f)])[0].as_matrix()   # <1>
     b = np.zeros(3); P = np.diag([1e-4] * 6); out = []
     for n in range(len(tk) - 1):
-        dt = tk[n + 1] - tk[n]; Rd = Rotation.from_rotvec((wk[n] - b) * dt).as_matrix(); R = R @ Rd
-        F = np.block([[Rd.T, -np.eye(3) * dt], [np.zeros((3, 3)), np.eye(3)]])
-        P = F @ P @ F.T + np.diag([qg * dt * dt] * 3 + [qb * dt * dt] * 3)
-        if correct and n % 20 == 0:
-            h = R.T @ np.array([0, 0, 9.81]); H = np.hstack([skew(h), np.zeros((3, 3))])
-            K = P @ H.T @ np.linalg.inv(H @ P @ H.T + np.eye(3))
-            dx = K @ (ak[n] - h); R = R @ Rotation.from_rotvec(dx[:3]).as_matrix(); b = b + dx[3:]; P = (np.eye(6) - K @ H) @ P
+        R, P = propagate(R, b, P, wk[n], tk[n + 1] - tk[n])
+        if use_correction and n % 20 == 0:                       # <2>
+            R, b, P = correct(R, b, P, ak[n])
         if n % 40 == 0:
             out.append((tk[n], R.copy()))
     return out, b
@@ -117,16 +211,65 @@ yaw = lambda R: np.degrees(np.arctan2(R[1, 0], R[0, 0]))
 for name, corr in (("gyroscope only", False), ("error-state filter", True)):
     out, b = attitude(corr); tt = np.array([o[0] for o in out]); Rs = np.array([o[1] for o in out])
     Rr = (SP.interp(ts_, T_, tt) @ SP.T_BASE_IMU)[:, :3, :3]
-    tilt = np.array([np.degrees(np.arccos(np.clip(Rr_[2] @ Rs_[2], -1, 1))) for Rr_, Rs_ in zip(Rr, Rs)])
+    tilt = np.array([np.degrees(np.arccos(np.clip(Rr_[2] @ Rs_[2], -1, 1))) for Rr_, Rs_ in zip(Rr, Rs)])   # <3>
     dyaw = np.array([yaw(Rs_) - yaw(Rr_) for Rr_, Rs_ in zip(Rr, Rs)]); dyaw = (dyaw - dyaw[0] + 180) % 360 - 180
+    below = f"after {tt[np.argmax(tilt < 1.0)] - tt[0]:.1f} s" if (tilt < 1.0).any() else "never"
+    print(f"{name:19s} tilt: at start {tilt[0]:.2f} deg, first below 1 deg {below}")
     print(f"{name:19s} tilt: median {np.median(tilt):.2f} deg, at 60 s {tilt[-1]:.2f}  |  yaw change of error over 60 s {dyaw[-1]:+.2f} deg  |  gyro bias {np.round(b, 4)}")
     plt.plot(tt - tt[0], tilt, lw=1.5, label=name)
 plt.xlabel("s"); plt.ylabel("tilt error (deg)"); plt.legend(); plt.show()
 ```
+1. The start: the rotation that takes the mean specific force of the first 0.5 s to straight up. Its yaw is arbitrary, which is why the yaw error is measured as a change from its first value
+2. A correction 20 times a second, every 20th sample
+3. Row 2 of a rotation from sensor to world is the world's up axis seen in the sensor frame; the angle between the two rows is the tilt error
 
-Both start 3.7° off: that is the error of taking the mean specific force of 0.5 s of walking as the up direction. The filter removes it within about 3 s. Tilt is then held: 0.65° in the median, against 5.9° for the gyroscope alone. Yaw is not: gravity says nothing about the rotation about itself (Section 29.5). Here the filter's yaw error even changes more than the gyroscope's alone, 5.7° against 2.0° in 60 s, and its bias estimate about the third axis, the one that points roughly up, came out at −0.0014 rad/s. Chapter 8 measured the bias as $(0.0044, 0.0016, 0.0003)$ rad/s with the reference. The filter's first two components, 0.0034 and 0.0013, come close after 60 s of handheld motion.
+Both start 3.7° off: that is the error of taking the mean specific force of 0.5 s of walking as the up direction. The filter brings it below 1° after 2.3 s; the gyroscope alone never does. Tilt is then held: 0.65° in the median, against 5.9° for the gyroscope alone. Yaw is not: gravity says nothing about the rotation about itself (Section 29.5). Here the filter's yaw error even changes more than the gyroscope's alone, 5.7° against 2.0° in 60 s, and its bias estimate about the third axis, the one that points roughly up, came out at −0.0014 rad/s. Chapter 8 measured the bias as $(0.0044, 0.0016, 0.0003)$ rad/s with the reference. The filter's first two components, 0.0034 and 0.0013, come close after 60 s of handheld motion.
 
-## Step 5. LiDAR–inertial odometry on 15 seconds {#ch29-step-lio}
+## Step 6. Your turn: preintegrate with a bias {#ch29-step-yours}
+
+An estimator never preintegrates with zero bias: it subtracts its current bias estimate. Take the gyroscope bias the filter ended with in Step 5 and an accelerometer bias of $(0.05, -0.03, 0.02)$ m/s², preintegrate the same 0.1 s interval as Step 3 with them, and compare with gtsam given the same biases.
+
+Predict first: by how much will the angle of $\Delta R$ change from the zero-bias value? A hand estimate needs only the size of the bias and the length of the interval.
+
+```python
+bg = b                                       # the filter's gyroscope bias from Step 5
+ba = np.array([0.05, -0.03, 0.02])
+dRb, dvb, dpb = ...                          # gap 1: your preintegrate, with the biases
+pim_b = gtsam.PreintegratedCombinedMeasurements(gtsam.PreintegrationCombinedParams.MakeSharedU(9.81),
+                                                gtsam.imuBias.ConstantBias(ba, bg))
+for ai, wi, d in zip(aa, ww, dt):
+    pim_b.integrateMeasurement(ai, wi, d)
+change = ...                                 # gap 2: angle of dRb minus angle of dR, in degrees
+print(f"angle change {change:+.4f} deg; hand estimate {np.degrees(np.linalg.norm(bg) * 0.1):.4f} deg at most")
+print(f"yours vs gtsam: max |dR| {np.abs(dRb - pim_b.deltaRij().matrix()).max():.1e}, max |dv| {np.abs(dvb - pim_b.deltaVij()).max():.1e}")
+```
+
+::: {.callout-note collapse="true"}
+## Solution and its output
+
+```{python}
+bg = b
+ba = np.array([0.05, -0.03, 0.02])
+dRb, dvb, dpb = preintegrate(aa, ww, dt, ba=ba, bg=bg)
+pim_b = gtsam.PreintegratedCombinedMeasurements(gtsam.PreintegrationCombinedParams.MakeSharedU(9.81),
+                                                gtsam.imuBias.ConstantBias(ba, bg))
+for ai, wi, d in zip(aa, ww, dt):
+    pim_b.integrateMeasurement(ai, wi, d)
+ang = lambda M: np.degrees(Rotation.from_matrix(M).magnitude())
+change = ang(dRb) - ang(dR)
+print(f"bias {np.round(bg, 4)} rad/s, |bias| {np.linalg.norm(bg):.4f} rad/s")
+print(f"angle change {change:+.4f} deg; hand estimate {np.degrees(np.linalg.norm(bg) * 0.1):.4f} deg at most")
+print(f"yours vs gtsam: max |dR| {np.abs(dRb - pim_b.deltaRij().matrix()).max():.1e}, max |dv| {np.abs(dvb - pim_b.deltaVij()).max():.1e}")
+print(f"Delta v moved by {np.round(dvb - dv, 5)} m/s; minus ba times 0.1 s is {np.round(-ba * 0.1, 5)}")
+axis = Rotation.from_matrix(dR).as_rotvec(); axis /= np.linalg.norm(axis)
+print(f"bias component along the rotation axis, times 0.1 s: {np.degrees(-(axis @ bg) * 0.1):+.4f} deg")
+```
+
+The angle grew by 0.0159°, below the hand bound of 0.0224°, which is the whole bias of 0.0039 rad/s acting for 0.1 s. Only the part of the bias along the rotation axis changes the angle to first order; the last line computes it, +0.0157°, within 0.0002° of the change. The other part tilts the axis instead. The accelerometer bias moves $\Delta\mathbf v$ by almost exactly $-\mathbf b_a \times 0.1$ s, because $\Delta R$ turns by only half a degree in the interval. Your summary and gtsam's still agree to $3.3\times10^{-10}$ in $\Delta R$: the bias is subtracted in the same place in both.
+
+:::
+
+## Step 7. LiDAR–inertial odometry on 15 seconds {#ch29-step-lio}
 
 `L.run` is the lab's estimator: iSAM2 with a preintegrated IMU factor and a LiDAR pose factor per sweep, de-skewing with the IMU. `odom.run` is Chapter 28's LiDAR-only odometry with constant-velocity de-skewing. Both run here on the same 150 sweeps and keep every 10th de-skewed sweep for the sharpness measure (median thickness of 0.5 m voxels seen by at least 5 sweeps):
 

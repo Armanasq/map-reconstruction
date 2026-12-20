@@ -8,7 +8,7 @@ subtitle: "Chapter 23 · A batch reference implementation and synthetic validati
 exec(open("../_setup.py").read())
 ```
 
-The batch fit of this chapter is checked on data drawn from the model itself, where every parameter is known. This page builds that scene, sums one firing's likelihood over every pattern of which elements exist, checks a gradient against finite differences, shows the one place where the likelihood is not smooth, and reads the lab's records to show where the search stops. Every output was printed by the cell above it on the course machine.
+The batch fit of this chapter is checked on data drawn from the model itself, where every parameter is known. This page builds that scene, sums one firing's likelihood over every pattern of which elements exist, has you write the bound and the existence step of the fit and check them against the lab's, checks a gradient against finite differences, shows the one place where the likelihood is not smooth, and reads the lab's records to show where the search stops. Every output was printed by the cell above it on the course machine.
 
 ```{mermaid}
 flowchart LR
@@ -22,7 +22,7 @@ flowchart LR
 
 ## Step 1. The scene and its events {#ch23-step-scene}
 
-The smoke scene has three sensor positions in front of a stone wall with a glass window, a room wall behind it, a hedge of three porous layers and a bin. `B.scene` lays the 0.5 m elements and draws their true offsets, backscatters and transmittances; `B.simulate` fires 64 channels over a half circle from each position and draws what each firing reports, with the same seed as the lab:
+Plumbing first: nothing in this step is the fit. The smoke scene has three sensor positions in front of a stone wall with a glass window, a room wall behind it, a hedge of three porous layers and a bin. `B.scene` lays the 0.5 m elements and draws their true offsets, backscatters and transmittances; `B.simulate` fires 64 channels over a half circle from each position and draws what each firing reports, with the same seed as the lab:
 
 ```{python}
 from labs.ch23 import batch as B
@@ -74,7 +74,130 @@ for z, lp, pr, po in zip(zs.astype(int).tolist(), logp, prior, post):
 
 Predict before you read the table: the stone-wall element is in the window's hole, so its true $z$ is 0. Every pattern with $z = 1$ for it should be nearly impossible, whatever the prior says. It is. Six patterns share the same value, −10.525. In each of them nothing can return the 14.46 m echo: either there is no room wall, or an opaque stone-wall element stands in front of it. The glass, $z = (1,0,1)$, takes 0.877. Without the glass, $(0,0,1)$ keeps 0.123, because the glass lets 81 % of the light through both ways (its true transmittance is 0.9), so the room wall's echo looks almost the same either way.
 
-## Step 3. A gradient against finite differences {#ch23-step-gradient}
+## Step 3. Write the bound and the existence step {#ch23-step-eps}
+
+Step 2 used a fixed prior of 0.9 per element. In the fit, each element's existence has its own factor $q(z_j) = \text{Bernoulli}(\varepsilon_j)$, and the bound (Section 23.2) is
+
+$$
+\mathcal L = \sum_f \sum_{\mathbf z} q(\mathbf z)\, \log p(E_f \mid \mathbf z, \theta) + \sum_j \Big( \log \tfrac12 + H(\varepsilon_j) \Big),
+\qquad H(\varepsilon) = -\varepsilon \log \varepsilon - (1 - \varepsilon) \log (1 - \varepsilon).
+$$
+
+The E-step gives, for every firing $f$, the elements it crosses and the table $\log p(E_f \mid \mathbf z, \theta)$ over their patterns, the `logp` of Step 2. Plumbing: the lab's compiled E-step (`labs/ch23/fast.py`, checked against `B.firing` by its check F1) makes those tables for all firings at the true parameters, with the lab's start of $\varepsilon_j = 0.9$.
+
+```{python}
+import itertools
+eps0 = np.full(len(th["d"]), 0.9)
+E = B._chunk((0, len(o), th, eps0, False))
+tables = E["tables"]
+active = np.zeros(len(eps0), bool)
+for js, _ in tables:
+    active[js] = True
+print(f"{len(tables):,} firings with a table, {E['skipped']} skipped; {active.sum():,} of {len(eps0):,} elements reached")
+```
+
+The patterns of a table are in the order of `itertools.product((0, 1), repeat=m)`, element 0 of the firing first. Now the bound:
+
+```{python}
+def patterns(m):
+    return np.array(list(itertools.product((0, 1), repeat=m)), bool)
+
+def bound(tables, eps):
+    L = 0.0
+    for js, logp in tables:
+        q = np.prod(np.where(patterns(len(js)), eps[js], 1 - eps[js]), axis=1)    # <1>
+        ok = q > 0
+        L += (q[ok] * logp[ok]).sum()                                             # <2>
+    e = np.clip(eps, 1e-300, 1 - 1e-16)
+    return L + (np.log(0.5) - e * np.log(e) - (1 - e) * np.log1p(-e)).sum()
+
+print(f"your bound {bound(tables, eps0):.6f}   the lab's {B.bound_from_tables(tables, eps0):.6f}")
+```
+1. $q(\mathbf z) = \prod_j \varepsilon_j^{z_j}(1 - \varepsilon_j)^{1 - z_j}$, one value per pattern.
+2. A pattern with $q = 0$ is skipped: its `logp` may be $-\infty$, and $0 \times (-\infty)$ is NaN.
+
+The bound is linear in each $\varepsilon_j$ separately, so with the others fixed its best $\varepsilon_j$ has a closed form:
+
+$$
+\operatorname{logit} \varepsilon_j = \sum_{f \ni j} \Big( \mathbb E_{q_{-j}}\big[\log p(E_f \mid z_j = 1, \mathbf z_{-j})\big] - \mathbb E_{q_{-j}}\big[\log p(E_f \mid z_j = 0, \mathbf z_{-j})\big] \Big).
+$$
+
+Updating every element at once is not guaranteed to raise the bound, because elements that share a firing interact. So the joint step is halved in logit space until the bound does not fall:
+
+```{python}
+from scipy.special import expit, logit
+
+def eps_step(tables, eps, active):
+    A = np.zeros(len(eps))
+    for js, logp in tables:
+        zs = patterns(len(js)); q = np.where(zs, eps[js], 1 - eps[js])
+        for k, j in enumerate(js):
+            q_others = np.prod(np.delete(q, k, axis=1), axis=1)                       # <1>
+            A[j] += (q_others[zs[:, k]] * logp[zs[:, k]]).sum() - (q_others[~zs[:, k]] * logp[~zs[:, k]]).sum()
+    L0, lo = bound(tables, eps), logit(np.clip(eps, 1e-300, 1 - 1e-16))
+    target = np.where(active, np.clip(A, -700, 700), lo)                              # <2>
+    for h in range(13):
+        new = expit(lo + (target - lo) / 2 ** h)                                      # <3>
+        if bound(tables, new) >= L0:
+            return new, h
+    return eps, 13
+```
+1. $q_{-j}$: the probability of the other elements' part of each pattern, with element $j$'s own factor left out.
+2. Elements no firing reaches keep their value. The clip keeps `expit` away from overflow.
+3. $h = 0$ is the full coordinate-ascent step; each further $h$ halves it in logit space.
+
+Check one step against the lab's `B.eps_step` from the same start:
+
+```{python}
+eps1, h1 = eps_step(tables, eps0, active)
+eps1_lab, L1_lab, h1_lab = B.eps_step(tables, eps0, active)
+print(f"halvings: yours {h1}, the lab's {h1_lab}; largest difference in eps {np.abs(eps1 - eps1_lab).max():.1e}")
+print(f"bound {bound(tables, eps0):.3f} -> {bound(tables, eps1):.3f} (the lab's {L1_lab:.3f})")
+```
+
+Your bound and the lab's agree to the sixth decimal, −7,353.913664, and your existence step is the lab's exactly: no halving needed, and the same $\varepsilon_j$ in every element. One step lifts the bound from −7,353.914 to 69,136.151.
+
+## Step 4. Your turn: does existence come back? {#ch23-step-eps-turn}
+
+Repeat your existence step 10 times, with the tables fixed at the true parameters, and compare each element's $\varepsilon_j$ with its true existence `tr["z"]`: call it recovered when $\varepsilon_j > 0.5$ exactly where $z_j = 1$. Count only reached elements.
+
+Predict first: with every other parameter at its true value, will more than 95 % of the reached elements be recovered?
+
+```python
+eps = eps0.copy()
+for it in range(10):
+    eps, h = ...                                           # gap 1
+    print(it, h, round(bound(tables, eps), 3))
+right = ...                                                # gap 2: reached elements with eps on the right side of 0.5
+print(f"recovered {right.sum()} of {active.sum()} reached elements")
+```
+
+::: {.callout-note collapse="true"}
+## Solution and its output
+
+```{python}
+eps = eps0.copy(); bounds = [bound(tables, eps)]
+for it in range(10):
+    eps, h = eps_step(tables, eps, active)
+    bounds.append(bound(tables, eps))
+print("halvings in the last step:", h, "  bound never fell:", bool(np.all(np.diff(bounds) >= 0)))
+print("bound:", " ".join(f"{b:.1f}" for b in bounds[::2]))
+right = active & ((eps > 0.5) == tr["z"].astype(bool))
+print(f"recovered {right.sum()} of {active.sum()} reached elements ({right.sum() / active.sum():.1%})")
+wrong = active & ~right
+print("wrong, by material:", {names[k]: int(v) for k, v in enumerate(np.bincount(pl[wrong], minlength=len(names))) if v})
+reach = np.zeros(len(eps), int)
+for js, _ in tables:
+    reach[js] += 1
+print(f"of the {wrong.sum()} wrong: truly existing {int(tr['z'][wrong].sum())}; at eps = 0.5 (to 1e-6) {np.sum(np.abs(eps[wrong] - 0.5) < 1e-6)}; "
+      f"median firings reaching them {np.median(reach[wrong]):.0f}, against {np.median(reach[right]):.0f} for the recovered")
+```
+
+The bound never fell and stopped rising after four steps, at 70,402.8; by the last step no halving of the step raised it, so $\varepsilon$ kept its value. 1,160 of the 1,446 reached elements came back (80.2 %), below the 95 % of the prediction. All 286 wrong ones truly exist, 255 of them ground elements, and 202 sit at $\varepsilon = 0.5$. That is where the step puts an element whose evidence sums to a logit of 0: given the other elements, the firings that reach it are as likely with it as without it. The wrong elements are reached by a median of 4 firings, against 20 for the recovered. Ten steps did not move them, and why their firings carry no evidence, element by element, is not tested on this page.
+
+:::
+
+## Step 5. A gradient against finite differences {#ch23-step-gradient}
 
 The M-step needs $\partial L/\partial d$ for every element's offset. The lab derives it by hand (Section 23.3). Check one, the glass offset, against a central difference:
 
@@ -92,7 +215,7 @@ numeric = (L_of(th["d"][j] + h) - L_of(th["d"][j] - h)) / (2 * h)
 print(f"analytic {analytic:.6f}   numeric {numeric:.6f}")
 ```
 
-## Step 4. Where the likelihood jumps {#ch23-step-jump}
+## Step 6. Where the likelihood jumps {#ch23-step-jump}
 
 The full run's check B2 failed on one parameter out of 60. The cause test found the reason, and it fits in one firing. An element moves along its normal by its offset $d$; a sub-ray belongs to it only while the sub-ray's hit point lies inside the element's 0.5 m cell. Firing 56 and ground element 526 were found by scanning every seventh firing for one whose sub-rays change cell when an element it crosses moves by 5 mm either way. Move that element through a range of offsets and count its sub-rays:
 
@@ -129,26 +252,30 @@ print("analytic, same firings:", round(d["analytic_without_jumps"], 6))
 
 B2 stays failed, as written before the run. The cause is a property of the model, and the gradient code is right where the bound is smooth.
 
-## Predict before you run step 5
+## Predict before you run step 7
 
 The bound at the true parameters is 71,447 in the smoke scene. A maximum of the bound is at least that high, since the truth is one of the points the search can reach. Will a fit started from the data reach it?
 
-## Step 5. Where the search stops {#ch23-step-search}
+## Step 7. Where the search stops {#ch23-step-search}
 
 ```{python}
 #| label: fig-ch23-hands-bound
 #| fig-cap: "The bound over the 150 iterations of the smoke fit, from the lab's default start and from the true parameters, against the bound at the truth."
+tb = json.loads(Path("results/ch23/truth_bound.json").read_text())
+print(f"bound at the true parameters: smoke {tb['smoke']:,.1f}, full {tb['full']:,.1f}")
 runs = {"default start": "smoke", "start at the truth": "smoke_truth"}
 for lab, key in runs.items():
     r = json.loads(Path(f"results/ch23/{key}.batch.json").read_text())
     b = np.array(r["B1"]["bounds"]); x = np.linspace(0, r["iterations"], len(b))
     plt.plot(x[b > 60000], b[b > 60000], lw=1.6, label=lab)
-    print(f"{lab:20s} final bound {b[-1]:9.1f}   B3 {r['B3']['PASS']}   transmittance within 3 se {r['B3']['lt']['share_within_3se']:.1%}")
-plt.axhline(71447.26, color="#4a4741", lw=1, ls="--", label="bound at the truth")
+    print(f"{lab:20s} final bound {b[-1]:9.1f} ({b[-1] - tb['smoke']:+,.1f} from the truth)   B3 {r['B3']['PASS']}   transmittance within 3 se {r['B3']['lt']['share_within_3se']:.1%}")
+plt.axhline(tb["smoke"], color="#4a4741", lw=1, ls="--", label="bound at the truth")
 plt.xlabel("iteration"); plt.ylabel("bound"); plt.legend(); plt.show()
+full = json.loads(Path("results/ch23/full.batch.json").read_text())["B1"]["bounds"][-1]
+print(f"full scene, default start: final bound {full:,.1f} ({full - tb['full']:+,.1f} from the truth)")
 ```
 
-Existence is held fixed for the first 10 iterations (`EPS_BURN` in `batch.py`), so both curves jump at iteration 10. Before that the truth-start curve sits below the truth's bound. That run starts with existence at 0.99 or 0.01, while the bound at the truth was computed with existence at exactly 1 or 0. The default start is below 60,000 until iteration 10, off the plot. From the truth, the fit climbs above the truth's bound and passes B3. From the data it stops 1,637 lower, and B3 fails. The failure is in the search, not in the model or the error bars. The full scene repeats it: 207,033 against 210,319 at the truth.
+Existence is held fixed for the first 10 iterations (`EPS_BURN` in `batch.py`), so both curves jump at iteration 10. Before that the truth-start curve sits below the truth's bound. That run starts with existence at 0.99 or 0.01, while the bound at the truth was computed with existence at exactly 1 or 0. The default start is below 60,000 until iteration 10, off the plot. From the truth, the fit climbs above the truth's bound and passes B3. From the data it stops 1,637 lower, and B3 fails. For B3, the failure is in the search: the same model and error bars pass from a better starting point. The full scene repeats it: 207,033 against 210,319 at the truth. B4 is different, since it still fails from the truth (Section 23.6).
 
 ## Run the full lab {#ch23-step-full}
 

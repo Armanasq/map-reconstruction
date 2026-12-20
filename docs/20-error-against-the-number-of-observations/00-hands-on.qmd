@@ -8,7 +8,7 @@ subtitle: "Chapter 20 · Error against the number of observations"
 exec(open("../_setup.py").read())
 ```
 
-Averaging $n$ independent measurements shrinks random error as $1/\sqrt n$. Fusion averages, so a map should get better as more sweeps go in, until something that does not average away takes over. This page measures the curve on a synthetic plane under three kinds of error, where the answer is known, and then on real sweeps. Every output was printed by the cell above it on the course machine.
+Averaging $n$ independent measurements shrinks random error as $1/\sqrt n$. Fusion averages, so a map should get better as more sweeps go in, until something that does not average away takes over. This page has you write the chapter's two instruments, the fitted slope of the curve and the error of a mesh vertex against a local plane of the survey, then use them on a synthetic plane under three kinds of error, where the answer is known, and on real sweeps. Every output was printed by the cell above it on the course machine.
 
 ```{mermaid}
 flowchart TD
@@ -28,9 +28,25 @@ $$ {#eq-ch20-hands-law}
 
 On a log-log plot, error against observations is a line of slope $-1/2$. A bias $b$ shared by all observations adds a floor: the error tends to $|b|$, and the slope goes to 0.
 
-## Step 2. The synthetic plane under three errors {#ch20-step-synthetic}
+## Step 2. Write the slope {#ch20-step-slope}
 
-Chapter 18's plane: $z = 13$ mm, seen from 3 m above, 1 cm range noise, fused with the projective rule at 5 cm. Vary the number of returns, and add either a 2 cm range bias or a per-sweep error, where each block of 1,600 returns (a "sweep") is shifted together by $N(0, 2\text{ cm})$ vertically:
+The slope is the least-squares line through the points $(x_i, y_i) = (\log n_i, \log \operatorname{median}|e|_i)$:
+
+$$\hat\beta = \frac{\sum_i (x_i - \bar x)(y_i - \bar y)}{\sum_i (x_i - \bar x)^2}.$$
+
+```{python}
+def fit_slope(n, e):
+    x, y = np.log(n), np.log(e)                         # <1>
+    return np.sum((x - x.mean()) * (y - y.mean())) / np.sum((x - x.mean()) ** 2)
+
+n_demo = np.array([3, 6, 12, 25, 50, 100]); e_demo = 0.6745 * 10 / np.sqrt(n_demo)
+print(f"the -1/2 law itself: slope {fit_slope(n_demo, e_demo):+.4f}")
+```
+1. The base of the logarithm does not matter for a slope on a log-log plot: it cancels between numerator and denominator.
+
+## Step 3. The synthetic plane under three errors {#ch20-step-synthetic}
+
+Chapter 18's plane: $z = 13$ mm, seen from 3 m above, 1 cm range noise, fused with the projective rule at 5 cm. The fusion and the meshing are Chapter 18's (`F.fuse`, `F.mesh`), plumbing here. Vary the number of returns, and add either a 2 cm range bias or a per-sweep error, where each block of 1,600 returns (a "sweep") is shifted together by $N(0, 2\text{ cm})$ vertically:
 
 ```{python}
 #| label: fig-ch20-hands-synthetic
@@ -59,30 +75,69 @@ for n_col in per_col:
     res["pose, 10 sweeps"].append(fused_error(o + np.c_[0 * dz, 0 * dz, dz], p + np.c_[0 * dz, 0 * dz, dz]))
 for k, e in res.items():
     e = np.array(e)
-    slope = np.polyfit(np.log(per_col), np.log(e), 1)[0]
-    print(f"{k:15s} " + "  ".join(f"{x * 1000:6.2f}" for x in e) + f"  mm   slope {slope:+.2f}")
+    print(f"{k:15s} " + "  ".join(f"{x * 1000:6.2f}" for x in e) + f"  mm   slope {fit_slope(per_col, e):+.2f}"
+          f"  (np.polyfit: {np.polyfit(np.log(per_col), np.log(e), 1)[0]:+.2f})")
     plt.loglog(per_col, e * 1000, "o-", label=k)
 print(f"mean of the 10 sweep errors: {abs(DZ.mean()) * 1000:.2f} mm")
 plt.loglog(per_col, 0.6745 * 10 / np.sqrt(per_col), "--", c="k", label="0.6745 σ/√n")
 plt.xlabel("returns per 5 cm column"); plt.ylabel("median |error| (mm)"); plt.legend(); plt.show()
 ```
 
-Noise alone falls with slope −0.55, close to −1/2. At 3 returns per column it lies above $0.6745\,\sigma/\sqrt n$, 4.61 against 3.89 mm, and it meets the line by 100. The 2 cm bias gives 16.7 mm at every level: a range error along slanted rays moves the plane by the bias times the cosine of the angle to the normal, and averaging cannot remove what every return shares. The pose curve does the same for a reason that is easy to miss: each of the 10 sweeps moves all its returns together, so a voxel's mean carries the mean of the 10 sweep errors however many returns each sweep adds. The curve levels off at 4.6 mm, near the 4.05 mm mean of the 10 errors, with slope −0.15. Only more sweeps would reduce it.
+Your `fit_slope` and `np.polyfit` give the same slopes. Noise alone falls with slope −0.55, close to −1/2. At 3 returns per column it lies above $0.6745\,\sigma/\sqrt n$, 4.61 against 3.89 mm, and it lies just below it at 100, 0.64 against 0.67 mm. The 2 cm bias gives 16.7 to 16.8 mm at every level: a range error along slanted rays moves the plane by the bias times the cosine of the angle to the normal, and averaging cannot remove what every return shares. The pose curve does the same for a reason that is easy to miss: each of the 10 sweeps moves all its returns together, so a voxel's mean carries the mean of the 10 sweep errors however many returns each sweep adds. The curve levels off at 4.6 mm, near the 4.05 mm mean of the 10 errors, with slope −0.15. Only more sweeps would reduce it.
+
+## Step 4. Write the error of a vertex {#ch20-step-error}
+
+On the plane the error is $|z - 13\text{ mm}|$. On the real walk the truth is the survey, a cloud of points about 1 cm apart. The distance from a vertex to its nearest survey point cannot be much smaller than the spacing of those points, even for a vertex exactly on the surface. So the lab measures the distance to the plane fitted to the vertex's 16 nearest survey points within 10 cm: centre them on their mean $\bar{\mathbf g}$, take the eigenvector $\mathbf n$ of their scatter matrix with the smallest eigenvalue, and
+
+$$e = \lvert(\mathbf v - \bar{\mathbf g})\cdot \mathbf n\rvert .$$
+
+With fewer than 6 survey points in reach, it falls back to the nearest point. The survey is used here only to score, never as input to the fusion.
+
+```{python}
+from scipy.spatial import cKDTree
+
+def plane_error(q, tree, pts, k=16, rmax=0.10):
+    d, i = tree.query(q, k=k, distance_upper_bound=rmax, workers=4)
+    found = np.isfinite(d)                                        # <1>
+    ok = found.sum(1) >= 6
+    e = tree.query(q, workers=4)[0]                               # <2>
+    f, X = found[ok][..., None], pts[np.where(found[ok], i[ok], i[ok, :1])]   # <3>
+    c = (X * f).sum(1) / f.sum(1)
+    Y = (X - c[:, None]) * f
+    n = np.linalg.eigh(np.einsum("nki,nkj->nij", Y, Y))[1][:, :, 0]           # <4>
+    e[ok] = np.abs(np.einsum("ij,ij->i", q[ok] - c, n))
+    return e
+```
+1. A neighbour beyond 10 cm comes back with distance `inf` and index `len(pts)`; `found` marks the real ones.
+2. Start from the nearest-point distance; it stays for the vertices without 6 neighbours.
+3. Missing neighbours are replaced by the first (always found when `ok`) and then given weight 0 through `f`.
+4. `eigh` returns eigenvalues in ascending order, so column 0 is the normal of the best-fitting plane.
+
+Try it on a known answer: a flat survey on a 1 cm grid at $z = 0$, and a vertex 4 mm above it, halfway between grid points.
+
+```{python}
+gx, gy = np.meshgrid(np.arange(-0.2, 0.2, 0.01), np.arange(-0.2, 0.2, 0.01))
+flat = np.c_[gx.ravel(), gy.ravel(), np.zeros(gx.size)]
+q = np.array([[0.005, 0.005, 0.004]])
+print(f"plane error {plane_error(q, cKDTree(flat), flat)[0] * 1000:.2f} mm; "
+      f"nearest survey point {cKDTree(flat).query(q)[0][0] * 1000:.2f} mm (true 4.00 mm)")
+```
+
+The plane gives the true 4.00 mm. The nearest survey point is 8.12 mm away, twice the truth, for a vertex that lies 4 mm from the surface. On a survey whose points are about 1 cm apart, the nearest-point distance has a floor of that order, which is what the lab's smoke runs found (Section 20.2).
+
+## Step 5. Real sweeps {#ch20-step-real}
+
+Plumbing: fuse a 10 m square from 400 consecutive sweeps, then from every 2nd, 4th, 8th and 16th of them. Then the method: measure every mesh vertex with your `plane_error`, over all vertices and over the fixed footprint, the 5 cm cells the sparsest mesh already covered.
 
 ::: {.callout-tip appearance="simple"}
-## Predict before you run step 3
+## Predict before you run this step
 
 Real sweeps carry range noise, a little bias, pose error from the reference trajectory, people walking past, and surfaces the survey did not see. Which of the three synthetic curves will the real one look like?
 :::
 
-## Step 3. Real sweeps {#ch20-step-real}
-
-Fuse a 10 m square from 400 consecutive sweeps, then from every 2nd, 4th, 8th and 16th of them, and measure the median distance from the mesh vertices to the survey:
-
 ```{python}
 #| label: fig-ch20-hands-real
-#| fig-cap: "Median distance from the mesh vertices to the survey against the number of sweeps fused, for a 10 m square of the real walk: over all vertices, and over the vertices in the 5 cm cells the sparsest mesh already covered."
-from scipy.spatial import cKDTree
+#| fig-cap: "Median distance from the mesh vertices to the local survey plane against the number of sweeps fused, for a 10 m square of the real walk: over all vertices, and over the vertices in the 5 cm cells the sparsest mesh already covered."
 from recon3d import spires as SP
 from recon3d.pcd import read_pcd, xyz
 from labs.ch14.deskew import returns, world
@@ -98,32 +153,105 @@ for i in range(3000, 3400):
     m = np.isfinite(w[:, 0]) & np.all((w[:, :2] >= lo_k * F.V - F.HALO) & (w[:, :2] < hi_k * F.V + F.HALO), 1)
     data[i] = (oo[m], w[m])
 G = xyz(read_pcd(SP.tls_path("kb04"))); tg = cKDTree(G)
-real, foot = [], None
+levels, foot = {}, None
 for k in (16, 8, 4, 2, 1):
     ids = list(range(3000, 3400, k))
     O = np.concatenate([data[i][0] for i in ids]); P = np.concatenate([data[i][1] for i in ids])
     key, D, W, _ = F.fuse(O, P, "proj", lo_k - 1, hi_k + 1)
     Vt, Ft = F.mesh(key, D, W, lo_k, hi_k)
-    v = Vt[np.unique(Ft)]
-    cells = {tuple(x) for x in np.floor(v / 0.05).astype(np.int64)}
-    if foot is None:
-        foot = cells                                  # the footprint of the sparsest mesh
-    in_foot = np.array([tuple(x) in foot for x in np.floor(v / 0.05).astype(np.int64)])
-    d = tg.query(v, workers=-1)[0]
-    real.append((len(ids), np.median(d), np.median(d[in_foot])))
-    print(f"{len(ids):3d} sweeps: {len(P):9,} returns, {len(Ft):8,} triangles, median distance "
-          f"{np.median(d) * 1000:5.1f} mm over all vertices, {np.median(d[in_foot]) * 1000:5.1f} mm on the fixed footprint")
-n_sw, e, ef = np.array(real).T
-for name, y in (("all vertices", e), ("fixed footprint", ef)):
-    print(f"slope, {name}: {np.polyfit(np.log(n_sw), np.log(y), 1)[0]:+.3f}")
-plt.loglog(n_sw, e * 1000, "o-", label="all vertices")
-plt.loglog(n_sw, ef * 1000, "o-", label="fixed footprint")
-plt.xlabel("sweeps fused"); plt.ylabel("median distance to survey (mm)"); plt.legend(); plt.show()
+    v = Vt[np.unique(Ft)].astype(np.float64)
+    cell = F.A.pack(np.floor(v / 0.05).astype(np.int64))
+    foot = cell if foot is None else foot                           # the footprint of the sparsest mesh
+    in_foot = np.isin(cell, foot)
+    e = plane_error(v, tg, G)
+    levels[len(ids)] = (v, e, in_foot)
+    print(f"{len(ids):3d} sweeps: {len(P):9,} returns, {len(Ft):8,} triangles, median error "
+          f"{np.median(e) * 1000:5.1f} mm over all vertices, {np.median(e[in_foot]) * 1000:5.1f} mm on the fixed footprint")
+n_sw = np.array(list(levels))
+med_all = np.array([np.median(x[1]) for x in levels.values()]); med_foot = np.array([np.median(x[1][x[2]]) for x in levels.values()])
+for name, y in (("all vertices", med_all), ("fixed footprint", med_foot)):
+    print(f"slope, {name}: {fit_slope(n_sw, y):+.3f}")
+plt.loglog(n_sw, med_all * 1000, "o-", label="all vertices")
+plt.loglog(n_sw, med_foot * 1000, "o-", label="fixed footprint")
+plt.xlabel("sweeps fused"); plt.ylabel("median error to the survey plane (mm)"); plt.legend(); plt.show()
 ```
 
-Sixteen times more sweeps leave the median distance at about 20 mm, and it even creeps up, slope +0.02 over all vertices and on the fixed footprint, the cells the sparsest mesh already covered. More sweeps also give fewer triangles here, 86,175 against 100,216, so the extra sweeps do not add surface either. Like the bias and pose curves, whatever limits this square is shared by the sweeps.
+Now check your error measure against the lab's (`labs.ch20.obs.plane_dist`) on the vertices of the densest mesh:
 
-The lab measured both over a 50 m by 50 m region (73.9 million returns). On the fixed footprint the real slope was −0.093 (standard error 0.008) against −0.373 for the simulated static scene, −0.381 for the simulated per-sweep pose error and −0.036 for the simulated range bias. The real curve falls far more slowly than averaging predicts, closer to the bias curve than to the noise curve. Over all vertices the real error rose, slope +0.181. Section 20.4 attributes the off-survey returns to causes.
+```{python}
+import labs.ch20.obs as O20
+O20.G.update(survey=G, tree=tg)
+v1, e1, _ = levels[400]
+e_lab = O20.plane_dist(v1)
+print(f"your plane_error and the lab's agree on {np.isclose(e1, e_lab, rtol=0, atol=1e-12).sum():,} of {len(e1):,} vertices; "
+      f"largest difference {np.abs(e1 - e_lab).max():.1e} m")
+print(f"vertices that fell back to the nearest survey point: {(cKDTree(G).query(v1, k=16, distance_upper_bound=0.10)[0] < np.inf).sum(1).__lt__(6).sum():,}")
+```
+
+Your `plane_error` and the lab's agree on all 48,345 vertices of the densest mesh, exactly; 716 of them had fewer than 6 survey points within 10 cm and fell back to the nearest point in both.
+
+Sixteen times more sweeps leave the median error near 19 mm: it goes from 18.6 to 19.9 mm, slope +0.024 over all vertices and +0.025 on the fixed footprint. More sweeps also give fewer triangles, 86,175 against 100,216, so the extra sweeps do not add surface either. The real curve looks like the bias and pose curves, not like the noise curve: whatever limits this square does not average away. Which error that is, this page does not test.
+
+## Step 6. Your turn: how sure is the slope? {#ch20-step-boot}
+
+A slope from five points has an uncertainty, and the vertices of one place are not independent: a wall that is wrong is wrong at every level. The lab's answer is a block bootstrap: cut the area into blocks, draw as many blocks as there are, with replacement, recompute the median error of every level from the drawn blocks only, refit the slope, and repeat. The spread of the refitted slopes is the standard error. The same draw is used at every level, so the levels stay paired.
+
+Cut the 10 m square into 2 m blocks (25 of them) and bootstrap the fixed-footprint slope 1,000 times.
+
+Predict first: is the slope's standard error small enough to tell this square's slope from the $-1/2$ of pure noise?
+
+```python
+block_of = lambda v: ...                       # gap 1: a block number 0..24 for each vertex
+per_level = {n: [e[f][block_of(v[f]) == b] for b in range(25)] for n, (v, e, f) in levels.items()}
+rng = np.random.default_rng(20)
+boot = []
+for _ in range(1000):
+    draw = rng.integers(0, 25, 25)
+    med = [np.median(np.concatenate([...])) for n in n_sw]   # gap 2: the drawn blocks of level n
+    boot.append(fit_slope(n_sw, np.array(med)))
+print(f"slope {fit_slope(n_sw, med_foot):+.3f}, bootstrap se {np.std(boot):.3f}")
+```
+
+::: {.callout-note collapse="true"}
+## Solution and its output
+
+```{python}
+def block_of(v):
+    b = np.clip(np.floor((v[:, :2] - lo_k * F.V) / 2.0).astype(int), 0, 4)
+    return b[:, 0] * 5 + b[:, 1]
+
+per_level = {n: [e[f][block_of(v[f]) == b] for b in range(25)] for n, (v, e, f) in levels.items()}
+rng = np.random.default_rng(20)
+boot = []
+for _ in range(1000):
+    draw = rng.integers(0, 25, 25)
+    med = [np.median(np.concatenate([per_level[n][b] for b in draw])) for n in n_sw]
+    boot.append(fit_slope(n_sw, np.array(med)))
+boot = np.array(boot)
+print(f"slope {fit_slope(n_sw, med_foot):+.3f}, bootstrap se {boot.std():.3f}; "
+      f"95 % of the resampled slopes in [{np.percentile(boot, 2.5):+.3f}, {np.percentile(boot, 97.5):+.3f}]")
+print(f"blocks holding footprint vertices: {sum(len(x) > 0 for x in per_level[400])} of 25")
+```
+
+The bootstrap standard error is 0.016, and 95 % of the resampled slopes lie between −0.029 and +0.039. The −1/2 of pure noise lies about 33 standard errors away, $(0.025 + 0.5) / 0.016$, so even this one square tells its curve from averaging. It cannot tell a slope of +0.025 from 0, which is 1.6 standard errors away. The lab does the same over its 50 m region with 10 m blocks.
+
+:::
+
+## Step 7. The lab's region {#ch20-step-records}
+
+The lab measured both curves over a 50 m by 50 m region, under the five conditions of Section 20.1, with the same slope and the same vertex error:
+
+```{python}
+import json
+r = json.loads(Path("results/ch20/obs/full/obs.json").read_text())
+print(f"region: {r['region']['returns_dedup'] / 1e6:.1f} million returns")
+for cond in ("static", "pose", "bias", "real"):
+    a, f = r["curves"][cond], r["curves_footprint"][cond]
+    print(f"{cond:7s} slope over all vertices {a['slope']:+.3f} ({a['slope_se']:.3f}), on the fixed footprint {f['slope']:+.3f} ({f['slope_se']:.3f})")
+print(f"S1 slope {r['S1']['slope']:.3f} (PASS {r['S1']['PASS']}); S3 median {r['S3']['median_mm']:.2f} mm (PASS {r['S3']['PASS']})")
+```
+
+On the fixed footprint the real slope was −0.093 (standard error 0.008) against −0.373 for the simulated static scene, −0.381 for the simulated per-sweep pose error and −0.036 for the simulated range bias. The real curve falls far more slowly than averaging predicts, closer to the bias curve than to the noise curve. Over all vertices the real error rose, slope +0.181. Section 20.4 attributes the off-survey returns to causes.
 
 ## Run the full lab {#ch20-step-full}
 

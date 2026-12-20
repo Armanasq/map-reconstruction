@@ -1,0 +1,171 @@
+---
+title: "Hands-on: two sites, three stages"
+subtitle: "Chapter 40 · Capstone: a full map from raw data"
+---
+
+```{python}
+#| include: false
+exec(open("../_setup.py").read())
+```
+
+This page scores the pipeline of the course at a site none of its settings was chosen on, Observatory Quarter 01. You write the scoring yourself: put the estimated trajectory and the reference side by side, align them once, and measure what is left. Then you compute how much each stage costs the map. Every output below was printed by the cell above it on the course machine.
+
+```{mermaid}
+flowchart LR
+  L["raw LiDAR + IMU"] --> O["odometry<br/>(Chapter 29)"]
+  O --> G["loop closure<br/>(Chapter 30)"]
+  G --> M["point map"]
+  R["reference trajectory"] -.->|evaluation only| S{"score each stage"}
+  O -.-> S
+  G -.-> S
+  M -.-> S
+```
+
+## Step 1. Load the three trajectories {#ch40-step-load}
+
+Plumbing: the reference, the odometry's trajectory and the loop-closed one, all as TUM files (time, position, quaternion). Nothing here is the method.
+
+```{python}
+from recon3d import spires as SP
+import json
+
+ref_t, ref_T = SP.tum(SP.seq_dir("oq01") / "processed/trajectory/gt-tum.txt")
+odo_t, odo_T = SP.tum("results/ch40/oq01/lio/full/lio-tum.txt")
+gnc_t, gnc_T = SP.tum("results/ch40/oq01/loops/gnc-tum.txt")
+print(f"reference {len(ref_t):,} poses over {ref_t[-1] - ref_t[0]:.0f} s; odometry {len(odo_t):,}; loop closure {len(gnc_t):,}")
+```
+
+## Step 2. Write the trajectory score {#ch40-step-ate}
+
+The estimate and the reference live in different frames: the odometry starts wherever the sensor was switched on. To compare them, find the one rotation $R$ and translation $\mathbf t$ that bring the estimated positions $\mathbf p_i$ closest to the reference positions $\mathbf q_i$ taken at the same times, and report what is left:
+
+$$\text{ATE} = \sqrt{\tfrac1n \textstyle\sum_i \lVert R\mathbf p_i + \mathbf t - \mathbf q_i\rVert^2}.$$
+
+The best $R$ and $\mathbf t$ have a closed form (Umeyama 1991): centre both point sets, take the SVD of their cross-covariance, and guard against a reflection.
+
+```{python}
+def reference_at(t):
+    q = np.column_stack([np.interp(t, ref_t, ref_T[:, k, 3], left=np.nan, right=np.nan) for k in range(3)])   # <1>
+    return q
+
+def rigid_fit(P, Q):
+    mp, mq = P.mean(0), Q.mean(0)
+    U, _, Vt = np.linalg.svd((Q - mq).T @ (P - mp))                  # <2>
+    D = np.diag([1, 1, np.sign(np.linalg.det(U @ Vt))])               # <3>
+    R = U @ D @ Vt
+    return R, mq - R @ mp
+
+def ate(t, T):
+    Q = reference_at(t); ok = np.isfinite(Q[:, 0])                    # <4>
+    P = T[ok, :3, 3]; R, tt = rigid_fit(P, Q[ok])
+    e = np.linalg.norm(P @ R.T + tt - Q[ok], axis=1)
+    return np.sqrt(np.mean(e ** 2)), e, t[ok]
+```
+1. Positions are interpolated linearly between reference poses; times outside the reference get NaN
+2. The cross-covariance $\sum (\mathbf q_i - \bar{\mathbf q})(\mathbf p_i - \bar{\mathbf p})^\top$; its SVD gives the rotation
+3. Without this, a nearly flat trajectory can be fitted by a mirror image, which is not a rotation
+4. Poses where the reference has no value are left out of the score, not counted as zero
+
+Now score both stages and compare with the capstone's record of the same trajectories.
+
+```{python}
+cap = json.loads(Path("results/ch40/capstone/capstone.json").read_text())["oq01"]
+for name, (t, T), key in (("odometry", (odo_t, odo_T), "odometry"), ("loop closure", (gnc_t, gnc_T), "loop_closure")):
+    a, e, te = ate(t, T)
+    print(f"{name:13s} your ATE {a:.4f} m, the capstone's {cap['stages'][key]['ate_m']:.4f} m, over {len(e):,} poses")
+print(f"odometry error as a share of the {cap['path_m']:.0f} m path: {cap['ate_pct_of_path']['odometry']:.3f} %")
+```
+
+Your score and the capstone's agree to the fourth decimal: 1.4183 m for the odometry, 0.1573 m after loop closure, over the same 2,893 poses. Loop closure removes nine tenths of the error.
+
+## Step 3. Where the odometry went wrong {#ch40-step-time}
+
+```{python}
+#| label: fig-ch40-hands-error
+#| fig-cap: "Position error after one rigid alignment, along the walk at Observatory Quarter: odometry alone and after loop closure."
+for name, (t, T), c in (("odometry", (odo_t, odo_T), "#e45756"), ("loop closure", (gnc_t, gnc_T), "#4c78a8")):
+    a, e, te = ate(t, T); plt.plot(te - ref_t[0], e, lw=1.4, c=c, label=f"{name} (ATE {a:.2f} m)")
+plt.xlabel("time since the reference starts (s)"); plt.ylabel("position error (m)"); plt.legend(); plt.show()
+a, e, te = ate(odo_t, odo_T); mid = (te - ref_t[0] > 100) & (te - ref_t[0] < 160)
+print(f"odometry error: {e[0]:.2f} m at the start, {e[-1]:.2f} m at the end, at most {e[mid].max():.2f} m between 100 and 160 s")
+print(f"loop closure error: at most {ate(gnc_t, gnc_T)[1].max():.2f} m")
+smoke = json.loads(Path("results/ch40/oq01/lio/smoke/lio_lio.json").read_text())
+sc = smoke["lio"]["score"]; print(f"smoke run, first {sc['poses']} poses ({sc['path_m']:.0f} m) aligned on their own: ATE {sc['ate_m']:.3f} m")
+```
+
+The odometry's error is largest at the two ends of the walk, 3.60 m at the start and 1.98 m at the end, and at most 0.23 m between 100 and 160 s. That shape comes from the scoring as much as from the odometry: one rigid alignment fits the whole walk at once, so a trajectory that drifts is matched best in its middle and worst at its ends. The smoke run, which scored only its first 600 poses (83 m) with an alignment of its own, reported 0.287 m. After loop closure the error is at most 0.34 m anywhere.
+
+## Step 4. Write the stage losses {#ch40-step-loss}
+
+The map from each stage is scored against the survey (Chapter 12): precision is the share of map points within a distance of the survey, recall the share of nearby survey points within that distance of the map. The capstone stored these scores per stage. The loss of a stage is its score minus the score of the stage before it, and the first stage is the map built with the reference poses, the best this map-making could do.
+
+```{python}
+def stage_losses(stages, order=("reference", "odometry", "loop_closure")):
+    out = {}
+    for a, b in zip(order[:-1], order[1:]):
+        out[f"{a}->{b}"] = {m: stages[b][m] - stages[a][m] for m in stages[a] if m.startswith(("precision", "recall"))}
+    return out
+
+mine = stage_losses(cap["stages"])
+same = all(abs(mine[k][m] - cap["loss"][k][m]) < 1e-15 for k in mine for m in mine[k])
+print("your losses equal the capstone's:", same)
+for k, v in mine.items():
+    print(f"{k:26s} precision at 10 cm {v['precision_0.1']:+.3f}, recall at 10 cm {v['recall_0.1']:+.3f}")
+```
+
+Your losses equal the capstone's. The odometry costs the map 0.417 of its precision at 10 cm, and loop closure gives back 0.227 of it, leaving a loss of about 0.19 against the map built with the reference poses.
+
+## Step 5. Your turn: the same at Keble {#ch40-step-keble}
+
+Load Keble 04's odometry (`results/ch29/full/lio-tum.txt`) and its loop-closed trajectory (`results/ch30/full/lio/gnc-tum.txt`), score both with your `ate`, and compute the losses from `capstone.json`. Predict first: Keble's walk is twice as long. Will its odometry error, as a share of the path, be larger or smaller than Observatory Quarter's?
+
+```python
+ref_t, ref_T = SP.tum(SP.seq_dir("kb04") / "processed/trajectory/gt-tum.txt")   # reference_at reads these names
+for name, f in (("odometry", ...), ("loop closure", ...)):
+    t, T = SP.tum(f)
+    a, e, te = ate(t, T)
+    path = ...                     # length of the reference path over the same times
+    print(f"{name}: ATE {a:.3f} m, {100 * a / path:.3f} % of {path:.0f} m")
+print(stage_losses(...))
+```
+
+::: {.callout-note collapse="true"}
+## Solution and its output
+
+```{python}
+ref_t, ref_T = SP.tum(SP.seq_dir("kb04") / "processed/trajectory/gt-tum.txt")
+for name, f in (("odometry", "results/ch29/full/lio-tum.txt"), ("loop closure", "results/ch30/full/lio/gnc-tum.txt")):
+    t, T = SP.tum(f)
+    a, e, te = ate(t, T)
+    Q = reference_at(te); path = np.linalg.norm(np.diff(Q, axis=0), axis=1).sum()
+    print(f"{name:13s} ATE {a:.3f} m, {100 * a / path:.3f} % of {path:.0f} m")
+kb = json.loads(Path("results/ch40/capstone/capstone.json").read_text())["kb04"]
+for k, v in stage_losses(kb["stages"]).items():
+    print(f"{k:26s} precision at 10 cm {v['precision_0.1']:+.3f}, recall at 10 cm {v['recall_0.1']:+.3f}")
+```
+
+Keble's odometry error is 0.045 % of its 782 m path, against 0.358 % at Observatory Quarter: eight times smaller as a share, although the walk is twice as long. Loop closure gives back less of the map there (0.081 of precision at 10 cm against 0.227), because there was less to give back. Why the odometry did so much better at Keble was not tested.
+:::
+
+## The whole capstone {#ch40-step-records}
+
+```{python}
+r = json.loads(Path("results/ch40/capstone/capstone.json").read_text())
+print("checks:", {k: r[k]["K1"]["PASS"] for k in ("kb04", "oq01")}, "K2", r["K2"]["PASS"])
+print(f"{'':28s} {'Keble 04':>10s} {'Obs. Quarter':>13s}")
+for st in ("reference", "odometry", "loop_closure"):
+    for m in ("precision_0.1", "recall_0.1"):
+        print(f"{st + ' ' + m:28s} {r['kb04']['stages'][st][m]:10.3f} {r['oq01']['stages'][st][m]:13.3f}")
+```
+
+## Predict before you run
+
+- The trajectory after loop closure is within 0.16 m of the reference at both sites. How much of the reference-pose map's precision at 10 cm do you expect it to keep?
+
+## Run the full lab {#ch40-step-full}
+
+```bash
+python -W error -m labs.ch40.capstone runs/ch40/capstone \
+    kb04:runs/ch29/full/lio-tum.txt:runs/ch30/full/lio \
+    oq01:runs/ch40/oq01/full/lio-tum.txt:runs/ch40/oq01/loops/full/lio
+```

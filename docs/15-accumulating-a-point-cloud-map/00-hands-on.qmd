@@ -23,7 +23,7 @@ flowchart LR
 
 ## Step 1. One minute of sweeps {#ch15-step-accumulate}
 
-Take every sweep of one minute of the walk, from sweep 3000, place each return with the pose at its own time, and keep the sweep number of every return:
+Plumbing first: take every sweep of one minute of the walk, from sweep 3000, place each return with the pose at its own time (Chapter 14's `world`, which you wrote as `place`), and keep the sweep number of every return. Nothing in this cell is new.
 
 ```{python}
 from recon3d import spires as SP
@@ -50,21 +50,29 @@ Fifteen million points from one minute is more than any later step needs, and mo
 
 ```{python}
 def voxel_mean(p, v):
-    k = np.floor(p / v).astype(np.int64)
-    _, inv, cnt = np.unique(k, axis=0, return_inverse=True, return_counts=True)
+    k = np.floor(p / v).astype(np.int64)                                          # <1>
+    _, inv, cnt = np.unique(k, axis=0, return_inverse=True, return_counts=True)   # <2>
     inv = inv.ravel()
     m = np.zeros((cnt.size, 3))
-    np.add.at(m, inv, p)
+    np.add.at(m, inv, p)                                                          # <3>
     return m / cnt[:, None], cnt, inv
 
 X, cnt, _ = voxel_mean(P, 0.01)
 k10 = np.floor(P / 0.10).astype(np.int64)
-pairs = np.unique(np.c_[k10, S_id], axis=0)               # (voxel, sweep) pairs
+pairs = np.unique(np.c_[k10, S_id], axis=0)               # <4>
 cells, n_sweeps = np.unique(pairs[:, :3], axis=0, return_counts=True)
-print(f"1 cm voxels: {len(X):,} (median {np.median(cnt):.0f} return per voxel)")
+print(f"1 cm voxels: {len(X):,} (median {np.median(cnt):.0f} return per voxel); "
+      f"their counts add up to {cnt.sum():,} of {len(P):,} returns")
 print(f"10 cm voxels: {len(cells):,}; seen by 1 sweep: {np.mean(n_sweeps == 1):.1%}, "
       f"by more than 10: {np.mean(n_sweeps > 10):.1%}")
+del P, S_id, k10, pairs                                   # the rest of the page needs only the voxels: free the memory
 ```
+1. The integer cell of each return. `floor`, not `int`: truncation would put −0.5 cm and +0.5 cm in the same cell.
+2. `inv` gives, for every return, the row of its cell among the unique cells; `cnt` the returns per cell.
+3. `np.add.at` adds every return to its cell's row, also when several returns share a row (plain `m[inv] += p` would add only one of them).
+4. Each (10 cm cell, sweep) pair once. Counting the pairs per cell then counts distinct sweeps, not returns.
+
+The counts add up to the returns, which is the accounting check the lab runs on the whole walk (A1).
 
 ## Step 3. Score the map {#ch15-step-score}
 
@@ -84,9 +92,39 @@ print(f"precision at 5 cm {np.mean(d_map < 0.05):.3f} over {len(X):,} map points
 print(f"recall at 5 cm {np.mean(d_ref < 0.05):.3f} over {near.sum():,} survey points within 15 m of the path")
 ```
 
-## Step 4. The outlier filter and what it costs {#ch15-step-sor}
+## Step 4. Write the outlier filter {#ch15-step-sor}
 
-Statistical outlier removal drops a point whose mean distance to its 20 nearest neighbours exceeds the average by more than two standard deviations. It is in almost every pipeline. Does it help here?
+Statistical outlier removal is in almost every pipeline. For each point, take the mean distance $\bar d_i$ to its $k = 20$ nearest neighbours (the point itself counts as one of them, at distance 0, as in Open3D). Over the whole cloud, take the mean $\mu$ and the standard deviation $\sigma$ of those $\bar d_i$. Keep a point if
+
+$$0 < \bar d_i < \mu + 2\sigma .$$
+
+```{python}
+def sor(X, k=20, ratio=2.0):
+    tree = cKDTree(X)
+    dbar = np.concatenate([tree.query(X[i:i + 500_000], k=k, workers=-1)[0].mean(1)   # <1>
+                           for i in range(0, len(X), 500_000)])
+    valid = dbar > 0                                     # <2>
+    mu = dbar[valid].mean()
+    sd = np.sqrt(((dbar[valid] - mu) ** 2).sum() / (valid.sum() - 1))   # <3>
+    return valid & (dbar < mu + ratio * sd)
+```
+1. For each point, the distances to its 20 nearest points, sorted, the first being the point itself at 0; their mean is $\bar d_i$. The query runs 500,000 points at a time so that the 20 distances per point never all sit in memory at once.
+2. A point whose 20 neighbours all sit exactly on it has $\bar d_i = 0$. Open3D leaves such points out of $\mu$ and $\sigma$ and removes them; so does this function.
+3. The sample standard deviation, dividing by $n - 1$.
+
+Check it against Open3D's `remove_statistical_outlier` on the same map. The two must keep the same points.
+
+```{python}
+import open3d as o3d
+
+keep = sor(X)
+pc = o3d.geometry.PointCloud(o3d.utility.Vector3dVector(X))
+_, kept = pc.remove_statistical_outlier(nb_neighbors=20, std_ratio=2.0)
+keep_o3d = np.zeros(len(X), bool); keep_o3d[np.asarray(kept)] = True
+print(f"your filter and Open3D's agree on {(keep == keep_o3d).sum():,} of {len(X):,} points")
+```
+
+Does it help here?
 
 ::: {.callout-tip appearance="simple"}
 ## Predict before you run
@@ -95,12 +133,8 @@ Chapter 5 found that this filter removes thin structure at many times the rate o
 :::
 
 ```{python}
-import open3d as o3d
 from labs.ch13.floor import blocks, boot
 
-pc = o3d.geometry.PointCloud(o3d.utility.Vector3dVector(X))
-_, kept = pc.remove_statistical_outlier(nb_neighbors=20, std_ratio=2.0)
-keep = np.zeros(len(X), bool); keep[np.asarray(kept)] = True
 d_ref_f = cKDTree(X[keep]).query(G[near], workers=-1)[0]
 print(f"removed {1 - keep.mean():.1%} of map points")
 print(f"precision {np.mean(d_map < 0.05):.4f} -> {np.mean(d_map[keep] < 0.05):.4f}")
@@ -141,6 +175,42 @@ plt.gca().set(aspect="equal", xlabel="x (m)", ylabel="y (m)"); plt.show()
 
 Of the 85,898 far points, 0.6 % of the map, 94 % were seen by at most 10 sweeps and none by more than 100. The lab follows these points further. It projects the largest groups into the camera image taken while they were seen, and it tests on raw returns, each with its own beam, whether a far point lies behind a surface the survey scanned (windows, doors). Section 15.4 reports both.
 
+## Step 6. Your turn: a filter that counts sweeps {#ch15-step-count}
+
+Step 5 suggests a different filter: drop what few sweeps saw. Keep a 1 cm voxel only if its 10 cm cell was seen by at least 3 distinct sweeps, and score it as Step 4 scored the outlier filter. Predict first: for a similar loss of recall, will this filter raise precision more or less than the outlier filter did?
+
+```python
+key10 = lambda c: (c[:, 0] + 2**20) * 2**42 + (c[:, 1] + 2**20) * 2**21 + (c[:, 2] + 2**20)   # one integer per cell
+ck = key10(cells); order = np.argsort(ck)
+j = order[np.searchsorted(ck[order], key10(np.floor(X / 0.10).astype(np.int64)))]           # each voxel's 10 cm cell
+keep_c = ...                                          # gap 1: seen by at least 3 sweeps
+d_ref_c = ...                                         # gap 2: survey -> kept voxels
+print(f"removed {1 - keep_c.mean():.1%}; precision {np.mean(d_map[keep_c] < 0.05):.4f}, recall {np.mean(d_ref_c < 0.05):.4f}")
+```
+
+::: {.callout-note collapse="true"}
+## Solution and its output
+
+```{python}
+key10 = lambda c: (c[:, 0] + 2**20) * 2**42 + (c[:, 1] + 2**20) * 2**21 + (c[:, 2] + 2**20)
+ck = key10(cells); order = np.argsort(ck)
+kx = key10(np.floor(X / 0.10).astype(np.int64))
+j = order[np.searchsorted(ck[order], kx)]
+print(f"every voxel found its 10 cm cell: {np.array_equal(ck[j], kx)}")
+keep_c = n_sweeps[j] >= 3
+d_ref_c = cKDTree(X[keep_c]).query(G[near], workers=-1)[0]
+print(f"removed {1 - keep_c.mean():.1%}; precision {np.mean(d_map[keep_c] < 0.05):.4f}, recall {np.mean(d_ref_c < 0.05):.4f}")
+```
+
+The count filter removes 5.4 % of the voxels, almost twice what the outlier filter removed, and moves both measures further: precision from 0.8705 to 0.8941 (+0.0236) and recall from 0.7660 to 0.7343 (−0.0317). The outlier filter gave +0.0152 for −0.0243. So the losses are not equal and the prediction cannot be settled from one setting each. Per point of recall lost, the count filter gains 0.74 points of precision and the outlier filter 0.63; whether that difference is larger than the noise of this one-minute map was not tested here (the paired bootstrap of Step 4 would test it). Chapter 17 compares a count filter with carving on the whole walk.
+
+:::
+
+## Predict before you run
+
+- The full map holds every covered sweep. Will the outlier filter's trade (precision up, recall down) be larger or smaller there than on this minute?
+- Will the share of far points seen by at most 10 sweeps rise or fall when the map covers the whole walk?
+
 ## Run the full lab {#ch15-step-full}
 
 ```bash
@@ -150,4 +220,17 @@ python -m labs.ch15.far runs
 python -m labs.ch15.diag_k2 runs
 ```
 
-The full map holds 202.7 million returns from every covered sweep, too many for memory at once, so the lab writes 25 m tiles to disk and voxelises each tile separately: 172.4 million 1 cm voxels. Its precision at 5 cm is 0.807 and its recall 0.910. The outlier filter removed 2.8 % of the points and changed precision by +0.018 (paired SE 0.0012) and recall by −0.028 (SE 0.0035), the same trade as step 4 on the whole walk. Results: `results/ch15/accumulate/full/accumulate.json`.
+The full map holds every covered sweep, too many returns for memory at once, so the lab writes 25 m tiles to disk and voxelises each tile separately. Its records:
+
+```{python}
+import json
+from pathlib import Path
+r = json.loads(Path("results/ch15/accumulate/full/accumulate.json").read_text())
+m, f = r["map"], r["SOR"]
+print(f"A1 {r['A1']['PASS']}: {r['A1']['returns_read']:,} returns read, {r['A1']['returns_in_voxels']:,} in voxels; S1 {r['S1']['PASS']}")
+print(f"map: {m['points']:,} voxels of 1 cm, precision at 5 cm {m['precision']:.3f}, recall {m['recall']:.3f}")
+print(f"outlier filter: removed {f['removed_share']:.1%}, precision {f['precision_change']:+.3f} (SE {f['precision_change_se']:.4f}), "
+      f"recall {f['recall_change']:+.3f} (SE {f['recall_change_se']:.4f})")
+```
+
+The outlier filter makes the same trade on the whole walk as in Step 4: precision up by 0.018, recall down by 0.028, each many paired standard errors. Results: `results/ch15/accumulate/full/accumulate.json`.

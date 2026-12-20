@@ -1,0 +1,21 @@
+---
+title: "32.4 Camera pose from known points"
+subtitle: "Chapter 32 · Multi-view geometry"
+---
+
+Once some points are known in 3D, a new image can be placed by matching its features to them: the perspective-n-point problem (PnP). Each 2D-3D pair says that the bearing $\mathbf b$ of the feature is parallel to the point in the camera's frame, the same constraint as triangulation with the roles of point and pose swapped:
+
+$$
+\mathbf b \times (R\mathbf X + \mathbf t) = \mathbf 0 .
+$$ {#eq-pnp}
+
+@eq-pnp is linear in the twelve entries of $P = [R \mid \mathbf t]$. Each pair gives two independent rows, so six pairs determine $P$ up to scale (the direct linear transform). The left $3\times 3$ block is then only approximately a rotation; projecting it onto the nearest rotation by an SVD and dividing $\mathbf t$ by the same scale gives a starting pose. `pnp_dlt` in `labs/ch32/mvg.py` does this, and `pnp_refine` then minimises the angle between each bearing and its point by Gauss-Newton, perturbing the pose on the left as in Chapter 27.
+
+Three points are the minimum. The P3P solvers find up to four poses from three pairs in closed form (Kneip et al. 2011 give a direct parametrisation), and EPnP solves the general case in time linear in the number of points (Lepetit et al. 2009). The minimum matters for RANSAC (Section 32.5), and COLMAP's `estimate_and_refine_absolute_pose`, the second implementation in the lab, uses P3P inside LO-RANSAC followed by a non-linear refinement.
+
+## Where the error of a PnP pose comes from {#pnp-error}
+
+The 3D points of a PnP problem are seldom exact. Here they come from triangulation, with the few-percent depth errors of Section 32.3, and a point with a 3 % error at 7 m is 21 cm out along its ray. Seen from a camera one metre to the side, the ray turns through about 8°, and the 21 cm show as about 3 px. Two consequences followed in the lab.
+
+1. A RANSAC threshold for PnP must allow for the error of the points as well as the pixel noise. With the 2 px of the essential-matrix fit, our PnP failed on two of five pairs; with 12 px, COLMAP's default, it failed on none and landed a median 1.9 cm and 0.11° from the reference (`labs/ch32/diag_m4.py`, Section 32.7). On the hands-on pair the true pose does put 389 of 728 points within 2 px, but the best of 500 six-point linear solutions explained only 64 of them, from a pose 14.0 m and 13.3° away (`labs/ch32/diag_pnp2.py`). A minimal solution computed from six points with centimetre errors is rarely close enough to the truth for the true inliers to fall inside 2 px, so the consensus never forms.
+2. When the points cover a narrow part of the view, a sideways shift of the camera and a small turn move their projections almost the same way, and the solution trades one against the other. Points spread over the whole fisheye image constrain both.

@@ -90,22 +90,58 @@ for k in (0, 1, 2, 1000):
 
 The first point agrees: the two readers start at the same byte. After that the wrong one slips by the missing bytes at every record, and its numbers soon stop being coordinates. Nothing raised an error. Without `count=n`, `frombuffer` would also have read more "points" than the file holds, from the bytes of later records and the padding.
 
-## Step 4. Test the right reader against an independent one {#ch11-step-open3d}
+## Step 4. Write the reader {#ch11-step-reader}
 
-`recon3d.pcd.read_pcd` builds the right record type and asserts the byte accounting of step 2. Agreement with our own code is only consistency, so compare it with Open3D's PCD reader, a different implementation:
+Steps 2 and 3 found the three things a correct reader needs: the record type built from SIZE × COUNT, a read of exactly POINTS records, and a byte count that must come out exact. Put them in one function. The only surplus it allows is the zero padding of step 2, and only when it brings header plus padding to a multiple of 4,096 bytes.
+
+```{python}
+def read_sweep(buf):
+    end = buf.find(b"DATA binary\n")
+    assert end >= 0, "not a binary PCD"
+    end += len(b"DATA binary\n")
+    hd = {}
+    for line in buf[:end].decode("ascii").splitlines():
+        if line and not line.startswith("#"):
+            k, *v = line.split(); hd[k] = v
+    size, count = [int(s) for s in hd["SIZE"]], [int(c) for c in hd.get("COUNT", ["1"] * len(hd["FIELDS"]))]  # <1>
+    dt = np.dtype([(f"_pad{i}" if f == "_" else f, kind[t] + str(s), (c,) if c > 1 else ())
+                   for i, (f, s, t, c) in enumerate(zip(hd["FIELDS"], size, hd["TYPE"], count))])
+    n = int(hd["POINTS"][0])
+    extra = len(buf) - end - n * dt.itemsize                                  # <2>
+    tail = buf[end + n * dt.itemsize:]
+    assert extra == 0 or (extra > 0 and (end + extra) % 4096 == 0 and tail.count(0) == extra), \
+        f"byte accounting: {extra} bytes left over"                           # <3>
+    return np.frombuffer(buf, dtype=dt, count=n, offset=end)                  # <4>
+```
+1. The PCD format allows COUNT to be left out, in which case every field has one element.
+2. What is left after the header and POINTS records. A reader that ignored COUNT would see a large positive number here.
+3. The one allowance, and nothing else: zero bytes that pad the file to a 4 KiB boundary. A deficit, or a surplus that is not that padding, stops the read.
+4. `count=n` stops after POINTS records, so the padding is never read as points.
+
+Check it twice: against the course's reader `recon3d.pcd.read_pcd` on 50 sweeps spread over the walk (the records must be byte for byte the same), and, because agreement with the course's own code is only consistency, against Open3D's PCD reader, a different implementation:
 
 ```{python}
 import tempfile, open3d as o3d
 from recon3d.pcd import read_pcd, xyz
 
-a = read_pcd(buf)
+same = 0; sample = np.linspace(0, len(names) - 1, 50).astype(int)
+for i in sample:
+    b_ = z.read(names[i]); mine = read_sweep(b_)
+    same += mine.dtype == read_pcd(b_).dtype and mine.tobytes() == read_pcd(b_).tobytes()
+print(f"your reader and the course's agree byte for byte on {same} of {len(sample)} sweeps")
+a = read_sweep(buf)
 with tempfile.NamedTemporaryFile(suffix=".pcd") as f:
     f.write(buf); f.flush()
     pc = o3d.t.io.read_point_cloud(f.name)
 p_o3d = pc.point.positions.numpy().astype(np.float64)
-print(f"ours {len(a)} points, Open3D {len(p_o3d)} points")
-print("coordinates identical:", np.array_equal(xyz(a), p_o3d))
+print(f"sweep 3000: yours {len(a)} points, Open3D {len(p_o3d)} points; coordinates identical: {np.array_equal(xyz(a), p_o3d)}")
+try:
+    read_sweep(buf[:-5000])
+except AssertionError as e:
+    print("a file cut 5,000 bytes short:", e)
 ```
+
+The cut file fails the accounting and the reader stops instead of returning fewer points with no warning.
 
 ## Step 5. Timestamps {#ch11-step-time}
 
@@ -118,7 +154,7 @@ idx = np.linspace(0, len(names) - 2, 200).astype(int)
 t_name = np.array([float(names[i].split("/")[-1][:-4]) for i in range(len(names))])
 start_err, span = [], []
 for i in idx:
-    t = read_pcd(z.read(names[i]))["timestamp"].astype(np.float64)
+    t = read_sweep(z.read(names[i]))["timestamp"].astype(np.float64)
     start_err.append(t.min() - t_name[i]); span.append(t.max() - t_name[i])
 start_err, span = np.array(start_err), np.array(span)
 print(f"earliest point minus file time: largest {np.abs(start_err).max() * 1e6:.2f} us")
@@ -153,6 +189,48 @@ print("ring 35, returns per 0.6 deg bin:", dict(enumerate(np.bincount(per_bin)))
 ```
 
 The firings of ring 35 fall on the 0.6° bin edges, so its bins hold 0 or 4 returns instead of 2, and the empty bins show as a dotted line. A map of empty slots must therefore group returns by firing, as `labs.ch06.firing.slots` does: within a ring it starts a new slot wherever the azimuth jumps by more than 0.05°, so the two echoes of one firing share a slot wherever the bin edges fall.
+
+## Step 7. Your turn: group returns by firing {#ch11-step-firing}
+
+The fix that Step 6 asks for: within one ring, sort the returns by azimuth and start a new firing wherever the azimuth jumps by more than 0.05°. Returns closer together than that belong to the same firing (its echoes). Fill in the gaps, then count firings and returns per firing over the whole sweep. Predict first: on average, how many returns does one firing of sweep 3000 leave, closer to 1 or to 2?
+
+```python
+ring = a["ring"].astype(np.int64)
+o = np.lexsort((az, ring))                         # sort by ring, then by azimuth
+ring_s, az_s = ring[o], az[o]
+new = np.r_[True, ...]                             # gap 1: a new ring, or an azimuth jump over 0.05 deg
+firing = np.cumsum(new) - 1
+per_firing = ...                                   # gap 2: returns in each firing
+print(f"{firing.max() + 1:,} firings, {per_firing.mean():.3f} returns per firing")
+```
+
+::: {.callout-note collapse="true"}
+## Solution and its output
+
+```{python}
+from labs.ch06.firing import slots
+ring = a["ring"].astype(np.int64)
+o = np.lexsort((az, ring))
+ring_s, az_s = ring[o], az[o]
+new = np.r_[True, (ring_s[1:] != ring_s[:-1]) | (np.diff(az_s) > 0.05)]
+firing = np.cumsum(new) - 1
+per_firing = np.bincount(firing)
+print(f"{firing.max() + 1:,} firings, {per_firing.mean():.3f} returns per firing; "
+      f"firings with 1, 2, 3 returns: {np.bincount(per_firing, minlength=4)[1:4].tolist()}")
+lab_id = slots(a)[-1]
+print(f"lab's slots: {lab_id.max() + 1:,} firings; returns per firing equal: {np.array_equal(per_firing, np.bincount(lab_id))}")
+f35 = np.bincount(firing[ring_s == 35] - firing[ring_s == 35].min())
+print(f"ring 35: {len(f35)} firings, {np.bincount(f35, minlength=4)[1:4].tolist()} with 1, 2, 3 returns")
+```
+
+Every one of the 28,433 firings of sweep 3000 left exactly two returns, none one or three, and your grouping gives the same firings as the lab's `slots`, return for return. The sensor runs in dual-return mode (Chapter 6), and in this sweep it wrote both returns for every firing it recorded, whether or not they differ. Ring 35's 426 firings group cleanly too, although its 0.6° bins held 0, 2 or 4 returns.
+
+:::
+
+## Predict before you run
+
+- The full survey reads all 6,828 sweeps with the byte accounting asserted. Will any sweep's padding differ from 4,096 bytes with the header?
+- Step 5 found 69 of 200 spans over 100.2 ms. Over every sweep, will the share be larger or smaller?
 
 ## Run the full lab {#ch11-step-full}
 

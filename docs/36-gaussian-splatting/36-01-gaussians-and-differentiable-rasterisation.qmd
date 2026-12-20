@@ -1,0 +1,16 @@
+---
+title: "36.1 Gaussians as a scene representation, and differentiable rasterisation"
+subtitle: "Chapter 36 · Gaussian splatting"
+---
+
+3D Gaussian splatting (Kerbl et al. 2023) keeps the volume rendering of Section 35.1 and replaces the field by an explicit set of primitives. Each Gaussian has a mean $\boldsymbol\mu$, a covariance $\Sigma = R S S^\top R^\top$ built from a rotation (a unit quaternion) and three scales, an opacity $o$, and a colour given by spherical harmonics of the viewing direction. To render an image, every Gaussian is projected into the camera. Its 2D covariance is $\Sigma' = J W \Sigma W^\top J^\top$, with $W$ the camera rotation and $J$ the Jacobian of the projection at the mean, and gsplat adds 0.3 px² to it so that no projection is smaller than a pixel (Ye et al. 2025). The Gaussians covering a pixel are sorted by depth and composited front to back,
+
+$$
+C = \sum_i \mathbf c_i\,\alpha_i \prod_{j<i}(1 - \alpha_j), \qquad \alpha_i = o_i \exp\!\big(-\tfrac12 \boldsymbol\Delta_i^\top \Sigma_i'^{-1} \boldsymbol\Delta_i\big),
+$$ {#eq-splat}
+
+with $\boldsymbol\Delta_i$ the pixel's offset from the projected mean. It is the alpha compositing of Section 35.1 with the samples replaced by Gaussians, and no ray is marched, which makes it fast: the lab's model renders a 1000 × 534 image in a median of 2.8 ms (out-of-sequence views, full run).
+
+A single Gaussian can be checked by hand. One of standard deviation 0.1 m and opacity 0.8, 5 m in front of a camera with a focal length of 500 px, projects to a 2D Gaussian of variance $(500 \times 0.1 / 5)^2 + 0.3 = 100.3$ px², so a white Gaussian on black renders as $0.8\exp(-r^2/200.6)$. Check G1 of the lab compared gsplat's render with this formula and found a largest difference of 0.0039, above its criterion of 0.001. The cause, found by test, is that the rasteriser skips a Gaussian wherever its $\alpha$ is below 1/255 = 0.0039, as the original 3DGS implementation does; where $\alpha \ge 1/255$ the render agrees with the formula to $7.3 \times 10^{-8}$ (Section 36.6).
+
+Training starts from the sparse points of structure from motion, one Gaussian per point, and optimises all parameters by gradient descent on $0.8\,L_1 + 0.2\,(1 - \text{SSIM})$ between rendered and real images. Because the number of Gaussians is not known in advance, the optimiser also changes it: Gaussians with large positional gradients are cloned if small and split if large, nearly transparent ones are removed, and all opacities are reset from time to time so that unneeded Gaussians can fade and be pruned. The lab uses gsplat's `DefaultStrategy` for this; its model grew from 152,324 initial Gaussians to 555,756 in 5,000 steps.

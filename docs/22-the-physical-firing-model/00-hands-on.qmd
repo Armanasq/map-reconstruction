@@ -8,7 +8,7 @@ subtitle: "Chapter 22 · The physical firing model"
 exec(open("../_setup.py").read())
 ```
 
-One laser firing can report nothing, one echo or two. Which one, and at what range, depends on what lies along the beam: an opaque wall, a glass pane, the leaves of a hedge. This page builds the probabilities of Section 22.7 for small scenes, checks them by hand and against an independent sampler, and then tests two of the model's assumptions on all 6,828 sweeps of the recording. Every output was printed by the cell above it on the course machine.
+One laser firing can report nothing, one echo or two. Which one, and at what range, depends on what lies along the beam: an opaque wall, a glass pane, the leaves of a hedge. On this page you write the model of Section 22.7 yourself: the detection probability, the receiver that turns returns into echoes, the signal each element sends back through the ones in front of it, and the enumeration that gives the probabilities of no echo, one and two. Each piece is checked by hand or against the lab's code, the whole against an independent sampler, and then you test two of the model's assumptions on a sweep of the recording. Every output was printed by the cell above it on the course machine.
 
 ```{mermaid}
 flowchart LR
@@ -18,68 +18,170 @@ flowchart LR
   W --> P["P(none), P(one), P(two)<br/>and the range densities"]
 ```
 
-## Step 1. One opaque element, by hand {#ch22-step-hand}
+## Step 1. Detection, and one opaque element by hand {#ch22-step-hand}
 
-A wall exists with probability $e$; if it does, its return is detected with probability $p = \Phi\left(\frac{\ln S - \ln S_0}{s}\right)$, where $S = b c / r^2$. The firing reports nothing unless the wall exists and is detected:
+A return of signal $S$ is detected with probability $p = \Phi\left(\frac{\ln S - \ln S_0}{s}\right)$, with the lab's $S_0 = 10^{-4}$ and $s = 0.5$. An opaque element at range $r$ with backscatter $b$ and cosine of incidence $c$ sends back $S = b c / r^2$.
+
+```{python}
+from scipy import stats
+from labs.ch22 import firing_model as FM
+
+S0, SD, SP = 1e-4, 0.5, 0.155            # detection threshold and spread; pulse width in range (m)
+
+def pdet(S):
+    return stats.norm.cdf((np.log(np.maximum(S, 1e-300)) - np.log(S0)) / SD)   # <1>
+```
+1. The floor `1e-300` keeps `log` finite for a signal of zero: it is then never detected.
+
+A wall exists with probability $e$; if it does, its return is detected with probability $p$. The firing reports nothing unless the wall exists and is detected:
 
 $$
 P(\text{nothing}) = 1 - e\,p .
 $$
 
-Take $e = 0.7$, $b = 0.02$, $c = 0.9$ and $r = 8$ m, with the lab's $S_0 = 10^{-4}$ and $s = 0.5$. Then $S = 0.02 \times 0.9 / 64 = 2.81 \times 10^{-4}$ and $p = \Phi(\ln 2.81 / 0.5) = \Phi(2.068) = 0.981$, so $P(\text{nothing}) = 1 - 0.7 \times 0.981 = 0.313$.
+Take $e = 0.7$, $b = 0.02$, $c = 0.9$ and $r = 8$ m. Then $S = 0.02 \times 0.9 / 64 = 2.81 \times 10^{-4}$ and $p = \Phi(\ln 2.81 / 0.5) = \Phi(2.068) = 0.981$, so $P(\text{nothing}) = 1 - 0.7 \times 0.981 = 0.313$.
 
 ```{python}
-from labs.ch22 import firing_model as FM
-
-K = 4
-wall = dict(r=np.array([8.0]), e=np.array([0.7]), b=np.array([0.02]), t=np.array([0.0]), c=np.array([0.9]),
-            w=np.ones((1, K)), a=np.full(K, 1 / K), pf=0.0, bf=0.1, tf=0.0, pc=0.0)
 S = 0.02 * 0.9 / 8 ** 2
-print(f"signal {S:.3e}, detection probability {FM.pdet(S):.4f}")
-P, one, two = FM.exact(wall)
-print(f"exact: none {P[0]:.4f}, one {P[1]:.4f}, two {P[2]:.4f}; by hand {1 - 0.7 * FM.pdet(S):.4f}")
+print(f"signal {S:.3e}, your detection probability {pdet(S):.4f}, the lab's {FM.pdet(S):.4f}")
+print(f"P(nothing) by hand: {1 - 0.7 * pdet(S):.4f}")
 ```
 
-## Step 2. When do two returns make two echoes? {#ch22-step-merge}
+## Step 2. Write the receiver: when do two returns make two echoes? {#ch22-step-merge}
 
-The receiver sees a sum of pulses, each a Gaussian of standard deviation $\sigma_p$ in range, and reports each local maximum. Two equal pulses at $\pm\Delta/2$ make one maximum while $\Delta \le 2\sigma_p$, and two beyond it: at the midpoint the second derivative of $e^{-(x-\Delta/2)^2/2\sigma_p^2} + e^{-(x+\Delta/2)^2/2\sigma_p^2}$ changes sign exactly at $\Delta = 2\sigma_p$.
+The receiver sees a sum of pulses, each a Gaussian of standard deviation $\sigma_p$ in range with height equal to its signal, and reports each local maximum:
+
+$$f(x) = \sum_i h_i\, e^{-(x - r_i)^2 / 2\sigma_p^2}.$$
+
+Find the maxima in two moves: on a fine grid, the points higher than both neighbours; then Newton's method on $f'(x) = 0$ from each, to get the peak to machine precision.
+
+```{python}
+def echoes(r, h):
+    r, h = np.asarray(r, float), np.asarray(h, float)
+    if len(r) < 2:
+        return r.copy()
+    x = np.linspace(r.min() - 4 * SP, r.max() + 4 * SP, int((np.ptp(r) + 8 * SP) / (SP / 50)) + 3)
+    f = (h[:, None] * np.exp(-(x - r[:, None]) ** 2 / (2 * SP ** 2))).sum(0)
+    peaks = []
+    for i in np.nonzero((f[1:-1] > f[:-2]) & (f[1:-1] >= f[2:]))[0] + 1:      # <1>
+        p = x[i]
+        for _ in range(30):
+            g = h * np.exp(-(p - r) ** 2 / (2 * SP ** 2))
+            d1 = (-(p - r) / SP ** 2 * g).sum()                                  # <2>
+            d2 = (((p - r) ** 2 / SP ** 4 - 1 / SP ** 2) * g).sum()
+            step = -d1 / d2 if d2 < 0 else 0.0                                   # <3>
+            p += step
+            if abs(step) < 1e-13:
+                break
+        peaks.append(p)
+    return np.sort(np.array(peaks))
+```
+1. A grid point higher than the one before and at least as high as the one after. The `>=` on one side keeps one point of a flat top.
+2. $f'$ and $f''$ at the current guess.
+3. Newton steps only where $f'' < 0$, that is, near a maximum.
+
+Two equal pulses at $\pm\Delta/2$ make one maximum while $\Delta \le 2\sigma_p$ and two beyond it: at the midpoint the second derivative changes sign exactly at $\Delta = 2\sigma_p$. Check your receiver on 1,000 separations, skipping the boundary itself, where the top is flat:
+
+```{python}
+dd = np.linspace(0.0, 4 * SP, 1000); wrong = 0; worst = 0.0; same_as_lab = 0; tested = 0
+for dlt in dd:
+    if abs(dlt - 2 * SP) < 1e-6:
+        continue
+    tested += 1
+    pk = echoes([5.0, 5.0 + dlt], [1.0, 1.0])
+    wrong += len(pk) != (1 if dlt <= 2 * SP else 2)
+    if dlt <= 2 * SP:
+        worst = max(worst, abs(pk[0] - (5.0 + dlt / 2)))                     # one peak, at the midpoint
+    lab = FM.echoes([5.0, 5.0 + dlt], [1.0, 1.0])
+    same_as_lab += len(lab) == len(pk) and np.allclose(lab, pk, rtol=0, atol=1e-12)
+print(f"wrong echo count at {wrong} separations; largest midpoint error {worst:.1e} m; same as the lab's at {same_as_lab} of {tested}")
+```
 
 ```{python}
 #| label: fig-ch22-hands-merge
-#| fig-cap: "The waveform of two equal pulses (σp = 15.5 cm) at three separations, with the echoes the receiver reports marked. At 2σp = 31 cm they merge into one."
+#| fig-cap: "The waveform of two equal pulses (σp = 15.5 cm) at three separations, with the echoes your receiver reports marked. At 2σp = 31 cm they merge into one."
 x = np.linspace(-0.8, 0.8, 801)
 fig, axs = plt.subplots(1, 3, figsize=(10, 2.8), sharey=True)
 for ax, dlt in zip(axs, (0.25, 0.31, 0.40)):
     r = np.array([-dlt / 2, dlt / 2]); h = np.ones(2)
-    f = (h[:, None] * np.exp(-(x - r[:, None]) ** 2 / (2 * FM.SP ** 2))).sum(0)
-    pk = FM.echoes(r, h)
+    f = (h[:, None] * np.exp(-(x - r[:, None]) ** 2 / (2 * SP ** 2))).sum(0)
+    pk = echoes(r, h)
     ax.plot(x, f); ax.plot(pk, [np.interp(p, x, f) for p in pk], "o")
     ax.set_title(f"Δ = {dlt * 100:.0f} cm: {len(pk)} echo(es)"); ax.set_xlabel("range (m)")
 plt.tight_layout(); plt.show()
 ```
 
-## Step 3. Three scenes {#ch22-step-scenes}
+## Step 3. Write the signals and the enumeration {#ch22-step-enum}
 
-A dark wall at 8 m, a glass pane at 8 m in front of a wall at 10 m, and a hedge of three leaf layers 40 cm apart, each layer covering half the footprint:
+An element $j$ covers a share $w_{jk}$ of sub-ray $k$ (sub-rays weighted $a_k$). Light reaching it has passed every existing element in front of it twice, so its signal is
+
+$$S_j = \frac{b_j c_j}{r_j^2} \sum_k a_k\, w_{jk}\, T_{jk}, \qquad T_{jk} = \prod_{i \text{ in front of } j,\ \text{on } k} t_i^2 .$$
 
 ```{python}
-ex = FM.examples()
-for k, v in ex.items():
-    print(f"{k:16s} none {v['none']:.4f}  one {v['one']:.4f}  two {v['two']:.4f}  "
-          f"mean one-echo range {v['one_mean_m']:.3f} m")
+def signals(F, exist):
+    trans = np.ones(len(F["a"]))                          # two-way transmittance so far, per sub-ray
+    out = []
+    for j in np.argsort(F["r"]):                          # <1>
+        if not exist[j]:
+            continue
+        out.append((F["r"][j], F["b"][j] * F["c"][j] / F["r"][j] ** 2 * (F["a"] * F["w"][j] * trans).sum()))
+        trans = trans * np.where(F["w"][j] > 0, F["t"][j] ** 2, 1.0)       # <2>
+    return out
+```
+1. Front to back, so that `trans` holds what the elements already passed let through.
+2. An element dims only the sub-rays it covers.
+
+Now every case: which elements exist (probability $\prod e_j$ or $1 - e_j$), and given that, which of their returns are detected (probability $\prod p_j$ or $1 - p_j$). Each case's detected returns go through your receiver, and its probability is added to the class of no echo, one echo or two and more.
+
+```{python}
+import itertools
+
+def exact(F):
+    P = np.zeros(3); m = len(F["r"])
+    for exist in itertools.product((0, 1), repeat=m):
+        pe = np.prod([F["e"][j] if exist[j] else 1 - F["e"][j] for j in range(m)])
+        rets = signals(F, exist)
+        pd = pdet(np.array([s for _, s in rets]))
+        for det in itertools.product((0, 1), repeat=len(rets)):                      # <1>
+            w = pe * np.prod(np.where(det, pd, 1 - pd)) if rets else pe
+            k = np.nonzero(det)[0]
+            n_echo = len(echoes([rets[i][0] for i in k], [rets[i][1] for i in k]))
+            P[min(n_echo, 2)] += w                                                   # <2>
+    return P
+```
+1. $2^m$ existence cases times $2^{(\text{existing})}$ detection cases: exact, and fine for the handful of elements of one footprint.
+2. The recording keeps the first and the last echo, so three echoes count as two.
+
+The lab's `exact` also enumerates a foreground object and clutter; with both switched off (`pf = pc = 0`) it computes what yours does. Check yours against it on the chapter's three scenes and on 200 random firings:
+
+```{python}
+ex = FM.examples(); K = 4; a = np.full(K, 1 / K); full = np.ones(K)
+scenes = dict(dark_wall=dict(r=np.array([8.0]), e=np.array([1.0]), b=np.array([0.02]), t=np.array([0.0]), c=np.array([0.9]), w=full[None]),
+              glass_then_wall=dict(r=np.array([8.0, 10.0]), e=np.array([1.0, 1.0]), b=np.array([0.002, 0.5]), t=np.array([0.92, 0.0]),
+                                   c=np.array([0.9, 0.9]), w=np.stack([full, full])),
+              hedge=dict(r=np.array([8.0, 8.4, 8.8]), e=np.ones(3), b=np.full(3, 0.3), t=np.full(3, 0.5), c=np.full(3, 0.7),
+                         w=np.array([[1, 1, 0, 0], [0, 1, 1, 0], [0, 0, 1, 1.0]])))
+for name, sc in scenes.items():
+    P = exact(dict(sc, a=a))
+    print(f"{name:16s} none {P[0]:.4f}  one {P[1]:.4f}  two {P[2]:.4f}   lab: {ex[name]['none']:.4f} {ex[name]['one']:.4f} {ex[name]['two']:.4f}, mean one-echo range {ex[name]['one_mean_m'] or float('nan'):.3f} m")
+rng = np.random.default_rng(22); worst = 0.0
+for _ in range(200):
+    Fr = dict(FM.random_firing(rng), pf=0.0, pc=0.0)
+    worst = max(worst, np.abs(exact(Fr) - FM.exact(Fr)[0]).max())
+print(f"200 random firings without foreground or clutter: largest difference from the lab's exact {worst:.1e}")
 ```
 
-The glass reflects so little that most firings report only the wall behind it, at 10 m. The hedge nearly always gives two echoes, its first and last layers. The pulses of its three layers, 40 cm apart, do not merge.
+Your enumeration gives the lab's probabilities on the three scenes, and on 200 random firings without foreground or clutter the two agree exactly. The dark wall is missed in 1.93 % of firings, its detection probability falling short of 1. The glass reflects so little that its echo is rarely detected: 99.44 % of firings report one echo, and the lab's mean one-echo range puts it at the wall behind, 10 m. The hedge nearly always gives two echoes, its first and last layers. The pulses of its three layers, 40 cm apart, are more than $2\sigma_p = 31$ cm apart and do not merge.
 
 ::: {.callout-tip appearance="simple"}
-## Predict before you run step 4
+## Predict before you run the next step
 
 The exact probabilities come from enumerating every case. A sampler draws one case at a time. With 100,000 draws, how far apart should the two be for a class with probability 0.6?
 :::
 
 ## Step 4. An independent check by sampling {#ch22-step-sample}
 
-The sampler in the lab is written separately: it draws existence, foreground, clutter and detections, builds the waveform on a grid and finds peaks by parabola fitting. Compare its class frequencies with the exact probabilities by a chi-square test:
+Your `exact` and the lab's share their logic, so their agreement is consistency, not verification. The lab's sampler is written separately: it draws existence, foreground, clutter and detections, builds the waveform on a grid and finds peaks by parabola fitting. Compare its class frequencies with the lab's exact probabilities, foreground and clutter included, by a chi-square test:
 
 ```{python}
 from scipy import stats
@@ -95,16 +197,63 @@ print("sampled", np.round(cls / cls.sum(), 4), f" chi-square p = {chi.pvalue:.3f
 print(f"one standard error at p = 0.6: {np.sqrt(0.6 * 0.4 / 1e5):.4f}")
 ```
 
-## Step 5. Two assumptions, tested on the recording {#ch22-step-recording}
+The largest gap between sampled and exact, 0.0029 in the one-echo class, is about two standard errors at that probability ($\sqrt{0.24 \times 0.76 / 10^5} = 0.0014$). The chi-square test gives p = 0.080: no evidence against the exact probabilities.
 
-The model assumes that the receiver keeps echo order (the first-stamped echo is the nearer) and that a coinciding pair is one echo reported twice. Both can be checked on the raw slots of any sweep:
+## Step 5. Your turn: two assumptions, tested on the recording {#ch22-step-recording}
+
+The model assumes that the receiver keeps echo order (of two echoes in one slot, the earlier-stamped is the nearer) and that a coinciding pair is one echo reported twice (same range, same intensity). Both can be checked on the raw slots of any sweep. Plumbing: Chapter 6's `slots` groups a sweep's returns by (ring, azimuth) slot; within a slot the returns sit next to each other.
 
 ```{python}
+from recon3d.spires import Sweeps
+from labs.ch06.firing import slots
+
+ring, az, r, t, it, p, sid = slots(Sweeps("kb04")[3000])
+cnt = np.bincount(sid)
+two = np.nonzero(cnt == 2)[0]; i0 = np.searchsorted(sid, two); i1 = i0 + 1       # the two returns of each two-echo slot
+print(f"sweep 3000: {len(r):,} returns, {len(two):,} slots with two echoes")
+```
+
+For each two-echo slot, order the two returns by time stamp, then count: pairs with identical range (within 0.1 mm), of those the pairs with identical intensity, pairs more than 10 cm apart, and of those the pairs whose earlier-stamped echo is the nearer.
+
+Predict first: of the pairs more than 10 cm apart, how many will have the later echo nearer?
+
+```python
+early = np.where(t[i0] <= t[i1], i0, i1); late = ...      # gap 1: the other return of the pair
+dr = r[late] - r[early]
+same = np.abs(dr) < 1e-4; apart = np.abs(dr) > 0.10
+print(f"identical range {same.sum():,}, of which identical intensity {...:,}")             # gap 2
+print(f"more than 10 cm apart {apart.sum():,}, earlier-stamped nearer {...:,}")            # gap 3
+```
+
+::: {.callout-note collapse="true"}
+## Solution and its output
+
+```{python}
+early = np.where(t[i0] <= t[i1], i0, i1); late = np.where(t[i0] <= t[i1], i1, i0)
+dr = r[late] - r[early]
+same = np.abs(dr) < 1e-4; apart = np.abs(dr) > 0.10
+print(f"identical range {same.sum():,}, of which identical intensity {(same & (it[early] == it[late])).sum():,}")
+print(f"more than 10 cm apart {apart.sum():,}, earlier-stamped nearer {(dr[apart] > 0).sum():,}")
 st = FM.sweep_stats(3000)
-print(f"sweep 3000: {st['returns']:,} returns, {st['pairs']:,} slots with two echoes")
-print(f"pairs with identical range: {st['same']:,}, of which identical intensity: {st['same_it']:,}")
-print(f"pairs more than 10 cm apart: {st['diff']:,}, earlier-stamped nearer: {st['diff_first_nearer']:,}")
-print(f"pairs 0.1 mm to 25 cm apart: {st['close']}; smallest separation {st['min_sep'] * 100:.1f} cm")
+print(f"the lab's sweep_stats: {st['pairs']:,} pairs, {st['same']:,} identical, {st['same_it']:,} with identical intensity, "
+      f"{st['diff']:,} apart, {st['diff_first_nearer']:,} earlier nearer")
+```
+
+Every one of the 27,557 pairs with identical range also has identical intensity, and all 876 pairs more than 10 cm apart have the earlier-stamped echo nearer. The lab's `sweep_stats` gives the same five counts on this sweep.
+
+:::
+
+The lab ran the same counts over every sweep:
+
+```{python}
+import json
+from pathlib import Path
+r = json.loads(Path("results/ch22/firing/full/firing_model.json").read_text())
+d1, d2, ms = r["D1"], r["D2"], r["measured"]
+print(f"{ms['sweeps']:,} sweeps, {d2['pairs']:,} two-echo slots; identical {d2['identical']:,}, with identical intensity {d2['identical_with_same_intensity']:,}")
+print(f"{d1['pairs_differing']:,} pairs more than 10 cm apart, earlier nearer {d1['share_earlier_nearer']:.7f} "
+      f"({round(d1['pairs_differing'] * (1 - d1['share_earlier_nearer']))} reversed)")
+print(f"pairs 0.1 mm to 25 cm apart: {d2['close_0p1mm_to_25cm']}; smallest separation {ms['min_separation_m'] * 100:.1f} cm")
 ```
 
 Over all 6,828 sweeps the lab found 198,354,796 two-echo slots. Every identical pair had identical intensity (D2), and of the 8,494,704 pairs more than 10 cm apart, all but 6 had the earlier echo nearer (D1, 0.9999993). Only 39 pairs lay between 0.1 mm and 25 cm apart, the smallest 1.2 cm. That is too close for two merged pulses, so half the smallest separation does not estimate $\sigma_p$, and the lab records the 39 pairs as unexplained.
