@@ -3,33 +3,221 @@ title: "27.2 Iterating: ICP and its variants"
 subtitle: "Chapter 27 · Point-cloud registration"
 ---
 
-Iterative closest point alternates the two halves of the problem (Besl and McKay 1992). Guess the correspondences as nearest neighbours under the current pose, solve for the pose, repeat. Each step cannot increase the point-to-point cost, so the iteration converges. It converges to the nearest local minimum, which is the whole story of Section 27.3.
-
-Point-to-plane has no closed form, but linearising the rotation, $R \approx I + [\boldsymbol\omega]_\times$, turns each step into a 6 × 6 linear system (Low 2004):
-
-$$
-\sum_i \mathbf a_i \mathbf a_i^\top \, \boldsymbol\xi = -\sum_i \mathbf a_i\, r_i, \qquad \mathbf a_i = \begin{bmatrix} \mathbf p_i \times \mathbf n_i \\ \mathbf n_i \end{bmatrix}, \quad r_i = (\mathbf p_i - \mathbf q_i)\cdot\mathbf n_i ,
-$$
-
-with $\boldsymbol\xi = (\boldsymbol\omega, \mathbf t)$. The row $\mathbf a_i$ comes from one line of calculus. A small left rotation $\boldsymbol\omega$ and shift $\mathbf v$ move $\mathbf p_i$ to $\mathbf p_i + \boldsymbol\omega \times \mathbf p_i + \mathbf v$, so the residual changes by $(\boldsymbol\omega \times \mathbf p_i)\cdot\mathbf n_i + \mathbf v\cdot\mathbf n_i = (\mathbf p_i \times \mathbf n_i)\cdot\boldsymbol\omega + \mathbf n_i\cdot\mathbf v$, by the cyclic rule of the triple product. In code the step is five lines:
-
-```{.python filename="labs/ch27/icp.py"}
-def p2l_step(S, Q, N):
-    r = np.einsum("ij,ij->i", S - Q, N)                 # r_i = (s_i - q_i) . n_i
-    A = np.hstack([np.cross(S, N), N])                  # rows a_i = (s_i x n_i, n_i)
-    x = np.linalg.solve(A.T @ A, -A.T @ r)              # eq-p2l-step
-    T = np.eye(4); T[:3, :3] = Rotation.from_rotvec(x[:3]).as_matrix(); T[:3, 3] = x[3:]
-    return T
+```{python}
+#| include: false
+exec(open("../_setup.py").read())
 ```
 
-`icp_p2l` in the same file wraps it in the loop: move the source by the current estimate, match each point to its nearest target point within 1 m, take one step, and stop when the step is below $10^{-6}$. On the K1 sweep of Section 27.6 this 40-line version lands 0.54 mm and 0.0022° from the known motion after 6 iterations, against 0.53 mm and 0.0011° for Open3D's point-to-plane. `tests/test_ch27.py` holds the two within 0.1 mm of each other on a synthetic room. The step turns $\boldsymbol\omega$ into a rotation with the exponential map rather than with $I + [\boldsymbol\omega]_\times$, because the second is not a rotation matrix.
+Section 27.1 solved the easy half: given partners, find the motion. The other half is easy too: given the motion, a point's partner is the nearest point of the other cloud. Neither is known. Iterative closest point (Besl and McKay 1992) guesses one, solves for the other, and repeats. This section builds that loop, watches it crawl on real data, finds out why, and repairs it.
 
-Keep that matrix $A = \sum \mathbf a_i \mathbf a_i^\top$ in mind: it is the information the geometry carries about the pose, and Section 27.3 reads degeneracy from it.
+Start Python in the repository root, in the environment from [Setup](../setup/index.qmd), with these three lines. Every cell below assumes them.
 
-Rusinkiewicz and Levoy (2001) split ICP into six choices: which points to use, how to match them, how to weight the pairs, which to reject, which error to minimise and how. Most of the practical difference between implementations lives in the rejection step. Three settings of this lab belong to it and change the results more than the choice between the cost functions above:
+```python
+import numpy as np
+import matplotlib.pyplot as plt
+from pathlib import Path
+```
 
-- the maximum correspondence distance, 1 m here. A pair further apart is ignored. Too small, and a large initial error leaves too few pairs to pull the pose; too large, and pairs from different surfaces bias the minimum
-- the voxel size of the downsampling, 0.2 m. It sets the number of points and how evenly they cover near and far surfaces. A raw sweep has most of its points within 10 m
-- the stopping rule, 60 iterations or a relative change below $10^{-6}$
+```{python}
+from scipy.spatial import cKDTree
+from recon3d import spires as SP
+from recon3d.register import kabsch, transform, difference                      # <1>
 
-Pomerleau et al. (2015) review the variants against one another, and their tables are the place to look before inventing a new one.
+ts, T_ref = SP.tum(SP.seq_dir("kb04") / "processed/trajectory/gt-tum.txt")
+sweeps = SP.Sweeps("kb04"); i = len(sweeps) // 2
+
+def thin(P, cell=0.2):                                                           # <2>
+    key = np.floor(P / cell).astype(np.int64)
+    _, inverse, count = np.unique(key, axis=0, return_inverse=True, return_counts=True)
+    total = np.zeros((len(count), 3)); np.add.at(total, inverse.ravel(), P)
+    return total / count[:, None]
+
+raw_s, G_s = SP.sweep_in_lidar_frame(sweeps, i, ts, T_ref)
+raw_t, G_t = SP.sweep_in_lidar_frame(sweeps, i + 10, ts, T_ref)
+T_true = np.linalg.inv(G_t) @ G_s
+source, target = thin(raw_s), thin(raw_t)
+print(f"source {len(raw_s):,} -> {len(source):,} points, target {len(raw_t):,} -> {len(target):,}")
+print("start, the identity, is off by %.2f m and %.2f deg" % difference(T_true, np.eye(4)))
+```
+1. `kabsch` is the function of Section 27.1. `transform(T, P)` is `P @ R.T + t`: with points as rows, $R\mathbf p$ becomes a product from the right with $R^\top$. `difference(A, B)` gives the length and the angle of $A^{-1}B$, in metres and degrees
+2. One point per occupied 20 cm cell, the mean of the points in it ([Chapter 5](../05-geometry-of-3d-data/index.qmd)). A raw sweep has most of its points within 10 m of the sensor. Without thinning they would outvote everything further away
+
+The starting guess is the identity, which claims that the sensor did not move in that second.
+
+## Build the first version {#ch27-matching}
+
+Given partners, `kabsch` finds the motion. Given a motion, the nearest target point is a fair guess for a partner. Alternate the two. The limit of 1 m on a partner's distance is a decision with consequences: the sweeps do not see exactly the same surfaces, so some points have no partner, and forcing one on them pulls the pose towards nothing. A limit that is too small shuts out the true partners while the pose is still poor. The two sweeps are from the Oxford Spires dataset (Tao et al. 2025), thinned here and shared under its licence, CC BY-NC-SA 4.0.
+
+{{< include _walk-matching.html >}}
+
+```{=html}
+<link rel="stylesheet" href="../assets/bench/bench.css"><script src="../assets/bench/bench.js" defer></script>
+```
+
+## The same loop with a memory {#ch27-p2p}
+
+The version for study keeps the pose, the residual and the matched share of every round. A loop that returns only its last answer cannot be debugged.
+
+```{python}
+def icp_point_to_point(source, target, T, max_distance=1.0, iterations=60, tolerance=1e-6):
+    tree, history = cKDTree(target), []
+    for _ in range(iterations):
+        S = transform(T, source)                                               # <1>
+        d, j = tree.query(S, distance_upper_bound=max_distance); ok = np.isfinite(d)
+        history.append((T, np.sqrt(np.mean(d[ok] ** 2)), ok.mean()))           # <2>
+        step = kabsch(S[ok], target[j[ok]])                                    # <3>
+        T = step @ T                                                           # <4>
+        if np.abs(step - np.eye(4)).max() < tolerance:
+            break
+    return T, history
+
+T_pp, hist_pp = icp_point_to_point(source, target, np.eye(4))
+print("iteration  residual (cm)  matched  error (m, deg)")
+for k in (0, 1, 2, 5, 10, 20, 40, len(hist_pp) - 1):
+    T, rms, share = hist_pp[k]
+    e = difference(T_true, T)
+    print(f"{k:6d} {rms * 100:13.1f} {share:10.1%}   {e[0]:.3f}  {e[1]:.2f}")
+```
+1. Always the original source, moved by the whole pose. Moving the moved points again and again adds a rounding error each time
+2. One line per round: what was the pose, how large the residual, how many took part
+3. The source points as they are now, against their present partners
+4. On the left, for the reason of step 5
+
+It arrives, slowly and not quite. For the first iterations the pose moves away from the answer, from 1.25 m to 1.27 m, while the rotation is being sorted out. It takes about 40 iterations to settle, and it settles 10 cm and 0.8° from the reference. The residual falls all the way, from 52 cm to 33 cm, and 33 cm is a strange number: the sensor's noise is about a centimetre.
+
+## Why it crawls {#ch27-why}
+
+Look at one wall. The partner of a source point is a target point on a neighbouring scan ring, some way along the wall. The gap $\mathbf s - \mathbf q$ therefore has two parts: one across the wall, which is misalignment, and one along it, which is only the spacing of the samples. Measure both at the reference pose, where there is no misalignment left. That needs the direction across the surface at every target point, its normal: the direction in which the 20 nearest points are thinnest. The bench below builds it for one point. For all points at once:
+
+```{python}
+tree = cKDTree(target)
+
+def normals(Q, k=20):
+    _, idx = cKDTree(Q).query(Q, k)                                   # (m, k): the neighbours of every point
+    X = Q[idx] - Q[idx].mean(axis=1, keepdims=True)                   # (m, k, 3), each neighbourhood centred
+    C = np.einsum("nki,nkj->nij", X, X)                               # <1>
+    return np.linalg.eigh(C)[1][:, :, 0]                              # <2>
+
+N = normals(target)
+```
+1. Read the letters as a loop: for every point `n` and every pair of coordinates `i`, `j`, add over the neighbours `k` the product `X[n,k,i] * X[n,k,j]`. It is `X.T @ X` for every point in one call, shape `(m, 3, 3)`
+2. `eigh` returns the eigenvalues from small to large and the eigenvectors in columns. Column 0 is the thinnest direction. Its sign is arbitrary
+
+```{python}
+S = transform(T_true, source); d, j = tree.query(S, distance_upper_bound=1.0); ok = np.isfinite(d)
+gap = S[ok] - target[j[ok]]                                           # (n, 3), at the reference pose
+across = np.abs(np.sum(gap * N[j[ok]], axis=1))
+along = np.sqrt(np.maximum((gap ** 2).sum(1) - across ** 2, 0))
+print(f"median gap to the partner: {np.median(across) * 100:.1f} cm across the surface, {np.median(along) * 100:.1f} cm along it")
+```
+
+With the pose correct, a source point still lies 20 cm from its partner along the surface and 2 cm across it. Nine tenths of the distance that point-to-point ICP is minimising is the spacing of the samples. That part cannot become zero. It also holds the pose back: every point is tied to the particular sample it was paired with, so a step along a wall raises the cost at all of them until enough partners change. This is the crawl in the table.
+
+## Point to plane {#ch27-p2l}
+
+So measure only across: replace the residual vector by its component along the partner's normal (Chen and Medioni 1992),
+
+$$
+r_i = (\mathbf s_i - \mathbf q_i)\cdot\mathbf n_i \quad\text{(metres, one number per point)}.
+$$ {#eq-ch27-plane}
+
+The closed form is lost, because the normals break the algebra of Section 27.1. What remains is the general method for least squares with a nonlinear unknown, Gauss–Newton ([Section 3.4](../03-mathematical-toolkit/03-04-nonlinear-optimisation.qmd)): ask how each residual changes under a small motion, solve that linear problem, apply the step, repeat.
+
+A small motion applied on the left, after the present pose, turns the points by a small rotation vector $\boldsymbol\omega$ (radians) and shifts them by $\mathbf v$ (metres). To first order a point moves by $\boldsymbol\omega \times \mathbf s_i + \mathbf v$. Put that into @eq-ch27-plane:
+
+$$
+r_i(\boldsymbol\omega, \mathbf v) \approx r_i + (\boldsymbol\omega\times\mathbf s_i)\cdot\mathbf n_i + \mathbf v\cdot\mathbf n_i
+= r_i + \underbrace{\begin{bmatrix} (\mathbf s_i\times\mathbf n_i)^\top & \mathbf n_i^\top \end{bmatrix}}_{\mathbf a_i^\top,\;1\times 6} \begin{bmatrix}\boldsymbol\omega\\ \mathbf v\end{bmatrix}.
+$$ {#eq-ch27-row}
+
+The second step uses $(\boldsymbol\omega\times\mathbf s)\cdot\mathbf n = \boldsymbol\omega\cdot(\mathbf s\times\mathbf n)$: the volume of a box does not depend on which face is called its base. The row says something physical. A point constrains translation only along its normal, and rotation only as far as it has a lever arm $\mathbf s\times\mathbf n$. A point on the ground says nothing about moving sideways.
+
+Stack the rows into $A$, shape $(n, 6)$, and the residuals into $\mathbf r$, shape $(n,)$. The step $\mathbf x = (\boldsymbol\omega, \mathbf v)$ that minimises $\lVert A\mathbf x + \mathbf r\rVert^2$ solves
+
+$$
+A^\top A\,\mathbf x = -A^\top\mathbf r .
+$$ {#eq-ch27-normal}
+
+## Build the second version {#ch27-build-plane}
+
+{{< include _walk-plane.html >}}
+
+The two functions the bench leaves in your file, written compactly:
+
+```{python}
+from scipy.spatial.transform import Rotation
+
+def plane_system(S, Q, N):
+    return np.einsum("ij,ij->i", S - Q, N), np.hstack([np.cross(S, N), N])       # <1>
+
+def exp(x):
+    T = np.eye(4); T[:3, :3] = Rotation.from_rotvec(x[:3]).as_matrix(); T[:3, 3] = x[3:]      # <2>
+    return T
+```
+1. `"ij,ij->i"` is the row-wise dot product of the bench's second step. `(S - Q) @ N.T` would build a table of all pairs, 13,000 squared entries, and throw away all but its diagonal
+2. The rotation comes from the rotation vector exactly, not from $I + [\boldsymbol\omega]_\times$, which is not a rotation matrix
+
+The loop is the one from before with a different step inside:
+
+```{python}
+def icp_point_to_plane(source, target, T, max_distance=1.0, iterations=60, tolerance=1e-6):
+    tree, N, history = cKDTree(target), normals(target), []             # <1>
+    for _ in range(iterations):
+        S = transform(T, source)
+        d, j = tree.query(S, distance_upper_bound=max_distance); ok = np.isfinite(d)
+        r, A = plane_system(S[ok], target[j[ok]], N[j[ok]])
+        history.append((T, np.sqrt(np.mean(r ** 2)), ok.mean()))
+        x = np.linalg.solve(A.T @ A, -A.T @ r)                          # <2>
+        T = exp(x) @ T
+        if np.linalg.norm(x[:3]) + np.linalg.norm(x[3:]) < tolerance:
+            break
+    return T, history
+
+T_pl, hist_pl = icp_point_to_plane(source, target, np.eye(4))
+print("iteration  residual (cm)  matched  error (m, deg)")
+for k in sorted({0, 1, 2, 5, 10, 20, len(hist_pl) - 1}):
+    T, rms, share = hist_pl[min(k, len(hist_pl) - 1)]
+    e = difference(T_true, T)
+    print(f"{k:6d} {rms * 100:13.1f} {share:10.1%}   {e[0]:.3f}  {e[1]:.2f}")
+```
+1. The tree and the normals belong to the target. Computing them inside the loop would give the same answer many times more slowly
+2. `solve`, not `inv`: it is faster and loses fewer digits
+
+Five iterations where the other cost needed forty, and it ends 0.8 cm and 0.10° from the reference instead of 10 cm and 0.8°. The reference itself is only good to one or two centimetres, so from here on it can no longer tell which of two such answers is better. The residual fell to 7.2 cm. It is not comparable with the 33 cm above, because it measures something else: distance to a plane, not to a point.
+
+```{python}
+#| echo: false
+#| output: asis
+import json
+from IPython.display import HTML, display
+sl = lambda P: P[(P[:, 2] > 1.5) & (P[:, 2] < 6) & (np.abs(P[:, :2]).max(1) < 42)]
+pick = lambda P, n: P[np.random.default_rng(0).permutation(len(P))[:n]]
+data = dict(half=42, target=pick(sl(target), 1800)[:, :2].round(2).tolist(), source=pick(sl(source), 1500).round(2).tolist(), runs={})
+for name, h_ in (("point to point", hist_pp), ("point to plane", hist_pl)):
+    data["runs"][name] = dict(T=[t[:2].ravel().round(4).tolist() for t, _, _ in h_], rms=[round(float(x), 4) for _, x, _ in h_],
+                              overlap=[round(float(x), 3) for _, _, x in h_], err=[round(difference(T_true, t)[0], 4) for t, _, _ in h_])
+display(HTML('<div class="viz-icp"><script type="application/json">' + json.dumps(data, separators=(",", ":")) + "</script></div>"))
+```
+
+Move the slider through both runs. The same two sweeps, the same partners rule, the same start; only the cost differs. The figure below shows the error of both without the slider.
+
+```{=html}
+<script src="../assets/viz/icp.js" defer></script>
+```
+
+```{python}
+#| label: fig-ch27-convergence
+#| fig-cap: "Distance of the pose from the reference at each iteration, both runs started from the identity. Logarithmic vertical axis."
+#| fig-alt: "Two falling curves. Point to plane drops faster and levels off after fewer iterations than point to point."
+for h_, c, name in ((hist_pp, "#8a8780", "point to point"), (hist_pl, "#d9541e", "point to plane")):
+    plt.plot([difference(T_true, t)[0] for t, _, _ in h_], "o-", ms=3, color=c, label=name)
+plt.yscale("log"); plt.xlabel("iteration"); plt.ylabel("distance from the reference (m)"); plt.legend(); plt.show()
+```
+
+## What you now have, and what it hides {#ch27-hides}
+
+Forty lines, and they agree with a published implementation (the [build page](00-hands-on.qmd) checks them against Open3D). Notice what the function returned: a pose. It said nothing about whether the pose is right. Three things it knows and kept to itself decide that question, and Section 27.3 is about them.
+
+Before you go on, save your work. In `recon3d/register.py` belong `kabsch`, `transform`, `difference`, `normals`, `plane_system` and `exp`; in `recon3d/cloud.py` belongs `thin`. The repository holds the course's versions of both files, so if you started from a clone, compare yours with them.
+
+Rusinkiewicz and Levoy (2001) divide every ICP into six choices: which points to use, how to pair them, how to weight pairs, which to reject, what to minimise and how. You have made each of them: one point per 20 cm cell, nearest neighbour, equal weights, 1 m, distance to the plane, Gauss–Newton. When someone's ICP behaves differently from yours, that list is where to look. Pomerleau et al. (2015) compare many of the alternatives on robot data.

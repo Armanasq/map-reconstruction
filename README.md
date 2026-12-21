@@ -10,8 +10,8 @@ run on the raw recordings and scored against a terrestrial laser survey of the s
 **Read it at <https://armanasq.github.io/map-reconstruction/>.**
 
 The course is written for researchers and engineers who know linear algebra, probability and Python, and nothing yet
-about 3D reconstruction. The [outline](docs/toc/index.qmd) has 42 chapters in ten parts. Chapters 1 to 22 and 24 are published,
-Chapter 2 without its VDBFusion build. The other chapters are specified in the outline and published one at a time, each when its acceptance tests have run.
+about 3D reconstruction. The [outline](docs/toc/index.qmd) has 42 chapters in ten parts, all published except Chapters 25
+and 26, which were stopped when the method they depend on failed its own checks (Chapter 23 says how).
 
 ## Quick start
 
@@ -20,6 +20,7 @@ git clone https://github.com/Armanasq/map-reconstruction.git
 cd map-reconstruction
 micromamba create -n recon3d -f configs/conda-linux-64.lock    # exact versions; configs/environment.yml for the latest
 micromamba activate recon3d
+pip install --no-deps -r configs/requirements-pip.txt          # numba, gtsam, pycolmap, kiss-icp at the tested versions
 python -m pytest tests                                         # known-answer tests, no data needed
 ```
 

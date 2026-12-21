@@ -105,6 +105,19 @@ def deskew(a, ts, T, T_bl=T_BASE_LIDAR, rmin=1.0, rmax=60.0, single_pose=False):
     return dict(p=w[ok], o=G[ok, :3, 3], r=r[idx], ring=a["ring"][idx].astype(np.int16), t=t[idx], keep=idx)
 
 
+def sweep_in_lidar_frame(sweeps, i, ts, T):
+    """Sweep i as one rigid cloud: (n, 3) points in the LiDAR frame at the sweep's median time, and that LiDAR pose
+    (world from LiDAR). Repeated dual returns are dropped and the motion within the sweep is removed with the trajectory
+    (ts, T). Returns (None, None) where the trajectory does not cover the sweep."""
+    a = sweeps[i]; d = deskew(a[~dual_duplicate_mask(a)], ts, T)
+    if len(d["p"]) == 0:
+        return None, None
+    G = interp(ts, T, [np.median(d["t"])])[0] @ T_BASE_LIDAR
+    if not np.isfinite(G).all():
+        return None, None
+    return (d["p"] - G[:3, 3]) @ G[:3, :3], G
+
+
 def dual_duplicate_mask(a, az_tol_deg=0.05):
     """True for the second copy of an identical dual-return pair (same ring, same azimuth, same range).
 

@@ -1,57 +1,170 @@
 ---
-title: "27.1 The problem and its cost functions"
+title: "27.1 Aligning points whose partners are known"
 subtitle: "Chapter 27 · Point-cloud registration"
 ---
 
-Two clouds, a source $\{\mathbf p_i\}$ and a target $\{\mathbf q_j\}$, see the same surfaces from different poses. Registration looks for the rotation $R$ and translation $\mathbf t$ that carry the source onto the target. If we knew which target point each source point corresponds to, the answer would be a least-squares problem with a closed form:
-
-$$
-\min_{R,\mathbf t} \sum_i \lVert R\mathbf p_i + \mathbf t - \mathbf q_{c(i)} \rVert^2 .
-$$
-
-Subtract the centroids $\bar{\mathbf p}$, $\bar{\mathbf q}$, form $H = \sum_i (\mathbf p_i - \bar{\mathbf p})(\mathbf q_{c(i)} - \bar{\mathbf q})^\top$ and take its singular value decomposition $H = U\Sigma V^\top$. Then $R = V\,\mathrm{diag}(1, 1, \det VU^\top)\,U^\top$ and $\mathbf t = \bar{\mathbf q} - R\bar{\mathbf p}$ (Arun et al. 1987; Horn 1987 gives the same answer with quaternions). The determinant term matters: without it a nearly planar cloud can come back reflected.
-
-## A worked example by hand {#a-worked-example-by-hand}
-
-Take three source points in the plane $z = 0$, $\mathbf p_1 = (0,0,0)$, $\mathbf p_2 = (2,0,0)$, $\mathbf p_3 = (0,1,0)$, and their partners after a quarter turn about $z$ and a shift of $(1,1,0)$: $\mathbf q_1 = (1,1,0)$, $\mathbf q_2 = (1,3,0)$, $\mathbf q_3 = (0,1,0)$. The centroids are $\bar{\mathbf p} = (\tfrac23, \tfrac13, 0)$ and $\bar{\mathbf q} = (\tfrac23, \tfrac53, 0)$. Subtracting them and summing the three outer products gives
-
-$$
-H = \sum_i (\mathbf p_i - \bar{\mathbf p})(\mathbf q_i - \bar{\mathbf q})^\top = \frac13\begin{bmatrix} 2 & 8 & 0 \\ -2 & -2 & 0 \\ 0 & 0 & 0 \end{bmatrix}.
-$$ {#eq-kabsch-h}
-
-Every point lies in one plane, so the rotation is a turn about $z$ by some angle $\theta$, and the cost is smallest where $\operatorname{tr}(R H)$ is largest. Writing $R$ out, $\operatorname{tr}(RH) = \cos\theta\,(H_{xx} + H_{yy}) + \sin\theta\,(H_{xy} - H_{yx})$, which peaks at
-
-$$
-\theta = \operatorname{atan2}(H_{xy} - H_{yx},\; H_{xx} + H_{yy}) = \operatorname{atan2}\!\big(\tfrac{10}{3},\, 0\big) = 90^\circ ,
-$$
-
-and then $\mathbf t = \bar{\mathbf q} - R\bar{\mathbf p} = (\tfrac23, \tfrac53, 0) - (-\tfrac13, \tfrac23, 0) = (1, 1, 0)$. Both are the motion we applied. The shortcut works only for flat clouds. The SVD below is its general form, and it reproduces these numbers to $10^{-16}$:
-
-```{.python filename="labs/ch27/icp.py"}
-def kabsch(P, Q):
-    p, q = P.mean(0), Q.mean(0)
-    U, _, Vt = np.linalg.svd((P - p).T @ (Q - q))                    # H = U S V^T, eq-kabsch-h
-    D = np.diag([1.0, 1.0, np.sign(np.linalg.det(Vt.T @ U.T))])      # no reflection for flat clouds
-    R = Vt.T @ D @ U.T
-    return R, q - R @ p
+```{python}
+#| include: false
+exec(open("../_setup.py").read())
 ```
+
+Here is the problem on real data. Two sweeps of Keble College, recorded one second apart, each in the LiDAR's own frame at the moment it was taken. Load them and draw both from above, first as recorded, then with the answer applied.
+
+Start Python in the repository root, in the environment from [Setup](../setup/index.qmd), with these three lines. Every cell below assumes them.
 
 ```python
->>> P = np.array([[0, 0, 0], [2, 0, 0], [0, 1, 0.]]); Q = np.array([[1, 1, 0], [1, 3, 0], [0, 1, 0.]])
->>> R, t = kabsch(P, Q); R.round(12), t.round(12)
-(array([[ 0., -1.,  0.],
-        [ 1.,  0.,  0.],
-        [ 0.,  0.,  1.]]), array([1., 1., 0.]))
+import numpy as np
+import matplotlib.pyplot as plt
+from pathlib import Path
 ```
 
-This example is also the case that $D$ exists for. $H$ has a zero singular value (the three are 2.869, 0.465 and 0), so the third columns of $U$ and $V$ are fixed only up to sign. NumPy's LAPACK happens to return a pair whose product has determinant $+1$. Negating the third column of $U$ gives an equally valid decomposition, and with it $VU^\top$ is a reflection through the plane, with determinant $-1$. $D$ removes the dependence on which of the two a library returns.
+```{python}
+#| label: fig-ch27-problem
+#| fig-cap: "Two sweeps recorded 1 s apart, seen from above, 1.5 to 6 m above the sensor. Left: as recorded, each in its own LiDAR frame. Right: the source moved by the reference pose. Axes in metres, x and y of the target's LiDAR frame, sensor at the origin."
+#| fig-alt: "Two top views of building walls as point outlines. On the left every wall appears twice, rotated by about six degrees and shifted by about a metre. On the right the two outlines coincide."
+from recon3d import spires as SP
+
+ts, T_ref = SP.tum(SP.seq_dir("kb04") / "processed/trajectory/gt-tum.txt")      # <1>
+sweeps = SP.Sweeps("kb04"); i = len(sweeps) // 2
+source, G_s = SP.sweep_in_lidar_frame(sweeps, i, ts, T_ref)                      # <2>
+target, G_t = SP.sweep_in_lidar_frame(sweeps, i + 10, ts, T_ref)
+T_true = np.linalg.inv(G_t) @ G_s                                                # <3>
+print("source", source.shape, "target", target.shape, source.dtype)
+print("T_true =\n", T_true.round(3))
+
+def top_view(ax, clouds):
+    for P, c, name in clouds:
+        P = P[(P[:, 2] > 1.5) & (P[:, 2] < 6)]                                   # <4>
+        ax.plot(P[:, 0], P[:, 1], ".", ms=1.2, color=c, label=name)
+    ax.set_aspect("equal"); ax.set_xlim(-45, 45); ax.set_ylim(-45, 45); ax.set_xlabel("x (m)")
+
+fig, ax = plt.subplots(1, 2, figsize=(9, 4.6), sharey=True)
+top_view(ax[0], [(target, "#8a8780", "target"), (source, "#d9541e", "source")])
+top_view(ax[1], [(target, "#8a8780", "target"), (source @ T_true[:3, :3].T + T_true[:3, 3], "#d9541e", "source, moved")])
+ax[0].set_ylabel("y (m)"); [a.legend(markerscale=8, loc="lower right") for a in ax]; plt.tight_layout(); plt.show()
+```
+1. The reference trajectory: `ts` holds the times, `T_ref` the 4 x 4 poses, world from base ([Chapter 11](../11-reading-the-data-correctly/index.qmd)). Here it serves as the answer sheet and nothing else
+2. The points of sweep `i` in the LiDAR's frame, with the motion during the sweep taken out ([Chapter 14](../14-motion-distortion-and-de-skewing/index.qmd)), and the LiDAR's pose $G$, world from LiDAR
+3. Source coordinates go to the world with $G_s$, and from the world to the target's frame with $G_t^{-1}$. Read the product from right to left
+4. A slice above the sensor keeps walls and drops the ground, which would cover the picture. It starts at 1.5 m because the sensor is tilted by a few degrees, which lifts distant ground
+
+Registration is the step from the left picture to the right one without the answer sheet. The unknowns are six numbers, a rotation $R$ and a translation $\mathbf t$. The knowns are two lists of points. What makes it hard is a third thing nobody recorded: which point of one list belongs to which point of the other. This section assumes that away and solves the easy problem completely. [Section 27.2](27-02-iterating-icp-and-its-variants.qmd) then puts the difficulty back.
+
+## The cost, and where its minimum comes from {#ch27-closed-form}
+
+Let row $i$ of the source, $\mathbf p_i$, belong to row $i$ of the target, $\mathbf q_i$, both $3 \times 1$ and in metres. If the partners were exact, some $R$ and $\mathbf t$ would give $R\mathbf p_i + \mathbf t = \mathbf q_i$ for every $i$. With noise no motion does, so ask for the one with the least squared distance:
+
+$$
+J(R, \mathbf t) = \sum_{i=1}^{n} \lVert R\mathbf p_i + \mathbf t - \mathbf q_i \rVert^2 .
+$$ {#eq-ch27-cost}
+
+This is the maximum-likelihood answer if each target point carries independent Gaussian noise, equal in every direction. Keep that assumption in view; the next section breaks it.
+
+Take the translation first. Setting $\partial J/\partial \mathbf t = 2\sum_i (R\mathbf p_i + \mathbf t - \mathbf q_i) = 0$ gives
+
+$$
+\mathbf t = \bar{\mathbf q} - R\,\bar{\mathbf p},
+$$ {#eq-ch27-t}
+
+with $\bar{\mathbf p}$ and $\bar{\mathbf q}$ the centroids. Whatever the rotation turns out to be, the best motion puts one centroid on the other. Substitute it back and write $\mathbf p'_i = \mathbf p_i - \bar{\mathbf p}$, $\mathbf q'_i = \mathbf q_i - \bar{\mathbf q}$. The translation is gone:
+
+$$
+J(R) = \sum_i \lVert R\mathbf p'_i - \mathbf q'_i \rVert^2 = \sum_i \lVert\mathbf p'_i\rVert^2 + \sum_i\lVert\mathbf q'_i\rVert^2 - 2\sum_i \mathbf q_i'^\top R\,\mathbf p'_i .
+$$
+
+A rotation keeps lengths, so the first two sums do not depend on $R$. Only the last one matters, and it should be large. Each of its terms is a number, equal to its own trace, and a trace does not change when its factors are cycled:
+
+$$
+\sum_i \mathbf q_i'^\top R\,\mathbf p'_i = \operatorname{tr}\Big(R \sum_i \mathbf p'_i \mathbf q_i'^\top\Big) = \operatorname{tr}(RH), \qquad H = \sum_i \mathbf p'_i\,\mathbf q_i'^\top .
+$$ {#eq-ch27-h}
+
+All the points, however many, have collapsed into one $3 \times 3$ matrix $H$, in m². It remains to find the rotation with the largest $\operatorname{tr}(RH)$. Factor $H = U\Sigma V^\top$ with singular values $\sigma_1 \ge \sigma_2 \ge \sigma_3 \ge 0$ and cycle once more:
+
+$$
+\operatorname{tr}(RU\Sigma V^\top) = \operatorname{tr}(\Sigma\, \underbrace{V^\top R\, U}_{Z}) = \sum_k \sigma_k Z_{kk} .
+$$
+
+$Z$ is a product of orthogonal matrices, so it is orthogonal and none of its entries exceeds 1. The sum is therefore largest when $Z = I$, which means $R = VU^\top$ (Arun et al. 1987).
+
+One case is left. $VU^\top$ is orthogonal, but it may have determinant $-1$: a mirror image, which no moving sensor can produce. Then $Z$ has to have determinant $-1$ too for $R$ to be a rotation, and the cheapest way to give up something is to flip the sign on the smallest singular value, $Z = \operatorname{diag}(1, 1, -1)$. Both cases in one line:
+
+$$
+R = V \operatorname{diag}\big(1,\, 1,\, \det(VU^\top)\big)\, U^\top .
+$$ {#eq-ch27-r}
+
+## By hand, on three points {#a-worked-example-by-hand}
+
+Before writing code, produce one answer that does not come from code. Take $\mathbf p_1 = (0,0,0)$, $\mathbf p_2 = (2,0,0)$, $\mathbf p_3 = (0,1,0)$, turn them by 90° about $z$ and shift by $(1,1,0)$. The partners are $\mathbf q_1 = (1,1,0)$, $\mathbf q_2 = (1,3,0)$, $\mathbf q_3 = (0,1,0)$. The centroids are $\bar{\mathbf p} = (\tfrac23, \tfrac13, 0)$ and $\bar{\mathbf q} = (\tfrac23, \tfrac53, 0)$, and the three outer products add up to
+
+$$
+H = \frac13\begin{bmatrix} 2 & 8 & 0 \\ -2 & -2 & 0 \\ 0 & 0 & 0 \end{bmatrix}.
+$$
+
+All points lie in one plane, so $R$ is a turn by $\theta$ about $z$, and writing it out gives $\operatorname{tr}(RH) = \cos\theta\,(H_{xx} + H_{yy}) + \sin\theta\,(H_{xy} - H_{yx})$. That is $0\cdot\cos\theta + \tfrac{10}{3}\sin\theta$, largest at $\theta = 90°$. Then $\mathbf t = \bar{\mathbf q} - R\bar{\mathbf p} = (1, 1, 0)$. Both are the motion we applied.
+
+## Build it {#ch27-build-kabsch}
+
+Six equations, one function. Before writing any of it, decide what the function promises. In: two arrays of shape `(n, 3)` in metres, row `i` of one matching row `i` of the other. Out: one `4 x 4` matrix that takes source coordinates to target coordinates.
+
+You write it here, a line or two at a time, on the three points of the hand calculation. The code runs in this page, on your machine, and nothing is sent anywhere. If you prefer your own Python, copy each step there and open the expected result to compare.
+
+{{< include _walk-kabsch.html >}}
+
+```{=html}
+<link rel="stylesheet" href="../assets/bench/bench.css"><script src="../assets/bench/bench.js" defer></script>
+```
+
+## Try it on the sweep {#ch27-kabsch-real}
+
+Three points are enough to find mistakes and too few to notice slowness. Take 10,000 points of the real source, move them by the real motion, and ask for that motion back. The same cell times the loop over outer products against the matrix product that replaced it:
+
+```{python}
+import time
+from recon3d.register import kabsch                         # yours, if you saved it; the repository's version is the same function
+
+rng = np.random.default_rng(0)
+A = source[rng.integers(0, len(source), 10_000)]
+B = A @ T_true[:3, :3].T + T_true[:3, 3]
+print(f"largest entry off by {np.abs(kabsch(A, B) - T_true).max():.1e}")
+
+A0, B0 = A - A.mean(0), B - B.mean(0)
+t0 = time.perf_counter(); H_loop = sum(np.outer(a, b) for a, b in zip(A0, B0))
+t1 = time.perf_counter(); H = A0.T @ B0
+t2 = time.perf_counter()
+print(f"the loop takes {(t1 - t0) / (t2 - t1):.0f} times as long, for the same H to {np.abs(H - H_loop).max() / np.abs(H).max():.0e}")
+```
+
+## How often would the mirror have struck? {#ch27-reflection}
+
+Step 8 of the bench showed one wall patch for which the plain formula returns a mirror image. Is that a rare accident? Count it over 1,000 patches: 20 points, flat to 1 cm, 5 cm of noise on the partners.
+
+```{python}
+mirrored = 0
+for seed in range(1000):
+    g = np.random.default_rng(seed)
+    W = np.c_[g.uniform(0, 2, 20), g.uniform(0, 2, 20), g.normal(0, 0.01, 20)]
+    M = W @ T_true[:3, :3].T + T_true[:3, 3] + g.normal(0, 0.05, W.shape)
+    U, _, Vt = np.linalg.svd((W - W.mean(0)).T @ (M - M.mean(0)))
+    R_plain = Vt.T @ U.T                                                              # without the sign
+    if np.linalg.det(R_plain) < 0:
+        mirrored += 1
+        rms = lambda R: np.sqrt((((W - W.mean(0)) @ R.T - (M - M.mean(0))) ** 2).sum(1).mean())
+        last = (rms(R_plain), rms(kabsch(W, M)[:3, :3]))
+print(f"without the sign, {mirrored} of 1000 answers are mirror images")
+print(f"the last of them: residual {last[0] * 100:.3f} cm mirrored, {last[1] * 100:.3f} cm as a proper rotation")
+```
+
+In one case in five the formula without the sign returns a mirror image. It is not even a worse fit: the mirrored answer has the smaller residual, 7.99 cm against 8.41 cm, because it is the best over a larger set of matrices, one that includes motions no sensor can make. The smallest number is the wrong answer here. That pattern returns in [Section 27.3](27-03-basins-degeneracy-and-the-precision-of-one-regis.qmd) in a form that no one-line sign can repair.
 
 ## Four ways to measure the distance {#four-ways-to-measure-the-distance}
 
-The correspondences are what we do not know, and every method in this chapter is a different answer to how to guess them and how to measure the distance once guessed.
+With partners known, squared point-to-point distance was the natural cost. Without them, the choice of distance becomes the main design decision, because a LiDAR never samples the same point twice. Two sweeps from places a metre apart see one wall along different rings. A source point has no true partner in the target, only a surface it lies on.
 
-A LiDAR does not sample the same points twice. Two sweeps taken 12 cm apart see one wall along different rings, so a source point has no true partner in the target, only a surface it lies on. Point-to-point distance punishes the sliding of one sample along a surface that the other cloud sampled elsewhere. Point-to-plane distance $\big((R\mathbf p_i + \mathbf t - \mathbf q_{c(i)})\cdot\mathbf n_{c(i)}\big)^2$, with the target's normal $\mathbf n$, does not (Chen and Medioni 1992). That is why it usually converges in fewer iterations on scans of buildings: the cost is flat along the wall, where the samples disagree anyway, and steep across it, where the information is.
+| Cost | Residual for a source point $\mathbf s$, partner $\mathbf q$ | Assumes | Pays for |
+|---|---|---|---|
+| point to point (Besl and McKay 1992) | $\mathbf s - \mathbf q$ | the same physical point was measured twice | sliding along a wall, although that is not an error |
+| point to plane (Chen and Medioni 1992) | $(\mathbf s - \mathbf q)\cdot\mathbf n$ | the target is locally flat with normal $\mathbf n$ | distance across the wall only |
+| generalised ICP (Segal et al. 2009) | $\mathbf s - \mathbf q$, weighted by $(C_q + R\,C_s R^\top)^{-1}$ | both clouds are locally flat | distance across either surface |
+| normal distributions transform (Biber and Strasser 2003) | no partner: the Gaussian of the 1 m cell that $\mathbf s$ falls in | each cell holds one simple surface | low density of the target's distribution |
 
-Generalised ICP goes one step further and treats both points as draws from local Gaussians, with covariances that are thin across the surface and wide along it. The residual is weighted by $(C^{\text{target}}_j + R\,C^{\text{source}}_i R^\top)^{-1}$ (Segal et al. 2009). Point-to-point and point-to-plane are its two limits, with isotropic covariances and with the target's covariance flattened to a plane.
-
-The normal distributions transform drops correspondences altogether (Biber and Strasser 2003). The target is cut into cells of 1 m, each summarised by the mean and covariance of its points, and a transformed source point scores by the Gaussian density of the cell it falls in. Magnusson (2009, Chapter 6) replaces the Gaussian by a Gaussian plus a uniform floor so that a point in the wrong cell cannot dominate. The score is then smooth in the pose within each cell and needs no nearest-neighbour search, but it jumps where a point crosses a cell boundary.
+The first two are built in the next section, and the difference between them is measured. Generalised ICP contains both: equal covariances in every direction give the first, a target covariance flattened to a plane gives the second. The transform based on cells has its own [section](27-04-the-normal-distributions-transform-in-practice.qmd).
