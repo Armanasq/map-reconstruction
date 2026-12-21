@@ -23,19 +23,50 @@ flowchart LR
   G --> M["map, next prediction"]
 ```
 
-## Step 1. What the IMU records {#ch29-step-raw}
+## Step 1. Write the IMU reader {#ch29-step-raw}
 
-Plumbing first: `L.load_imu` reads `raw/imu.csv` into time stamps `t`, specific force `a` and angular rate `w`, all in the IMU frame. Nothing in this cell is the method; it only gets the data ready and plots one second of it.
+`raw/imu.csv` holds one row per sample: the time stamp as whole seconds and nanoseconds, then the specific force (m/s²) and the angular rate (rad/s), both in the IMU's own frame. Look at it before writing the reader:
+
+```{python}
+from pathlib import Path
+from recon3d import spires as SP
+imu_csv = SP.seq_dir("kb04") / "raw/imu.csv"
+with open(imu_csv) as fh:
+    print(fh.readline() + fh.readline(), end="")
+```
+
+The reader returns three arrays: times `t` (s, float64), specific force `a` and angular rate `w` (each $N\times3$).
+
+```{python}
+def load_imu(path=imu_csv):
+    x = np.loadtxt(path, delimiter=",", skiprows=1)                     # <1>
+    return x[:, 0] + 1e-9 * x[:, 1], x[:, 2:5], x[:, 5:8]              # <2>
+
+t, a, w = load_imu()
+print(f"{len(t):,} samples, {1 / np.median(np.diff(t)):.1f} Hz, {t[-1] - t[0]:.1f} s; times increasing: {bool(np.all(np.diff(t) >= 0))}")
+print(f"spacing of float64 numbers at the first stamp: {np.spacing(t[0]) * 1e6:.2f} us")
+```
+1. `skiprows=1` drops the header line. Every column is read as float64
+2. Seconds plus nanoseconds. A float64 near $1.7\times10^9$ s still resolves a fraction of a microsecond (printed below), thousands of times finer than the 2.5 ms between samples
+
+The mistake that is easiest to make here, and that no plot of the rates would show, is to lose the precision of the time stamp. In float32 the same number has a resolution of 128 s:
+
+```{python}
+print(f"first stamp in float64 {t[0]:.6f} s, in float32 {float(np.float32(t[0])):.6f} s; "
+      f"samples sharing one float32 value: {np.unique(t.astype(np.float32), return_counts=True)[1].max():,}")
+```
+
+Against the lab's reader:
+
+```{python}
+from labs.ch29 import lio as L
+t_l, a_l, w_l = L.load_imu()
+print(f"yours vs the lab's: times {np.abs(t - t_l).max():.1e} s, force {np.abs(a - a_l).max():.1e}, rate {np.abs(w - w_l).max():.1e}")
+```
 
 ```{python}
 #| label: fig-ch29-hands-raw
 #| fig-cap: "One second of the IMU while walking: angular rate (top) and specific force (bottom), in the IMU frame."
-from labs.ch29 import lio as L
-from recon3d import spires as SP
-
-t, a, w = L.load_imu()
-print(f"{len(t):,} samples, {1 / np.median(np.diff(t)):.1f} Hz, {t[-1] - t[0]:.1f} s")
-print("first sample: specific force", np.round(a[0], 3), "m/s^2, rate", np.round(w[0], 4), "rad/s")
 k = (t >= t[0] + 100) & (t < t[0] + 101)
 print(f"in the plotted second, the z component of the specific force runs from {a[k, 2].min():.1f} to {a[k, 2].max():.1f} m/s^2, mean {a[k, 2].mean():.2f}")
 fig, ax = plt.subplots(2, 1, sharex=True, figsize=(7, 4.2))
@@ -80,6 +111,23 @@ Between two sweeps 0.1 s apart lie about 40 samples. @eq-ch29-preint sums them i
 
 $$\Delta\mathbf p \mathrel{+}= \Delta\mathbf v\,\Delta t + \tfrac12 \Delta R\,\tilde{\mathbf a}_k\,\Delta t^2, \qquad \Delta\mathbf v \mathrel{+}= \Delta R\,\tilde{\mathbf a}_k\,\Delta t, \qquad \Delta R \leftarrow \Delta R\,\operatorname{Exp}(\tilde{\boldsymbol\omega}_k\,\Delta t).$$
 
+Preintegration needs the samples between two times $t_0$ and $t_1$ that are not sample times. Each sample is held until the next one arrives (the gyroscope reports a rate, and the rate of a sample stands for the interval after it), so the interval is cut into steps: from $t_0$ to the first sample after it, from sample to sample, and from the last sample before $t_1$ to $t_1$. Each step carries the sample at or before its start.
+
+```{python}
+def samples(t, a, w, t0, t1):
+    i0 = max(np.searchsorted(t, t0, "right") - 1, 0)            # <1>
+    i1 = np.searchsorted(t, t1)                                  # <2>
+    tt = np.r_[t0, t[i0 + 1:i1], t1]; dt = np.diff(tt)
+    k = dt > 0                                                   # <3>
+    return tt[:-1][k], a[i0:i0 + len(dt)][k], w[i0:i0 + len(dt)][k], dt[k]
+
+tiny = samples(np.array([0.0, 1, 2, 3]), np.arange(4.0)[:, None], np.arange(4.0)[:, None], 0.5, 2.5)
+print("steps start at", tiny[0], "last", tiny[3], "carrying the samples", tiny[1].ravel(), "(by hand: 0.5 1 2 | 0.5 1 0.5 | 0 1 2)")
+```
+1. The last sample at or before $t_0$: its value holds at $t_0$
+2. The first sample at or after $t_1$, which is not used
+3. Two samples with the same time stamp give a step of length 0; it is dropped rather than integrated
+
 ```{python}
 def preintegrate(acc, gyr, dt, ba=np.zeros(3), bg=np.zeros(3)):
     dR = np.eye(3); dv = np.zeros(3); dp = np.zeros(3)
@@ -91,7 +139,7 @@ def preintegrate(acc, gyr, dt, ba=np.zeros(3), bg=np.zeros(3)):
     return dR, dv, dp
 
 t0 = t[0] + 100.0
-tt, aa, ww, dt = L.samples(t, a, w, t0, t0 + 0.1)                # <4>
+tt, aa, ww, dt = samples(t, a, w, t0, t0 + 0.1)
 dR, dv, dp = preintegrate(aa, ww, dt)
 print(len(dt), "samples over", round(float(dt.sum()), 4), "s")
 print("Delta R angle (deg):", round(np.degrees(Rotation.from_matrix(dR).magnitude()), 5))
@@ -100,7 +148,6 @@ print("Delta v (m/s):", np.round(dv, 5), "  Delta p (m):", np.round(dp, 6))
 1. The specific force rotated into the frame of the first sample, with the accelerometer bias removed
 2. Position before velocity: the position step needs the velocity at the start of the sample
 3. Rotation last, so that the two lines above used $\Delta R_{ik}$, not $\Delta R_{i,k+1}$
-4. Plumbing: the samples that cover the interval, with the first and last steps cut at its ends
 
 $\Delta\mathbf v$ is 1.29 m/s along the axis that points roughly up. Gravity alone would contribute $9.81 \times 0.1 \approx 0.98$ m/s of it; the world-frame velocity change, @eq-ch29-relate, subtracts that again with $\mathbf g\,\Delta t_{ij}$.
 
@@ -122,16 +169,17 @@ The gyroscope part alone can be checked against the reference trajectory. Rotate
 
 ```{python}
 sw = SP.Sweeps("kb04"); ref = SP.tum(SP.seq_dir("kb04") / "processed/trajectory/gt-tum.txt")   # plumbing
+T_LIDAR_IMU = np.linalg.inv(SP.T_BASE_LIDAR) @ SP.T_BASE_IMU; R_LI = T_LIDAR_IMU[:3, :3]        # <1>
 ok = np.nonzero(np.isfinite(SP.interp(ref[0], ref[1], sw.t)[:, 0, 0]))[0]
 idx = list(range(ok[0] + 1000, ok[0] + 1200))
 
 def gyro_errors(idx):
-    R_LI = L.T_LIDAR_IMU[:3, :3]; tk = np.asarray(sw.t)[idx]
-    GL = SP.interp(ref[0], ref[1], tk) @ SP.T_BASE_LIDAR          # <1>
+    tk = np.asarray(sw.t)[idx]
+    GL = SP.interp(ref[0], ref[1], tk) @ SP.T_BASE_LIDAR          # <2>
     err = []
     for i in range(len(tk) - 1):
-        _, _, wi, dti = L.samples(t, a, w, tk[i], tk[i + 1])
-        dRg, _, _ = preintegrate(np.zeros_like(wi), wi @ R_LI.T, dti)   # <2>
+        _, _, wi, dti = samples(t, a, w, tk[i], tk[i + 1])
+        dRg, _, _ = preintegrate(np.zeros_like(wi), wi @ R_LI.T, dti)   # <3>
         R_ref = (np.linalg.inv(GL[i]) @ GL[i + 1])[:3, :3]
         err.append(np.degrees(Rotation.from_matrix(R_ref.T @ dRg).magnitude()))
     return np.array(err)
@@ -140,10 +188,11 @@ e = gyro_errors(idx); r = L.check_L1(sw, idx, (t, a, w), ref)
 print(f"yours: {len(e)} intervals, median {np.median(e):.3f} deg, 90th percentile {np.percentile(e, 90):.3f} deg")
 print(f"lab:   {r['n']} intervals, median {r['median_deg']:.3f} deg, 90th percentile {r['p90_deg']:.3f} deg")
 ```
-1. The reference gives the pose of the base; the LiDAR's pose is the base's times the calibration
-2. `wi @ R_LI.T` rotates every sample's rate into the LiDAR frame at once. Your `preintegrate` is reused with zero acceleration: only its rotation is wanted
+1. The dataset gives the IMU's and the LiDAR's poses in the base frame; the IMU's pose in the LiDAR frame follows from the two
+2. The reference gives the pose of the base; the LiDAR's pose is the base's times the calibration
+3. `wi @ R_LI.T` rotates every sample's rate into the LiDAR frame at once. Your `preintegrate` is reused with zero acceleration: only its rotation is wanted
 
-A few hundredths of a degree per sweep, with no bias removed. The rotation angle per sweep of Chapter 28's odometry differed from the gyroscope's by a median of 0.19° in the first 240 s (`labs/ch28/diag_gyro.py`).
+A few hundredths of a degree per sweep, with no bias removed. [Chapter 28's hands-on page](../28-lidar-odometry/00-hands-on.qmd#ch28-step-gyro) compares the LiDAR odometry's rotation per sweep with this gyroscope integration.
 
 ## Predict before you run step 5
 
@@ -269,25 +318,251 @@ The angle grew by 0.0159°, below the hand bound of 0.0224°, which is the whole
 
 :::
 
-## Step 7. LiDAR–inertial odometry on 15 seconds {#ch29-step-lio}
+## Step 7. Write the LiDAR–inertial estimator {#ch29-step-lio}
 
-`L.run` is the lab's estimator: iSAM2 with a preintegrated IMU factor and a LiDAR pose factor per sweep, de-skewing with the IMU. `odom.run` is Chapter 28's LiDAR-only odometry with constant-velocity de-skewing. Both run here on the same 150 sweeps and keep every 10th de-skewed sweep for the sharpness measure (median thickness of 0.5 m voxels seen by at least 5 sweeps):
+Now the IMU goes into the odometry. The estimator is loosely coupled (Section 29.3): one state per sweep, at the sweep's median time $t_k$, holding the LiDAR's pose in a gravity-aligned world, its velocity and the two IMU biases. Between consecutive states sits one preintegrated IMU factor; on each state sits the pose that Chapter 28's registration found for that sweep. gtsam does the preintegration with its noise model and the incremental solve (iSAM2); the page writes everything around it. The [engineering page](01-building-the-inertial-path.qmd) takes the inertial path apart further (bias Jacobians, time stamps, how long the IMU carries the state alone).
+
+The IMU's noise comes from the dataset's calibration file. Its four numbers are continuous-time densities: white noise of the gyroscope and accelerometer, and the random walk of their biases.
 
 ```{python}
+import yaml
+cal = yaml.safe_load((SP.seq_dir("kb04").parent.parent / "calibration/imu.yaml").read_text())
+print({k: f"{v:.3g}" for k, v in cal.items() if "noise" in k or "walk" in k})
+print(f"the IMU in the LiDAR frame: turned by {np.degrees(Rotation.from_matrix(R_LI).magnitude()):.1f} deg, {np.linalg.norm(T_LIDAR_IMU[:3, 3]) * 100:.1f} cm away")
+
+def imu_params():
+    p = gtsam.PreintegrationCombinedParams.MakeSharedU(9.81)                                   # <1>
+    p.setGyroscopeCovariance(cal["gyroscope_noise_density"] ** 2 * np.eye(3))                  # <2>
+    p.setAccelerometerCovariance(cal["accelerometer_noise_density"] ** 2 * np.eye(3))
+    p.setBiasOmegaCovariance(cal["gyroscope_random_walk"] ** 2 * np.eye(3))                    # <3>
+    p.setBiasAccCovariance(cal["accelerometer_random_walk"] ** 2 * np.eye(3))
+    p.setIntegrationCovariance(1e-8 * np.eye(3))                                               # <4>
+    p.setBodyPSensor(gtsam.Pose3(T_LIDAR_IMU))                                                 # <5>
+    return p
+```
+1. The world's $z$ axis points up and gravity is 9.81 m/s² along $-z$. With `MakeSharedU` the specific force of a sensor at rest is $+9.81$ along up, the sign of Step 1's data
+2. Squared white-noise densities. gtsam turns them into a variance per sample by dividing by the sample's $\Delta t$, so the density, not a per-sample value, goes in
+3. The bias random walks: how far the biases may wander between two states, which sets how tightly the combined factor ties $\mathbf b_k$ to $\mathbf b_{k+1}$
+4. A small extra uncertainty on the position integration, which keeps the factor's covariance well conditioned; $10^{-8}$ m² is far below anything the LiDAR measures
+5. The state is the LiDAR's pose, and the IMU sits at `T_LIDAR_IMU` in the LiDAR's frame. Given this, gtsam rotates every sample into the LiDAR's frame and accounts for the lever arm between the two sensors. Without it the factor would treat the IMU as if it sat at the LiDAR with the same axes, which the line printed above says it does not
+
+The start needs an orientation with $z$ up and a velocity. The orientation is the rotation that takes the mean specific force of the first 0.5 s onto $z$ (as in Step 5's filter; yaw is left at 0). The velocity comes from the data, as the lab's History settled after its check L3 failed with a start at rest: register the next sweep to the first, without de-skewing, and divide the displacement by the time between them. `O.Map` and `O.register` are the map and the registration of [Chapter 28's hands-on page](../28-lidar-odometry/00-hands-on.qmd#ch28-step-one).
+
+```{python}
+from gtsam.symbol_shorthand import B, V, X
+from scipy.spatial.transform import Slerp
 from labs.ch28 import odom as O
 
-idx = list(range(ok[0] + 1000, ok[0] + 1150)); keep_lio = []
-tl, Xl = L.run("lio", idx, sw, (t, a, w), log=lambda *x, **y: None, keep=keep_lio)
-tc, Xc = O.run("cv", idx, sw, log=lambda *x, **y: None)
-keep_cv = L.kept_from_trajectory(sw, idx, tc, Xc, "cv")
-keep_ref = L.kept_from_trajectory(sw, idx, None, None, "reference", ref)
-for name, tt, X, kp in (("LiDAR only (cv)", tc, Xc, keep_cv), ("LiDAR + IMU", tl, Xl, keep_lio), ("reference", None, None, keep_ref)):
-    s = L.sharpness(kp)
-    ate = f"ATE {O.score(tt, O.to_base(X), ref)['ate_m']:.3f} m" if tt is not None else "ATE   -    "
-    print(f"{name:16s} {ate}   thickness median {s['median_mm']:.1f} mm over {s['voxels']:,} voxels")
+def gravity_start(t0):
+    k = (t >= t0) & (t < t0 + 0.5); f = R_LI @ a[k].mean(0)
+    return Rotation.align_vectors([[0, 0, 1.0]], [f / np.linalg.norm(f)])[0].as_matrix()   # <1>
+
+def start_velocity(idx, n, R0, t0):
+    p0, _ = O.sweep_points(sw[idx[n]])
+    for m in range(n + 1, min(n + 5, len(idx))):
+        p1, tau1 = O.sweep_points(sw[idx[m]])
+        if len(p1) >= 1000:
+            M = O.Map(); M.add(O.voxel_down(p0, O.VOX_S), np.zeros(3))
+            X1, _ = O.register(O.voxel_down(p1, O.VOX_S), M, np.eye(4))
+            return dict(v0=R0 @ X1[:3, 3] / (float(np.median(tau1)) - t0), sv0=0.3)            # <2>
+    return {}
+```
+1. `align_vectors(A, B)` returns the rotation that takes B's vectors onto A's: here the specific force onto $z$. For one pair of vectors it is the smallest such rotation
+2. The displacement is in the first sweep's frame; `R0` turns it into the world. The prior's 0.3 m/s says how much to trust it
+
+The estimator itself. The first state gets three priors; every later sweep adds one IMU factor and one pose factor, and iSAM2 updates the solution incrementally instead of solving the whole graph again.
+
+```{python}
+SIG_POSE = np.r_[np.radians([0.2] * 3), [0.02] * 3]                                           # <1>
+
+class LIO:
+    def __init__(self, t0, R0, v0=np.zeros(3), sv0=1.0, factorization="QR"):
+        self.p = imu_params(); prm = gtsam.ISAM2Params(); prm.setFactorization(factorization)   # <2>
+        self.isam = gtsam.ISAM2(prm); self.k = 0; self.t = t0
+        g = gtsam.NonlinearFactorGraph(); v = gtsam.Values(); P0 = gtsam.Pose3(gtsam.Rot3(R0), np.zeros(3))
+        g.add(gtsam.PriorFactorPose3(X(0), P0, gtsam.noiseModel.Diagonal.Sigmas(np.r_[[1e-3] * 6])))   # <3>
+        g.add(gtsam.PriorFactorVector(V(0), v0, gtsam.noiseModel.Isotropic.Sigma(3, sv0)))
+        g.add(gtsam.PriorFactorConstantBias(B(0), gtsam.imuBias.ConstantBias(),
+                                            gtsam.noiseModel.Diagonal.Sigmas(np.r_[[0.2] * 3, [0.01] * 3])))   # <4>
+        v.insert(X(0), P0); v.insert(V(0), v0); v.insert(B(0), gtsam.imuBias.ConstantBias())
+        self.isam.update(g, v); self.nav = gtsam.NavState(P0, v0); self.bias = gtsam.imuBias.ConstantBias()
+
+    def predict(self, t1, t_end):
+        _, aa_, ww_, dt_ = samples(t, a, w, self.t, t1)
+        pim = gtsam.PreintegratedCombinedMeasurements(self.p, self.bias)
+        for ai, wi, d in zip(aa_, ww_, dt_):
+            pim.integrateMeasurement(ai, wi, d)                                                 # <5>
+        tt_, aa_, ww_, dt_ = samples(t, a, w, self.t, max(t_end, t1))
+        q = gtsam.PreintegratedCombinedMeasurements(self.p, self.bias); ts_, Ts_ = [self.t], [self.nav.pose().matrix()]
+        for ti, ai, wi, d in zip(tt_, aa_, ww_, dt_):
+            q.integrateMeasurement(ai, wi, d); ts_.append(ti + d); Ts_.append(q.predict(self.nav, self.bias).pose().matrix())   # <6>
+        return pim, pim.predict(self.nav, self.bias), np.array(ts_), np.array(Ts_)
+
+    def update(self, pim, T_reg, t1, guess):
+        k = self.k + 1; g = gtsam.NonlinearFactorGraph(); v = gtsam.Values()
+        g.add(gtsam.CombinedImuFactor(X(k - 1), V(k - 1), X(k), V(k), B(k - 1), B(k), pim))   # <7>
+        g.add(gtsam.PriorFactorPose3(X(k), gtsam.Pose3(T_reg), gtsam.noiseModel.Diagonal.Sigmas(SIG_POSE)))   # <8>
+        v.insert(X(k), guess.pose()); v.insert(V(k), guess.velocity()); v.insert(B(k), self.bias)
+        self.isam.update(g, v); e = self.isam.calculateEstimate()
+        self.nav = gtsam.NavState(e.atPose3(X(k)), e.atVector(V(k))); self.bias = e.atConstantBias(B(k)); self.k = k; self.t = t1
+```
+1. The registered pose is trusted to 0.2° and 2 cm, rotation first as in every gtsam `Pose3`
+2. iSAM2 factorises the linear system either by Cholesky (gtsam's default) or by QR. The cell after the next shows why this page sets QR
+3. The first pose is fixed where the start put it: the world's origin and heading are a choice, not a measurement
+4. `ConstantBias` stores the accelerometer bias first, then the gyroscope's: 0.2 m/s² and 0.01 rad/s are generous bounds on what a MEMS IMU of this class starts with
+5. The summary of Step 3, now with the current bias estimate subtracted, for the factor between the last state and this sweep's
+6. A second pass over the same samples continues to the end of the sweep and records the predicted LiDAR pose at every sample: these poses de-skew the sweep
+7. One factor ties pose, velocity and bias of the two states through the preintegrated measurement, and lets the bias move by its random walk
+8. The registered pose as a prior on the new state: this is what makes the coupling loose. A tight coupling would put each point's residual into the graph instead
+
+De-skewing with the IMU uses the predicted poses at the sample times and interpolates them to each point's time: rotation by spherical linear interpolation, position linearly.
+
+```{python}
+def poses_at(ts_, Ts_, tq):
+    tq = np.clip(tq, ts_[0], ts_[-1])                                                          # <1>
+    out = np.tile(np.eye(4), (len(tq), 1, 1)); out[:, :3, :3] = Slerp(ts_, Rotation.from_matrix(Ts_[:, :3, :3]))(tq).as_matrix()
+    for c in range(3):
+        out[:, c, 3] = np.interp(tq, ts_, Ts_[:, c, 3])
+    return out
+
+def deskew_imu(p, tau, t0, ts_, Ts_):
+    T0 = poses_at(ts_, Ts_, np.array([t0]))[0]; Tp = np.linalg.inv(T0) @ poses_at(ts_, Ts_, tau)   # <2>
+    return np.einsum("nij,nj->ni", Tp[:, :3, :3], p) + Tp[:, :3, 3]
+
+Tq = np.eye(4)[None].repeat(2, 0); Tq[1, :3, :3] = Rotation.from_euler("z", 10, degrees=True).as_matrix(); Tq[1, 0, 3] = 1.0
+mid = poses_at(np.array([0.0, 1.0]), Tq, np.array([0.5]))[0]
+print(f"halfway between identity and (10 deg, 1 m): {np.degrees(Rotation.from_matrix(mid[:3, :3]).magnitude()):.2f} deg, x = {mid[0, 3]:.2f} m (by hand: 5, 0.5)")
+```
+1. A point stamped a little outside the predicted span gets the end pose rather than an extrapolation
+2. Each point's pose relative to the pose at $t_0$, the time the sweep's state refers to; the point is moved into the sensor frame at $t_0$
+
+The loop: start on the first sweep with at least 1,000 returns; for every later sweep, predict, de-skew, register to the map from the predicted pose, update, and add the sweep to the map at the updated pose.
+
+```{python}
+def run_lio(idx, keep=None, factorization="QR"):
+    M = O.Map(); Xs, ts_out = [], []; lio = None
+    for n, i in enumerate(idx):
+        p, tau = O.sweep_points(sw[i])
+        if len(p) < 1000:
+            continue
+        t0 = float(np.median(tau))
+        if lio is None:
+            R0 = gravity_start(t0); lio = LIO(t0, R0, factorization=factorization, **start_velocity(idx, n, R0, t0))
+            X_ = lio.nav.pose().matrix(); src = O.voxel_down(p, O.VOX_S)
+        else:
+            pim, pred, tsI, TsI = lio.predict(t0, float(tau.max())); Xp = pred.pose().matrix()   # <1>
+            ps = deskew_imu(p, tau, t0, tsI, TsI)
+            X_, _ = O.register(O.voxel_down(ps, O.VOX_S), M, Xp)                                 # <2>
+            lio.update(pim, X_, t0, pred); X_ = lio.nav.pose().matrix()                          # <3>
+            src = O.voxel_down(ps, O.VOX_S)
+        if keep is not None and n % 10 == 0:
+            keep.append((O.voxel_down(ps if lio.k else p, 0.05), X_))                            # <4>
+        M.add(src @ X_[:3, :3].T + X_[:3, 3], X_[:3, 3]); Xs.append(X_); ts_out.append(t0)
+    return np.array(ts_out), np.array(Xs)
+```
+1. The IMU's prediction replaces Chapter 28's constant-velocity guess, both as the registration's start and for de-skewing
+2. Chapter 28's registration, unchanged
+3. The map gets the pose after the update, which blends the registration with the IMU
+4. Every 10th de-skewed sweep with its pose, kept for the sharpness measure below
+
+## Predict before you run the next cell
+
+The lab's History reports that iSAM2 with its default Cholesky factorisation stopped this estimator at its first update on a synthetic walk. Will it stop on the real one too?
+
+```{python}
+ok = np.nonzero(np.isfinite(SP.interp(ref[0], ref[1], sw.t)[:, 0, 0]))[0]
+idx = list(range(ok[0] + 1000, ok[0] + 1150))
+try:
+    run_lio(idx[:3], factorization="CHOLESKY"); print("Cholesky: no error")
+except RuntimeError as err:
+    print("Cholesky:", str(err).strip().splitlines()[0], str(err).strip().splitlines()[1])
 ```
 
-Over these 15 seconds the IMU cuts the ATE from 0.105 m to 0.021 m and the map's median thickness from 46.0 mm to 25.3 mm; placed with the reference poses, the same sweeps give 18.7 mm.
+It stops at the first update on the real data too, near the first bias variable. The lab tested why on its synthetic case: the same first graph has a full-rank Jacobian and solves in batch with Levenberg–Marquardt, and iSAM2 with QR solves it. A Jacobian whose singular values span five orders of magnitude (3.5 to $5.4\times10^5$ there) is what Cholesky, which squares the condition number, cannot take; QR works on the Jacobian itself. That this is also the cause on the real graph was not tested here.
+
+Now the real run, with QR, against the lab's `run` on the same 150 sweeps:
+
+```{python}
+keep_lio = []
+tl, Xl = run_lio(idx, keep=keep_lio)
+tl_lab, Xl_lab = L.run("lio", idx, sw, (t, a, w), log=lambda *x, **y: None)
+print(f"{len(tl)} poses (lab {len(tl_lab)}); largest difference: position {np.abs(Xl[:, :3, 3] - Xl_lab[:, :3, 3]).max():.1e} m, "
+      f"rotation matrix entries {np.abs(Xl[:, :3, :3] - Xl_lab[:, :3, :3]).max():.1e}")
+```
+
+## Step 8. Write the sharpness measure {#ch29-step-sharp}
+
+ATE needs the reference. The map can be judged without it: a wall seen by several sweeps from well-placed poses is thin, and every pose error makes it thicker. The lab's measure: accumulate every 10th de-skewed sweep into 0.5 m voxels; in each voxel with at least 30 points from at least 5 different sweeps, the thickness is the square root of the smallest eigenvalue of the points' covariance (the spread along the direction in which the points are flattest); report the median over voxels.
+
+```{python}
+def sharpness(kept, vox=0.5, min_pts=30, min_sweeps=5):
+    pts = np.vstack([q @ X_[:3, :3].T + X_[:3, 3] for q, X_ in kept])
+    sid_ = np.concatenate([np.full(len(q), k) for k, (q, _) in enumerate(kept)])                 # <1>
+    key = np.floor(pts / vox).astype(np.int64)
+    _, inv, cnt = np.unique(key, axis=0, return_inverse=True, return_counts=True)
+    o = np.argsort(inv, kind="stable"); starts = np.r_[0, np.cumsum(cnt)[:-1]]                   # <2>
+    th = []
+    for v_ in np.nonzero(cnt >= min_pts)[0]:
+        sel = o[starts[v_]:starts[v_] + cnt[v_]]
+        if len(np.unique(sid_[sel])) < min_sweeps:                                                 # <3>
+            continue
+        th.append(np.sqrt(max(np.linalg.eigvalsh(np.cov(pts[sel].T))[0], 0.0)))                   # <4>
+    th = np.array(th); return dict(voxels=len(th), median_mm=1e3 * float(np.median(th)))
+```
+1. Which sweep each point came from, for the 5-sweep rule
+2. Sorting the voxel index once groups the points of each voxel into one run of `o`; `starts` says where each run begins. One sort replaces a search per voxel
+3. Thirty points from one or two sweeps measure the scanner's noise, not whether the poses agree
+4. `eigvalsh` returns the eigenvalues of a symmetric matrix in ascending order, so `[0]` is the smallest. The `max(..., 0)` guards against a tiny negative value from rounding
+
+A known answer: five "sweeps" of points on a plane with 1 cm of Gaussian noise across it, at identity poses. The thickness must come out near 10 mm.
+
+```{python}
+rng = np.random.default_rng(29)
+flat = [(np.c_[rng.uniform(0.01, 0.49, (40, 2)), rng.normal(0.25, 0.01, 40)], np.eye(4)) for _ in range(5)]
+print(f"plane with 10 mm noise: {sharpness(flat)['median_mm']:.1f} mm over {sharpness(flat)['voxels']} voxel")
+```
+
+It comes out at 9.4 mm against the 10 mm put in, from one voxel of 200 points. Whether that gap is the sampling spread of one voxel or a bias of taking the smallest of three sample eigenvalues was not tested; the measure is used below only to compare maps with each other.
+
+The kept sweeps of Chapter 28's trajectory and of the reference are made the same way as `run_lio` keeps its own: every 10th sweep, de-skewed as that trajectory de-skews (the cv odometry with its final twist; the reference with its own pose at every point's time), and thinned to 5 cm.
+
+```{python}
+def kept_from(idx, ts_=None, Xs_=None, use_ref=False):
+    out = []; tpos = {} if ts_ is None else {round(float(x), 6): k for k, x in enumerate(ts_)}
+    for n, i in enumerate(idx):
+        if n % 10:
+            continue
+        p, tau = O.sweep_points(sw[i]); t0 = float(np.median(tau)); k = tpos.get(round(t0, 6))   # <1>
+        if (k is None and not use_ref) or len(p) < 1000:
+            continue
+        if use_ref:
+            G = SP.interp(ref[0], ref[1], tau) @ SP.T_BASE_LIDAR; G0 = SP.interp(ref[0], ref[1], [t0])[0] @ SP.T_BASE_LIDAR
+            if not (np.isfinite(G).all() and np.isfinite(G0).all()):
+                continue
+            rel = np.linalg.inv(G0) @ G; ps = np.einsum("nij,nj->ni", rel[:, :3, :3], p) + rel[:, :3, 3]; X_ = G0
+        else:
+            xi = O.log6(np.linalg.inv(Xs_[k - 1]) @ Xs_[k]) / (ts_[k] - ts_[k - 1]) if k else None   # <2>
+            ps = O.deskew(p, tau, t0, xi); X_ = Xs_[k]
+        out.append((O.voxel_down(ps, 0.05), X_))
+    return out
+```
+1. The trajectory's pose for this sweep, found by its median time, rounded to the microsecond so that the float equality holds
+2. Chapter 28's constant-velocity de-skewing, with the twist of the step that ends at this sweep
+
+`O.run` below is the odometry loop you wrote in [Chapter 28's hands-on page](../28-lidar-odometry/00-hands-on.qmd#ch28-step-run), with constant-velocity de-skewing. Your sharpness is checked against the lab's on every set:
+
+```{python}
+tc, Xc = O.run("cv", idx, sw, log=lambda *x, **y: None)
+keep_cv, keep_ref = kept_from(idx, tc, Xc), kept_from(idx, use_ref=True)
+for name, tt, X, kp in (("LiDAR only (cv)", tc, Xc, keep_cv), ("LiDAR + IMU", tl, Xl, keep_lio), ("reference", None, None, keep_ref)):
+    s = sharpness(kp); s_lab = L.sharpness(kp)
+    ate = f"ATE {O.score(tt, O.to_base(X), ref)['ate_m']:.3f} m" if tt is not None else "ATE   -    "
+    print(f"{name:16s} {ate}   thickness median {s['median_mm']:.1f} mm over {s['voxels']:,} voxels (lab's measure: {s_lab['median_mm']:.1f} mm, {s_lab['voxels']:,})")
+print("kept sweeps, yours vs the lab's, largest difference:",
+      f"{max(np.abs(q1 - q2).max() for (q1, _), (q2, _) in zip(keep_ref, L.kept_from_trajectory(sw, idx, None, None, 'reference', ref))):.1e} m")
+```
+
+Your estimator and the lab's give the same 150 poses to the last bit, and your kept sweeps and sharpness measure agree with the lab's exactly. Over these 15 seconds the IMU cuts the ATE from 0.105 m to 0.021 m and the map's median thickness from 46.0 mm to 25.3 mm; placed with the reference poses, the same sweeps give 18.7 mm. The full walk is the lab's job; Section 29.6 has its results.
 
 ## Run the full lab {#ch29-step-full}
 

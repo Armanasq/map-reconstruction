@@ -8,7 +8,7 @@ subtitle: "Chapter 39 · Mapping a whole site"
 exec(open("../_setup.py").read())
 ```
 
-This page maps two walks of Keble College, 03 and 04, each with its own VILENS-SLAM trajectory, registers one onto the other without any reference, and only then asks the reference how far off the registration is. It ends with the lab's numbers for all four walks. Every output below was printed by the cell above it on the course machine.
+This page maps two walks of Keble College, 03 and 04, each with its own VILENS-SLAM trajectory, registers one onto the other without any reference, and only then asks the reference how far off the registration is. You write the session loader and its voxel keys, the wrapper around the registration of Chapter 27, the reference frame used to judge it, the closure of a cycle of three walks, the tiled merge, and the recall of the merged map against the survey. Each is checked against the lab, `labs/ch39/site.py`, and on a known answer first. The page works on every 10th cloud of each walk; the lab's run on every cloud of four walks closes it. Every output below was printed by the cell above it on the course machine.
 
 ```{mermaid}
 flowchart LR
@@ -21,36 +21,150 @@ flowchart LR
   T --> E{"evaluation only:<br/>against the reference"}
 ```
 
-## Step 1. Two maps, two frames {#ch39-step-maps}
+## Step 1. Write the session loader {#ch39-step-maps}
+
+The dataset ships, for every walk, the keyframe clouds of VILENS-SLAM, already de-skewed and in the base frame (`processed/vilens-slam/undist-clouds.zip`), and that SLAM system's own trajectory (`vilens-slam-tum.txt`). A session map places each cloud with its own walk's trajectory, so it lives in that walk's frame; nothing in it comes from the reference trajectory or the survey. The map is a set of 5 cm voxels, each stored as one 64-bit integer: 21 bits per axis, after an offset that makes every index positive.
+
+```{python}
+import re, zipfile
+from recon3d import spires as SP
+from recon3d.pcd import read_pcd, xyz
+
+VOX, RMAX = 0.05, 40.0
+
+def pack(k):
+    k = k.astype(np.int64) + (1 << 20)                         # <1>
+    return (k[:, 0] << 42) | (k[:, 1] << 21) | k[:, 2]
+
+def unpack(u):
+    m = (1 << 21) - 1
+    return np.stack([(u >> 42) & m, (u >> 21) & m, u & m], 1) - (1 << 20)
+
+def centres(keys):
+    return (unpack(keys) + 0.5) * VOX                          # <2>
+
+k_toy = np.array([[0, 0, 0], [-1, 2, -3], [1048575, -1048576, 7]])
+print("tiny input: unpack(pack(k)) == k:", np.array_equal(unpack(pack(k_toy)), k_toy),
+      "; centres of voxel (0, 0, 0) and (-1, 2, -3):", centres(pack(k_toy[:2])).tolist())
+```
+1. The offset of 2²⁰ makes every voxel index non-negative, so the three 21-bit fields cannot bleed into each other within ±52 km at 5 cm. An index outside that range would silently corrupt its neighbour's field; the third test row sits exactly on both limits
+2. A voxel's centre, not its corner: index $k$ covers $[kv, (k+1)v)$
+
+The cloud file names carry their time as seconds and nanoseconds. Each cloud's pose is the walk's own trajectory interpolated at that time; a cloud that falls in a gap of more than 1 s gets no pose and is skipped.
+
+```{python}
+def session(key, every):
+    z = zipfile.ZipFile(SP.seq_dir(key) / "processed/vilens-slam/undist-clouds.zip")
+    names = sorted(n for n in z.namelist() if n.endswith(".pcd"))
+    t = np.array([int(a) + int(b) * 1e-9 for a, b in (re.search(r"cloud_(\d+)_(\d+)\.pcd", n).groups() for n in names)])
+    tv, Tv = SP.tum(SP.seq_dir(key) / "processed/trajectory/vilens-slam-tum.txt")     # <1>
+    keys, used = [], 0
+    for i in range(0, len(names), every):
+        p = xyz(read_pcd(z.read(names[i]))).astype(np.float64); r = np.linalg.norm(p, axis=1)
+        p = p[np.isfinite(r) & (r >= 1.0) & (r <= RMAX)]
+        G = SP.interp(tv, Tv, [t[i]], max_gap=1.0)[0]                                 # <2>
+        if not np.isfinite(G).all():
+            continue
+        keys.append(np.unique(pack(np.floor((p @ G[:3, :3].T + G[:3, 3]) / VOX)))); used += 1
+    return dict(keys=np.unique(np.concatenate(keys)), used=used, archive=len(names))
+```
+1. The walk's own SLAM trajectory, never `gt-tum.txt`: the point of this chapter is to merge walks that share no frame
+2. VILENS-SLAM writes a pose per keyframe, so its gaps are longer than the reference's; the lab allows 1 s
 
 ```{python}
 #| label: fig-ch39-hands-frames
 #| fig-cap: "Walks 03 (orange) and 04 (blue), each placed with its own VILENS-SLAM trajectory, seen from above. Every 50th voxel is drawn."
 from labs.ch39 import site as C
-s3, s4 = C.session("kb03", 10), C.session("kb04", 10)
-P3, P4 = C.centres(s3["keys"]), C.centres(s4["keys"])
-print(f"walk 03: {s3['used']} clouds, {len(P3):,} voxels of 5 cm; walk 04: {s4['used']} clouds, {len(P4):,} voxels")
+s3, s4 = session("kb03", 10), session("kb04", 10)
+P3, P4 = centres(s3["keys"]), centres(s4["keys"])
+print(f"walk 03: {s3['used']} of {s3['archive']} clouds, {len(P3):,} voxels of 5 cm; walk 04: {s4['used']} of {s4['archive']} clouds, {len(P4):,} voxels")
+print("your session equals the lab's:", np.array_equal(s4["keys"], C.session("kb04", 10)["keys"]))
 plt.scatter(P4[::50, 0], P4[::50, 1], s=0.2, c="#4c78a8"); plt.scatter(P3[::50, 0], P3[::50, 1], s=0.2, c="#f58518")
 plt.gca().set_aspect("equal"); plt.xlabel("x (m)"); plt.ylabel("y (m)"); plt.show()
 ```
 
 Both walks start at their own origin, so the two maps overlap only by accident: the quadrangle that 03 walked around appears twice, once in each frame, tens of metres and a rotation apart. Nothing in either file says how they relate.
 
-## Step 2. Register 03 onto 04 {#ch39-step-register}
+## Step 2. Write the registration wrapper {#ch39-step-register}
 
-The registration itself is Chapter 27's: FPFH features matched by RANSAC for a first guess, then point-to-plane ICP, which you wrote there. Here it is called as `C.register`, and what is new is everything around it.
+The registration is Chapter 27's, in two stages. The global first guess is the FPFH-plus-RANSAC function of the [Chapter 27 page](../27-point-cloud-registration/00-hands-on.qmd#ch27-step-global), which needs no starting pose (plumbing here). Point-to-plane ICP, which you wrote yourself on that page, refines it; at a few hundred thousand points per walk this page calls Open3D's implementation, and the wrapper below sets each of its parameters:
+
+```{python}
+import open3d as o3d
+from labs.ch27 import register as R27
+reg = o3d.pipelines.registration
+
+def cloud(P, vox):
+    c = o3d.geometry.PointCloud(o3d.utility.Vector3dVector(P)).voxel_down_sample(vox)        # <1>
+    c.estimate_normals(o3d.geometry.KDTreeSearchParamHybrid(radius=1.0, max_nn=20))          # <2>
+    return c
+
+def register(Ps, Pt):
+    S, T = cloud(Ps, 0.2), cloud(Pt, 0.2)
+    T0 = R27.fpfh(S, T)                                                                        # <3>
+    p2l, stop = reg.TransformationEstimationPointToPlane(), reg.ICPConvergenceCriteria(max_iteration=60)   # <4>
+    T1 = reg.registration_icp(S, T, 1.0, T0, p2l, stop).transformation                       # <5>
+    T2 = reg.registration_icp(S, T, 0.3, T1, p2l, stop).transformation
+    d = cKDTree(Pt).query(Ps @ T2[:3, :3].T + T2[:3, 3], distance_upper_bound=0.3)[0]         # <6>
+    return T2, float(np.isfinite(d).mean()), T0
+```
+1. ICP on 0.2 m voxels: the 5 cm map would be 16 to 64 times more points and the pose would not change by more than the reference can resolve (Step 2's last line)
+2. Point-to-plane needs target normals: a plane fitted to at most 20 neighbours within 1 m. The sign of a normal does not matter to point-to-plane, so it is not oriented
+3. FPFH on 0.5 m voxels and the course's own seeded RANSAC; Open3D's RANSAC is not repeatable even with a seed (Chapter 27)
+4. At most 60 iterations; Open3D also stops when fitness and RMSE change by less than 10⁻⁶
+5. The maximum correspondence distance: 1.0 m first, so that a guess off by tens of centimetres still finds its pairs; then 0.3 m from that result, so that pairs across a wall or a hedge stop pulling
+6. The overlap, used later to choose which walks to merge: the share of the source's voxels within 0.3 m of the target after registration
+
+The known answer is the lab's check K1: walk 04 moved by a known rotation of 30° about $z$ and (5, −3, 0.5) m must register back onto itself.
+
+```{python}
+from scipy.spatial import cKDTree
+from scipy.spatial.transform import Rotation
+
+def err(A, B):                                                  # translation (m) and rotation (deg) of A^-1 B
+    D = np.linalg.inv(A) @ B
+    return float(np.linalg.norm(D[:3, 3])), float(np.degrees(np.linalg.norm(Rotation.from_matrix(D[:3, :3]).as_rotvec())))
+
+Tk = np.eye(4); Tk[:3, :3] = Rotation.from_euler("z", 30, degrees=True).as_matrix(); Tk[:3, 3] = [5, -3, 0.5]
+Tb, ov_k, _ = register(P4 @ Tk[:3, :3].T + Tk[:3, 3], P4)
+print("K1: %.4f m, %.4f deg from the known answer (lab's criterion: 2 cm and 0.05 deg)" % err(np.linalg.inv(Tk), Tb))
+```
+
+Now 03 onto 04, with no reference anywhere in the computation:
 
 ```{python}
 import time
-t = time.time(); T, overlap, T0 = C.register(P3, P4)
-print(f"{time.time() - t:.0f} s; overlap after registration: {overlap:.1%} of 03's voxels within 0.3 m of 04's")
-A3, ate3 = C.ref_frame("kb03"); A4, ate4 = C.ref_frame("kb04")
+t = time.time(); T, overlap, T0 = register(P3, P4)
+T_lab = C.register(P3, P4)[0]
+print(f"{time.time() - t:.0f} s for both; overlap after registration: {overlap:.1%} of 03's voxels within 0.3 m of 04's")
+print("yours vs the lab's register: %.1e m, %.1e deg apart" % err(T_lab, T))
+```
+
+Only now the reference, for evaluation. Each walk's VILENS trajectory is fitted rigidly onto its own reference trajectory at common times, with the closed-form alignment you wrote on the [Chapter 10 page](../10-the-oxford-spires-dataset/00-hands-on.qmd#ch10-step-align); that gives $A_k$, walk $k$'s frame in the survey frame. The reference transform of 03 into 04 is then $A_{04}^{-1} A_{03}$. It carries each trajectory's own error, the RMS residual of that fit.
+
+```{python}
+def align(a, b):                                                # R, t minimising sum |a - (R b + t)|^2 (Chapter 10)
+    ma, mb = a.mean(0), b.mean(0); U, _, Vt = np.linalg.svd((a - ma).T @ (b - mb) / len(a))
+    R = U @ np.diag([1, 1, np.sign(np.linalg.det(U @ Vt))]) @ Vt
+    return R, ma - R @ mb
+
+def ref_frame(key):
+    tv, Tv = SP.tum(SP.seq_dir(key) / "processed/trajectory/vilens-slam-tum.txt")
+    tg, Tg = SP.tum(SP.seq_dir(key) / "processed/trajectory/gt-tum.txt")
+    G = SP.interp(tg, Tg, tv); ok = np.isfinite(G[:, 0, 0])                                # <1>
+    R, t = align(G[ok, :3, 3], Tv[ok, :3, 3])
+    A = np.eye(4); A[:3, :3] = R; A[:3, 3] = t
+    e = G[ok, :3, 3] - (Tv[ok, :3, 3] @ R.T + t)
+    return A, float(np.sqrt((e ** 2).sum(1).mean()))
+
+A3, ate3 = ref_frame("kb03"); A4, ate4 = ref_frame("kb04")
+print("your ref_frame vs the lab's: %.1e m, %.1e deg" % err(C.ref_frame("kb04")[0], A4))
 Tref = np.linalg.inv(A4) @ A3
-from labs.ch27 import register as R27
-print("global step alone:  %.3f m, %.3f deg from the reference transform" % R27.err(Tref, T0))
-print("after ICP:          %.3f m, %.3f deg" % R27.err(Tref, T))
+print("global step alone:  %.3f m, %.3f deg from the reference transform" % err(Tref, T0))
+print("after ICP:          %.3f m, %.3f deg" % err(Tref, T))
 print(f"each trajectory's own fit to its reference (the limit of this check): 03 {ate3:.3f} m, 04 {ate4:.3f} m")
 ```
+1. The reference interpolated at the VILENS times; outside the reference or across its gaps the pose is NaN and the time is left out
 
 The global step alone lands within 0.37 m and 1.2° of the reference transform, and point-to-plane ICP brings that to 0.17 m and 0.24°, with 83 % of 03's voxels within 0.3 m of 04's. The remaining 0.17 m is of the same size as the trajectories' own fit to the reference, 0.14 and 0.16 m, so this check cannot say whether the registration or the reference is off by that much.
 
@@ -67,8 +181,8 @@ plt.gca().set_aspect("equal"); plt.xlabel("x (m)"); plt.ylabel("y (m)"); plt.sho
 Step 2 gave one transform, from 03 into 04. Register two more pairs, 04 into 05 and 03 into 05, and the three walks form a cycle. Going round it, 03 into 04, then 04 into 05, then back from 05 into 03, should bring every point to where it started. What is left over is the cycle closure, and it needs no reference at all.
 
 ```{python}
-s5 = C.session("kb05", 10); P5 = C.centres(s5["keys"])
-T34, T45, T35 = T, C.register(P4, P5)[0], C.register(P3, P5)[0]
+s5 = session("kb05", 10); P5 = centres(s5["keys"])
+T34, T45, T35 = T, register(P4, P5)[0], register(P3, P5)[0]
 print(f"walk 05: {s5['used']} clouds, {len(P5):,} voxels; three pairs registered")
 ```
 
@@ -80,7 +194,7 @@ def closure(T_ab, T_bc, T_ca):
     return t, ang
 
 inv = np.linalg.inv
-A5, ate5 = C.ref_frame("kb05")
+A5, ate5 = ref_frame("kb05")
 ref = {(a, b): inv(B) @ A for (a, A), (b, B) in [(("03", A3), ("04", A4)), (("04", A4), ("05", A5)), (("03", A3), ("05", A5))]}  # <3>
 t, ang = closure(ref[("03", "04")], ref[("04", "05")], inv(ref[("03", "05")]))
 print(f"reference transforms: the cycle closes to {t:.1e} m, {ang:.1e} deg")
@@ -91,18 +205,14 @@ print(f"registered transforms: the cycle closes to {t * 100:.1f} cm, {ang:.3f} d
 2. The rotation angle from the trace, clipped because rounding can push the argument just past 1
 3. The reference transform of walk a into walk b, built from each walk's fit to its own reference trajectory. These compose to the identity by construction, which makes them the known answer for `closure`
 
-The reference transforms close to 4e-15 m, which is rounding: `closure` is right. The registered transforms leave 20.7 cm and 0.32° on every 10th cloud of each walk; the lab, with every cloud, finds 21.6 cm for the same cycle (Step 6). Each pair alone is within 0.18 m of its reference, but going round three of them adds their errors up, and nothing here needed the reference to see it.
+The reference transforms close to 4e-15 m, which is rounding: `closure` is right. The registered transforms leave 20.7 cm and 0.32° on every 10th cloud of each walk; the lab, with every cloud, finds 21.6 cm for the same cycle (Step 7). Each pair alone is within 0.18 m of its reference, but going round three of them adds their errors up, and nothing here needed the reference to see it.
 
 ## Step 4. Write the tiled merge {#ch39-step-tiles}
 
-A site map can outgrow memory. The way round is to cut space into tiles of 25 m and merge one walk at a time into each tile, so that only one tile and one walk are ever held at once. Voxels are stored as single 64-bit keys, 21 bits per axis.
+A site map can outgrow memory. The way round is to cut space into tiles of 25 m and merge one walk at a time into each tile, so that only one tile and one walk are ever held at once. The voxels are the 64-bit keys of Step 1.
 
 ```{python}
-VOX, TILE = 0.05, 25.0
-
-def pack(k):
-    k = k.astype(np.int64) + (1 << 20)                         # <1>
-    return (k[:, 0] << 42) | (k[:, 1] << 21) | k[:, 2]
+TILE = 25.0
 
 def keys_in(P, T):
     return np.unique(pack(np.floor((P @ T[:3, :3].T + T[:3, 3]) / VOX)))
@@ -115,7 +225,7 @@ def tiled_merge(walks):
         kk = pack(np.floor(Q / VOX))
         for t in map(tuple, np.unique(xy, axis=0)):
             m = (xy[:, 0] == t[0]) & (xy[:, 1] == t[1])
-            tiles[t] = np.union1d(tiles.get(t, np.empty(0, np.int64)), kk[m])   # <2>
+            tiles[t] = np.union1d(tiles.get(t, np.empty(0, np.int64)), kk[m])   # <1>
     return tiles
 
 walks = [(P3, T34), (P4, np.eye(4))]
@@ -125,12 +235,30 @@ tiled = np.sort(np.concatenate(list(tiles.values())))
 print(f"in memory {len(in_memory):,} voxels; tiled {len(tiled):,} in {len(tiles)} tiles; identical: {np.array_equal(in_memory, tiled)}")
 print(f"largest tile {max(len(v) for v in tiles.values()):,} voxels ({max(len(v) for v in tiles.values()) / len(tiled):.0%} of the map)")
 ```
-1. The offset of 2²⁰ makes every voxel index positive, so the three 21-bit fields cannot bleed into each other within ±52 km at 5 cm
-2. A voxel belongs to exactly one tile, because its tile is decided by the point that made it; merging per tile therefore cannot count a voxel twice
+1. A voxel belongs to exactly one tile, because its tile is decided by the point that made it; merging per tile therefore cannot count a voxel twice
 
 The tiled merge holds exactly the voxels of the in-memory one, 3,246,432 of them in 35 tiles, and the largest tile holds 14 % of the map. Only that tile and one walk need to be in memory at once.
 
-## Step 5. Your turn: choose the merge order {#ch39-step-tree}
+## Step 5. What the second walk adds {#ch39-step-recall}
+
+The survey now enters, for evaluation only. Moved into 04's frame by $A_{04}^{-1}$ and thinned to one point per 10 cm voxel, it is the set to recall: the share of its points within 10 cm of a map voxel centre, for each walk alone and for the two merged.
+
+```{python}
+from recon3d.pcd import read_pcd
+Ai = np.linalg.inv(A4)
+sv = xyz(read_pcd(SP.tls_path("kb04"))).astype(np.float64) @ Ai[:3, :3].T + Ai[:3, 3]
+k10 = np.unique(pack(np.floor(sv / 0.1))); Gs = (unpack(k10) + 0.5) * 0.1; del sv              # <1>
+k3_in_4 = keys_in(P3, T34); merged = np.union1d(k3_in_4, s4["keys"])
+for name, keys in (("walk 03 alone", k3_in_4), ("walk 04 alone", s4["keys"]), ("03 + 04 merged", merged)):
+    d = cKDTree(centres(keys)).query(Gs, distance_upper_bound=0.1, workers=8)[0]
+    print(f"{name:15s} {len(keys):>10,} voxels, recall at 10 cm {np.isfinite(d).mean():.3f}")
+print(f"survey thinned to 10 cm: {len(Gs):,} points")
+```
+1. `pack` works for any voxel size: here 10 cm voxels of the survey, whose indices stay far inside the 21-bit range
+
+On every 10th cloud, walk 04 alone recalls 0.323 of the survey at 10 cm and walk 03 alone 0.219; merged they recall 0.412, more than either, so each walk reached survey points the other did not. Walk 03 holds 1,648,119 voxels after the move, against 1,663,494 in its own frame: rotated points fall into new voxels and some fall together. With every cloud the lab finds 0.554 for 04 alone, 0.365 for 03, and 0.717 for all four walks merged (Step 7).
+
+## Step 6. Your turn: choose the merge order {#ch39-step-tree}
 
 With four walks there are six pairs, but merging needs only three: a tree that reaches every walk from walk 04. The lab grows it greedily (Prim's algorithm): start from 04, and at each step add the walk, not yet merged, that has the largest overlap with any walk already merged. The overlaps of the full run are in the lab's record. Write the tree, and compare it with the lab's. Predict first: which walk joins 04 first?
 
@@ -164,7 +292,7 @@ for e in tree:
 Your tree equals the lab's. Walk 05 joins 04 first, with 98.7 % overlap, and the other two join through 05 and 02 rather than through 04, whose overlaps with them are only about 90 %. The tree follows overlap, not distance from the reference: the 04 > 05 pair is 8.4 cm from its reference, while 03 > 05 is 6.0 cm, but no pipeline without a reference could know that.
 :::
 
-## Step 6. Four walks {#ch39-step-records}
+## Step 7. Four walks {#ch39-step-records}
 
 The lab (`labs/ch39/site.py`) registers all six pairs of walks 02 to 05, merges them into 04's frame along the pairs with the most overlap, and checks the result.
 

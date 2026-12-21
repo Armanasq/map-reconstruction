@@ -8,7 +8,7 @@ subtitle: "Chapter 27 · Point-cloud registration"
 exec(open("../_setup.py").read())
 ```
 
-Registration finds the rigid motion that puts one point cloud on another. On this page you write the closed form for matched points and check it by hand, then write point-to-plane ICP yourself and run it on a real sweep with a known answer, against the course's version and Open3D's, registers real pairs of sweeps, measures how far from the answer ICP can start, and finally starts with no guess at all. Every output was printed by the cell above it on the course machine.
+Registration finds the rigid motion that puts one point cloud on another. On this page you write the closed form for matched points and check it by hand, then write point-to-plane ICP yourself and run it on a real sweep with a known answer, against the course's version and Open3D's. You then register real pairs of sweeps, measure how far from the answer ICP can start, and write the global registration (FPFH matching and RANSAC) that starts with no guess at all. The [engineering page](01-the-registration-step.qmd) tests the ICP step much harder than a moved copy can. Every output was printed by the cell above it on the course machine.
 
 ```{mermaid}
 flowchart LR
@@ -93,28 +93,76 @@ def icp_p2l(src, tgt, T0=np.eye(4), iters=60, maxd=1.0, tol=1e-6):
 
 ## Step 3. Run it on a sweep with a known answer {#ch27-step-known}
 
-Real sweeps never come with a true relative pose. So make one: take a sweep, move a copy by 0.3 m and 3° about a fixed axis, add 1 cm of independent noise to both, and register the copy back. Plumbing: `RG.sweep` reads and de-skews a sweep, `RG.cloud` thins it to 0.2 m voxels as an Open3D cloud. Then three registrations of the same clouds: yours, the course's `labs/ch27/icp.py`, and Open3D's point-to-plane ICP, a second implementation written by other people:
+Real sweeps never come with a true relative pose. So make one: take a sweep, move a copy by 0.3 m and 3° about a fixed axis, add 1 cm of independent noise to both, and register the copy back.
+
+First three small functions the rest of the page uses. `sweep(i)` reads sweep $i$, drops the doubled returns of dual-return mode (`SP.dual_duplicate_mask`, [Chapter 1](../01-what-3d-map-reconstruction-is/00-hands-on.qmd)), de-skews it with the reference trajectory (`SP.deskew`, which you wrote in [Chapter 14's hands-on page](../14-motion-distortion-and-de-skewing/00-hands-on.qmd#ch14-step-methods)) and moves the points back into the LiDAR's frame at the sweep's median time. It also returns that LiDAR pose $G$, so that the reference relative pose of two sweeps is $G_t^{-1}G_s$. The reference is used here only to remove motion blur and to score; this page's methods never see it.
+
+```{python}
+import open3d as o3d
+from recon3d import spires as SP
+
+ref = SP.tum(SP.seq_dir("kb04") / "processed/trajectory/gt-tum.txt"); sw = SP.Sweeps("kb04")
+
+def sweep(i):
+    a_ = sw[i]; a_ = a_[~SP.dual_duplicate_mask(a_)]
+    d = SP.deskew(a_, *ref)                                                       # <1>
+    G = SP.interp(*ref, [np.median(d["t"])])[0] @ SP.T_BASE_LIDAR                 # <2>
+    if not np.isfinite(G).all():
+        return None, None
+    Gi = np.linalg.inv(G)
+    return d["p"] @ Gi[:3, :3].T + Gi[:3, 3], G
+
+def cloud(p, vox):
+    c = o3d.geometry.PointCloud(o3d.utility.Vector3dVector(p)).voxel_down_sample(vox)        # <3>
+    c.estimate_normals(o3d.geometry.KDTreeSearchParamHybrid(radius=1.0, max_nn=20))           # <4>
+    return c
+
+def err(A, B):
+    D = np.linalg.inv(A) @ B
+    return float(np.linalg.norm(D[:3, 3])), float(np.degrees(np.linalg.norm(Rotation.from_matrix(D[:3, :3]).as_rotvec())))
+```
+1. Every point placed in the world with the reference pose at its own time stamp
+2. The LiDAR's pose at the median point time: the time the de-skewed sweep refers to. Outside the reference's span the interpolation returns NaN, and the sweep is refused
+3. Open3D's voxel filter replaces the points of each occupied voxel by their centroid. 0.2 m keeps walls and edges and cuts a sweep from tens of thousands of points to a few thousand
+4. Normals from at most 20 neighbours within 1 m. Point-to-plane ICP needs them on the target, FPFH on both clouds
 
 ```{python}
 from labs.ch27 import icp
 from labs.ch27 import register as RG
+VOX = 0.2
+i = len(sw) // 2
+p, G = sweep(i)
+RG._init(); p_lab, G_lab = RG.sweep(i)                                          # the lab's versions, for the check only
+print(f"sweep {i}: {len(p):,} points; yours vs the lab's: points {np.abs(p - p_lab).max():.1e} m, pose {np.abs(G - G_lab).max():.1e}")
+print(f"cloud: {len(cloud(p, VOX).points):,} points (lab {len(RG.cloud(p, VOX).points):,}); err of a 3-4-5 move: {err(np.eye(4), np.c_[np.eye(4, 3), [3, 4, 0, 1]])}")
+```
 
-RG._init()
-i = len(RG._G["sw"]) // 2
-p, G = RG.sweep(i)                                  # de-skewed, in the LiDAR frame at the sweep's median time
+Now the experiment. Three registrations of the same clouds: yours, the course's `labs/ch27/icp.py`, and Open3D's point-to-plane ICP, a second implementation written by other people. Open3D's call is a function of its own, because Steps 5 and 6 use it many times. Its parameters:
+
+- `max_correspondence_distance` 1.0 m: a source point with no target point within 1 m takes no part, as in your `icp_p2l`
+- `init`: the start pose
+- `TransformationEstimationPointToPlane()` (or `PointToPoint()` for Step 4's variant): the cost being minimised
+- `ICPConvergenceCriteria(max_iteration=60)`: at most 60 iterations, the lab's setting; Open3D also stops when fitness and RMSE change by less than $10^{-6}$ relative, its default
+
+```{python}
+reg = o3d.pipelines.registration
+def local(S, Tt, T0, method="p2l", maxd=1.0, iters=60):
+    est = reg.TransformationEstimationPointToPlane() if method == "p2l" else reg.TransformationEstimationPointToPoint()
+    return reg.registration_icp(S, Tt, maxd, T0, est, reg.ICPConvergenceCriteria(max_iteration=iters)).transformation
+
 rng = np.random.default_rng(27)
 ax = np.array([.3, .2, .93]); ax /= np.linalg.norm(ax)
 Tk = np.eye(4); Tk[:3, :3] = Rotation.from_rotvec(np.radians(3) * ax).as_matrix(); Tk[:3, 3] = [.24, -.15, .1]
 tgt = p + rng.normal(0, 0.01, p.shape)
 src = (p - Tk[:3, 3]) @ Tk[:3, :3] + rng.normal(0, 0.01, p.shape)
-S_, T_ = RG.cloud(src, RG.VOX), RG.cloud(tgt, RG.VOX)
+S_, T_ = cloud(src, VOX), cloud(tgt, VOX)
 Sp, Tp = np.asarray(S_.points), np.asarray(T_.points)
 Ty, ny = icp_p2l(Sp, Tp)
 Tc, nc = icp.icp_p2l(Sp, Tp)
-To3 = RG.local("p2l", S_, T_, np.eye(4))
-print(f"{len(p):,} points, {len(Sp):,} after 0.2 m voxels")
+To3 = local(S_, T_, np.eye(4))
+print(f"{len(p):,} points, {len(Sp):,} after 0.2 m voxels; your Open3D wrapper vs the lab's: {np.abs(To3 - RG.local('p2l', S_, T_, np.eye(4))).max():.1e}")
 for name, X in (("yours", Ty), ("course", Tc), ("Open3D", To3)):
-    e = RG.err(Tk, X)
+    e = err(Tk, X)
     print(f"{name:7s} translation error {e[0] * 1000:.2f} mm, rotation error {e[1]:.4f} deg")
 print(f"iterations: yours {ny}, the course's {nc}; largest difference between the two matrices {np.abs(Ty - Tc).max():.1e}")
 ```
@@ -161,7 +209,7 @@ def icp_p2p(src, tgt, T0=np.eye(4), iters=200, maxd=1.0, tol=1e-6):
 
 Tq, nq = icp_p2p(Sp, Tp)
 for name, X, k in (("point-to-point", Tq, nq), ("point-to-plane", Ty, ny)):
-    e = RG.err(Tk, X)
+    e = err(Tk, X)
     print(f"{name:15s} {k:3d} iterations, translation error {e[0] * 1000:.2f} mm, rotation error {e[1]:.4f} deg")
 ```
 
@@ -171,16 +219,16 @@ Point-to-point needs 19 iterations against 6 for point-to-plane, and on this tes
 
 ## Step 5. Real pairs of sweeps {#ch27-step-pairs}
 
-Now register sweep $i$ to sweep $i+1$ (0.1 s later) and to sweep $i+10$ (1 s later), each from two guesses: the reference relative pose, and the identity. From here on the page uses the lab's `RG.local`, which runs Open3D's point-to-plane ICP, the implementation Step 3 checked yours against. Compare with the reference:
+Now register sweep $i$ to sweep $i+1$ (0.1 s later) and to sweep $i+10$ (1 s later), each from two guesses: the reference relative pose, and the identity. From here on the page uses your `local`, Open3D's point-to-plane ICP, the implementation Step 3 checked yours against. Compare with the reference:
 
 ```{python}
 for k in (1, 10):
-    ps, Gs = RG.sweep(i); pt, Gt = RG.sweep(i + k)
-    Sc, Tc = RG.cloud(ps, RG.VOX), RG.cloud(pt, RG.VOX)
+    ps, Gs = sweep(i); pt, Gt = sweep(i + k)
+    Sc, Tc = cloud(ps, VOX), cloud(pt, VOX)
     Tref = np.linalg.inv(Gt) @ Gs
-    Tm = RG.local("p2l", Sc, Tc, Tref)
-    Ti = RG.local("p2l", Sc, Tc, np.eye(4))
-    a, b, c = RG.err(Tref, Tm), RG.err(Tref, Ti), RG.err(Tm, Ti)
+    Tm = local(Sc, Tc, Tref)
+    Ti = local(Sc, Tc, np.eye(4))
+    a, b, c = err(Tref, Tm), err(Tref, Ti), err(Tm, Ti)
     print(f"k = {k:2d}, travel {np.linalg.norm(Tref[:3, 3]):.2f} m | from reference: {a[0] * 100:.1f} cm {a[1]:.2f} deg"
           f" | from identity: {b[0] * 100:.1f} cm {b[1]:.2f} deg | the two results differ by {c[0] * 100:.3g} cm")
 ```
@@ -198,10 +246,10 @@ From the reference pose shifted by 0.25, 0.5, 1, 2 and 4 m in a random direction
 ```{python}
 #| label: fig-ch27-hands-basin
 #| fig-cap: "Share of 8 random starts at each distance from the reference pose from which point-to-plane ICP returns to its own optimum, for one pair of sweeps 1 s apart."
-ps, Gs = RG.sweep(i); pt, Gt = RG.sweep(i + 10)
-Sc, Tc = RG.cloud(ps, RG.VOX), RG.cloud(pt, RG.VOX)
+ps, Gs = sweep(i); pt, Gt = sweep(i + 10)
+Sc, Tc = cloud(ps, VOX), cloud(pt, VOX)
 Tref = np.linalg.inv(Gt) @ Gs
-base = RG.local("p2l", Sc, Tc, Tref)
+base = local(Sc, Tc, Tref)
 rng = np.random.default_rng(2700)
 levels, rate = (0.25, 0.5, 1, 2, 4), []
 for lev in levels:
@@ -209,7 +257,7 @@ for lev in levels:
     for _ in range(8):
         d = rng.normal(size=3); d *= lev / np.linalg.norm(d)
         D = np.eye(4); D[:3, 3] = d
-        e = RG.err(base, RG.local("p2l", Sc, Tc, D @ Tref))
+        e = err(base, local(Sc, Tc, D @ Tref))
         ok += e[0] < 0.05 and e[1] < 0.5
     rate.append(ok / 8)
     print(f"start {lev:4} m away: {ok} of 8 return")
@@ -221,21 +269,101 @@ With 8 starts a share has a standard error up to 0.18, so the bumps beyond 1 m a
 
 ## Step 7. No guess at all {#ch27-step-global}
 
-FPFH describes each point by a histogram of the angles between its normal and its neighbours' normals (Rusu et al. 2009). Matching descriptors gives candidate pairs, most of them wrong; RANSAC draws three pairs at a time, solves Kabsch, and keeps the motion most pairs agree with. Then ICP refines:
+FPFH describes each point by a histogram of the angles between its normal and its neighbours' normals (Rusu et al. 2009). Matching descriptors gives candidate pairs, most of them wrong; RANSAC draws three pairs at a time, solves Kabsch, and keeps the motion most pairs agree with. Then ICP refines. The descriptor is Open3D's; the matching and the RANSAC are written here, because Open3D 0.20's RANSAC does not give the same answer twice even with its seed set (the lab's History), and a result that changes between runs cannot be checked.
+
+First the features and the candidate pairs. Each cloud is thinned again to 0.5 m: FPFH describes the shape around a point, and at 0.2 m the histograms of neighbouring points are nearly the same, which makes matches ambiguous. A pair is kept only if each point is the other's nearest neighbour in feature space (mutual matching), which throws away most of the ambiguous ones.
+
+```{python}
+VOX_G = 0.5
+
+def features(c):
+    d = c.voxel_down_sample(VOX_G)
+    d.estimate_normals(o3d.geometry.KDTreeSearchParamHybrid(radius=1.0, max_nn=30))                       # <1>
+    f = reg.compute_fpfh_feature(d, o3d.geometry.KDTreeSearchParamHybrid(radius=5 * VOX_G, max_nn=100))   # <2>
+    return np.asarray(d.points), np.asarray(f.data).T                                                     # <3>
+
+def mutual_pairs(fs, ft):
+    a_ = cKDTree(ft).query(fs, workers=-1)[1]; b_ = cKDTree(fs).query(ft, workers=-1)[1]
+    i_ = np.nonzero(b_[a_] == np.arange(len(a_)))[0]                                                      # <4>
+    return i_, a_[i_]
+
+(ps_, fs_), (pt_, ft_) = features(Sc), features(Tc)
+ia, ib = mutual_pairs(fs_, ft_)
+good = np.linalg.norm(ps_[ia] @ Tref[:3, :3].T + Tref[:3, 3] - pt_[ib], axis=1) < 0.75
+print(f"{len(ps_):,} and {len(pt_):,} points at 0.5 m, 33 numbers each; {len(ia)} mutual pairs, of which {good.sum()} ({good.mean():.0%}) agree with the reference within 0.75 m")
+```
+1. New normals at the coarser spacing, from up to 30 neighbours within 1 m
+2. The histogram radius, 2.5 m, is five voxels: enough neighbours (up to 100) for a histogram that says something about the shape
+3. Open3D stores the features as 33 rows by N columns; transposed, one row per point
+4. `a_[k]` is the target match of source point `k`, `b_[j]` the source match of target point `j`; a pair is mutual when going there and back returns to `k`
+
+RANSAC needs Kabsch for many triples at once. Your `kabsch` of Step 1 takes one set of points; the same algebra works on a stack of sets, with the SVD and the determinant applied along the last two axes:
+
+```{python}
+def kabsch_batch(P, Q):                                                     # P, Q: (batch, n, 3)
+    p_, q_ = P.mean(1, keepdims=True), Q.mean(1, keepdims=True)
+    U, _, Vt = np.linalg.svd(np.swapaxes(P - p_, 1, 2) @ (Q - q_))
+    V_, Ut = np.swapaxes(Vt, 1, 2), np.swapaxes(U, 1, 2)
+    D = np.zeros(U.shape); D[:, 0, 0] = D[:, 1, 1] = 1; D[:, 2, 2] = np.sign(np.linalg.det(V_ @ Ut))
+    R = V_ @ D @ Ut
+    return R, q_[:, 0] - np.einsum("bij,bj->bi", R, p_[:, 0])
+
+Pb = np.random.default_rng(1).normal(size=(4, 3, 3)); Qb = Pb @ Tk[:3, :3].T + Tk[:3, 3]
+R1, t1 = kabsch(Pb[2], Qb[2]); Rb, tb_ = kabsch_batch(Pb, Qb)
+print(f"batch vs one at a time: {np.abs(Rb[2] - R1).max():.1e}; recovers the known motion: {np.abs(Rb - Tk[:3, :3]).max():.1e}")
+```
+
+The RANSAC loop. Each of 100,000 hypotheses comes from three random pairs. Before Kabsch, a cheap test throws most bad triples away: a rigid motion keeps distances, so the three edge lengths of the source triangle must match those of the target triangle (ratio at least 0.9, Open3D's `CorrespondenceCheckerBasedOnEdgeLength`). A hypothesis is scored by how many pairs it brings within 0.75 m (1.5 voxels); the best is refitted on all of its inliers.
+
+```{python}
+def ransac(P, Q, seed=2701, iters=100000, batch=5000, th=1.5 * VOX_G):
+    rng_ = np.random.default_rng(seed); best, bestn = None, -1
+    for _ in range(iters // batch):                                                                       # <1>
+        k_ = rng_.integers(0, len(P), (batch, 3)); A, B = P[k_], Q[k_]
+        ea = np.linalg.norm(A - A[:, [1, 2, 0]], axis=2); eb = np.linalg.norm(B - B[:, [1, 2, 0]], axis=2)   # <2>
+        ok = np.all(np.minimum(ea, eb) >= 0.9 * np.maximum(ea, eb), axis=1) & (ea.min(1) > 1e-6)           # <3>
+        if not ok.any():
+            continue
+        R, t_ = kabsch_batch(A[ok], B[ok])
+        r = np.einsum("bij,nj->bni", R, P) + t_[:, None] - Q[None]                                         # <4>
+        n = (np.einsum("bni,bni->bn", r, r) < th * th).sum(1); j = int(np.argmax(n))
+        if n[j] > bestn:
+            bestn, best = int(n[j]), (R[j], t_[j])
+    R, t_ = best; inl = np.linalg.norm(P @ R.T + t_ - Q, axis=1) < th
+    R, t_ = kabsch(P[inl], Q[inl])                                                                        # <5>
+    T = np.eye(4); T[:3, :3] = R; T[:3, 3] = t_
+    return T, int(inl.sum())
+```
+1. 20 batches of 5,000 hypotheses: one Python iteration per batch, the rest in NumPy. A loop over 100,000 single hypotheses would spend most of its time in the interpreter
+2. The three edges of each triangle: point 0 to 1, 1 to 2, 2 to 0
+3. All three edge pairs within 10 % of each other, and no degenerate triangle with two equal points
+4. Every hypothesis applied to every pair: an array of batch by pairs by 3. With 5,000 hypotheses and a few hundred pairs that is a few tens of megabytes, which sets the batch size
+5. The refit uses every inlier, so the answer no longer depends on which three pairs happened to be drawn
+
+A known answer first: 300 pairs moved by Step 3's known motion, 60 % of them replaced by random points.
+
+```{python}
+rng = np.random.default_rng(7); P0 = rng.uniform(-10, 10, (300, 3)); Q0 = P0 @ Tk[:3, :3].T + Tk[:3, 3]
+bad = rng.random(300) < 0.6; Q0[bad] = rng.uniform(-10, 10, (bad.sum(), 3))
+T0_, n0 = ransac(P0, Q0)
+print(f"{(~bad).sum()} true pairs of 300; RANSAC keeps {n0}; error against the known motion %.1e m, %.1e deg" % err(Tk, T0_))
+```
+
+Now the real pair of Step 6, against the lab's `fpfh` with the same seed, and refined by ICP:
 
 ```{python}
 import time
-
 t0 = time.time()
-Tg = RG.fpfh(Sc, Tc)                                 # 0.5 m voxels, 100,000 RANSAC samples, seed 2701
-Tgr = RG.local("p2l", Sc, Tc, Tg)
-e_raw, e_ref = RG.err(Tref, Tg), RG.err(base, Tgr)
+Tg, n_in = ransac(ps_[ia], pt_[ib])
+t_g = time.time() - t0
+Tgr = local(Sc, Tc, Tg)
+e_raw, e_ref = err(Tref, Tg), err(base, Tgr)
+print(f"yours vs the lab's fpfh: {np.abs(Tg - RG.fpfh(Sc, Tc)).max():.1e}; {n_in} inliers; {t_g:.1f} s")
 print(f"FPFH + RANSAC: {e_raw[0] * 100:.1f} cm, {e_raw[1]:.2f} deg from the reference")
 print(f"after ICP: {e_ref[0] * 1000:.3f} mm, {e_ref[1]:.5f} deg from ICP's optimum started at the reference")
-print(f"{time.time() - t0:.1f} s")
 ```
 
-The global step alone is good to 14 cm and 0.6°, well inside the 0.5 to 1 m basin of step 6, and the refinement then lands on the same optimum as ICP started from the reference.
+Your features, matching and RANSAC give the lab's `fpfh` answer to $10^{-15}$. Only 21 % of the 2,384 mutual pairs agree with the reference, and RANSAC still finds the motion: 492 pairs agree with its best hypothesis. The global step alone is good to 14.1 cm and 0.57°, well inside the 0.5 to 1 m basin of Step 6, and the refinement then lands within 0.006 mm of the optimum ICP reaches from the reference.
 
 ## Run the full lab {#ch27-step-full}
 

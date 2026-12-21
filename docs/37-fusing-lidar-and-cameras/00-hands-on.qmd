@@ -8,7 +8,7 @@ subtitle: "Chapter 37 · Fusing LiDAR and cameras"
 exec(open("../_setup.py").read())
 ```
 
-This page projects the LiDAR into one image. You write the test that decides which of the projected points the camera really sees and the colour lookup, check both against the lab, and colour ten seconds of the map with them. Then the page completes the image's depth from the sparse returns. The lab does the same over the whole walk; its results close the page. Every output was printed by the cell above it on the course machine.
+This page projects the LiDAR into one image. You write the functions that gather the returns around an image's time and move them into its pixels, the map they are drawn from, the test that decides which projected points the camera really sees, the colour lookup, the reader of the survey's colours, and the survey rendered into the camera that scores a completed depth image. Each is checked against the lab (`labs/ch37/colour.py` and `labs/ch37/complete.py`), first on a small input whose answer is known, then on the real data. Ten seconds of the map are coloured and scored live; the lab's whole-walk numbers close the page as the comparison. Every output was printed by the cell above it on the course machine.
 
 ```{mermaid}
 flowchart LR
@@ -23,24 +23,66 @@ flowchart LR
 
 ## Step 1. One sweep in one image {#ch37-step-project}
 
-Plumbing first: one camera 1 image 130 s into the walk, its pose from the reference trajectory, and the returns of the sweeps within 0.05 s of it, projected with the fisheye model (`CP.returns`, `CP.to_pixels`). Nothing in this cell is the method.
+Plumbing first: the reference trajectory, the sweep reader of the [Chapter 11 page](../11-reading-the-data-correctly/00-hands-on.qmd#ch11-step-reader), the images inside their zip file, and the fisheye model you wrote on the [Chapter 7 page](../07-cameras/00-hands-on.qmd#ch07-step-roundtrip) (the library's `Fisheye` is the same code). The image is a camera 1 image 130 s into the walk.
+
+```{python}
+import io, zipfile
+from PIL import Image
+from recon3d import spires as SP
+from recon3d.camera import Fisheye
+from recon3d.pcd import xyz
+
+ts, T = SP.tum(SP.seq_dir("kb04") / "processed/trajectory/gt-tum.txt"); S = SP.Sweeps("kb04")
+z = zipfile.ZipFile(SP.seq_dir("kb04") / "raw/images.zip")
+cams = [Fisheye.from_yaml(SP.ROOT / f"calibration/cam{c}.yaml") for c in range(3)]
+names = sorted(n for n in z.namelist() if n.startswith("cam1/") and n.endswith(".jpg"))
+ti_all = np.array([float(Path(n).stem) for n in names]); i = int(np.argmin(np.abs(ti_all - (ts[0] + 130)))); ti = ti_all[i]
+im = np.asarray(Image.open(io.BytesIO(z.read(names[i]))).convert("RGB")); cam = cams[1]
+print(f"image {names[i]}: {im.shape[1]} x {im.shape[0]} pixels, {ti - ts[0]:.2f} s after the first reference pose")
+```
+
+The camera's pose comes from Section 37.1's chain, $T_{c\ell}\,T_{b\ell}^{-1}\,T_{wb}(t_i)^{-1}$, which takes a world point into camera 1 at the image time. The returns to project are those of the sweeps that start within a window of the image time, each placed in the world with the reference pose at its own time stamp (the de-skew of [Chapter 14](../14-motion-distortion-and-de-skewing/00-hands-on.qmd)). Two kinds of return are dropped first: ranges under 1.5 m (the rig itself) or over 40 m, and the second copy of an identical dual-return pair, which the sensor reports twice when both echoes coincide (Chapter 11).
+
+```{python}
+Twb = SP.interp(ts, T, [ti])[0]
+Tc = SP.T_CAM_LIDAR[1] @ np.linalg.inv(SP.T_BASE_LIDAR) @ np.linalg.inv(Twb)
+
+def returns(S, ts, T, ti, window):
+    P, odd = [], []
+    for j in np.nonzero(np.abs(S.t + 0.05 - ti) <= window)[0]:                       # <1>
+        a = S[int(j)]; p = xyz(a).astype(np.float64); r = np.linalg.norm(p, axis=1)
+        k = np.isfinite(r) & (r >= 1.5) & (r <= 40) & ~SP.dual_duplicate_mask(a)
+        G = SP.interp(ts, T, a["timestamp"][k].astype(np.float64)) @ SP.T_BASE_LIDAR   # <2>
+        w = np.einsum("nij,nj->ni", G[:, :3, :3], p[k]) + G[:, :3, 3]
+        ok = np.isfinite(w[:, 0])                                                     # <3>
+        P.append(w[ok]); odd.append((a["ring"][k][ok] % 2) == 1)
+    return np.vstack(P), np.concatenate(odd)
+
+def to_pixels(cam, Tc, P):
+    Pc = P @ Tc[:3, :3].T + Tc[:3, 3]
+    front = Pc[:, 2] > 0.2                                                            # <4>
+    uv = cam.project(Pc[front]); r = np.linalg.norm(Pc[front], axis=1)
+    inside = (uv[:, 0] >= 0) & (uv[:, 0] < cam.w) & (uv[:, 1] >= 0) & (uv[:, 1] < cam.h)
+    return uv[inside], r[inside], np.nonzero(front)[0][inside]                        # <5>
+```
+1. A sweep's file is stamped with its start; adding 0.05 s, half a 10 Hz sweep, compares the sweep's middle with the image time
+2. One pose per return, at the return's own time stamp: `G` holds world-from-LiDAR for every return
+3. A return whose time falls in a gap of the reference gets a NaN pose; it is dropped here rather than carried as NaN
+4. The fisheye model projects points behind the camera too; 0.2 m along the axis is the cut
+5. The indices into `P` let the caller keep other per-return data, such as the ring parity, aligned with the pixels
+
+Check both against the lab, then look at the result:
 
 ```{python}
 #| label: fig-ch37-hands-proj
 #| fig-cap: "The returns of the sweeps within 0.05 s of one camera 1 image, coloured by range."
-import io, zipfile
-from PIL import Image
 from labs.ch37 import colour as CO
 from labs.ch37 import complete as CP
-from recon3d import spires as SP
 
-ts, T = SP.tum(SP.seq_dir("kb04") / "processed/trajectory/gt-tum.txt"); S = SP.Sweeps("kb04")
-z = zipfile.ZipFile(SP.seq_dir("kb04") / "raw/images.zip")
-names = sorted(n for n in z.namelist() if n.startswith("cam1/") and n.endswith(".jpg"))
-ti_all = np.array([float(Path(n).stem) for n in names]); i = int(np.argmin(np.abs(ti_all - (ts[0] + 130)))); ti = ti_all[i]
-im = np.asarray(Image.open(io.BytesIO(z.read(names[i]))).convert("RGB")); cam = CO.cameras()[1]
-Twb = SP.interp(ts, T, [ti])[0]; Tc = SP.T_CAM_LIDAR[1] @ np.linalg.inv(SP.T_BASE_LIDAR) @ np.linalg.inv(Twb)
-P, odd = CP.returns(S, ts, T, ti, 0.05); uv, r, _ = CP.to_pixels(cam, Tc, P)
+P, odd = returns(S, ts, T, ti, 0.05); uv, r, _ = to_pixels(cam, Tc, P)
+P_lab, odd_lab = CP.returns(S, ts, T, ti, 0.05); uv_lab, r_lab, _ = CP.to_pixels(cam, Tc, P_lab)
+print(f"yours vs the lab's: returns identical {np.array_equal(P, P_lab) and np.array_equal(odd, odd_lab)}, "
+      f"pixels identical {np.array_equal(uv, uv_lab)}")
 print(f"{len(P):,} returns within 0.05 s, {len(uv):,} land in the image")
 print(f"pixels with a return: {len(np.unique(uv.astype(int), axis=0)) / (cam.w * cam.h) * 100:.2f} % of {cam.w} x {cam.h}")
 plt.figure(figsize=(7, 5.3)); plt.imshow(im); plt.scatter(uv[:, 0], uv[:, 1], c=r, s=0.3, cmap="viridis_r", vmax=30)
@@ -49,13 +91,59 @@ plt.colorbar(label="range (m)", shrink=0.7); plt.axis("off"); plt.show()
 
 Of 26,348 returns within 0.05 s of the image, 5,603 land in it, on 0.36 % of its pixels. Most lie on the ground in front of the walker, in curves one ring apart; the far facade carries a few rows on the right and almost none ahead. Everything the camera shows above them has no range from this sweep.
 
-## Step 2. Write the visibility test {#ch37-step-occl}
+## Step 2. A map of ten seconds {#ch37-step-map}
 
-Project ten seconds of the map instead of one sweep (`CO.build_map`, plumbing: every return in 5 cm voxels). Without a test, every point that lands in the image takes a colour, including points behind a wall the camera sees. The z-buffer test of Section 37.1 cuts the image into 4 × 4 pixel cells, finds the nearest point in each cell, and keeps only the points within a tolerance of it, $\max(0.10\ \text{m},\ 0.02\,d)$ at range $d$.
+One sweep is too sparse to colour anything. The map takes every 10th sweep between two times, places each return as `returns` does, and keeps one point per 5 cm voxel: the first point that falls into each voxel, the `voxel_first` rule you wrote on the [Chapter 5 page](../05-geometry-of-3d-data/00-hands-on.qmd#ch05-step-crop).
+
+```{python}
+def voxel_down(p, v):
+    k = np.floor(p / v).astype(np.int64); _, first = np.unique(k, axis=0, return_index=True)
+    return p[np.sort(first)]
+
+def build_map(S, ts, T, t0, t1, every=10, vox=0.05):
+    pts = []
+    for j in np.nonzero((S.t >= t0) & (S.t < t1))[0][::every]:
+        a = S[int(j)]; p = xyz(a).astype(np.float64); r = np.linalg.norm(p, axis=1)
+        k = np.isfinite(r) & (r >= 1.5) & (r <= 40) & ~SP.dual_duplicate_mask(a)
+        G = SP.interp(ts, T, a["timestamp"][k].astype(np.float64)) @ SP.T_BASE_LIDAR
+        w = np.einsum("nij,nj->ni", G[:, :3, :3], p[k]) + G[:, :3, 3]
+        pts.append(w[np.isfinite(w[:, 0])])
+    return voxel_down(np.vstack(pts), vox)
+
+M = build_map(S, ts, T, ti - 5, ti + 5)
+print(f"map of 10 s: {len(M):,} points; the lab's build_map gives the same points: {np.array_equal(M, CO.build_map(S, ts, T, ti - 5, ti + 5))}")
+```
+
+## Step 3. Write the visibility test {#ch37-step-occl}
+
+Without a test, every map point that lands in the image takes a colour, including points behind a wall the camera sees. The z-buffer test of Section 37.1 cuts the image into 4 × 4 pixel cells, finds the nearest point in each cell, and keeps only the points within a tolerance of it, $\max(0.10\ \text{m},\ 0.02\,d)$ at range $d$.
+
+The simplest correct version keeps a dictionary from cell to nearest range, one point at a time. Its known answer is the lab's check C2: a wall 10 m in front of the camera, 8 × 8 m on a 2 cm grid, behind a 1 × 1 m square at 5 m on the same grid. By similar triangles the square hides exactly the wall points with $|x| \le 1$ m and $|y| \le 1$ m.
 
 ```{python}
 CELL, TOL, TOL_REL, DMAX = 4, 0.10, 0.02, 30.0
 
+def visible_loop(cam, Pc, tol=TOL):
+    d = np.linalg.norm(Pc, axis=1)
+    cand = [k for k in range(len(Pc)) if Pc[k, 2] > 0.2 and d[k] <= DMAX]
+    uv = cam.project(Pc[cand])
+    cand = [(k, u, v) for k, (u, v) in zip(cand, uv) if 0 <= u < cam.w - 1 and 0 <= v < cam.h - 1]
+    nearest = {}
+    for k, u, v in cand:
+        c = (int(v // CELL), int(u // CELL)); nearest[c] = min(nearest.get(c, np.inf), d[k])
+    return np.array([k for k, u, v in cand if d[k] <= nearest[(int(v // CELL), int(u // CELL))] + max(tol, TOL_REL * d[k])])
+
+g = np.arange(-4, 4 + 1e-9, 0.02); gx, gy = np.meshgrid(g, g); wall = np.c_[gx.ravel(), gy.ravel(), np.full(gx.size, 10.0)]
+b = np.arange(-0.5, 0.5 + 1e-9, 0.02); bx, by = np.meshgrid(b, b); square = np.c_[bx.ravel(), by.ravel(), np.full(bx.size, 5.0)]
+toy = np.vstack([wall, square]); hidden = (np.abs(wall[:, 0]) <= 1.0) & (np.abs(wall[:, 1]) <= 1.0)
+seen = np.zeros(len(toy), bool); seen[visible_loop(cams[1], toy)] = True; seen_w = seen[:len(wall)]
+print(f"wall points behind the square: {hidden.sum():,}, of which the test lets {(seen_w & hidden).sum()} through")
+print(f"wall points in the open: {(~hidden).sum():,}, of which it keeps {(seen_w & ~hidden).sum():,}")
+```
+
+The wall points that slip through and the open ones it loses lie on the border, where one 4 × 4 cell holds both. Now the vectorised version, which does the dictionary's work with an integer per cell and one `np.minimum.at`:
+
+```{python}
 def visible(cam, Pc, occlusion=True, tol=TOL):
     d = np.linalg.norm(Pc, axis=1)
     ok = np.nonzero((Pc[:, 2] > 0.2) & (d <= DMAX))[0]                                  # <1>
@@ -69,53 +157,68 @@ def visible(cam, Pc, occlusion=True, tol=TOL):
         keep = d <= zb[cell] + np.maximum(tol, TOL_REL * d)                             # <4>
         ok, uv = ok[keep], uv[keep]
     return ok, uv
+
+print("tiny input: vectorised == loop:", np.array_equal(visible(cams[1], toy)[0], visible_loop(cams[1], toy)))
 ```
 1. Points in front of the camera (more than 0.2 m along its axis) and within 30 m
 2. One integer per cell, row by row: `nc` cells per row of the image
-3. The z-buffer: for each cell the smallest range of any point in it. `np.minimum.at` handles many points in one cell; plain indexing would keep only the last
+3. The z-buffer: for each cell the smallest range of any point in it. `np.minimum.at` handles many points in one cell; `zb[cell] = np.minimum(zb[cell], d)` would not, because with repeated indices only the last write survives
 4. A point survives if it is no more than the tolerance behind the nearest point of its cell
 
-Run it on the 10 s map, with and without the test, and check it against the lab's `visible` on the same points:
+The mistake in annotation 3 is easy to make. Write the z-buffer with plain fancy indexing and count the hidden wall points that get through, with the points in two orders: the wall first, as in `toy`, and the square first.
+
+```{python}
+def zbuffer_wrong(cam, Pc):
+    d = np.linalg.norm(Pc, axis=1); ok, uv = visible(cam, Pc, occlusion=False); d = d[ok]
+    nc = (cam.w + CELL - 1) // CELL
+    cell = (uv[:, 1] // CELL).astype(np.int64) * nc + (uv[:, 0] // CELL).astype(np.int64)
+    zb = np.full(cell.max() + 1, np.inf); zb[cell] = np.minimum(zb[cell], d)      # the last write to a cell wins
+    return ok[d <= zb[cell] + np.maximum(TOL, TOL_REL * d)]
+
+n_sq = len(square)
+for name, pts, wall_idx in (("wall first  ", toy, np.arange(len(wall))), ("square first", np.vstack([square, wall]), n_sq + np.arange(len(wall)))):
+    kept = np.zeros(len(pts), bool); kept[zbuffer_wrong(cams[1], pts)] = True
+    print(f"{name}: plain indexing lets {(kept[wall_idx] & hidden).sum():,} of {hidden.sum():,} hidden wall points through")
+```
+
+With the wall first, the square's points are written last, win every cell they share with the wall, and the result looks right. With the square first, the wall's points win and the hidden wall shows through. A z-buffer whose answer depends on the order of the points is wrong even when a test happens to pass.
+
+Now the 10 s map, with and without the test, against the lab's `visible` on the same points:
 
 ```{python}
 #| label: fig-ch37-hands-occl
 #| fig-cap: "Map points that project into the image: kept by the occlusion test (grey) and removed by it (red)."
-M = CO.build_map(S, ts, T, ti - 5, ti + 5)
 Pc = M @ Tc[:3, :3].T + Tc[:3, 3]
 i_all, uv_all = visible(cam, Pc, False); i_vis, _ = visible(cam, Pc, True)
 lab_all, _ = CO.visible(cam, Pc, False); lab_vis, _ = CO.visible(cam, Pc, True)
 print(f"yours vs the lab's: {np.array_equal(i_all, lab_all)} without the test, {np.array_equal(i_vis, lab_vis)} with it "
       f"({len(np.intersect1d(i_vis, lab_vis)):,} of {len(lab_vis):,} kept points shared)")
-hidden = np.setdiff1d(i_all, i_vis); pos = {k: j for j, k in enumerate(i_all)}; uh = uv_all[[pos[k] for k in hidden]]
-print(f"map of 10 s: {len(M):,} points; {len(i_all):,} project into the image; the test keeps {len(i_vis):,} and removes {len(hidden):,}")
+hidden_r = np.setdiff1d(i_all, i_vis); pos = {k: j for j, k in enumerate(i_all)}; uh = uv_all[[pos[k] for k in hidden_r]]
+print(f"{len(i_all):,} map points project into the image; the test keeps {len(i_vis):,} and removes {len(hidden_r):,}")
 plt.figure(figsize=(7, 5.3)); plt.imshow(im); plt.scatter(uv_all[:, 0], uv_all[:, 1], s=0.05, c="0.85"); plt.scatter(uh[:, 0], uh[:, 1], s=0.05, c="#d62728")
 plt.axis("off"); plt.show()
 ```
 
 Of the 36,189 points of the 10 s map that land in the image, the test removes 3,205 (8.9 %). They are not where the figure shows obstacles: they lie in bands on the open lawn and path. A cause test (`labs/ch37/diag_occl.py`, rule written before it ran) asked whether these are surfaces seen at a grazing angle, where the range inside one 4 × 4 pixel cell spreads by more than the tolerance. The removed points do sit in cells whose range spreads by a median 0.49 m, against a tolerance of 0.135 m, but 22 % of them are seen at less than 70° from the normal, and 4.3 % of the points seen at less than 60° are removed too. By its rule the hypothesis is refuted, and the cause of these removals is open.
 
-## Step 3. Write the colour lookup and colour the map {#ch37-step-colour}
+## Step 4. Write the colour lookup and colour the map {#ch37-step-colour}
 
 A visible point takes the colour of the pixel it projects to, the nearest pixel centre. With the course's convention that pixel $(u, v)$ has its centre at integer coordinates, that is rounding:
 
 ```{python}
-from PIL import Image
-
 def colours_from(img, uv):
     u, v = np.round(uv[:, 0]).astype(int), np.round(uv[:, 1]).astype(int)    # <1>
     return img[v, u]                                                          # <2>
 
-cams = CO.cameras()
-
-def view(c, name, t_img):
+def view(c, name, t_img, occlusion=True):
     Tc_ = SP.T_CAM_LIDAR[c] @ np.linalg.inv(SP.T_BASE_LIDAR) @ np.linalg.inv(SP.interp(ts, T, [t_img])[0])   # <3>
-    idx, uv_ = visible(cams[c], M @ Tc_[:3, :3].T + Tc_[:3, 3])
+    idx, uv_ = visible(cams[c], M @ Tc_[:3, :3].T + Tc_[:3, 3], occlusion)
     img = np.asarray(Image.open(io.BytesIO(z.read(name))).convert("RGB"))
     return idx, colours_from(img, uv_)
 ```
 1. `visible` kept only points with $u < w - 1$ and $v < h - 1$, so rounding never leaves the image
 2. Images are indexed row first: `img[v, u]`
-3. Camera from world: LiDAR from base, base from world, and the calibration of camera `c` from the LiDAR
+3. Camera from world, as in Step 1, for camera `c` at the image's own time
 
 Check one view against the lab's `_view`, which reads the same image from the zip file:
 
@@ -126,43 +229,96 @@ _, out = CO._view((1, names[i], ti)); idx_lab, col_lab = out[True]
 print(f"same points: {np.array_equal(idx_me, idx_lab)}; colours equal on {(col_me == col_lab).all(1).sum():,} of {len(col_lab):,} points")
 ```
 
-Now colour the ten seconds from every image of the three cameras at one per second, and take the median of each point's views. The survey's own colours of the same place are drawn next to it:
+Now colour the ten seconds from every image of the three cameras at one per second, with and without the test, and take the per-channel median of each point's views (the lab keeps the first six views in time order; here every view counts):
 
 ```{python}
-#| label: fig-ch37-hands-colour
-#| fig-cap: "Ten seconds of the map seen from above, coloured from the fisheye images (left) and the survey's own colours of the same area (right)."
-acc = [[] for _ in range(len(M))]
+acc = {True: [[] for _ in range(len(M))], False: [[] for _ in range(len(M))]}
 for c in range(3):
     nm = sorted(n for n in z.namelist() if n.startswith(f"cam{c}/") and n.endswith(".jpg")); tc = np.array([float(Path(n).stem) for n in nm])
     for s_ in np.arange(np.ceil(ti - 5), ti + 5, 1.0):
-        j = int(np.argmin(np.abs(tc - s_))); idx_, cols = view(c, nm[j], float(tc[j]))
-        for k, col in zip(idx_, cols):
-            acc[k].append(col)
-got = np.array([len(a) > 0 for a in acc]); rgb = np.array([np.median(a, 0) if a else [0, 0, 0] for a in acc]) / 255
-sv, scol, _ = CO.survey_colour(); lo, hi = M[got].min(0), M[got].max(0)
-k = np.all((sv[:, :2] >= lo[:2]) & (sv[:, :2] <= hi[:2]), 1) & (sv[:, 2] < lo[2] + 6); svk = sv[k][::8]; sck = scol[k][::8] / 255
-print(f"{got.sum():,} of {len(M):,} points coloured, {np.mean([len(a) for a in acc if a]):.1f} views each on average")
-fig, ax = plt.subplots(1, 2, figsize=(9, 4.4), sharex=True, sharey=True)
-o1 = np.argsort(M[got, 2]); ax[0].scatter(M[got][o1, 0], M[got][o1, 1], c=rgb[got][o1], s=0.2); ax[0].set_title("from the cameras")
-o2 = np.argsort(svk[:, 2]); ax[1].scatter(svk[o2, 0], svk[o2, 1], c=sck[o2], s=0.2); ax[1].set_title("survey colour")
-for a in ax:
-    a.set_aspect("equal"); a.set_xlabel("x (m)")
-ax[0].set_ylabel("y (m)"); plt.show()
+        j = int(np.argmin(np.abs(tc - s_)))
+        for occ in (True, False):
+            idx_, cols = view(c, nm[j], float(tc[j]), occ)
+            for k, col in zip(idx_, cols):
+                acc[occ][k].append(col)
+got = {o: np.array([len(a) > 0 for a in acc[o]]) for o in acc}
+rgb = {o: np.array([np.median(a, 0) if a else [0, 0, 0] for a in acc[o]]) for o in acc}
+for o in (False, True):
+    print(f"{'with' if o else 'without'} the test: {got[o].sum():,} of {len(M):,} points coloured, "
+          f"{np.mean([len(a) for a in acc[o] if a]):.1f} views each on average")
 ```
 
-188,738 of the 203,688 points take a colour, from 8.5 views each on average. The layout matches the survey's: lawn, path and the facades around the quadrangle. The colours do not: the lawn is a dull grey-green from the cameras and a bright green in the survey, which is why the lab compares the two only after fitting a gain and offset per channel. The 10 s map also has fan-shaped gaps on the left, which the survey covers.
+With the test, 188,738 of the 203,688 points take a colour, from 8.5 views each on average; without it, 189,798 from 10.0 views. The test costs few points their colour and each point about one view in seven.
 
-## Step 4. Your turn: a wider tolerance {#ch37-step-yours}
+## Step 5. Score the colours against the survey {#ch37-step-survey}
 
-The cause test of Step 2 found that the cells of the removed points spread in range by a median of 0.49 m, against a median tolerance of 0.135 m for those points. Run your `visible` on the same 10 s map with a tolerance of 0.5 m and count how many of Step 2's removed points it keeps.
+The survey stores a colour with every point, recorded with other equipment and under other light; it is used here only to score. Its PCD file packs red, green and blue into the bytes of one `float32` field called `rgb`, as `0x00RRGGBB`. Reading the field as a float gives meaningless numbers. Reinterpret its four bytes as an unsigned integer and shift:
+
+```{python}
+from recon3d.pcd import read_pcd
+import struct
+
+def unpack_rgb(f):
+    u = np.asarray(f, np.float32).view(np.uint32)                                      # <1>
+    return np.c_[(u >> 16) & 255, (u >> 8) & 255, u & 255].astype(np.uint8)
+
+packed = np.array([0x00FF8000, 0x0000FF7F], np.uint32).view(np.float32)              # orange and a sea green
+print("tiny input:", unpack_rgb(packed).tolist(), "; read as floats, the same bytes are", [f"{x:.3g}" for x in packed])
+a_sv = read_pcd(SP.tls_path("kb04")); sv = xyz(a_sv).astype(np.float64); scol = unpack_rgb(a_sv["rgb"]); del a_sv
+with open(SP.tls_path("kb04"), "rb") as fh:                                           # <2>
+    head = b""
+    while not head.endswith(b"DATA binary\n"):
+        head += fh.read(1)
+    raw = fh.read(24 * 1000)
+by_hand = np.array([struct.unpack("<5f4B", raw[24 * k:24 * k + 24])[1] for k in range(1000)], np.float32)
+print(f"survey: {len(sv):,} points; first 1,000 colours equal to a reader written with struct: {np.array_equal(scol[:1000], unpack_rgb(by_hand))}")
+```
+1. `.view` reinterprets the same bytes without converting the value; `.astype(np.uint32)` would round the float instead
+2. An independent reader for the first 1,000 records: the header ends with the line `DATA binary`, and each record is 24 bytes, five little-endian floats (intensity, rgb, x, y, z) and four pad bytes (the lab's check C3)
+
+Each coloured map point is paired with its nearest survey point within 3 cm. Because the two colours come from different cameras and light, one gain and one offset per channel are fitted between them on the points coloured with the test, and applied to both settings. The residual is the mean absolute difference over the three channels, on the 0 to 255 scale.
+
+```{python}
+#| label: fig-ch37-hands-colour
+#| fig-cap: "Ten seconds of the map seen from above, coloured from the fisheye images with the test (left) and the survey's own colours of the same area (right)."
+lo, hi = M.min(0) - 0.1, M.max(0) + 0.1
+from scipy.spatial import cKDTree
+box = np.all((sv >= lo) & (sv <= hi), 1)
+tree = cKDTree(sv[box])
+both = got[True] & got[False]; dd, jj = tree.query(M[both], distance_upper_bound=0.03); near = np.isfinite(dd)
+idx_s = np.nonzero(both)[0][near]; sc = scol[box][jj[near]].astype(float)
+gain = [np.polyfit(rgb[True][idx_s, ch], sc[:, ch], 1) for ch in range(3)]                  # <1>
+resid = {o: np.abs(np.stack([np.polyval(gain[ch], rgb[o][idx_s, ch]) for ch in range(3)], 1) - sc).mean(1) for o in (False, True)}
+print(f"{len(idx_s):,} points coloured in both settings lie within 3 cm of a survey point")
+for o in (False, True):
+    print(f"{'with   ' if o else 'without'} the test: residual median {np.median(resid[o]):.1f}, 90th percentile {np.percentile(resid[o], 90):.1f}")
+print(f"with minus without: median {np.median(resid[True]) - np.median(resid[False]):+.2f}, "
+      f"90th percentile {np.percentile(resid[True], 90) - np.percentile(resid[False], 90):+.2f}")
+svk = sv[box & (sv[:, 2] < lo[2] + 6)][::8]; sck = scol[box & (sv[:, 2] < lo[2] + 6)][::8] / 255
+fig, ax = plt.subplots(1, 2, figsize=(9, 4.4), sharex=True, sharey=True)
+g_ = got[True]; o1 = np.argsort(M[g_, 2]); ax[0].scatter(M[g_][o1, 0], M[g_][o1, 1], c=rgb[True][g_][o1] / 255, s=0.2); ax[0].set_title("from the cameras")
+o2 = np.argsort(svk[:, 2]); ax[1].scatter(svk[o2, 0], svk[o2, 1], c=sck[o2], s=0.2); ax[1].set_title("survey colour")
+for a_ in ax:
+    a_.set_aspect("equal"); a_.set_xlabel("x (m)")
+ax[0].set_ylabel("y (m)"); plt.show()
+```
+1. `np.polyfit(x, y, 1)` returns slope and intercept of the least-squares line; one line per channel
+
+The layout matches the survey's: lawn, path and the facades around the quadrangle. The colours do not: the lawn is a dull grey-green from the cameras and a bright green in the survey, which is why the comparison fits a gain and offset first.
+
+On these ten seconds the test makes no difference to the agreement with the survey: 110,809 points can be compared, the median residual is 16.3 without the test and 16.4 with it, and the 90th percentile 36.9 in both. The lab's whole-walk run (Step 8) finds the test lowering the 90th percentile by 3.41; why the ten seconds do not show it was not tested.
+
+## Step 6. Your turn: a wider tolerance {#ch37-step-yours}
+
+The cause test of Step 3 found that the cells of the removed points spread in range by a median of 0.49 m, against a median tolerance of 0.135 m for those points. Run your `visible` on the same 10 s map with a tolerance of 0.5 m and count how many of Step 3's removed points it keeps.
 
 Predict first: will a tolerance near the median spread keep about half of them, more, or fewer?
 
 ```python
 _, uv_wide = ...                                  # gap 1: your visible() with tol=0.5
 i_wide = ...
-kept_again = ...                                  # gap 2: removed in Step 2, kept now
-print(f"{len(kept_again):,} of {len(hidden):,} removed points kept with a 0.5 m tolerance")
+kept_again = ...                                  # gap 2: removed in Step 3, kept now
+print(f"{len(kept_again):,} of {len(hidden_r):,} removed points kept with a 0.5 m tolerance")
 ```
 
 ::: {.callout-note collapse="true"}
@@ -170,8 +326,8 @@ print(f"{len(kept_again):,} of {len(hidden):,} removed points kept with a 0.5 m 
 
 ```{python}
 i_wide, uv_wide = visible(cam, Pc, True, tol=0.5)
-kept_again = np.intersect1d(hidden, i_wide)
-print(f"{len(kept_again):,} of {len(hidden):,} removed points kept with a 0.5 m tolerance ({len(kept_again) / len(hidden):.0%})")
+kept_again = np.intersect1d(hidden_r, i_wide)
+print(f"{len(kept_again):,} of {len(hidden_r):,} removed points kept with a 0.5 m tolerance ({len(kept_again) / len(hidden_r):.0%})")
 print(f"points kept in all: {len(i_wide):,} of {len(i_all):,}")
 ```
 
@@ -179,34 +335,64 @@ A 0.5 m tolerance keeps 1,814 of the 3,205 points, 57 %, a little more than half
 
 :::
 
-## Step 5. Complete the depth image {#ch37-step-complete}
+## Step 7. Complete the depth image {#ch37-step-complete}
 
-Back to the single image. Even rings are the input; odd rings are held out to score. The survey, rendered into the same camera, scores every pixel it covers:
+Back to the single image. Even rings are the input; odd rings are held out to score. Three completions come from SciPy, which the course does not reimplement: `NearestNDInterpolator` gives each pixel the range of the nearest input pixel, `LinearNDInterpolator` interpolates linearly inside the Delaunay triangles of the input pixels and returns NaN outside their convex hull, and the temporal method is the nearest one fed with the even rings of every sweep within 1 s.
+
+To score every pixel, not only the held-out returns, the survey is rendered into the same camera: survey points within 40 m of the camera centre are projected, each pixel keeps the nearest, and a 3 × 3 minimum filter closes the gaps that open between survey points near the camera, where neighbouring points fall several pixels apart. The tiny check is two points on the same ray at 5 and 7 m: the pixel must keep 5 m and its eight neighbours too.
+
+```{python}
+from scipy import ndimage
+
+def render_survey(cam, Tc, centre, pts):
+    near = pts[np.linalg.norm(pts - centre, axis=1) <= 40]                     # <1>
+    uv_, r_, _ = to_pixels(cam, Tc, near)
+    u, v = uv_[:, 0].astype(int), uv_[:, 1].astype(int)                        # <2>
+    out = np.full((cam.h, cam.w), np.inf); np.minimum.at(out, (v, u), r_)
+    out = ndimage.minimum_filter(out, size=3); out[~np.isfinite(out)] = np.nan
+    return out
+
+ray = cam.unproject(np.array([[700.0, 500.0]]))[0]
+r_toy = render_survey(cam, np.eye(4), np.zeros(3), np.vstack([5 * ray, 7 * ray]))
+print(f"tiny input: pixel (700, 500) {r_toy[500, 700]:.3f} m, its neighbours {np.unique(r_toy[499:502, 699:702])} m, "
+      f"{np.isfinite(r_toy).sum()} pixels set")
+```
+1. Distance from the camera centre to every survey point. This scans all 64 million points, which is fine once; the lab, rendering 400 images, first sorts the survey into 10 m tiles and scans only the nearby ones
+2. `astype(int)` truncates, so pixel $(u, v)$ covers $[u, u+1)$ here, not $[u - 0.5, u + 0.5)$ as in the colour lookup. The lab does the same; the half-pixel difference is below the 3 × 3 filter's reach
 
 ```{python}
 #| label: fig-ch37-hands-complete
 #| fig-cap: "Range in the image: sparse input (even rings), linear completion, temporal completion (1 s of sweeps), and the survey rendered into the camera."
 from scipy.interpolate import LinearNDInterpolator, NearestNDInterpolator
-from recon3d.pcd import read_pcd, xyz
+svr = render_survey(cam, Tc, Twb[:3, 3], sv)
 CP._G["survey"] = sv; CP._G["tiles"] = CP.tile_index(sv)
-uv, r, idx = CP.to_pixels(cam, Tc, P); odd_ = odd[idx]
-P2, odd2 = CP.returns(S, ts, T, ti, 1.0); uv2, r2, i2 = CP.to_pixels(cam, Tc, P2); odd2 = odd2[i2]
-lin = LinearNDInterpolator(uv[~odd_], r[~odd_]); tmp = NearestNDInterpolator(uv2[~odd2[:]], r2[~odd2[:]]); nea = NearestNDInterpolator(uv[~odd_], r[~odd_])
-held = uv[odd_]; inh = np.isfinite(lin(held))
-for name, f in (("nearest", nea), ("linear", lin), ("temporal", tmp)):
-    e = np.abs(f(held[inh]) - r[odd_][inh]); print(f"{name:9s} held-out returns: median error {np.median(e) * 100:5.1f} cm, {np.mean(e > 0.1) * 100:4.1f} % off by more than 10 cm")
-svr = CP.render_survey(cam, Tc, Twb[:3, 3])
+svr_lab = CP.render_survey(cam, Tc, Twb[:3, 3])
+print(f"your survey image vs the lab's: same pixels set {np.array_equal(np.isfinite(svr), np.isfinite(svr_lab))}, "
+      f"max difference {np.nanmax(np.abs(svr - svr_lab)):.1e} m")
+uv, r, idx = to_pixels(cam, Tc, P); odd_ = odd[idx]
+P2, odd2 = returns(S, ts, T, ti, 1.0); uv2, r2, i2 = to_pixels(cam, Tc, P2); odd2 = odd2[i2]
+lin = LinearNDInterpolator(uv[~odd_], r[~odd_]); tmp = NearestNDInterpolator(uv2[~odd2], r2[~odd2]); nea = NearestNDInterpolator(uv[~odd_], r[~odd_])
+held = uv[odd_]; inh = np.isfinite(lin(held))                                         # only pixels inside the hull of the input
 gv, gu = np.mgrid[0:cam.h:4, 0:cam.w:4]; g = np.c_[gu.ravel(), gv.ravel()]
+gin = np.isfinite(lin(g)) & np.isfinite(svr[gv.ravel(), gu.ravel()])
+for name, f in (("nearest", nea), ("linear", lin), ("temporal", tmp)):
+    e = np.abs(f(held[inh]) - r[odd_][inh]); es = np.abs(f(g[gin]) - svr[gv.ravel()[gin], gu.ravel()[gin]])
+    print(f"{name:9s} held-out returns: median {np.median(e) * 100:5.1f} cm, {np.mean(e > 0.1) * 100:4.1f} % > 10 cm;   "
+          f"survey: median {np.median(es) * 100:5.1f} cm, {np.mean(es > 0.1) * 100:4.1f} % > 10 cm")
+hu = np.minimum(held[inh].astype(int), [cam.w - 1, cam.h - 1]); s_at = svr[hu[:, 1], hu[:, 0]]; okd = np.isfinite(s_at)
+print(f"survey vs the held-out LiDAR (the lab's check D1 on one image): median {np.median(np.abs(s_at[okd] - r[odd_][inh][okd])) * 100:.1f} cm")
 fig, ax = plt.subplots(2, 2, figsize=(8, 6.2))
 sp = np.full(gu.shape, np.nan); uu, vv = (uv[~odd_] // 4).astype(int).T; sp[np.minimum(vv, gu.shape[0] - 1), np.minimum(uu, gu.shape[1] - 1)] = r[~odd_]
-for a, (t_, img) in zip(ax.ravel(), (("input (even rings)", sp), ("linear", lin(g).reshape(gu.shape)), ("temporal", np.where(np.isfinite(lin(g)), tmp(g), np.nan).reshape(gu.shape)), ("survey", svr[::4, ::4]))):
-    a.imshow(img, cmap="viridis_r", vmin=0, vmax=30); a.set_title(t_, fontsize=9); a.axis("off")
+for a_, (t_, img_) in zip(ax.ravel(), (("input (even rings)", sp), ("linear", lin(g).reshape(gu.shape)), ("temporal", np.where(np.isfinite(lin(g)), tmp(g), np.nan).reshape(gu.shape)), ("survey", svr[::4, ::4]))):
+    a_.imshow(img_, cmap="viridis_r", vmin=0, vmax=30); a_.set_title(t_, fontsize=9); a_.axis("off")
 plt.show()
 ```
 
-On the held-out odd rings, nearest-neighbour completion is off by a median 60.1 cm, and Step 1's figure shows why that is possible: on the ground, neighbouring rings land metres apart. Linear interpolation brings that to 8.1 cm and the temporal completion, which adds the even rings of every sweep within 1 s, to 4.0 cm. The figure shows the failure that no held-out score sees: inside the convex hull of the input, both completions fill the sky between the ground and the roofline with ranges, where the survey has nothing.
+On the held-out odd rings, nearest-neighbour completion is off by a median 60.1 cm, and Step 1's figure shows why that is possible: on the ground, neighbouring rings land metres apart. Linear interpolation brings that to 8.1 cm and the temporal completion, which adds the even rings of every sweep within 1 s, to 4.0 cm. The figure shows the failure that no held-out score sees: inside the convex hull of the input, both completions fill the sky between the ground and the roofline with ranges, where the survey has nothing. Against the survey, at every pixel it covers inside the hull, the order is the same and the errors larger: 34.0 cm for nearest, 16.5 cm for linear and 10.6 cm for temporal. Part of that is the survey itself: at the held-out returns it differs from the LiDAR by a median 7.7 cm on this image, above the lab's 5 cm criterion for check D1, which the lab applies to the median over all images, not to one.
 
-## Step 6. The whole walk {#ch37-step-lab}
+## Step 8. The whole walk {#ch37-step-lab}
+
+The lab colours the whole walk (every 10th sweep, one image per second per camera) and completes 405 images, one every 5 s from each camera. Its records are the full-size comparison for Steps 5 and 7:
 
 ```{python}
 import json
@@ -214,19 +400,20 @@ R37 = Path("results/ch37")
 c = json.loads((R37 / "colour/full/colour.json").read_text())
 for k in ("without_test", "with_test"):
     v = c["settings"][k]; print(f"{k:13s} coloured {v['coloured']:,}  views differ: median {v['view_diff_median']:.1f}, p90 {v['view_diff_p90']:.1f}   survey residual: median {c['survey'][k]['median']:.1f}, p90 {c['survey'][k]['p90']:.1f}")
-print("paired (with - without), survey residual p90: %.2f +- %.2f" % tuple(c["survey"]["paired_p90"]))
+for q in (50, 90):
+    print(f"paired (with - without), survey residual p{q}: %.2f +- %.2f" % tuple(c["survey"][f"paired_p{q}"]))
 d = json.loads((R37 / "complete/full/complete.json").read_text())
 print(f"\ndepth completion over {d['images']} images; survey vs held-out LiDAR (D1): {d['D1']['median_of_image_medians_m'] * 100:.1f} cm")
-for m, v in d["methods"].items():
-    print(f"{m:9s} held-out median {v['held_median_m'] * 100:5.1f} cm ({v['held_over_10cm'] * 100:4.1f} % > 10 cm)   survey median {v['survey_median_m'] * 100:5.1f} cm ({v['survey_over_10cm'] * 100:4.1f} % > 10 cm)")
+for m_, v in d["methods"].items():
+    print(f"{m_:9s} held-out median {v['held_median_m'] * 100:5.1f} cm ({v['held_over_10cm'] * 100:4.1f} % > 10 cm)   survey median {v['survey_median_m'] * 100:5.1f} cm ({v['survey_over_10cm'] * 100:4.1f} % > 10 cm)")
 ```
 
-Over the whole walk the two halves of the lab tell different stories. The occlusion test makes a point's views disagree more (median 14.0 to 16.7), yet its colour agrees better with the survey's, by 0.96 at the median and 3.41 at the 90th percentile. That second difference, at 0.70 standard errors per unit, is about five standard errors from zero. Depth completion keeps the order Step 5 showed on one image, at smaller errors: over 405 images the nearest-neighbour completion misses the held-out returns by a median 19.8 cm, linear interpolation by 3.6 cm and the temporal completion by 2.9 cm. Against the survey all three do worse than against the held-out returns. The survey itself differs from the held-out LiDAR by 4.4 cm at the median (check D1), so the temporal completion's 5.4 cm is about 1 cm above what this comparison can resolve.
+Over the whole walk the two halves of the lab tell different stories. The occlusion test makes a point's views disagree more (median 14.0 to 16.7), yet its colour agrees better with the survey's: the paired difference is −0.96 ± 0.18 at the median and −3.41 ± 0.70 at the 90th percentile, about five standard errors from zero. The ten seconds of Step 5 showed no such difference. Depth completion keeps the order Step 7 showed on one image, at smaller errors: over 405 images the nearest-neighbour completion misses the held-out returns by a median 19.8 cm, linear interpolation by 3.6 cm and the temporal completion by 2.9 cm. Against the survey, linear and temporal do worse than against the held-out returns (7.1 and 5.4 cm), while nearest does better (11.0 cm); this page does not test why. The survey itself differs from the held-out LiDAR by 4.4 cm at the median (check D1), so the temporal completion's 5.4 cm is about 1 cm above what this comparison can resolve.
 
 ## Predict before you run
 
-- How many of the projected map points in Step 2 do you expect the test to remove: a few percent, or a third?
-- In Step 5, which method will be furthest from the survey on the ground in front of the camera, and which at the edges of the building?
+- How many of the projected map points in Step 3 do you expect the test to remove: a few percent, or a third?
+- In Step 7, which method will be furthest from the survey on the ground in front of the camera, and which at the edges of the building?
 
 ## Run the full lab {#ch37-step-full}
 
@@ -234,3 +421,4 @@ Over the whole walk the two halves of the lab tell different stories. The occlus
 python -W error -m labs.ch37.colour runs/ch37/colour [--smoke]
 python -W error -m labs.ch37.complete runs/ch37/complete [--smoke]
 ```
+</content>

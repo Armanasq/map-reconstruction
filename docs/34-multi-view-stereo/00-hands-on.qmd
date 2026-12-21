@@ -8,7 +8,7 @@ subtitle: "Chapter 34 · Multi-view stereo"
 exec(open("../_setup.py").read())
 ```
 
-On this page you write a plane sweep (Section 34.1) in NumPy and compute one depth map on the CPU, at a quarter of the image resolution. You check the sweep on a scene whose depth you know, then against the LiDAR sweep taken at the same moment, and then add the lab's refinement between planes yourself. The lab does the same at full resolution on the GPU for all 1,007 images and fuses the results (Section 34.5).
+On this page you read the benchmark's poses and put them in metres, then write a plane sweep (Section 34.1) in NumPy and compute one depth map on the CPU, at a quarter of the image resolution. You check the sweep on a scene whose depth you know, then against the LiDAR sweep taken at the same moment, and then add the lab's refinement between planes yourself. The lab does the same at full resolution on the GPU for all 1,007 images and fuses the results (Section 34.5).
 
 ```{mermaid}
 flowchart LR
@@ -19,15 +19,74 @@ flowchart LR
   E --> F{"LiDAR depth<br/>same moment"}
 ```
 
-## Step 1. Poses in metres and a reference with neighbours {#ch34-step-poses}
+## Step 1. Read the benchmark's poses, and put them in metres {#ch34-step-poses}
 
-Plumbing first; nothing in this cell is the method. The benchmark's COLMAP poses are in an arbitrary scale. The similarity that aligns their centres with the reference trajectory gives metres (no survey is read).
+The images and poses come from the dataset's novel-view benchmark: undistorted pinhole images at 1000 × 534 px and COLMAP poses, written in the `transforms_train_eval.json` format of nerfstudio. Each frame lists its image file, its intrinsics `fl_x, fl_y, cx, cy`, and `transform_matrix`, the camera-to-world pose with OpenGL camera axes: $x$ right, $y$ up, the camera looking down $-z$. This course uses OpenCV axes ($x$ right, $y$ down, looking down $+z$), so the reader flips $y$ and $z$ on the camera side. The file name says whether a frame is for training or evaluation, its time stamp, and its camera.
 
 ```{python}
-from labs.ch35 import nvs
+import json, re
+from pathlib import Path
 
-fr = nvs.frames(); (s, Rm, t), fit = nvs.to_survey(fr)
-print(f"{len(fr)} images; scale {fit['scale']:.4f}, centre RMS {fit['rms_m'] * 100:.2f} cm")
+ROOT = Path("runs/nvs/nvs_keble_04")
+GL2CV = np.diag([1.0, -1.0, -1.0, 1.0])
+
+def frames(root=ROOT):
+    d = json.loads((root / "transforms_train_eval.json").read_text()); out = []
+    for f in d["frames"]:
+        name = f["file_path"].split("/")[-1]                                     # e.g. train_1710256664.928854835.jpg
+        out.append(dict(path=str(root / f["file_path"]), kind=name.split("_")[0],
+                        t=float(re.search(r"_(\d+\.\d+)\.jpg", name).group(1)),
+                        cam=int(re.search(r"cam(\d)", f["file_path"]).group(1)),
+                        K=np.array([[f["fl_x"], 0, f["cx"]], [0, f["fl_y"], f["cy"]], [0, 0, 1.0]]), w=int(f["w"]), h=int(f["h"]),
+                        c2w=np.array(f["transform_matrix"]) @ GL2CV))           # <1>
+    out.sort(key=lambda x: x["path"])                                            # <2>
+    return out
+
+fr = frames()
+print(f"{len(fr)} images: {sum(f['kind'] == 'train' for f in fr)} train, {sum(f['kind'] == 'eval' for f in fr)} eval; "
+      f"first image {fr[0]['w']} x {fr[0]['h']} px, focal length {fr[0]['K'][0, 0]:.1f} px")
+```
+1. Multiplying on the right changes the camera's own axes and leaves its position alone: column 3 (the centre) is untouched, columns 2 and 3 of the rotation change sign
+2. Sorted by path, so that the index of a frame (Step 1's image 300) is the same every time the file is read
+
+A convention flip is easy to get backwards, and nothing downstream would fail loudly. The front camera, cam0, gives a known answer that does not depend on this code: it faces the way the walker goes, so its optical axis, the third column of the rotation, must point along the direction of travel between consecutive cam0 frames.
+
+```{python}
+c0 = sorted((f for f in fr if f["cam"] == 0), key=lambda f: f["t"])
+Cc = np.array([f["c2w"][:3, 3] for f in c0]); Z = np.array([f["c2w"][:3, 2] for f in c0])
+v = np.diff(Cc, axis=0); n = np.linalg.norm(v, axis=1); moving = n > 1e-3
+cos = np.sum(Z[:-1][moving] * v[moving], 1) / n[moving]
+print(f"{len(c0)} cam0 frames: median cosine between the optical axis and the direction of travel {np.median(cos):.3f}; "
+      f"without the flip it would be {np.median(-cos):.3f}")
+```
+
+The benchmark's COLMAP poses are in an arbitrary scale and frame. The similarity that best maps their camera centres onto the reference trajectory's gives metres: it is Umeyama's alignment with scale, which you wrote on the [Chapter 33 page](../33-structure-from-motion/00-hands-on.qmd#ch33-step-s1), written again here. The reference camera centre at an image's time chains the reference pose with the rig calibration, as `cam_pose` did on the [Chapter 32 page](../32-multi-view-geometry/00-hands-on.qmd#ch32-step-data). No survey point is read.
+
+```{python}
+from recon3d import spires as SP
+
+def umeyama(src, dst):                                                           # dst ~ s R src + t
+    ms, md = src.mean(0), dst.mean(0); X, Y = src - ms, dst - md
+    U, D, Vt = np.linalg.svd(Y.T @ X / len(src)); Sg = np.eye(3)
+    if np.linalg.det(U) * np.linalg.det(Vt) < 0:
+        Sg[2, 2] = -1
+    R = U @ Sg @ Vt; s = float(np.trace(np.diag(D) @ Sg) / X.var(0).sum())
+    return s, R, md - s * R @ ms
+
+def to_survey(fr):
+    ts, T = SP.tum(SP.seq_dir("kb04") / "processed/trajectory/gt-tum.txt"); C, G = [], []
+    for f in fr:
+        W = SP.interp(ts, T, [f["t"]])[0] @ SP.T_BASE_LIDAR @ np.linalg.inv(SP.T_CAM_LIDAR[f["cam"]])
+        if np.isfinite(W).all():                                                 # <1>
+            C.append(f["c2w"][:3, 3]); G.append(W[:3, 3])
+    C, G = np.array(C), np.array(G); s, R, t = umeyama(C, G); e = G - (s * C @ R.T + t)
+    return (s, R, t), dict(cameras=len(C), rms_m=float(np.sqrt((e ** 2).sum(1).mean())), scale=s)
+
+(s, Rm, t), fit = to_survey(fr)
+from labs.ch35 import nvs
+(s_lab, R_lab, t_lab), fit_lab = nvs.to_survey(nvs.frames())
+print(f"{fit['cameras']} cameras; scale {fit['scale']:.4f}, centre RMS {fit['rms_m'] * 100:.2f} cm")
+print(f"your frames and to_survey vs the lab's: scale {abs(s - s_lab):.1e}, rotation {np.abs(Rm - R_lab).max():.1e}, translation {np.abs(t - t_lab).max():.1e} m")
 
 def camera_from_world(f):
     Rw = Rm @ f["c2w"][:3, :3]; Cw = s * Rm @ f["c2w"][:3, 3] + t
@@ -36,7 +95,14 @@ def camera_from_world(f):
 
 poses = np.array([camera_from_world(f) for f in fr])
 C = np.array([-P[:3, :3].T @ P[:3, 3] for P in poses]); A = poses[:, 2, :3]
+```
+1. Images in a gap of the reference get no partner and are left out of the fit
 
+The file holds 1,007 images, 695 for training and 312 for evaluation. The cam0 axes point along the walk with a median cosine of 0.991; without the flip the cosine would be −0.991, the camera looking backwards. 1,004 images fall inside the reference trajectory. The scale of 10.5055 turns the benchmark's units into metres, and the camera centres then sit 1.66 cm (RMS) from the reference trajectory. Your `frames` and `to_survey` give the lab's similarity exactly (differences 0).
+
+Now pick a reference image and its neighbours: images whose centres are 0.3 to 3 m away and whose optical axes lie within 30°, the four nearest.
+
+```{python}
 i = 300
 d = np.linalg.norm(C - C[i], axis=1); ang = np.degrees(np.arccos(np.clip(A @ A[i], -1, 1)))
 c = np.nonzero((d >= 0.3) & (d <= 3.0) & (ang < 30))[0]; nb = c[np.argsort(d[c])][:4]
@@ -44,7 +110,7 @@ print(f"reference {i}, camera {fr[i]['cam']}; neighbours {nb.tolist()}")
 print(f"baselines {np.round(d[nb], 2).tolist()} m, axis angles {np.round(ang[nb], 1).tolist()} deg")
 ```
 
-The scale of 10.5055 turns the benchmark's units into metres, and the camera centres then sit 1.66 cm (RMS) from the reference trajectory. Image 300 has four neighbours between 0.99 and 2.18 m away, all looking within 4.3° of its own direction: wide enough baselines to triangulate, similar enough views for windows to match.
+Image 300 has four neighbours between 0.99 and 2.18 m away, all looking within 4.3° of its own direction: wide enough baselines to triangulate, similar enough views for windows to match.
 
 ## Step 2. Quarter resolution {#ch34-step-small}
 

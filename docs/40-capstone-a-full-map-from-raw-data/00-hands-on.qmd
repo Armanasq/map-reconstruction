@@ -95,9 +95,96 @@ sc = smoke["lio"]["score"]; print(f"smoke run, first {sc['poses']} poses ({sc['p
 
 The odometry's error is largest at the two ends of the walk, 3.60 m at the start and 1.98 m at the end, and at most 0.23 m between 100 and 160 s. That shape comes from the scoring as much as from the odometry: one rigid alignment fits the whole walk at once, so a trajectory that drifts is matched best in its middle and worst at its ends. The smoke run, which scored only its first 600 poses (83 m) with an alignment of its own, reported 0.287 m. After loop closure the error is at most 0.34 m anywhere.
 
-## Step 4. Write the stage losses {#ch40-step-loss}
+## Step 4. Build and score the maps on a slice {#ch40-step-maps}
 
-The map from each stage is scored against the survey (Chapter 12): precision is the share of map points within a distance of the survey, recall the share of nearby survey points within that distance of the map. The capstone stored these scores per stage. The loss of a stage is its score minus the score of the stage before it, and the first stage is the map built with the reference poses, the best this map-making could do.
+The capstone's map scores come from maps of the whole walk. Rebuild them yourself on its first 60 s, for all three stages: the reference poses, the odometry's and the loop-closed ones. The map is the one of the [Chapter 30 page](../30-loop-closure-and-pose-graph-optimisation/00-hands-on.qmd#ch30-step-map): every fifth sweep, de-skewed with the trajectory's own motion, placed with its pose, the whole trajectory aligned once to the reference (evaluation only) and thinned to 0.1 m voxels. The sweep reader and the de-skew are the ones you wrote in Chapter 28 (plumbing here).
+
+```{python}
+from scipy.spatial import cKDTree
+from scipy.spatial.transform import Rotation
+from labs.ch28 import odom as O
+
+sw = SP.Sweeps("oq01")
+k = odo_t < odo_t[0] + 60.0                                                    # <1>
+ts = odo_t[k]; sid = np.searchsorted(sw.t, ts, "right") - 1                    # <2>
+G = SP.interp(ref_t, ref_T, ts)
+lidar = {"reference": G @ SP.T_BASE_LIDAR, "odometry": odo_T[k] @ SP.T_BASE_LIDAR,
+         "loop_closure": gnc_T[k] @ SP.T_BASE_LIDAR}                            # <3>
+
+def map_points(Xs, ts, every=5):
+    pts = []
+    for i in range(1, len(ts), every):
+        p, tau = O.sweep_points(sw[sid[i]])
+        D1 = np.linalg.inv(Xs[i - 1]) @ Xs[i]
+        xi = np.r_[Rotation.from_matrix(D1[:3, :3]).as_rotvec(), D1[:3, 3]] / (ts[i] - ts[i - 1])
+        pts.append(O.deskew(p, tau, float(np.median(tau)), xi) @ Xs[i][:3, :3].T + Xs[i][:3, 3])
+    R, t = rigid_fit(O.to_base(Xs)[:, :3, 3], reference_at(ts))                 # <4>
+    return O.voxel_down(np.vstack(pts) @ R.T + t, 0.1)
+
+maps = {st: map_points(X, ts) for st, X in lidar.items()}
+print(f"{len(ts)} poses over {ts[-1] - ts[0]:.1f} s; map points:", {st: f"{len(M):,}" for st, M in maps.items()})
+R0, t0_ = rigid_fit(G[:, :3, 3], reference_at(ts))
+print(f"known answer, the reference aligned to itself: rotation {np.degrees(np.arccos(np.clip((np.trace(R0) - 1) / 2, -1, 1))):.1e} deg, "
+      f"translation {np.linalg.norm(t0_):.1e} m")
+```
+1. The first 60 s, 601 poses. The full capstone uses all 2,893
+2. The sweep that starts last at or before each pose time, as in the capstone
+3. The trajectory files hold base poses; the sweeps are in the LiDAR frame, one fixed transform away
+4. Your `rigid_fit` from Step 2, fitted on this slice alone. The reference poses aligned to themselves must give the identity: that is the capstone's check K1
+
+The survey has 122 million points, and the scores use distances only up to 1 m (anything further is a miss at 5 and 10 cm). So read it in blocks and keep only what can matter: points in a 1 m grid cell next to a cell holding a map point (for precision), and points within the box 15 m around the path (for recall). Neither keeps out a survey point that could change a score.
+
+```{python}
+from recon3d.pcd import read_pcd, xyz
+
+def cell_keys(p, size=1.0):
+    c = np.floor(p / size).astype(np.int64) + 2 ** 20
+    return (c[:, 0] << 42) | (c[:, 1] << 21) | c[:, 2]                         # <1>
+
+occ = np.unique(np.concatenate([cell_keys(M) for M in maps.values()]))
+c = np.stack(np.unravel_index(np.arange(27), (3, 3, 3)), 1) - 1
+nbr = np.unique((occ[:, None] + ((c[:, 0] << 42) + (c[:, 1] << 21) + c[:, 2])[None]).ravel())   # <2>
+P = G[:, :3, 3]; lo, hi = P.min(0) - 15, P.max(0) + 15
+a = read_pcd(SP.tls_path("oq01")); keep = []
+for j in range(0, len(a), 10_000_000):
+    q = xyz(a[j:j + 10_000_000]).astype(np.float64)
+    keep.append(q[np.isin(cell_keys(q), nbr) | np.all((q >= lo) & (q <= hi), axis=1)])
+survey = np.vstack(keep); del keep
+near = O.voxel_down(survey[cKDTree(P).query(survey, distance_upper_bound=15.0, workers=-1)[0] < 15.0], 0.1)   # <3>
+print(f"survey {len(a):,} points, {len(survey):,} kept; within 15 m of the slice's path, 0.1 m voxels: {len(near):,}")
+
+def map_scores(M, t_survey, near, taus=(0.05, 0.1)):
+    d_acc = t_survey.query(M, workers=-1, distance_upper_bound=1.0)[0]
+    d_cmp = cKDTree(M).query(near, workers=-1, distance_upper_bound=1.0)[0]
+    return {f"{m}_{tau}": float(np.mean(d < tau)) for tau in taus for m, d in (("precision", d_acc), ("recall", d_cmp))}
+
+t_survey = cKDTree(survey)
+slice_stages = {st: map_scores(M, t_survey, near) for st, M in maps.items()}
+for st, v in slice_stages.items():
+    full = cap["stages"][st]
+    print(f"{st:13s} slice: precision at 10 cm {v['precision_0.1']:.3f}, recall {v['recall_0.1']:.3f}   "
+          f"whole walk: {full['precision_0.1']:.3f}, {full['recall_0.1']:.3f}")
+```
+1. One 64-bit key per cell, 21 bits per axis, the packing of the [Chapter 39 page](../39-mapping-a-whole-site/00-hands-on.qmd#ch39-step-maps)
+2. Adding a packed offset to a packed key moves each axis on its own as long as no axis leaves its 21 bits, which holds for a site a few hundred metres across
+3. Recall counts the survey within 15 m of this slice's path, so the slice has its own, smaller set of survey points to find
+
+Cross-check one stage against the lab's map scoring of Chapter 30, given the same slice and the same survey points:
+
+```{python}
+from labs.ch30 import loops as LP
+lab = LP.map_scores(sw, sid, ts, lidar["odometry"], (ref_t, ref_T), survey, near)
+print("odometry, yours vs the lab's:", {m: f"{slice_stages['odometry'][m]:.6f} / {lab[m]:.6f}" for m in slice_stages["odometry"]},
+      f"points {len(maps['odometry']):,} / {lab['points']:,}")
+```
+
+The reference poses aligned to themselves give a rotation of 0 and a shift of $4.5\times10^{-14}$ m, the identity the capstone's K1 asks for. Your map of the odometry is the lab's to the point, 1,039,630 points, with the same four scores to six decimals. Of the survey's 122 million points, 74.7 million survive the reading rule, and the slice's path has 821,944 survey voxels within 15 m.
+
+The slice's numbers are not the whole walk's, and they should not be. With the reference poses the slice map reaches a precision of 0.800 at 10 cm against 0.740 for the whole walk. The odometry's slice map has about the whole walk's precision (0.333 against 0.324) though its trajectory is aligned on the slice alone. After loop closure the slice is worse than the whole walk (0.492 against 0.551): loop closure corrects the trajectory where the walk comes back, and the first 60 s may contain no revisit. Neither cause was tested on this page.
+
+## Step 5. Write the stage losses {#ch40-step-loss}
+
+The map from each stage is scored against the survey (Chapter 12): precision is the share of map points within a distance of the survey, recall the share of nearby survey points within that distance of the map. The capstone stored these scores per stage for the whole walk, and Step 4 computed them for the slice. The loss of a stage is its score minus the score of the stage before it, and the first stage is the map built with the reference poses, the best this map-making could do.
 
 ```{python}
 def stage_losses(stages, order=("reference", "odometry", "loop_closure")):
@@ -111,11 +198,13 @@ same = all(abs(mine[k][m] - cap["loss"][k][m]) < 1e-15 for k in mine for m in mi
 print("your losses equal the capstone's:", same)
 for k, v in mine.items():
     print(f"{k:26s} precision at 10 cm {v['precision_0.1']:+.3f}, recall at 10 cm {v['recall_0.1']:+.3f}")
+for k, v in stage_losses(slice_stages).items():
+    print(f"{k:26s} on the 60 s slice: precision at 10 cm {v['precision_0.1']:+.3f}, recall at 10 cm {v['recall_0.1']:+.3f}")
 ```
 
-Your losses equal the capstone's. The odometry costs the map 0.417 of its precision at 10 cm, and loop closure gives back 0.227 of it, leaving a loss of about 0.19 against the map built with the reference poses.
+Your losses equal the capstone's. The odometry costs the map 0.417 of its precision at 10 cm, and loop closure gives back 0.227 of it, leaving a loss of about 0.19 against the map built with the reference poses. On the 60 s slice the same function gives a loss of 0.467 for the odometry and a gain of 0.159 from loop closure: the same direction at both stages, with a smaller gain on the slice.
 
-## Step 5. Your turn: the same at Keble {#ch40-step-keble}
+## Step 6. Your turn: the same at Keble {#ch40-step-keble}
 
 Load Keble 04's odometry (`results/ch29/full/lio-tum.txt`) and its loop-closed trajectory (`results/ch30/full/lio/gnc-tum.txt`), score both with your `ate`, and compute the losses from `capstone.json`. Predict first: Keble's walk is twice as long. Will its odometry error, as a share of the path, be larger or smaller than Observatory Quarter's?
 

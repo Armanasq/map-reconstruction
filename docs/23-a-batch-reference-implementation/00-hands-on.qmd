@@ -8,7 +8,7 @@ subtitle: "Chapter 23 · A batch reference implementation and synthetic validati
 exec(open("../_setup.py").read())
 ```
 
-The batch fit of this chapter is checked on data drawn from the model itself, where every parameter is known. This page builds that scene, sums one firing's likelihood over every pattern of which elements exist, has you write the bound and the existence step of the fit and check them against the lab's, checks a gradient against finite differences, shows the one place where the likelihood is not smooth, and reads the lab's records to show where the search stops. Every output was printed by the cell above it on the course machine.
+The batch fit of this chapter is checked on data drawn from the model itself, where every parameter is known. On this page you write that scene, the geometry that says which elements a firing's cone crosses, the generator that draws each firing's events, and the exact sum of one firing's likelihood over every pattern of which elements exist. Each is checked against the lab's `labs/ch23/batch.py`. Then you run one E-step and the closed-form M-steps (existence, foreground and clutter probabilities) on a slice of the scene, check a gradient against finite differences, find the one place where the likelihood is not smooth, and compare with the lab's full fit, which stays the lab's: it runs for hours. Every output was printed by the cell above it on the course machine.
 
 ```{mermaid}
 flowchart LR
@@ -20,36 +20,270 @@ flowchart LR
   B --> C["checks B1-B4<br/>against the truth"]
 ```
 
-## Step 1. The scene and its events {#ch23-step-scene}
+## Step 1. Write the scene {#ch23-step-scene}
 
-Plumbing first: nothing in this step is the fit. The smoke scene has three sensor positions in front of a stone wall with a glass window, a room wall behind it, a hedge of three porous layers and a bin. `B.scene` lays the 0.5 m elements and draws their true offsets, backscatters and transmittances; `B.simulate` fires 64 channels over a half circle from each position and draws what each firing reports, with the same seed as the lab:
+The scene is a 20 m courtyard built from planes, each cut into square surface elements of side $V$ = 0.5 m: the ground, a stone wall with a glass window and a room wall behind it, a hedge of three thin porous layers, and a bin that exists in this walk with probability 0.5. Each element $j$ has an offset $d_j$ along its plane's normal, an existence $z_j$, a backscatter $\beta_j$ and a two-way-relevant transmittance $t_j$ (Section 23.1). The constants are the lab's; the pulse width $\sigma_p$ comes from Chapter 22's firing model:
 
 ```{python}
-from labs.ch23 import batch as B
+from itertools import product
+from scipy.special import expit, log_ndtr, logsumexp
+import labs.ch22.firing_model as Z
+from labs.ch23 import batch as B                   # the lab, used below only to check your functions against it
 
-rng = np.random.default_rng(2300)
-P, off, tr, pl = B.scene(rng)
-o, u = B.firings(True)
-B._init(P, off, pl, o, u, None)
-th = dict(d=tr["d"], lb=tr["lb"], lt=tr["lt"], **B.TRUTH)
-obs = B.simulate(o, u, th, tr["z"], rng)
-B._init(P, off, pl, o, u, obs)
+V, K, DELTA = 0.5, 4, 0.0015                       # element side (m), sub-rays per firing, cone half-angle (rad)
+RMIN, RMAX = 0.5, 40.0                             # the ranges a return can have (m)
+SP_, S0, SD = Z.SP, 1e-4, 0.5                      # pulse sd (m, Chapter 22), detection threshold and spread (log signal)
+NQ, BF, TF = 8, 0.05, 0.3                          # foreground: positions, backscatter, transmittance
+MMAX = 5                                           # a firing crossing more elements is skipped (2^5 patterns at most)
+TRUTH = dict(pf=0.05, pc=0.01, kap=0.002, off=0.01, cinc=0.005, sig=0.015)   # the true globals
+print(f"pulse sd {SP_} m; the lab's TRUTH is the same: {TRUTH == B.TRUTH}")
+```
+
+A plane is an origin, two in-plane unit vectors and a number of cells along each. The scene draws, with one generator, three things per element in this order: a backscatter spread of 20 % around the material's, the existence, and the offset (2 cm spread). The order matters: the same seed must give the same scene as the lab's.
+
+```{python}
+def plane(P0, e1, e2, n1, n2, **kw):
+    e1, e2 = np.asarray(e1, float), np.asarray(e2, float); n = np.cross(e1, e2)
+    return dict(P0=np.asarray(P0, float), e1=e1, e2=e2, n=n / np.linalg.norm(n), n1=n1, n2=n2, **kw)
+
+def logit_(t):
+    t = np.clip(t, 1e-6, 1 - 1e-6); return np.log(t / (1 - t))                      # <1>
+
+def scene(rng):
+    c = lambda x: int(round(x / V))
+    P = [plane([0, 0, 0], [1, 0, 0], [0, 1, 0], c(20), c(20), beta=0.3, t=0.0, e=1.0, name="ground"),
+         plane([15, 0, 0], [0, 0, 1], [0, 1, 0], c(5), c(20), beta=0.15, t=0.0, e=1.0, name="stone wall"),
+         plane([14.75, 8, 1], [0, 0, 1], [0, 1, 0], c(2), c(4), beta=0.003, t=0.9, e=1.0, name="glass"),
+         plane([18, 8, 0], [0, 0, 1], [0, 1, 0], c(4), c(4), beta=0.4, t=0.0, e=1.0, name="room wall"),
+         plane([8.0, 2, 0], [0, 0, 1], [0, 1, 0], c(1.5), c(4), beta=0.3, t=0.5, e=1.0, name="hedge front"),
+         plane([8.4, 2, 0], [0, 0, 1], [0, 1, 0], c(1.5), c(4), beta=0.3, t=0.5, e=1.0, name="hedge middle"),
+         plane([8.8, 2, 0], [0, 0, 1], [0, 1, 0], c(1.5), c(4), beta=0.3, t=0.5, e=1.0, name="hedge back"),
+         plane([12, 14, 0], [0, 0, 1], [0, 1, 0], c(1), c(1), beta=0.5, t=0.0, e=0.5, name="bin")]
+    off = np.cumsum([0] + [p["n1"] * p["n2"] for p in P]); pl = np.repeat(np.arange(len(P)), np.diff(off))   # <2>
+    beta = np.array([P[i]["beta"] for i in pl]); t = np.array([P[i]["t"] for i in pl]); e = np.array([P[i]["e"] for i in pl])
+    w = P[1]; ii, jj = np.divmod(np.arange(w["n1"] * w["n2"]), w["n2"])
+    e[off[1]:off[2]][(ii * V >= 1.0) & (ii * V < 3.0) & (jj * V >= 8.0) & (jj * V < 12.0)] = 0.0              # <3>
+    beta = beta * np.exp(rng.normal(0, 0.2, len(pl)))
+    z = rng.random(len(pl)) < e
+    d = rng.normal(0, 0.02, len(pl))
+    return P, off, dict(d=d, lb=np.log(beta), lt=logit_(t), z=z, e=e), pl
+
+P, off, tr, pl = scene(np.random.default_rng(2300))
+P_l, off_l, tr_l, pl_l = B.scene(np.random.default_rng(2300))
 names = [p["name"] for p in P]
 print("materials:", names)
-print("elements:", len(tr["d"]), " firings:", len(o))
-print("firings with no / one / two echoes:", np.bincount([c for c, *_ in obs], minlength=3).tolist())
+print(f"{len(pl):,} elements; yours vs the lab's scene identical: {all(np.array_equal(tr[k], tr_l[k]) for k in tr) and np.array_equal(pl, pl_l)}")
 ```
+1. The fit works with logit transmittance and log backscatter, so that every value of the parameter is allowed. An opaque material ($t$ = 0) gets $\operatorname{logit}(10^{-6}) \approx -13.8$ rather than $-\infty$
+2. `off[i]` is the index of plane $i$'s first element; `pl[j]` is the plane of element $j$
+3. The stone wall has a hole where the glass is: those elements never exist
 
-The lab's smoke record `results/ch23/smoke.batch.json` lists the same three counts, so this is the lab's scene. A firing is a cone of 4 sub-rays (Chapter 22), and the cone can cross several elements:
+The sensor stands at three places 6 m in front of the walls (nine in the full run) and fires its 64 channels every 0.6° over the half circle facing the walls. A firing is not a line but a cone of 4 sub-rays at half-angle 1.5 mrad around the beam axis (Chapter 22), so that an element's edge can catch part of a firing:
 
 ```{python}
-cr = B.crossings(o, u, th["d"])
+ELEV = np.radians(np.linspace(-52.1, 52.1, 64))
+
+def firings(smoke):
+    pos = [np.array([6.0, y, 1.5]) for y in ((4.0, 10.0, 16.0) if smoke else range(2, 19, 2))]
+    az = np.radians(np.arange(-90, 90, 0.6)); el, a = np.meshgrid(ELEV, az, indexing="ij"); el, a = el.ravel(), a.ravel()
+    dirs = np.stack([np.cos(el) * np.cos(a), np.cos(el) * np.sin(a), np.sin(el)], 1)
+    return np.concatenate([np.repeat(p[None], len(dirs), 0) for p in pos]), np.concatenate([dirs] * len(pos))
+
+def subrays(u):
+    a1 = np.cross(u, [0.0, 0.0, 1.0]); bad = np.linalg.norm(a1, axis=1) < 1e-6; a1[bad] = np.cross(u[bad], [1.0, 0, 0])   # <1>
+    a1 /= np.linalg.norm(a1, axis=1, keepdims=True); a2 = np.cross(u, a1)
+    ph = 2 * np.pi * np.arange(K) / K
+    U = u[:, None] + DELTA * (np.cos(ph)[None, :, None] * a1[:, None] + np.sin(ph)[None, :, None] * a2[:, None])        # <2>
+    return U / np.linalg.norm(U, axis=2, keepdims=True)
+
+o, u = firings(True); o_l, u_l = B.firings(True)
+U = subrays(u[:1]); print(f"{len(o):,} firings, same as the lab's: {np.array_equal(o, o_l) and np.array_equal(u, u_l)}; "
+                          f"angle of each sub-ray to its axis: {np.degrees(np.arccos(np.clip(U[0] @ u[0], -1, 1))) * 3600}")
+```
+1. Two unit vectors at right angles to the beam. A beam pointing straight up has no horizontal cross product, so it borrows the $x$ axis
+2. The 4 sub-rays sit at angles 0°, 90°, 180°, 270° around the axis, each tilted by `DELTA`; the angle printed should be 1.5 mrad, about 309 arcseconds
+
+## Step 2. Write the crossings {#ch23-step-cross}
+
+For each firing the fit needs the elements its sub-rays hit, and for each: which sub-rays, at what range, $\partial r/\partial d$, and the cosine of the incidence angle. A sub-ray $\mathbf o + s\,\mathbf u_k$ meets the plane $\mathbf n\cdot\mathbf x = \mathbf n\cdot\mathbf P_0$ at $s_0 = \mathbf n\cdot(\mathbf P_0 - \mathbf o)/(\mathbf n\cdot\mathbf u_k)$; the cell it lands in names the element. That element is not in the plane but moved by $d_j$ along $\mathbf n$, which moves the hit to $s = s_0 + d_j/(\mathbf n\cdot\mathbf u_k)$, and the hit counts only if it is still inside the element's cell.
+
+```{python}
+def crossings(o, u, d):
+    U = subrays(u); hits = [dict() for _ in range(len(o))]
+    for i, p in enumerate(P):                                                         # <1>
+        den = U @ p["n"]
+        with np.errstate(divide="ignore", invalid="ignore"):
+            s0 = (p["P0"] @ p["n"] - o @ p["n"])[:, None] / den                       # <2>
+        h0 = o[:, None] + s0[..., None] * U - p["P0"]
+        a, b = np.floor(h0 @ p["e1"] / V).astype(np.int64), np.floor(h0 @ p["e2"] / V).astype(np.int64)
+        ok = np.isfinite(s0) & (s0 > RMIN) & (s0 < RMAX) & (a >= 0) & (a < p["n1"]) & (b >= 0) & (b < p["n2"])
+        f_, k_ = np.nonzero(ok)
+        j = off[i] + a[f_, k_] * p["n2"] + b[f_, k_]
+        s = s0[f_, k_] + d[j] / den[f_, k_]                                           # <3>
+        h = o[f_] + s[:, None] * U[f_, k_] - p["P0"] - d[j][:, None] * p["n"]
+        inside = (np.floor(h @ p["e1"] / V) == a[f_, k_]) & (np.floor(h @ p["e2"] / V) == b[f_, k_]) & (s > RMIN)   # <4>
+        for f, k, jj, ss, dd in zip(f_[inside], k_[inside], j[inside], s[inside], den[f_, k_][inside]):
+            c = hits[f].setdefault(int(jj), [np.zeros(K, bool), np.zeros(K), np.zeros(K)])
+            c[0][k] = True; c[1][k] = ss; c[2][k] = 1.0 / dd
+    out = []
+    for f, c in enumerate(hits):
+        L = [(j, m, s, float(np.mean(s[m])), float(np.mean(inv[m])), float(abs(u[f] @ P[pl[j]]["n"]))) for j, (m, s, inv) in c.items()]
+        out.append(sorted(L, key=lambda x: x[3]))                                     # <5>
+    return out
+```
+1. One plane at a time, all firings and sub-rays at once: the arithmetic is arrays of shape (firings, 4)
+2. A sub-ray parallel to the plane divides by zero; the `errstate` silences that and `isfinite` drops it, so the page's warnings-as-errors setup does not stop on it
+3. Moving the element by $d$ along $\mathbf n$ moves the hit along the sub-ray by $d/(\mathbf n\cdot\mathbf u_k)$; that factor is also $\partial r/\partial d$, kept for the gradient
+4. A hit near a cell's edge can leave the cell when the element moves: then the sub-ray misses this element. Step 9 shows what that does to the likelihood
+5. Each entry: element, sub-ray mask, range per sub-ray, mean range, mean $\partial r/\partial d$, cosine of incidence; sorted front to back
+
+On all 57,600 firings, against the lab's:
+
+```{python}
+B._init(P_l, off_l, pl_l, o_l, u_l, None)                                            # the lab's module state, for the check
+cr, cr_l = crossings(o, u, tr["d"]), B.crossings(o_l, u_l, tr_l["d"])
+same = all(len(a_) == len(b_) and all(x[0] == y[0] and np.array_equal(x[1], y[1]) and np.array_equal(x[2], y[2]) and x[3:] == y[3:]
+                                      for x, y in zip(a_, b_)) for a_, b_ in zip(cr, cr_l))
 m = np.array([len(c) for c in cr])
-print({k: int((m == k).sum()) for k in range(7)})
-print("skipped (more than", B.MMAX, "elements):", int((m > B.MMAX).sum()))
+print(f"identical to the lab's crossings on every firing: {same}")
+print("firings by number of elements crossed:", {k: int((m == k).sum()) for k in range(7)}, " skipped (more than", MMAX, "):", int((m > MMAX).sum()))
 ```
 
-## Step 2. One firing, every existence pattern {#ch23-step-firing}
+## Step 3. Write the likelihood of one firing {#ch23-step-firing}
+
+Given which of its elements exist, $\mathbf z$, a firing's events (no echo, one range, or two) still depend on four hidden things, all summed out exactly: whether a foreground object stands in front of the first element and where (one of 8 equally likely ranges, probability `pf`), which returns are detected, how the detected pulses merge into echoes, and whether a clutter detection is added (probability `pc`). The signal of each existing element is its backscatter, times the cosine of incidence, over $r^2$, times the share of the cone's sub-rays that reach it, each weakened by the two-way transmittance $t^2$ of every existing element in front of it on the same sub-ray (Section 22.7):
+
+```{python}
+def mean_range(p, cs, th):
+    return p * (1 + th["kap"]) + th["off"] + th["cinc"] * (1 / cs - 1)               # <1>
+
+def ret_signals(c, z, fg, th):
+    out = []; a = np.full(K, 1.0 / K); fgT = 1.0
+    if fg is not None:
+        out.append((fg, np.log(BF) - 2 * np.log(fg), 1.0)); fgT = TF * TF            # <2>
+    ex = [x for x, zz in zip(c, z) if zz]
+    for j, m, s, r, _, cs in ex:
+        T = np.full(K, fgT)
+        for j2, m2, s2, *_ in ex:
+            if j2 != j:
+                t2 = expit(th["lt"][j2]); T = np.where(m & m2 & (s2 < s), T * t2 * t2, T)   # <3>
+        out.append((r, th["lb"][j] + np.log(cs) - 2 * np.log(r) + np.log((a * m * T).sum()), cs))
+    return out                                                                       # (range, log signal, cos) per return
+
+def peaks(rs):
+    R = np.array([x[0] for x in rs]); o_ = np.argsort(R); R = R[o_]; cs = np.array([x[2] for x in rs])[o_]
+    if len(R) == 1 or np.all(np.diff(R) > 8 * SP_):                                  # <4>
+        return list(zip(R, cs))
+    pk = Z.echoes(R, np.exp(np.array([x[1] for x in rs]))[o_])
+    return [(float(p), cs[np.argmin(np.abs(R - p))]) for p in pk]
+```
+1. The range error model: scale $\kappa$, offset, and an incidence term (Chapter 24)
+2. A foreground object returns like a dark surface at its range and lets $TF^2$ of the light through, both ways, to everything behind it
+3. Element `j2` dims `j` only on the sub-rays both share and only if it is in front on that sub-ray
+4. Pulses more than $8\sigma_p$ apart cannot merge, and each is its own echo. Otherwise Chapter 22's receiver `Z.echoes` finds the peaks of the summed waveform, which [Chapter 22's hands-on page](../22-the-physical-firing-model/00-hands-on.qmd#ch22-step-merge) wrote
+
+The recording keeps the first and the last echo. The event terms list every way the peaks can explain the reported ranges, with or without a clutter detection whose range is uniform over $[R_\text{min}, R_\text{max}]$:
+
+```{python}
+LU = -np.log(RMAX - RMIN)                                                            # log density of a clutter range
+
+def gauss(rho, p, cs, th):
+    s2 = th["sig"] ** 2; return -0.5 * np.log(2 * np.pi * s2) - 0.5 * (rho - mean_range(p, cs, th)) ** 2 / s2
+
+def event_terms(ob, Pk, th):
+    c, r1, r2 = ob; lc, ln = np.log(th["pc"]), np.log1p(-th["pc"]); m = len(Pk); out = []   # (log density, clutter?)
+    if m == 0:
+        if c == 0: out.append((ln, False))
+        elif c == 1: out.append((lc + LU, True))
+    elif m == 1:
+        if c == 1: out.append((ln + gauss(r1, *Pk[0], th), False))
+        elif c == 2:                                                                 # <1>
+            if r2 > Pk[0][0]: out.append((lc + LU + gauss(r1, *Pk[0], th), True))
+            if r1 < Pk[0][0]: out.append((lc + LU + gauss(r2, *Pk[0], th), True))
+    elif c == 2:
+        both = gauss(r1, *Pk[0], th) + gauss(r2, *Pk[-1], th)
+        out.append((ln + both, False))
+        out.append((lc + np.log((Pk[-1][0] - Pk[0][0]) / (RMAX - RMIN)) + both, True))   # <2>
+        if r1 < Pk[0][0]: out.append((lc + LU + gauss(r2, *Pk[-1], th), True))
+        if r2 > Pk[-1][0]: out.append((lc + LU + gauss(r1, *Pk[0], th), True))
+    return out
+```
+1. One peak, two ranges: the clutter is either behind the peak (the first range is the peak's) or in front of it
+2. Two or more peaks and clutter between the first and last: the recording cannot see it, and its probability is the share of the range interval it can fall in
+
+The firing's table: for every existence pattern, the log-sum over foreground, detection subsets and event terms. Alongside, the posterior expected foreground and clutter flags, which the M-step of Step 6 needs:
+
+```{python}
+def firing(c, ob, th):
+    m = len(c); near = c[0][3] if m else RMAX
+    fgs = [None] + [RMIN + q * (near - RMIN) for q in (np.arange(NQ) + 0.5) / NQ]                  # <1>
+    lpf = [np.log1p(-th["pf"])] + [np.log(th["pf"] / NQ)] * NQ
+    zl = list(product((0, 1), repeat=m)); zs = np.array(zl, bool).reshape(len(zl), m)              # <2>
+    logp, efg, ecl = np.empty(len(zs)), np.zeros(len(zs)), np.zeros(len(zs))
+    for zi, z in enumerate(zs):
+        terms = []
+        for fg, lf in zip(fgs, lpf):
+            rs = ret_signals(c, z, fg, th); zeta = (np.array([x[1] for x in rs]) - np.log(S0)) / SD
+            l1, l0 = log_ndtr(zeta), log_ndtr(-zeta)                                               # <3>
+            for D in product((False, True), repeat=len(rs)):
+                D = np.array(D, bool); det = [x for x, dd in zip(rs, D) if dd]
+                for v, cl in event_terms(ob, peaks(det) if det else [], th):
+                    terms.append((lf + l1[D].sum() + l0[~D].sum() + v, fg is not None, cl))
+        if not terms:
+            logp[zi] = -np.inf; continue                                                           # <4>
+        lw = np.array([t_[0] for t_ in terms]); logp[zi] = logsumexp(lw); w_ = np.exp(lw - logp[zi])  # <5>
+        efg[zi] = w_ @ np.array([t_[1] for t_ in terms]); ecl[zi] = w_ @ np.array([t_[2] for t_ in terms])
+    return zs, logp, efg, ecl
+```
+1. The foreground's 8 ranges are spread evenly in front of the nearest element, so they move with it
+2. Patterns in the order of `itertools.product`, element 0 of the firing first. `reshape(len(zl), m)` keeps the shape right for a firing that crosses nothing (one empty pattern)
+3. Detection probability $\Phi(\zeta)$ with $\zeta = (\log S - \log S_0)/s_D$, and its complement, as logarithms: `log_ndtr` stays accurate where $\Phi$ underflows
+4. No way to explain the events with this pattern (for example two ranges and nothing that can return): probability 0
+5. `logsumexp` adds the terms' probabilities without leaving the log domain; the weights `w_` are the posterior over the hidden terms given the pattern
+
+A known answer by hand: a firing that crosses nothing and reports nothing. Either there is no foreground and no clutter, or a foreground object at one of 8 ranges in front of $R_\text{max}$ is not detected, and no clutter:
+
+$$p(\text{no echo}) = (1-p_c)\Big[(1 - p_f) + \frac{p_f}{8}\sum_{q} \Phi\big(-\zeta(r_q)\big)\Big], \qquad \zeta(r) = \frac{\log(BF / r^2) - \log S_0}{s_D}.$$
+
+```{python}
+from scipy.stats import norm
+th = dict(d=tr["d"], lb=tr["lb"], lt=tr["lt"], **TRUTH)
+rq = RMIN + (np.arange(NQ) + 0.5) / NQ * (RMAX - RMIN)
+hand = (1 - th["pc"]) * ((1 - th["pf"]) + th["pf"] / NQ * norm.cdf(-(np.log(BF / rq**2) - np.log(S0)) / SD).sum())
+print(f"no element, no echo: by hand {np.log(hand):.12f}, your firing {firing([], (0, 0.0, 0.0), th)[1][0]:.12f}")
+```
+
+## Step 4. Write the generator {#ch23-step-gen}
+
+Generator 1 draws each firing's events from the model itself, so that the fit is tested where the truth is exactly the model. It draws in a fixed order from one generator (foreground, each return's detection, each echo's range noise, clutter), the same order as the lab's, so the same seed gives the same events:
+
+```{python}
+def simulate(cr, th, z, rng):
+    obs = []
+    for c in cr:
+        c = c[:MMAX]; zz = [bool(z[x[0]]) for x in c]; near = c[0][3] if c else RMAX
+        fg = RMIN + (rng.integers(NQ) + 0.5) / NQ * (near - RMIN) if rng.random() < th["pf"] else None   # <1>
+        rs = ret_signals(c, zz, fg, th)
+        det = [x for x in rs if rng.random() < np.exp(log_ndtr((x[1] - np.log(S0)) / SD))]
+        rep = [mean_range(p, cs, th) + rng.normal(0, th["sig"]) for p, cs in (peaks(det) if det else [])]
+        if rng.random() < th["pc"]:
+            rep.append(rng.uniform(RMIN, RMAX) + rng.normal(0, th["sig"]))
+        rep = sorted(rep)
+        obs.append((0, 0.0, 0.0) if not rep else (1, rep[0], 0.0) if len(rep) == 1 else (2, rep[0], rep[-1]))   # <2>
+    return obs
+
+rng = np.random.default_rng(2300); scene(rng); obs = simulate(cr, th, tr["z"], rng)                  # <3>
+rng = np.random.default_rng(2300); B.scene(rng); obs_l = B.simulate(o_l, u_l, th, tr["z"], rng)
+print(f"your events identical to the lab's: {obs == obs_l}")
+print("firings with no / one / two echoes:", np.bincount([c for c, *_ in obs], minlength=3).tolist())
+```
+1. Python evaluates the condition first, so `rng.random()` is drawn before `rng.integers`; writing it as an `if` block with the draws in the other order would give other events from the same seed
+2. The recording keeps first and last: three echoes report as two
+3. The events are drawn from the same generator right after the scene, as the lab does
+
+Your events are the lab's to the bit, so every check below runs on the data the lab draws from this seed.
+
+## Step 5. One firing, every existence pattern {#ch23-step-one}
 
 Take a firing that passes the glass and reports two echoes. Its cone crosses three elements: the glass, a stone-wall element at the edge of the window, and the room wall behind.
 
@@ -60,61 +294,99 @@ c = cr[f]
 print("events:", [round(float(v), 3) for v in obs[f]])
 print("elements:", [(x[0], names[pl[x[0]]], round(x[3], 2)) for x in c])
 print("true existence:", [bool(tr["z"][x[0]]) for x in c])
-```
-
-The first number is the echo count and the next two are the ranges. 14.46 m is the room wall. 1.15 m is nothing in the scene: a foreground object or clutter, which the model allows with probabilities `pf` and `pc`. `B.firing` returns the log-probability of these events for each of the $2^3$ patterns $z$ of which elements exist. It sums out the foreground position, the detection of each return and the clutter, exactly. With a prior existence probability of 0.9 per element, the posterior over patterns is the prior times the likelihood, normalised:
-
-```{python}
-zs, logp, per = B.firing(c, obs[f], th, True)
+zs, logp, _, _ = firing(c, obs[f], th)
+zs_l, logp_l, per = B.firing(cr_l[f], obs_l[f], th, True)                               # the lab's, with its gradients
+print(f"your table vs the lab's: largest difference {np.abs(logp - logp_l).max():.1e}")
 prior = np.prod(np.where(zs, 0.9, 0.1), axis=1)
 post = prior * np.exp(logp); post /= post.sum()
 for z, lp, pr, po in zip(zs.astype(int).tolist(), logp, prior, post):
     print(z, f"log p {lp:8.3f}   prior {pr:.3f}   posterior {po:.4f}")
 ```
 
+The first number is the echo count and the next two are the ranges. 14.46 m is the room wall. 1.15 m is nothing in the scene: a foreground object or clutter. With a prior existence probability of 0.9 per element, the posterior over patterns is the prior times the likelihood, normalised.
+
 Predict before you read the table: the stone-wall element is in the window's hole, so its true $z$ is 0. Every pattern with $z = 1$ for it should be nearly impossible, whatever the prior says. It is. Six patterns share the same value, −10.525. In each of them nothing can return the 14.46 m echo: either there is no room wall, or an opaque stone-wall element stands in front of it. The glass, $z = (1,0,1)$, takes 0.877. Without the glass, $(0,0,1)$ keeps 0.123, because the glass lets 81 % of the light through both ways (its true transmittance is 0.9), so the room wall's echo looks almost the same either way.
 
-## Step 3. Write the bound and the existence step {#ch23-step-eps}
+## Step 6. One E-step and the closed-form M-steps {#ch23-step-em}
 
-Step 2 used a fixed prior of 0.9 per element. In the fit, each element's existence has its own factor $q(z_j) = \text{Bernoulli}(\varepsilon_j)$, and the bound (Section 23.2) is
+The fit alternates an E-step, which computes every firing's table, with M-steps that move the parameters. The whole fit, 150 iterations over 57,600 firings, is the lab's. Here it runs on a slice that your Python E-step covers in well under a minute: the firings from the middle position whose azimuth lies within 20° of straight ahead, at the glass and the walls.
+
+```{python}
+import time
+pos_mid = np.all(o == [6.0, 10.0, 1.5], axis=1); az = np.degrees(np.arctan2(u[:, 1], u[:, 0]))
+sl = np.nonzero(pos_mid & (np.abs(az) <= 20))[0]
+print(f"{len(sl):,} firings in the slice")
+
+def estep(th, eps, idx):
+    tables, Efg, Ecl, n = [], 0.0, 0.0, 0
+    crs = crossings(o[idx], u[idx], th["d"])                                          # <1>
+    for f_, c_ in zip(idx, crs):
+        if len(c_) > MMAX:
+            continue
+        js = np.array([x[0] for x in c_], np.int64); zs_, lp_, efg_, ecl_ = firing(c_, obs[f_], th)
+        q = np.prod(np.where(zs_, eps[js], 1 - eps[js]), axis=1)                      # <2>
+        tables.append((js, lp_)); Efg += q @ efg_; Ecl += q @ ecl_; n += 1
+    return tables, Efg, Ecl, n
+```
+1. The crossings depend on the offsets $d$, so they are recomputed whenever the E-step runs
+2. $q(\mathbf z)$ over the firing's patterns; the expected flags are averaged over it
+
+The bound (Section 23.2) adds, to the tables averaged over $q$, the prior and the entropy of each element's existence factor $q(z_j) = \text{Bernoulli}(\varepsilon_j)$:
 
 $$
 \mathcal L = \sum_f \sum_{\mathbf z} q(\mathbf z)\, \log p(E_f \mid \mathbf z, \theta) + \sum_j \Big( \log \tfrac12 + H(\varepsilon_j) \Big),
 \qquad H(\varepsilon) = -\varepsilon \log \varepsilon - (1 - \varepsilon) \log (1 - \varepsilon).
 $$
 
-The E-step gives, for every firing $f$, the elements it crosses and the table $\log p(E_f \mid \mathbf z, \theta)$ over their patterns, the `logp` of Step 2. Plumbing: the lab's compiled E-step (`labs/ch23/fast.py`, checked against `B.firing` by its check F1) makes those tables for all firings at the true parameters, with the lab's start of $\varepsilon_j = 0.9$.
-
-```{python}
-import itertools
-eps0 = np.full(len(th["d"]), 0.9)
-E = B._chunk((0, len(o), th, eps0, False))
-tables = E["tables"]
-active = np.zeros(len(eps0), bool)
-for js, _ in tables:
-    active[js] = True
-print(f"{len(tables):,} firings with a table, {E['skipped']} skipped; {active.sum():,} of {len(eps0):,} elements reached")
-```
-
-The patterns of a table are in the order of `itertools.product((0, 1), repeat=m)`, element 0 of the firing first. Now the bound:
-
 ```{python}
 def patterns(m):
-    return np.array(list(itertools.product((0, 1), repeat=m)), bool)
+    zl_ = list(product((0, 1), repeat=m)); return np.array(zl_, bool).reshape(len(zl_), m)
 
 def bound(tables, eps):
     L = 0.0
-    for js, logp in tables:
+    for js, logp_ in tables:
         q = np.prod(np.where(patterns(len(js)), eps[js], 1 - eps[js]), axis=1)    # <1>
         ok = q > 0
-        L += (q[ok] * logp[ok]).sum()                                             # <2>
+        L += (q[ok] * logp_[ok]).sum()                                            # <2>
     e = np.clip(eps, 1e-300, 1 - 1e-16)
     return L + (np.log(0.5) - e * np.log(e) - (1 - e) * np.log1p(-e)).sum()
-
-print(f"your bound {bound(tables, eps0):.6f}   the lab's {B.bound_from_tables(tables, eps0):.6f}")
 ```
-1. $q(\mathbf z) = \prod_j \varepsilon_j^{z_j}(1 - \varepsilon_j)^{1 - z_j}$, one value per pattern.
-2. A pattern with $q = 0$ is skipped: its `logp` may be $-\infty$, and $0 \times (-\infty)$ is NaN.
+1. $q(\mathbf z) = \prod_j \varepsilon_j^{z_j}(1 - \varepsilon_j)^{1 - z_j}$, one value per pattern
+2. A pattern with $q = 0$ is skipped: its `logp` may be $-\infty$, and $0 \times (-\infty)$ is NaN
+
+The M-step for the foreground and clutter probabilities has a closed form: each is the expected number of firings that had one, over the number of firings. Start them at the lab's start values, 0.1 and 0.05 (the truth is 0.05 and 0.01), keep every other parameter at the truth and every $\varepsilon_j$ at the lab's start of 0.9, and run three E/M rounds. The first E-step is checked against the lab's E-step (its compiled engine, `B._chunk`) on the same firings:
+
+```{python}
+eps0 = np.full(len(tr["d"]), 0.9)
+th_em = dict(th, pf=0.1, pc=0.05)
+B._init(P_l, off_l, pl_l, o_l[sl], u_l[sl], [obs_l[f_] for f_ in sl])
+t0 = time.time()
+for rnd in range(3):
+    tables, Efg, Ecl, n = estep(th_em, eps0, sl)
+    if rnd == 0:
+        t_e = time.time() - t0; E_l = B._chunk((0, len(sl), th_em, eps0, True))
+        print(f"E-step vs the lab's: bound {bound(tables, eps0):.6f} (lab {E_l['L'] + bound([], eps0):.6f}); "
+              f"E[foreground] {Efg:.6f} (lab {E_l['fg']:.6f}), E[clutter] {Ecl:.6f} (lab {E_l['cl']:.6f}), firings {n} (lab {E_l['n']})")
+    print(f"round {rnd}: pf {th_em['pf']:.4f}, pc {th_em['pc']:.4f}, bound {bound(tables, eps0):10.3f}")
+    th_em = dict(th_em, pf=Efg / n, pc=Ecl / n)                                       # <1>
+print(f"after 3 M-steps: pf {th_em['pf']:.4f}, pc {th_em['pc']:.4f} (truth {TRUTH['pf']}, {TRUTH['pc']}); one E-step took {t_e:.0f} s")
+```
+1. The closed form. The lab's `_globals` does the same with its step size at 1
+
+Your E-step gives the lab's bound and expected counts to every printed decimal, on the same 4,280 firings (8 of the 4,288 cross more than 5 elements and are skipped). The bound rises with every M-step, as it must. But the probabilities move away from the truth, not towards it: after three rounds the foreground probability is 0.111 and the clutter probability 0.117, against 0.05 and 0.01.
+
+One explanation is the existence held at 0.9 for every element, including the stone-wall elements in the window's hole: an echo the model cannot place on an existing surface is then cheapest to explain as foreground or clutter. The test, with its rule written before the run: repeat the three rounds with existence set near the truth (0.99 where an element exists, 0.01 where it does not). If the fixed existence is the cause, both probabilities fall towards the truth instead of rising.
+
+```{python}
+eps_true = np.where(tr["z"], 0.99, 0.01); th_t = dict(th, pf=0.1, pc=0.05)
+for rnd in range(3):
+    tables_t, Efg, Ecl, n = estep(th_t, eps_true, sl)
+    print(f"round {rnd}: pf {th_t['pf']:.4f}, pc {th_t['pc']:.4f}, bound {bound(tables_t, eps_true):10.3f}")
+    th_t = dict(th_t, pf=Efg / n, pc=Ecl / n)
+print(f"after 3 M-steps with existence near the truth: pf {th_t['pf']:.4f}, pc {th_t['pc']:.4f}")
+```
+
+The test supports it: with existence near the truth, the foreground probability falls from 0.1 to 0.053 and the clutter probability from 0.05 to 0.016 in three rounds, and the bound sits more than 15,000 higher. The clutter probability is still 61 % above its true 0.01 on this slice of 4,280 firings; whether that is the slice's sampling spread or something else was not tested. The lab's fit holds existence fixed for its first 10 iterations while it moves the globals (Step 10); what that does to the globals in those iterations was not tested here.
 
 The bound is linear in each $\varepsilon_j$ separately, so with the others fixed its best $\varepsilon_j$ has a closed form:
 
@@ -125,15 +397,15 @@ $$
 Updating every element at once is not guaranteed to raise the bound, because elements that share a firing interact. So the joint step is halved in logit space until the bound does not fall:
 
 ```{python}
-from scipy.special import expit, logit
+from scipy.special import logit
 
 def eps_step(tables, eps, active):
     A = np.zeros(len(eps))
-    for js, logp in tables:
-        zs = patterns(len(js)); q = np.where(zs, eps[js], 1 - eps[js])
+    for js, logp_ in tables:
+        zs_ = patterns(len(js)); q = np.where(zs_, eps[js], 1 - eps[js])
         for k, j in enumerate(js):
             q_others = np.prod(np.delete(q, k, axis=1), axis=1)                       # <1>
-            A[j] += (q_others[zs[:, k]] * logp[zs[:, k]]).sum() - (q_others[~zs[:, k]] * logp[~zs[:, k]]).sum()
+            A[j] += (q_others[zs_[:, k]] * logp_[zs_[:, k]]).sum() - (q_others[~zs_[:, k]] * logp_[~zs_[:, k]]).sum()
     L0, lo = bound(tables, eps), logit(np.clip(eps, 1e-300, 1 - 1e-16))
     target = np.where(active, np.clip(A, -700, 700), lo)                              # <2>
     for h in range(13):
@@ -142,26 +414,29 @@ def eps_step(tables, eps, active):
             return new, h
     return eps, 13
 ```
-1. $q_{-j}$: the probability of the other elements' part of each pattern, with element $j$'s own factor left out.
-2. Elements no firing reaches keep their value. The clip keeps `expit` away from overflow.
-3. $h = 0$ is the full coordinate-ascent step; each further $h$ halves it in logit space.
+1. $q_{-j}$: the probability of the other elements' part of each pattern, with element $j$'s own factor left out
+2. Elements no firing reaches keep their value. The clip keeps `expit` away from overflow
+3. $h = 0$ is the full coordinate-ascent step; each further $h$ halves it in logit space
 
-Check one step against the lab's `B.eps_step` from the same start:
+Check one step against the lab's `B.eps_step`, on the tables of the last E-step:
 
 ```{python}
+active = np.zeros(len(eps0), bool)
+for js, _ in tables:
+    active[js] = True
 eps1, h1 = eps_step(tables, eps0, active)
 eps1_lab, L1_lab, h1_lab = B.eps_step(tables, eps0, active)
-print(f"halvings: yours {h1}, the lab's {h1_lab}; largest difference in eps {np.abs(eps1 - eps1_lab).max():.1e}")
+print(f"{active.sum()} elements reached; halvings: yours {h1}, the lab's {h1_lab}; largest difference in eps {np.abs(eps1 - eps1_lab).max():.1e}")
 print(f"bound {bound(tables, eps0):.3f} -> {bound(tables, eps1):.3f} (the lab's {L1_lab:.3f})")
 ```
 
-Your bound and the lab's agree to the sixth decimal, −7,353.913664, and your existence step is the lab's exactly: no halving needed, and the same $\varepsilon_j$ in every element. One step lifts the bound from −7,353.914 to 69,136.151.
+Your existence step is the lab's exactly on the slice's 370 reached elements: no halving, the same $\varepsilon_j$ in every element. One step lifts the bound from −10,838.5 to 5,242.5. The lab holds existence fixed for the first 10 iterations of its fit and then runs this step at every iteration (Step 10).
 
-## Step 4. Your turn: does existence come back? {#ch23-step-eps-turn}
+## Step 7. Your turn: does existence come back? {#ch23-step-eps-turn}
 
-Repeat your existence step 10 times, with the tables fixed at the true parameters, and compare each element's $\varepsilon_j$ with its true existence `tr["z"]`: call it recovered when $\varepsilon_j > 0.5$ exactly where $z_j = 1$. Count only reached elements.
+Repeat your existence step 10 times, with the tables of the slice fixed, and compare each element's $\varepsilon_j$ with its true existence `tr["z"]`: call it recovered when $\varepsilon_j > 0.5$ exactly where $z_j = 1$. Count only reached elements.
 
-Predict first: with every other parameter at its true value, will more than 95 % of the reached elements be recovered?
+Predict first: with every other parameter close to its true value, will more than 95 % of the reached elements be recovered?
 
 ```python
 eps = eps0.copy()
@@ -189,25 +464,26 @@ print("wrong, by material:", {names[k]: int(v) for k, v in enumerate(np.bincount
 reach = np.zeros(len(eps), int)
 for js, _ in tables:
     reach[js] += 1
-print(f"of the {wrong.sum()} wrong: truly existing {int(tr['z'][wrong].sum())}; at eps = 0.5 (to 1e-6) {np.sum(np.abs(eps[wrong] - 0.5) < 1e-6)}; "
-      f"median firings reaching them {np.median(reach[wrong]):.0f}, against {np.median(reach[right]):.0f} for the recovered")
+if wrong.any():
+    print(f"of the {wrong.sum()} wrong: truly existing {int(tr['z'][wrong].sum())}; at eps = 0.5 (to 1e-6) {np.sum(np.abs(eps[wrong] - 0.5) < 1e-6)}; "
+          f"median firings reaching them {np.median(reach[wrong]):.0f}, against {np.median(reach[right]):.0f} for the recovered")
 ```
 
-The bound never fell and stopped rising after four steps, at 70,402.8; by the last step no halving of the step raised it, so $\varepsilon$ kept its value. 1,160 of the 1,446 reached elements came back (80.2 %), below the 95 % of the prediction. All 286 wrong ones truly exist, 255 of them ground elements, and 202 sit at $\varepsilon = 0.5$. That is where the step puts an element whose evidence sums to a logit of 0: given the other elements, the firings that reach it are as likely with it as without it. The wrong elements are reached by a median of 4 firings, against 20 for the recovered. Ten steps did not move them, and why their firings carry no evidence, element by element, is not tested on this page.
+The bound never fell and had stopped rising by the second step, at 5,493.9; by the last step no halving of the step raised it, so $\varepsilon$ kept its value. 290 of the 370 reached elements came back (78.4 %), below the 95 % of the prediction. All 80 wrong ones truly exist: 41 ground elements, 23 glass and 16 room wall, and 56 of them sit at $\varepsilon = 0.5$. That is where the step puts an element whose evidence sums to a logit of 0: given the other elements, the firings that reach it are as likely with it as without it. The wrong elements are reached by a median of 5 firings, against 10 for the recovered. Why the firings of these elements carry no evidence, element by element, is not tested on this page.
 
 :::
 
-## Step 5. A gradient against finite differences {#ch23-step-gradient}
+## Step 8. A gradient against finite differences {#ch23-step-gradient}
 
-The M-step needs $\partial L/\partial d$ for every element's offset. The lab derives it by hand (Section 23.3). Check one, the glass offset, against a central difference:
+The M-steps for the offsets, backscatters and transmittances are Newton steps that need $\partial L/\partial d$ and its kin for every element. The lab derives them by hand (Section 23.3) and returns them from its `firing` (the `per` of Step 5). Check one, the glass offset, against a central difference of your own `crossings` and `firing`:
 
 ```{python}
 j, h = c[0][0], 1e-6
 
 def L_of(dj):
     d2 = th["d"].copy(); d2[j] = dj
-    c2 = B.crossings(o[[f]], u[[f]], d2)[0]
-    z2, lp2, _ = B.firing(c2, obs[f], dict(th, d=d2), False)
+    c2 = crossings(o[[f]], u[[f]], d2)[0]
+    z2, lp2, _, _ = firing(c2, obs[f], dict(th, d=d2))
     return float((np.prod(np.where(z2, 0.9, 0.1), axis=1) * lp2).sum())
 
 analytic = sum(q * pz[0].get(("d", j), 0.0) for q, pz in zip(prior, per))
@@ -215,7 +491,9 @@ numeric = (L_of(th["d"][j] + h) - L_of(th["d"][j] - h)) / (2 * h)
 print(f"analytic {analytic:.6f}   numeric {numeric:.6f}")
 ```
 
-## Step 6. Where the likelihood jumps {#ch23-step-jump}
+The lab's hand-derived gradient and the central difference of your own functions agree to the six printed decimals, −4.747957.
+
+## Step 9. Where the likelihood jumps {#ch23-step-jump}
 
 The full run's check B2 failed on one parameter out of 60. The cause test found the reason, and it fits in one firing. An element moves along its normal by its offset $d$; a sub-ray belongs to it only while the sub-ray's hit point lies inside the element's 0.5 m cell. Firing 56 and ground element 526 were found by scanning every seventh firing for one whose sub-rays change cell when an element it crosses moves by 5 mm either way. Move that element through a range of offsets and count its sub-rays:
 
@@ -227,8 +505,8 @@ print("firing", f2, "element", j2, names[pl[j2]], "events", [round(float(v), 3) 
 s_grid = np.linspace(-0.005, 0.005, 201); Ls, inside = [], []
 for s in s_grid:
     d2 = th["d"].copy(); d2[j2] += s
-    c2 = B.crossings(o[[f2]], u[[f2]], d2)[0]
-    z2, lp2, _ = B.firing(c2, obs[f2], dict(th, d=d2), False)
+    c2 = crossings(o[[f2]], u[[f2]], d2)[0]
+    z2, lp2, _, _ = firing(c2, obs[f2], dict(th, d=d2))
     Ls.append(float((np.prod(np.where(z2, 0.9, 0.1), axis=1) * lp2).sum()))
     inside.append(sum(int(x[1].sum()) for x in c2 if x[0] == j2))
 Ls, inside = np.array(Ls), np.array(inside)
@@ -252,11 +530,11 @@ print("analytic, same firings:", round(d["analytic_without_jumps"], 6))
 
 B2 stays failed, as written before the run. The cause is a property of the model, and the gradient code is right where the bound is smooth.
 
-## Predict before you run step 7
+## Predict before you run step 10
 
 The bound at the true parameters is 71,447 in the smoke scene. A maximum of the bound is at least that high, since the truth is one of the points the search can reach. Will a fit started from the data reach it?
 
-## Step 7. Where the search stops {#ch23-step-search}
+## Step 10. Where the search stops {#ch23-step-search}
 
 ```{python}
 #| label: fig-ch23-hands-bound

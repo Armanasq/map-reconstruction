@@ -139,17 +139,29 @@ print(f"64 + 64, median of 20 draws: opacity error {np.median(e[:, 0]):.1e}, dep
 
 ## Step 3. The benchmark's splits {#ch35-step-splits}
 
+The frames are read by the `frames` function you wrote on the [Chapter 34 page](../34-multi-view-stereo/00-hands-on.qmd#ch34-step-poses) (plumbing here; the lab's copy is the same code, and it flips the OpenGL camera axes of the file into OpenCV's). The benchmark names each image `train_...` or `eval_...`. The lab splits them three ways: every training image whose index, counted in path order, ends in 5 is held out as an in-sequence test image, the rest train, and the `eval` images are the out-of-sequence test.
+
 ```{python}
 from labs.ch35 import nvs
 from collections import Counter
 
-fr = nvs.frames(); sp = nvs.split(fr); t0 = min(f["t"] for f in fr)
+def split(fr):
+    tr = [f for f in fr if f["kind"] == "train"]                                  # <1>
+    return dict(train=[f for i, f in enumerate(tr) if i % 10 != 5],
+                in_seq=[f for i, f in enumerate(tr) if i % 10 == 5],               # <2>
+                out_seq=[f for f in fr if f["kind"] == "eval"])
+
+fr = nvs.frames(); sp = split(fr); t0 = min(f["t"] for f in fr)
+sp_lab = nvs.split(fr)
+print("your split vs the lab's:", {k: [f["path"] for f in sp[k]] == [f["path"] for f in sp_lab[k]] for k in sp})
 for k, v in sp.items():
     ts = [f["t"] - t0 for f in v]
     print(f"{k:8s} {len(v):4d} images, cameras {dict(sorted(Counter(f['cam'] for f in v).items()))}, "
           f"{min(ts):6.1f} to {max(ts):6.1f} s")
 f = fr[0]; print(f"image size {f['w']} x {f['h']}, focal length {f['K'][0, 0]:.1f} px")
 ```
+1. `frames` returns the images sorted by path, that is camera by camera and in time within a camera, so the held-out images are spread over the walk and over the cameras
+2. One in ten, at index 5 of every ten rather than 0, so that the very first image of each camera stays in training
 
 The 626 training images and the 69 in-sequence test images come from the same first 212 s, every tenth training image held out. The 312 out-of-sequence images come from the 142 s after it, a stretch of the walk from which no training image is taken. The three cameras contribute almost equally to every set.
 
@@ -175,6 +187,30 @@ print(f"training: {s + 1} steps in {sec:.0f} s, last batch {-10 * np.log10(l):.2
 ```
 
 In sequence the field reaches 18.23 dB, 2.87 dB below nerfacto; out of sequence 13.88 dB, 6.41 dB below. Single images range from 12.99 to 23.73 dB in sequence, so a set's mean hides a spread of 10 dB. The last training batch fitted at 23.64 dB: the field reproduces its training rays about 5 dB better than the held-out images.
+
+PSNR is the score the table reports. For images with values in $[0, 1]$ it is $-10\log_{10}$ of the mean squared difference over all pixels and channels; 0.01 of RMS error, one per cent of the range, gives 40 dB, and every halving of the RMS error adds 6.02 dB.
+
+```{python}
+def psnr(a, b):
+    a, b = np.asarray(a, np.float64), np.asarray(b, np.float64)                  # <1>
+    return float(-10 * np.log10(np.mean((a - b) ** 2)))
+
+z = np.zeros((4, 4, 3)); print(f"tiny input: RMS 0.01 gives {psnr(z, z + 0.01):.4f} dB, RMS 0.005 gives {psnr(z, z + 0.005):.4f} dB")
+```
+1. In `uint8`, `a - b` would wrap around below 0 and the error would be garbage; work in floats scaled to $[0, 1]$
+
+The course keeps reduced JPEG copies of one in-sequence and one out-of-sequence render with their photographs. Score them with your `psnr`, and compare with the lab's score of the same two images at full size, before compression:
+
+```{python}
+from PIL import Image
+rows = {k: r[k]["rows"][1] for k in ("in_seq", "out_seq")}
+for k in ("in_seq", "out_seq"):
+    a_ = np.asarray(Image.open(f"docs/assets/ch35/{k}_1.jpg"), np.float64) / 255; b_ = np.asarray(Image.open(f"docs/assets/ch35/{k}_1_gt.jpg"), np.float64) / 255
+    print(f"{k:8s} {rows[k]['path']}: your PSNR on the {a_.shape[1]} x {a_.shape[0]} copies {psnr(a_, b_):.2f} dB; "
+          f"the lab's at full size {rows[k]['psnr']:.2f} dB, with nvs.psnr on the copies {nvs.psnr(a_, b_):.2f} dB")
+```
+
+The tiny input gives 40.0000 and 46.0206 dB, as the formula says. On the course's copies your `psnr` and the lab's agree to the second decimal (20.49 and 15.83 dB). Both sit 0.2 to 0.3 dB above the lab's full-size scores of the same images (20.19 and 15.60 dB): the copies are halved in each direction and JPEG-compressed, which smooths both images. Which of the two raises the score was not tested.
 
 ```{python}
 #| label: fig-ch35-hands-views

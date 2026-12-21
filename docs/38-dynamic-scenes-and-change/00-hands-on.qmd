@@ -8,7 +8,7 @@ subtitle: "Chapter 38 · Dynamic scenes and change"
 exec(open("../_setup.py").read())
 ```
 
-This page builds the chapter's one instrument from a single sweep, tests it on one sweep 20 s later, puts a synthetic walker into the first sweep to see what the test makes of it, and ends with the lab's numbers for the whole walk. Every output below was printed by the cell above it on the course machine.
+This page builds the chapter's one instrument from a single sweep, tests it on one sweep 20 s later, puts a synthetic walker into the first sweep to see what the test makes of it, and ends with the lab's numbers for the whole walk. You write the sweep loader, the range image, the test, and the walker; each is checked on an input whose answer is known by construction, and then against the lab's version in `labs/ch38/change.py`. Every output below was printed by the cell above it on the course machine.
 
 ```{mermaid}
 flowchart LR
@@ -21,18 +21,33 @@ flowchart LR
 
 ## Step 1. Load two sweeps {#ch38-step-load}
 
-Plumbing first: read the reference trajectory, pick a sweep 200 s into the walk (A) and one 20 s later (B), and de-skew both into the site frame. `C.sweep` returns each sweep's points `p`, their ring numbers, and the sensor's position `o_mid` and orientation `R` at the middle of the sweep. Nothing in this cell is the method; it only gets the data ready.
+Plumbing first: read the reference trajectory, pick a sweep 200 s into the walk (A) and one 20 s later (B), and de-skew both into the site frame with the per-return poses of the [Chapter 14 page](../14-motion-distortion-and-de-skewing/00-hands-on.qmd) (`SP.deskew`, ranges up to 30 m). The second copy of an identical dual-return pair is dropped as on the [Chapter 11 page](../11-reading-the-data-correctly/00-hands-on.qmd). What this chapter adds is one pose per sweep: the sensor's position `o_mid` and orientation `R` at the sweep's median time, which define the sweep's range image in the next step.
 
 ```{python}
 from labs.ch38 import change as C
 from recon3d import spires as SP
 
 ts, T = SP.tum(SP.seq_dir("kb04") / "processed/trajectory/gt-tum.txt"); S = SP.Sweeps("kb04")
+
+def sweep(i):
+    a = S[int(i)]
+    d = SP.deskew(a, ts, T, rmax=30.0)                                   # <1>
+    keep = ~SP.dual_duplicate_mask(a)[d["keep"]]                         # <2>
+    p, o, t, ring = d["p"][keep], d["o"][keep], d["t"][keep], d["ring"][keep]
+    tm = float(np.median(t))
+    Gm = SP.interp(ts, T, [tm])[0] @ SP.T_BASE_LIDAR                     # <3>
+    return dict(p=p, o=o, t=t, ring=ring, tm=tm, o_mid=Gm[:3, 3], R=Gm[:3, :3])
+
 C._G.update(S={"kb04": S}, traj={"kb04": (ts, T)}, t0={"kb04": float(S.t[0])})
 ia = int(np.searchsorted(S.t, S.t[0] + 200)); ib = int(np.searchsorted(S.t, S.t[ia] + 20))
-A, B = C.sweep("kb04", ia), C.sweep("kb04", ib)
+A, B = sweep(ia), sweep(ib)
+lab = C.sweep("kb04", ia)
+print(f"your sweep vs the lab's: points identical {np.array_equal(A['p'], lab['p'])}, pose identical {np.array_equal(A['R'], lab['R'])}")
 print(f"sweep A: {len(A['p']):,} points; sweep B: {len(B['p']):,} points; B's sensor at {np.round(B['o_mid'], 1)} m")
 ```
+1. Each return placed in the world with the pose at its own time stamp; `d["keep"]` says which rows of the raw sweep survived the range cut
+2. The duplicate mask is computed on the raw sweep, so it is indexed with `d["keep"]` to line it up with the de-skewed rows
+3. World from LiDAR at the median time. The median, not the mean, so that a sweep with a gap in its time stamps still gets a time inside the sweep
 
 ## Step 2. Write the range image {#ch38-step-image}
 
@@ -59,6 +74,14 @@ def az_cell(az):
 2. The clip guards against rounding pushing $v_z / r$ just past ±1, which would give NaN
 3. Azimuth from −π..π becomes a cell 0..599. The `% NAZ` folds the single value exactly at +π back to cell 0
 
+A point straight along the sensor's $y$ axis, 2 m away, is a known answer: azimuth 90°, elevation 0, range 2 m, and its azimuth cell is $\lfloor(\pi/2 + \pi)/(2\pi/600)\rfloor = 450$.
+
+```{python}
+az, el, r = to_sensor(np.array([[0.0, 2.0, 0.0]]), np.zeros(3), np.eye(3))
+print(f"az {np.degrees(az[0]):.1f} deg, el {np.degrees(el[0]):.1f} deg, r {r[0]:.1f} m, cell {az_cell(az)[0]}; "
+      f"az = +pi goes to cell {az_cell(np.array([np.pi]))[0]}, az = -pi to cell {az_cell(np.array([-np.pi]))[0]}")
+```
+
 Each image cell is a (ring, azimuth cell) pair and keeps the nearest return that falls in it: a farther return in the same cell is behind something and says nothing about the space in front. Sorting by cell and then by range puts each cell's nearest return first.
 
 ```{python}
@@ -69,11 +92,15 @@ def build_image(p, ring, o, R):
     cs = cell[order]; first = np.r_[True, cs[1:] != cs[:-1]]   # <2>
     return dict(cell=cs[first], r=r[order][first], el=el[order][first])
 
+toy = build_image(np.array([[5.0, 0, 0], [3.0, 0.01, 0], [8.0, 0, 0.0]]), np.array([7, 7, 7]), np.zeros(3), np.eye(3))
+print(f"tiny input, three returns in one cell at 5, 3 and 8 m: the cell keeps {toy['r'][0]:.7f} m")
 im = build_image(B["p"], B["ring"], B["o_mid"], B["R"])
 print(f"{len(im['cell']):,} of {64 * NAZ:,} cells hold a return ({len(im['cell']) / (64 * NAZ):.0%})")
 ```
 1. `np.lexsort` sorts by the last key first: by cell, then by range within a cell
 2. `first` marks the first entry of each run of equal cells, which after the sort is the nearest return
+
+The tiny input puts three returns in one cell, at (5, 0, 0), (3, 0.01, 0) and (8, 0, 0); the cell keeps 3.0000167 m, the range of the second.
 
 ```{python}
 #| label: fig-ch38-hands-image
@@ -131,6 +158,22 @@ def classify(im, q, o, R):
 3. Only rings within 3° of a point are candidates; the loop runs over at most 64 rings, each step vectorised over the points
 4. `searchsorted` finds where the cell would sit in the sorted list; `im["cell"][j] == c` says whether it is really there, that is, whether the cell holds a return
 
+A known answer by construction: take returns that B itself kept as the nearest of their cell, and place query points along the same rays, 1 m short of the return, at the return, and 1 m beyond it. From B's point of view the first must be "through" (B's ray went past it), the second "consistent" and the third "occluded". The margin $\tau$ is at most 0.6 m within 30 m, so 1 m clears it.
+
+```{python}
+azB, _, rB = to_sensor(B["p"], B["o_mid"], B["R"])
+key = B["ring"].astype(np.int64) * NAZ + az_cell(azB)
+nearest = rB == im["r"][np.searchsorted(im["cell"], key).clip(0, len(im["cell"]) - 1)]   # <1>
+pick = np.nonzero(nearest & (rB > 3) & (rB < 25))[0][::50]
+u = (B["p"][pick] - B["o_mid"]) / rB[pick, None]
+for name, dr, want in (("1 m short", -1.0, 1), ("at the return", 0.0, 2), ("1 m beyond", 1.0, 3)):
+    c_ = classify(im, B["o_mid"] + u * (rB[pick, None] + dr), B["o_mid"], B["R"])
+    print(f"{name:14s}: {(c_ == want).sum()} of {(c_ > 0).sum()} tested points get code {want}; {(c_ == 0).sum()} untested")
+```
+1. A return is the nearest of its cell when its range equals the range the image stored for that cell
+
+All 430 sampled rays get the expected code at each of the three distances, and none is left untested: every one of these returns lies within the elevation tolerance of its own ring.
+
 Now run your test, and check it against the lab's version of the same function. They should agree on every point. If they don't, the difference is in your cell.
 
 ```{python}
@@ -159,19 +202,43 @@ The red points are not where a person could have been. Most lie on the ground, a
 
 ## Step 4. A walker in sweep A {#ch38-step-walker}
 
-Put a synthetic walker, an upright cylinder of radius 0.3 m, 4 m in front of the sensor in sweep A only, and shorten every ray that meets it:
+Put a synthetic walker, an upright cylinder of radius 0.3 m, 4 m in front of the sensor in sweep A only, and shorten every ray that meets it. In the horizontal plane a ray from $\mathbf o$ to the return $\mathbf p$ is $\mathbf o + s\,\mathbf d$, $\mathbf d = \mathbf p - \mathbf o$, $0 < s < 1$; it meets the cylinder's circle of centre $\mathbf c$ and radius $\rho$ where $\lVert \mathbf o + s\mathbf d - \mathbf c \rVert^2 = \rho^2$, a quadratic $a s^2 + b s + c = 0$. The smaller root is where the ray enters. The hit counts only if the height there lies on the walker: between 2.0 m and 0.2 m below the sensor, a person of about 1.8 m seen from a sensor carried at head height (the lab's rule).
+
+```{python}
+def walker_hit(P, O, centre, radius=0.3):
+    d = P - O; oc = O[:, :2] - centre; dd = d[:, :2]
+    a = (dd ** 2).sum(1); b = 2 * (oc * dd).sum(1); c = (oc ** 2).sum(1) - radius ** 2
+    disc = b * b - 4 * a * c                                                                  # <1>
+    s = np.where(disc >= 0, (-b - np.sqrt(np.maximum(disc, 0))) / (2 * np.maximum(a, 1e-12)), 2.0)   # <2>
+    z = O[:, 2] + s * d[:, 2]
+    hit = (disc >= 0) & (s > 0) & (s < 1) & (z <= O[:, 2] - 0.2) & (z >= O[:, 2] - 2.0)       # <3>
+    Pw = P.copy(); Pw[hit] = O[hit] + s[hit, None] * d[hit]
+    return Pw, hit
+
+Pt, ht = walker_hit(np.array([[8.0, 0, -1], [8.0, 3, -1], [8.0, 0, 3]]), np.zeros((3, 3)), np.array([4.0, 0]))
+print(f"tiny input: hits {ht.tolist()}; the first ray now ends at {np.round(Pt[0], 4).tolist()}")
+```
+1. A negative discriminant: the ray's line misses the circle
+2. The entry point, the smaller root. Where there is no hit, `s = 2` puts it outside $(0, 1)$ so the test below rejects it; `np.maximum(a, 1e-12)` guards a ray with no horizontal extent
+3. The hit must lie between sensor and return, and at a height the walker occupies
+
+By hand: the first ray, from the origin to (8, 0, −1), enters the circle of radius 0.3 around (4, 0) at $x = 3.7$, where $z = -1 \times 3.7/8 = -0.4625$, inside the walker's band, so it ends at (3.7, 0, −0.4625). The second passes 1.5 m to the side, and the third climbs over the walker's head.
 
 ```{python}
 import labs.ch20.obs as O20
 fwd = A["R"][:, 0].copy(); fwd[2] = 0; fwd /= np.linalg.norm(fwd)
-w = [dict(t0=float(np.median(A["t"]) - S.t[0]), c=A["o_mid"][:2] + 4 * fwd[:2], v=np.zeros(2))]
-O20.G["walkers"] = w
-Pw, hit = O20.walkers_hit(A["p"], A["o"], A["t"] - S.t[0], A["o"][:, 2])
+centre = A["o_mid"][:2] + 4 * fwd[:2]
+Pw, hit = walker_hit(A["p"], A["o"], centre)
+O20.G["walkers"] = [dict(t0=float(np.median(A["t"]) - S.t[0]), c=centre, v=np.zeros(2))]       # the lab's version, for the check
+Pw_lab, hit_lab = O20.walkers_hit(A["p"], A["o"], A["t"] - S.t[0], A["o"][:, 2])
+print(f"yours vs the lab's walker: same hits {np.array_equal(hit, hit_lab)}, same points {np.array_equal(Pw, Pw_lab)}")
 cw = classify(im, Pw[hit], B["o_mid"], B["R"])
 print(f"returns that hit the walker: {hit.sum()}")
 for k, n in enumerate(names):
     print(f"  {n:10s} {(cw == k).sum():5d}")
 ```
+
+The lab's walkers move, and stand in the scene for 60 s around their time; this one stands still for the whole of sweep A, so the two agree only when the lab's walker is given zero velocity and the sweep's own time, as here.
 
 The walker blocks 213 of A's rays. Seen from B, 69 of those returns are through, because B's rays in their directions pass the place where the walker stood and end on the ground or the wall behind it. None is consistent. The other 144 are untested by this one sweep, so finding them takes more sweeps, which the lab's rule supplies: it flags a point once two sweeps see through it and they outnumber the sweeps that confirm it.
 
@@ -187,7 +254,7 @@ Fill in the two gaps, then run it. Predict first: will more or fewer of A's poin
 others = [ib, ib + 50, ib + 100, ib + 150, ib + 200]      # sweeps 20 s to 40 s after A
 n_through = np.zeros(len(A["p"]), int); n_consistent = np.zeros(len(A["p"]), int)
 for i in others:
-    X = C.sweep("kb04", i)
+    X = sweep(i)
     code_i = classify(build_image(X["p"], X["ring"], X["o_mid"], X["R"]), A["p"], X["o_mid"], X["R"])
     n_through += ...          # gap 1
     n_consistent += ...
@@ -203,7 +270,7 @@ others = [ib, ib + 50, ib + 100, ib + 150, ib + 200]
 print("seconds after A:", [round(float(S.t[i] - S.t[ia]), 1) for i in others])
 n_through = np.zeros(len(A["p"]), int); n_consistent = np.zeros(len(A["p"]), int)
 for i in others:
-    X = C.sweep("kb04", i)
+    X = sweep(i)
     code_i = classify(build_image(X["p"], X["ring"], X["o_mid"], X["R"]), A["p"], X["o_mid"], X["R"])
     n_through += code_i == 1
     n_consistent += code_i == 2

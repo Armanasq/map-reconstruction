@@ -8,7 +8,7 @@ subtitle: "Chapter 32 · Multi-view geometry"
 exec(open("../_setup.py").read())
 ```
 
-This page takes two images from the front camera of Keble College 04, half a second apart, and recovers their relative pose from the images alone. You write the eight-point essential matrix, its RANSAC loop, its decomposition into a rotation and a direction, and linear triangulation, and check each against the lab's `labs/ch32/geom.py` and against COLMAP. Then you triangulate points with the reference poses, check their depth against the LiDAR, and place a third image with PnP. Every output was printed by the cell above it on the course machine.
+This page takes two images from the front camera of Keble College 04, half a second apart, and recovers their relative pose from the images alone. You write every function the result depends on: the matcher, the epipolar error, the eight-point essential matrix and its RANSAC loop, triangulation, the decomposition of $E$ into a rotation and a direction, the projection of the LiDAR into the image, and PnP with its Gauss-Newton refinement. Each one is first run on a tiny input whose answer is known by hand, then on the real images, then compared with the lab's version in `labs/ch32/geom.py` and `labs/ch32/mvg.py`. COLMAP serves as a second implementation that shares no code with yours. Every output was printed by the cell above it on the course machine.
 
 ```{mermaid}
 flowchart LR
@@ -23,14 +23,16 @@ flowchart LR
   T --> N["PnP of image 3"]
 ```
 
-## Step 1. Project a point through the fisheye, by hand and in code {#ch32-step-project}
+## Step 1. The camera model, from Chapter 7 {#ch32-step-project}
 
-Section 32.1 projects $\mathbf X_c = (1, 0.5, 4)$ m through cam0's calibration by hand and gets $(882.44, 645.46)$, against $(887.31, 647.89)$ for a pinhole with the same focal length. The code does the same and inverts it:
+Plumbing first. You wrote the equidistant fisheye model, `project` and its inverse `unproject`, on the [Chapter 7 hands-on page](../07-cameras/00-hands-on.qmd#ch07-step-roundtrip); the course library's `Fisheye` class is the same code, and this page uses it. Section 32.1 projects $\mathbf X_c = (1, 0.5, 4)$ m through cam0's calibration by hand and gets $(882.44, 645.46)$, against $(887.31, 647.89)$ for a pinhole with the same focal length:
 
 ```{python}
-from labs.ch32 import mvg as M
+from recon3d import spires as SP
+from recon3d.camera import Fisheye
 
-cam = M.CAMS[0]
+CAMS = [Fisheye.from_yaml(SP.ROOT / f"calibration/cam{c}.yaml") for c in range(3)]
+cam = CAMS[0]
 X = np.array([[1.0, 0.5, 4.0]])
 uv = cam.project(X)
 print("fisheye pixel:", np.round(uv, 2))
@@ -41,22 +43,138 @@ corner = cam.unproject(np.array([[0.0, 0.0]]))
 print(f"the image corner is {np.degrees(np.arccos(corner[0, 2])):.1f} deg from the optical axis")
 ```
 
-The pixel matches the hand calculation, and unprojecting it returns the true direction. A corner 82.7° off the axis is why the rest of the page works with rays and never undistorts the image.
+The pixel matches the hand calculation, and unprojecting it returns the true direction. A corner 82.7° off the axis is why the rest of the page works with rays, the unit bearings $\mathbf b$, and never undistorts the image.
 
-## Step 2. Match two images {#ch32-step-match}
+## Step 2. Images and camera poses {#ch32-step-data}
 
-Plumbing: pick three images of cam0 half a second apart, detect SIFT features and keep mutual nearest-neighbour matches that pass the ratio test (`M.features`, `M.match`). Matching is Chapter 27's subject; nothing in this cell is this chapter's method.
+Two more pieces of plumbing. The images stay inside `raw/images.zip` and are read one at a time, as on the [Chapter 10 page](../10-the-oxford-spires-dataset/00-hands-on.qmd#ch10-step-zip); each file name carries its time stamp. The pose of camera $c$ in the world at time $t$ chains three transforms you met in Chapters 9 and 10: the reference pose of the base at $t$, the base-to-LiDAR extrinsic, and the inverse of the camera-from-LiDAR extrinsic,
+
+$$T_{wc}(t) = T_{wb}(t)\, T_{bl}\, T_{cl}^{-1}.$$
+
+```{python}
+import io, re, zipfile
+from PIL import Image
+
+class Images:
+    def __init__(self, key="kb04"):
+        self.z = zipfile.ZipFile(SP.seq_dir(key) / "raw/images.zip"); self.names, self.t = [], []
+        for c in range(3):
+            n = sorted(x for x in self.z.namelist() if x.startswith(f"cam{c}/") and x.endswith(".jpg"))
+            self.names.append(n)
+            self.t.append(np.array([float(re.search(r"(\d+\.\d+)\.jpg$", x).group(1)) for x in n]))
+
+    def nearest(self, c, t):
+        return int(np.argmin(np.abs(self.t[c] - t)))
+
+    def gray(self, c, i):
+        return np.asarray(Image.open(io.BytesIO(self.z.read(self.names[c][i]))).convert("L"))
+
+ts_ref, T_ref = SP.tum(SP.seq_dir("kb04") / "processed/trajectory/gt-tum.txt")
+
+def cam_pose(c, t):
+    return SP.interp(ts_ref, T_ref, [t])[0] @ SP.T_BASE_LIDAR @ np.linalg.inv(SP.T_CAM_LIDAR[c])   # <1>
+
+img = Images()
+t = img.t[0][0] + 20
+i1, i2, i3 = img.nearest(0, t), img.nearest(0, t + 0.5), img.nearest(0, t + 1.0)
+W1, W2, W3 = (cam_pose(0, img.t[0][i]) for i in (i1, i2, i3))
+print(f"{len(img.names[0])} images from cam0; the three used here are {img.t[0][i2] - img.t[0][i1]:.3f} s "
+      f"and {img.t[0][i3] - img.t[0][i1]:.3f} s apart")
+```
+1. `SP.interp` is the pose interpolation you wrote on the [Chapter 14 page](../14-motion-distortion-and-de-skewing/00-hands-on.qmd#ch14-step-interp); it returns NaN where the reference has a gap
+
+```{python}
+from labs.ch32 import mvg as M
+from labs.ch32 import geom as G
+print(f"your cam_pose vs the lab's: max difference {np.abs(W1 - M.cam_pose(0, img.t[0][i1])).max():.1e}")
+```
+
+## Step 3. Features: a wrapper around COLMAP's SIFT {#ch32-step-features}
+
+Detecting features is not this chapter's subject, and the course does not reimplement SIFT. COLMAP's extractor does it; the wrapper below is yours, and every option it sets is there for a reason.
+
+```{python}
+import pycolmap
+
+def make_extractor(n=8000, threads=4):
+    o = pycolmap.FeatureExtractionOptions()
+    o.sift.max_num_features = n                                  # <1>
+    o.num_threads = threads                                      # <2>
+    return pycolmap.FeatureExtractor.create(o, pycolmap.Device.cpu)
+
+FE = make_extractor()
+
+def features(g):
+    kp, d = FE.extract_from_uint8_array(np.ascontiguousarray(g))   # <3>
+    kp = np.array([(k.x, k.y) for k in kp], np.float64).reshape(-1, 2)
+    d = np.asarray(d.data, np.float32)
+    d /= np.linalg.norm(d, axis=1, keepdims=True) + 1e-12            # <4>
+    return kp, d
+```
+1. The cap on the number of features. COLMAP keeps the strongest ones when there are more; its default is 8,192, and 8,000 is the lab's setting
+2. Four threads; the default (−1) takes every core, which competes with anything else running
+3. The extractor wants a C-contiguous `uint8` array; a slice or a transposed view would be copied or refused
+4. COLMAP returns RootSIFT descriptors (its `normalization` option, `L1_ROOT` by default). Scaling each to unit length makes the Euclidean distance of the matcher a fixed function of the cosine between descriptors
+
+A wrapper around a library must also agree with the library on what a pixel coordinate means. The fisheye calibration, like OpenCV, puts the centre of the top-left pixel at $(0, 0)$. Test what COLMAP does with a bright blob centred on array element (row 200, column 300), whose centre is at $(300, 200)$ in the calibration's convention:
+
+```{python}
+yy, xx = np.mgrid[0:480, 0:640]
+blob = np.clip(40 + 255 * np.exp(-((yy - 200) ** 2 + (xx - 300) ** 2) / (2 * 6.0 ** 2)), 0, 255).astype(np.uint8)
+print("COLMAP's keypoint for a blob centred at (300, 200):", features(blob)[0][0])
+```
+
+COLMAP reports $(300.5, 200.5)$: it puts the corner of the top-left pixel at $(0, 0)$, half a pixel from the calibration's origin. The lab passes COLMAP's keypoints to the calibration unchanged, and so does this page, so that your numbers can be compared with the lab's to the last bit. Step 8 measures what the half pixel does to the estimated rotation.
+
+## Step 4. Write the matcher {#ch32-step-match}
+
+A match pairs a feature of image 1 with one of image 2 whose descriptor is closest. Two rules remove most wrong pairs before any geometry is known. Lowe's ratio test keeps feature $i$ only if its nearest neighbour is clearly nearer than the second nearest, $d_1 < 0.8\, d_2$: a repeated pattern (windows, bricks) has several near-equal candidates and fails. The mutual test keeps the pair only if feature $i$ is also the nearest neighbour of its partner, searched from image 2 back into image 1.
+
+The simplest correct version compares every pair, and on four two-dimensional "descriptors" its answer can be worked out by hand:
+
+```{python}
+def match_loop(d1, d2, ratio=0.8):
+    D = np.linalg.norm(d1[:, None] - d2[None], axis=2)          # all distances, n1 by n2
+    out = []
+    for i in range(len(d1)):
+        j1, j2 = np.argsort(D[i])[:2]
+        if D[i, j1] < ratio * D[i, j2] and np.argmin(D[:, j1]) == i:
+            out.append((i, j1))
+    return np.array(out, int).reshape(-1, 2)
+
+d1_toy = np.array([[0.0, 0], [1, 0], [0, 1], [5, 5]])
+d2_toy = np.array([[0.05, 0], [1, 0.1], [0, 1.02], [0.02, 1.0], [9, 9]])
+print(match_loop(d1_toy, d2_toy).tolist())
+```
+
+By hand: feature 0 is nearest to 0 (0.05) with 1.00 next, a clear winner; feature 1 likewise pairs with 1. Feature 2 has two candidates at 0.02 and 0.02, so the ratio test drops it. Feature 3 at (5, 5) is nearest to (1, 0.1), but that one prefers feature 1, so the mutual test drops it. The output `[[0, 0], [1, 1]]` says the same.
+
+The all-pairs matrix of two real images, 8,000 by 8,000 floats, would take 256 MB and most of it is wasted. A k-d tree answers the same two nearest-neighbour queries:
+
+```{python}
+from scipy.spatial import cKDTree
+
+def match(d1, d2, ratio=0.8):
+    dist, j = cKDTree(d2).query(d1, k=2)                        # <1>
+    ok = dist[:, 0] < ratio * dist[:, 1]
+    back = cKDTree(d1).query(d2, k=1)[1]                        # <2>
+    i = np.nonzero(ok & (back[j[:, 0]] == np.arange(len(d1))))[0]   # <3>
+    return np.c_[i, j[i, 0]]
+
+print("tiny input:", match(d1_toy, d2_toy).tolist())
+```
+1. The two nearest features of image 2 for every feature of image 1, and their distances
+2. The nearest feature of image 1 for every feature of image 2
+3. Feature $i$ passes the mutual test when the partner of its partner is $i$ itself
 
 ```{python}
 #| label: fig-ch32-hands-match
 #| fig-cap: "Two images from cam0 0.5 s apart, with 60 of the mutual SIFT matches. Each line joins a feature in the left image to its match in the right one."
-img = M.Images()
-t = img.t[0][0] + 20
-i1, i2, i3 = img.nearest(0, t), img.nearest(0, t + 0.5), img.nearest(0, t + 1.0)
 g1, g2 = img.gray(0, i1), img.gray(0, i2)
-k1, d1 = M.features(g1); k2, d2 = M.features(g2)
-m = M.match(d1, d2)
+k1, d1 = features(g1); k2, d2 = features(g2)
+m = match(d1, d2)
 print(f"{len(k1)} and {len(k2)} features, {len(m)} mutual matches that pass the ratio test")
+print(f"your match vs the lab's: {len(m)} vs {len(G.match(d1, d2))} pairs, identical: {np.array_equal(m, G.match(d1, d2))}")
 
 fig, ax = plt.subplots(figsize=(7.5, 3.0))
 ax.imshow(np.hstack([g1, g2]), cmap="gray"); ax.axis("off")
@@ -66,21 +184,59 @@ for a, c in m[sel]:
 plt.show()
 ```
 
-About 11,000 features per image give 5,193 matches that are mutual nearest neighbours and pass the ratio test. Nothing so far knows the geometry, so some of them are wrong.
+About 11,000 features per image give 5,193 matches, the same pairs as the lab's. Nothing so far knows the geometry, so some of them are wrong. The next step gives a way to count them.
 
-## Step 3. The epipolar constraint, from the reference {#ch32-step-epipolar}
+## Step 5. The epipolar error, and the reference motion {#ch32-step-epipolar}
 
-Before estimating anything, use the reference trajectory to build the true $E = [\mathbf t]_\times R$ of this pair (Section 32.2) and measure how far each match is from satisfying $\mathbf b_2^\top E\,\mathbf b_1 = 0$:
+Section 32.2 writes the constraint for a match as $\mathbf b_2^\top E\,\mathbf b_1 = 0$ with $E = [\mathbf t]_\times R$, where $\mathbf x_2 = R\mathbf x_1 + \mathbf t$ takes a point from camera 1's frame to camera 2's. Three small functions are needed. `skew(v)` is the matrix $[\mathbf v]_\times$ with $[\mathbf v]_\times \mathbf w = \mathbf v \times \mathbf w$. `rot_err` and `dir_err` give the angle between two rotations and between two directions, in degrees.
+
+```{python}
+from scipy.spatial.transform import Rotation
+
+def skew(v):
+    return np.array([[0, -v[2], v[1]], [v[2], 0, -v[0]], [-v[1], v[0], 0]])
+
+def rot_err(Ra, Rb):
+    return float(np.degrees(np.linalg.norm(Rotation.from_matrix(Ra.T @ Rb).as_rotvec())))   # <1>
+
+def dir_err(ta, tb):
+    c = ta @ tb / (np.linalg.norm(ta) * np.linalg.norm(tb))
+    return float(np.degrees(np.arccos(np.clip(c, -1, 1))))
+
+a, w = np.array([1.0, 2, 3]), np.array([-2.0, 0.5, 4])
+print("skew(a) @ w:", skew(a) @ w, " np.cross(a, w):", np.cross(a, w))
+print(f"rot_err of a 10 deg turn about z: {rot_err(np.eye(3), Rotation.from_euler('z', 10, degrees=True).as_matrix()):.6f}")
+print(f"dir_err of (1, 0, 0) and (1, 1, 0): {dir_err(np.array([1.0, 0, 0]), np.array([1.0, 1, 0])):.6f}")
+```
+1. $R_a^\top R_b$ is the rotation that takes one to the other; the length of its rotation vector is its angle
+
+The algebraic value $\mathbf b_2^\top E\,\mathbf b_1$ has no unit, so the lab measures an angle instead. $E\mathbf b_1$ is the normal of the epipolar plane in camera 2, and $|\mathbf b_2^\top E \mathbf b_1| / \lVert E\mathbf b_1\rVert$ is the sine of the angle between $\mathbf b_2$ and that plane; $E^\top \mathbf b_2$ gives the same for $\mathbf b_1$ in camera 1. The error is the mean of the two angles. A known answer: with $R = I$ and $\mathbf t = (1, 0, 0)$, the ray $\mathbf b_1 = (0, 0, 1)$ has the $xz$-plane as its epipolar plane, and a $\mathbf b_2$ tilted 1° out of it, $(0, \sin 1°, \cos 1°)$, must score exactly 1° in both images.
+
+```{python}
+def epi_err(E, b1, b2):
+    l2 = b1 @ E.T; l1 = b2 @ E                                          # <1>
+    e2 = np.abs(np.sum(b2 * l2, 1)) / (np.linalg.norm(l2, axis=1) + 1e-15)   # <2>
+    e1 = np.abs(np.sum(b1 * l1, 1)) / (np.linalg.norm(l1, axis=1) + 1e-15)
+    return 0.5 * (np.arcsin(np.clip(e1, 0, 1)) + np.arcsin(np.clip(e2, 0, 1)))
+
+E_toy = skew(np.array([1.0, 0, 0])) @ np.eye(3)
+a1 = np.radians(1.0)
+print(f"{np.degrees(epi_err(E_toy, np.array([[0, 0, 1.0]]), np.array([[0, np.sin(a1), np.cos(a1)]])))[0]:.9f} deg")
+```
+1. Row $n$ of `b1 @ E.T` is $E\mathbf b_{1,n}$, the plane normal in camera 2; row $n$ of `b2 @ E` is $E^\top \mathbf b_{2,n}$
+2. The `1e-15` keeps a match whose ray passes through the epipole (normal of length 0) from dividing by zero
+
+Now build the true $E$ of this pair from the reference poses and measure every match against it. Dividing an angle by $1/698$ rad, cam0's focal length, turns it into pixels near the image centre.
 
 ```{python}
 #| label: fig-ch32-hands-epi
-#| fig-cap: "Distance of each match from its epipolar plane under the reference relative pose, in pixels at the image centre. The dotted line is the 2 px RANSAC threshold of Step 4."
-W1, W2, W3 = (M.cam_pose(0, img.t[0][i]) for i in (i1, i2, i3))
+#| fig-cap: "Distance of each match from its epipolar plane under the reference relative pose, in pixels at the image centre. The dotted line is the 2 px RANSAC threshold of Step 6."
 Trel = np.linalg.inv(W2) @ W1                       # x2 = R x1 + t
-E_ref = M.skew(Trel[:3, 3]) @ Trel[:3, :3]
+E_ref = skew(Trel[:3, 3]) @ Trel[:3, :3]
 b1, b2 = cam.unproject(k1[m[:, 0]]), cam.unproject(k2[m[:, 1]])
-e_px = M.epi_err(E_ref, b1, b2) * 698
-print(f"reference motion: {np.linalg.norm(Trel[:3, 3]):.2f} m and {M.rot_err(np.eye(3), Trel[:3, :3]):.2f} deg")
+e_px = epi_err(E_ref, b1, b2) * 698
+print(f"your epi_err vs the lab's: max difference {np.abs(epi_err(E_ref, b1, b2) - G.epi_err(E_ref, b1, b2)).max():.1e} rad")
+print(f"reference motion: {np.linalg.norm(Trel[:3, 3]):.2f} m and {rot_err(np.eye(3), Trel[:3, :3]):.2f} deg")
 print(f"median {np.median(e_px):.2f} px, {np.mean(e_px < 2):.1%} of matches within 2 px")
 plt.hist(np.clip(e_px, 0, 10), bins=50); plt.axvline(2, ls=":", c="k")
 plt.xlabel("epipolar distance (px, clipped at 10)"); plt.ylabel("matches"); plt.show()
@@ -88,13 +244,26 @@ plt.xlabel("epipolar distance (px, clipped at 10)"); plt.ylabel("matches"); plt.
 
 The camera moved 0.62 m and turned 2.14° in half a second. Under the reference motion the median match lies 1.12 px from its epipolar plane and 95.6 % lie within 2 px, so the reference pose and the calibration together explain the matches to about a pixel.
 
+What the mutual test buys can now be measured. Drop it, keep only the ratio test, and score the extra pairs with the same reference:
+
+```{python}
+dist, jj = cKDTree(d2).query(d1, k=2)
+ratio_only = np.nonzero(dist[:, 0] < 0.8 * dist[:, 1])[0]
+extra = np.setdiff1d(ratio_only, m[:, 0])
+e_extra = epi_err(E_ref, cam.unproject(k1[extra]), cam.unproject(k2[jj[extra, 0]])) * 698
+print(f"ratio test alone: {len(ratio_only)} pairs, {len(extra)} more than with the mutual test; "
+      f"of those, {np.mean(e_extra < 2):.0%} lie within 2 px")
+```
+
+The ratio test alone keeps 203 more pairs, and only 67 % of them lie within 2 px of their epipolar plane, against 95.6 % of the mutual matches. The mutual test removes few pairs, and the pairs it removes are wrong about seven times as often.
+
+## Step 6. Write the eight-point method and its RANSAC {#ch32-step-8pt}
+
 ::: {.callout-tip appearance="simple"}
-## Predict before you run step 5
+## Predict before you run this step
 
-The reference relative rotation is itself good to roughly 0.1 to 0.2° (Chapter 27). How close will an essential matrix estimated from these matches, with no knowledge of the motion, come to it? Write down a number, then run the cell.
+The reference relative rotation is itself good to roughly 0.1 to 0.2° (Chapter 27). How close will an essential matrix estimated from these matches, with no knowledge of the motion, come to it? Write down a number, then run the cells.
 :::
-
-## Step 4. Write the eight-point method {#ch32-step-8pt}
 
 Each match gives one equation that is linear in the nine entries of $E$:
 
@@ -113,7 +282,21 @@ def essential_8pt(b1, b2):
 2. `svd` returns $V^\top$ as its third output, rows sorted by decreasing singular value; the last row is the null direction
 3. Singular values (1, 1, 0): the scale of $E$ is arbitrary, so 1 is as good as any
 
-A random sample of eight matches may contain a wrong one. RANSAC draws many samples, scores each candidate by how many matches lie within 2 px of their epipolar planes (`M.epi_err`, the distance of Step 3, converted to an angle by dividing by the 698 px focal length), keeps the best, and refits on its inliers:
+The known answer is a synthetic scene: twenty points in front of camera 1, a motion $(R, \mathbf t)$ with $\lVert\mathbf t\rVert = 1$, exact bearings. Then $[\mathbf t]_\times R$ already has singular values (1, 1, 0), and the estimate must equal it up to sign:
+
+```{python}
+rng_toy = np.random.default_rng(0)
+Xs = rng_toy.uniform([-4, -3, 4], [4, 3, 12], (20, 3))
+R_true = Rotation.from_rotvec([0.05, -0.2, 0.03]).as_matrix(); t_true = np.array([0.6, 0.05, 0.1]); t_true /= np.linalg.norm(t_true)
+Ys = Xs @ R_true.T + t_true
+bs1, bs2 = Xs / np.linalg.norm(Xs, axis=1, keepdims=True), Ys / np.linalg.norm(Ys, axis=1, keepdims=True)
+E_true = skew(t_true) @ R_true
+E8 = essential_8pt(bs1, bs2)
+print(f"|E - E_true| = {min(np.abs(E8 - E_true).max(), np.abs(E8 + E_true).max()):.1e} (up to sign); "
+      f"largest epipolar error {np.degrees(epi_err(E8, bs1, bs2)).max():.1e} deg")
+```
+
+A random sample of eight matches may contain a wrong one. RANSAC draws many samples, scores each candidate by how many matches lie within 2 px of their epipolar planes, keeps the best, and refits on its inliers:
 
 ```{python}
 THR = 2 / 698
@@ -122,96 +305,175 @@ def ransac_E(b1, b2, rng, iters=2000):
     best = None; draws = []
     for _ in range(iters):
         s = rng.choice(len(b1), 8, replace=False)
-        inl = M.epi_err(essential_8pt(b1[s], b2[s]), b1, b2) < THR
+        inl = epi_err(essential_8pt(b1[s], b2[s]), b1, b2) < THR
         draws.append(s)
         if best is None or inl.sum() > best.sum():             # <1>
             best = inl
     first = next(k + 1 for k, s in enumerate(draws) if best[s].all())   # <2>
     E = essential_8pt(b1[best], b2[best])                      # <3>
-    return E, M.epi_err(E, b1, b2) < THR, first
+    return E, epi_err(E, b1, b2) < THR, first
 ```
 1. Strictly more: on a tie the earlier sample stays, which makes the result depend only on the order of the draws
-2. The first draw whose eight matches were all inliers of the final model, to compare with the $1/w^8$ of Step 9
+2. The first draw whose eight matches were all inliers of the best model, to compare with $1/w^8$ in Step 11
 3. The refit on all inliers is the eight-point method again, with thousands of rows instead of eight
 
 ```{python}
 E, inl, first = ransac_E(b1, b2, np.random.default_rng(32))
-E_lab, inl_lab, first_lab = M.ransac_E(b1, b2, np.random.default_rng(32))
+E_lab, inl_lab, first_lab = G.ransac_E(b1, b2, np.random.default_rng(32))
 print(f"{inl.sum()} of {len(inl)} matches are inliers; the first all-inlier sample came at draw {first}")
 print(f"yours vs the lab's: inlier sets equal on {(inl == inl_lab).sum()} of {len(inl)} matches, first draw {first} vs {first_lab}, "
       f"max |E - E_lab| {np.abs(E - E_lab).max():.1e}")
 ```
 
-## Step 5. Write the decomposition {#ch32-step-decompose}
+## Step 7. Write triangulation {#ch32-step-tri}
 
-$E = [\mathbf t]_\times R$ determines $R$ and the direction of $\mathbf t$ only up to four candidates: two rotations, $U W V^\top$ and $U W^\top V^\top$ with $W$ a 90° turn about $z$, and two signs of $\mathbf t = \pm\mathbf u_3$. Only one of the four puts the scene in front of both cameras. Telling which needs triangulation, so write that first.
+$E = [\mathbf t]_\times R$ determines $R$ and the direction of $\mathbf t$ only up to four candidates, and telling them apart needs points in 3D. So triangulation comes first.
 
-Each view gives a ray: a world point $\mathbf X$ seen along the unit bearing $\mathbf b$ by a camera with pose $[R\,|\,\mathbf t]$ (camera from world) satisfies $\mathbf b \times (R\mathbf X + \mathbf t) = 0$. In homogeneous coordinates that is $[\mathbf b]_\times [R\,|\,\mathbf t]\,\tilde{\mathbf X} = 0$, three rows of which two are independent. Two views give six rows, and $\tilde{\mathbf X}$ is again the smallest right singular vector:
+Each view gives a ray: a world point $\mathbf X$ seen along the unit bearing $\mathbf b$ by a camera with pose $[R\,|\,\mathbf t]$ (camera from world) satisfies $\mathbf b \times (R\mathbf X + \mathbf t) = 0$. In homogeneous coordinates that is $[\mathbf b]_\times [R\,|\,\mathbf t]\,\tilde{\mathbf X} = 0$, three rows of which two are independent. Two views give six rows, and $\tilde{\mathbf X}$ is the smallest right singular vector. One point at a time:
 
 ```{python}
-def triangulate(T1, T2, b1, b2):
+def triangulate_loop(T1, T2, b1, b2):
     X = np.empty((len(b1), 3))
     for k in range(len(b1)):
-        A = np.vstack([M.skew(b1[k]) @ T1[:3], M.skew(b2[k]) @ T2[:3]])   # <1>
+        A = np.vstack([skew(b1[k]) @ T1[:3], skew(b2[k]) @ T2[:3]])   # <1>
         x = np.linalg.svd(A)[2][-1]
-        X[k] = x[:3] / x[3]                                               # <2>
+        X[k] = x[:3] / x[3]                                           # <2>
     return X
 
+T2_true = np.eye(4); T2_true[:3, :3] = R_true; T2_true[:3, 3] = t_true
+print(f"tiny input: largest error {np.abs(triangulate_loop(np.eye(4), T2_true, bs1, bs2) - Xs).max():.1e} m")
+```
+1. `T1[:3]` is the 3 by 4 matrix $[R\,|\,\mathbf t]$; `skew(b)` is $[\mathbf b]_\times$
+2. Back from homogeneous coordinates. Points at infinity ($x_4 \approx 0$) would need care; with 0.6 m of motion the scene's points are not
+
+The decomposition below triangulates every inlier four times, so the loop is worth removing. `np.linalg.svd` accepts a stack of matrices and decomposes each, so building all the 6 by 4 systems at once does the same work in one call:
+
+```{python}
+def skew_n(b):                                                       # [b]x for every row of b, shape (N, 3, 3)
+    z = np.zeros(len(b))
+    return np.stack([np.stack([z, -b[:, 2], b[:, 1]], 1), np.stack([b[:, 2], z, -b[:, 0]], 1),
+                     np.stack([-b[:, 1], b[:, 0], z], 1)], 1)
+
+def triangulate(T1, T2, b1, b2):
+    A = np.concatenate([skew_n(b1) @ T1[:3], skew_n(b2) @ T2[:3]], 1)   # <1>
+    x = np.linalg.svd(A)[2][:, -1]                                        # <2>
+    return x[:, :3] / x[:, 3:]
+
+print(f"tiny input: vectorised vs loop {np.abs(triangulate(np.eye(4), T2_true, bs1, bs2) - triangulate_loop(np.eye(4), T2_true, bs1, bs2)).max():.1e} m")
+```
+1. `(N, 3, 3) @ (3, 4)` broadcasts to `(N, 3, 4)`; two of them stacked along axis 1 give the `(N, 6, 4)` systems
+2. `[2]` is the stack of $V^\top$; `[:, -1]` takes the last row of each
+
+## Step 8. Write the decomposition {#ch32-step-decompose}
+
+The four candidates are two rotations, $U W V^\top$ and $U W^\top V^\top$ with $W$ a 90° turn about $z$, and two signs of $\mathbf t = \pm\mathbf u_3$. Only one of them puts the scene in front of both cameras.
+
+```{python}
 def decompose_E(E, b1, b2, show=False):
     U, _, Vt = np.linalg.svd(E)
-    if np.linalg.det(U) < 0: U = -U                                       # <3>
+    if np.linalg.det(U) < 0: U = -U                                       # <1>
     if np.linalg.det(Vt) < 0: Vt = -Vt
     W = np.array([[0, -1, 0], [1, 0, 0], [0, 0, 1.0]]); best = None
     for R in (U @ W @ Vt, U @ W.T @ Vt):
         for t in (U[:, 2], -U[:, 2]):
             T2 = np.eye(4); T2[:3, :3] = R; T2[:3, 3] = t
             X = triangulate(np.eye(4), T2, b1, b2)
-            front = ((np.sum(X * b1, 1) > 0) & (np.sum((X @ R.T + t) * b2, 1) > 0)).sum()   # <4>
+            front = ((np.sum(X * b1, 1) > 0) & (np.sum((X @ R.T + t) * b2, 1) > 0)).sum()   # <2>
             if show:
                 print(f"  candidate: {front:5d} of {len(b1)} points in front of both cameras")
             if best is None or front > best[0]:
                 best = (front, R, t)
     return best[1], best[2]
+
+R8, t8 = decompose_E(E8, bs1, bs2)
+print(f"tiny input: rotation {rot_err(R8, R_true):.1e} deg, direction {dir_err(t8, t_true):.1e} deg from the truth")
 ```
-1. `T1[:3]` is the 3 by 4 matrix $[R\,|\,\mathbf t]$; `M.skew(b)` is $[\mathbf b]_\times$
-2. Back from homogeneous coordinates. Points at infinity ($x_4 \approx 0$) would need care; with 0.6 m of motion the scene's points are not
-3. $E$ fixes $U$ and $V$ only up to sign. Making both proper rotations makes the two candidates for $R$ proper rotations too
-4. In front means the point lies along the bearing, not behind it: a positive dot product with the bearing, in each camera's frame
+1. $E$ fixes $U$ and $V$ only up to sign. Making both proper rotations makes the two candidates for $R$ proper rotations too
+2. In front means the point lies along the bearing, not behind it: a positive dot product with the bearing, in each camera's frame
+
+Leave out the two sign fixes and see what comes back from the real pair's $E$:
+
+```{python}
+U_, _, Vt_ = np.linalg.svd(E)
+W_ = np.array([[0, -1, 0], [1, 0, 0], [0, 0, 1.0]])
+print(f"det U = {np.linalg.det(U_):+.0f}, det V^T = {np.linalg.det(Vt_):+.0f}; without the fix the candidates have "
+      f"det {np.linalg.det(U_ @ W_ @ Vt_):+.0f} and {np.linalg.det(U_ @ W_.T @ Vt_):+.0f}")
+```
+
+On this pair $U$ comes back with determinant +1 and $V^\top$ with −1, so without the fix both candidates have determinant −1: reflections, not rotations. Which signs appear depends on the SVD routine, so the bug can hide on one pair and show on the next. Now the real pair:
 
 ```{python}
 R, tt = decompose_E(E, b1[inl], b2[inl], show=True)
-R_lab, t_lab = M.decompose_E(E, b1[inl], b2[inl])
-print(f"yours vs the lab's: {M.rot_err(R, R_lab):.1e} deg in rotation, {M.dir_err(tt, t_lab):.1e} deg in direction")
-print(f"ours:   rotation {M.rot_err(R, Trel[:3, :3]):.3f} deg from the reference, translation direction {M.dir_err(tt, Trel[:3, 3]):.2f} deg")
-
-import pycolmap
-pc_cam = pycolmap.Camera(model="OPENCV_FISHEYE", width=1440, height=1080, params=[cam.fx, cam.fy, cam.cx, cam.cy, *cam.k])
-o = pycolmap.RANSACOptions(); o.max_error = 2.0
-P2 = pycolmap.estimate_relative_pose(pc_cam, k1[m[:, 0]], pc_cam, k2[m[:, 1]], o)["cam2_from_cam1"].matrix()
-print(f"COLMAP: rotation {M.rot_err(P2[:3, :3], Trel[:3, :3]):.3f} deg, translation direction {M.dir_err(P2[:3, 3], Trel[:3, 3]):.2f} deg")
-print(f"ours against COLMAP: {M.rot_err(R, P2[:3, :3]):.3f} deg")
+R_lab, t_lab = G.decompose_E(E, b1[inl], b2[inl])
+print(f"yours vs the lab's: {rot_err(R, R_lab):.1e} deg in rotation, {dir_err(tt, t_lab):.1e} deg in direction")
+print(f"ours:   rotation {rot_err(R, Trel[:3, :3]):.3f} deg from the reference, translation direction {dir_err(tt, Trel[:3, 3]):.2f} deg")
 ```
 
-The choice among the four candidates is not close: one puts 5,112 of the 5,119 inliers in front of both cameras, the next 7 and the other two none. Your three functions return exactly what the lab's do, to the last bit.
+COLMAP's relative pose solver is the second implementation. Its wrapper needs the camera in COLMAP's own terms, and one RANSAC option:
+
+```{python}
+def colmap_camera(c):
+    return pycolmap.Camera(model="OPENCV_FISHEYE", width=1440, height=1080,       # <1>
+                           params=[c.fx, c.fy, c.cx, c.cy, *c.k])                 # <2>
+
+o = pycolmap.RANSACOptions(); o.max_error = 2.0                                  # <3>
+P2 = pycolmap.estimate_relative_pose(colmap_camera(cam), k1[m[:, 0]], colmap_camera(cam), k2[m[:, 1]], o)["cam2_from_cam1"].matrix()
+print(f"COLMAP: rotation {rot_err(P2[:3, :3], Trel[:3, :3]):.3f} deg, translation direction {dir_err(P2[:3, 3], Trel[:3, 3]):.2f} deg")
+print(f"ours against COLMAP: {rot_err(R, P2[:3, :3]):.3f} deg")
+```
+1. `OPENCV_FISHEYE` is COLMAP's name for the same equidistant model with four coefficients (Section 32.1)
+2. In COLMAP's order: $f_x, f_y, c_x, c_y, k_1..k_4$
+3. The inlier threshold in pixels, 2 to match ours. COLMAP's default is 4. The other options keep their defaults: at least 1,000 trials, stopping at 99.99 % confidence
+
+The choice among the four candidates is not close: one puts 5,112 of the 5,119 inliers in front of both cameras, the next 7 and the other two none. Your functions return exactly what the lab's do.
 
 5,119 of 5,193 matches (98.6 %) are inliers at 2 px, and the very first sample of eight was clean. Our estimate is 0.147° from the reference rotation and COLMAP's 0.151°, while the two differ from each other by 0.042°. Two implementations that share no code, your NumPy eight-point and COLMAP's five-point LO-RANSAC, agree with each other more closely than either agrees with the reference, which is what an error in the reference's relative pose would produce; Section 32.7 returns to this.
 
-## Step 6. Triangulate, and check the depth with the LiDAR {#ch32-step-triangulate}
+The half pixel of Step 3 can be put back: subtract it from every keypoint, estimate again with the same draws, and compare.
 
-The essential matrix gives no scale. With the two reference poses your `triangulate` turns the inliers into metric points (Section 32.3). The LiDAR return that projects within 1.5 px of the same pixel in image 1 gives an independent distance:
+```{python}
+h1, h2 = cam.unproject(k1[m[:, 0]] - 0.5), cam.unproject(k2[m[:, 1]] - 0.5)
+Eh, inlh, _ = ransac_E(h1, h2, np.random.default_rng(32))
+Rh, th = decompose_E(Eh, h1[inlh], h2[inlh])
+print(f"with the half pixel removed: {inlh.sum()} inliers, rotation {rot_err(Rh, Trel[:3, :3]):.3f} deg from the reference, "
+      f"{rot_err(Rh, R):.4f} deg from the estimate with it")
+```
+
+The estimate moves by 0.0016°, and its error against the reference stays 0.147°. Both images carry the same half-pixel shift, which turns both cameras alike and leaves their relative rotation almost unchanged. The [engineering page of Chapter 33](../33-structure-from-motion/01-building-the-reconstruction.qmd#ch33-eng-halfpixel) measures the same convention inside COLMAP's own bundle adjustment.
+
+## Step 9. Triangulate with the reference poses, and check the depth with the LiDAR {#ch32-step-triangulate}
+
+The essential matrix gives no scale. With the two reference poses your `triangulate` turns the inliers into metric points (Section 32.3). The LiDAR is an independent instrument: project the de-skewed sweep nearest image 1 into camera 0, and the return that lands within 1.5 px of a feature gives that feature's distance. The sweep reader is the one of the [Chapter 11 page](../11-reading-the-data-correctly/00-hands-on.qmd#ch11-step-reader) and the de-skew that of [Chapter 14](../14-motion-distortion-and-de-skewing/00-hands-on.qmd); both are plumbing here.
+
+```{python}
+SW = SP.Sweeps("kb04")
+
+def lidar_in_camera(c, t_img, Twc):
+    a = SW[int(np.argmin(np.abs(SW.t - t_img)))]
+    p = SP.deskew(a, ts_ref, T_ref)["p"]                       # world points of the sweep
+    P = (p - Twc[:3, 3]) @ Twc[:3, :3]                         # <1>
+    P = P[P[:, 2] > 0.2]                                       # <2>
+    uv = CAMS[c].project(P)
+    ok = (uv[:, 0] >= 0) & (uv[:, 0] < 1440) & (uv[:, 1] >= 0) & (uv[:, 1] < 1080)
+    return uv[ok], np.linalg.norm(P[ok], axis=1)
+
+uvL, dL = lidar_in_camera(0, img.t[0][i1], W1)
+uvL_lab, dL_lab = M.lidar_in_camera(0, img.t[0][i1], W1)
+print(f"{len(dL)} returns land in image 1; the lab's function gives {len(dL_lab)}, "
+      f"max pixel difference {np.abs(uvL - uvL_lab).max():.1e}, max depth difference {np.abs(dL - dL_lab).max():.1e} m")
+```
+1. $R_{wc}^\top(\mathbf p - \mathbf c)$ for each row: world into camera 0's frame
+2. The fisheye model projects points behind the camera too (its $\theta$ passes 90°); only points at least 20 cm in front are kept
 
 ```{python}
 #| label: fig-ch32-hands-tri
 #| fig-cap: "Relative difference between the triangulated distance and the LiDAR distance at the same pixel, against the triangulation angle. The curve is the median expected from one pixel of noise on each ray, 0.674 times the standard deviation of Section 32.3."
-from scipy.spatial import cKDTree
-
 C1, C2 = np.linalg.inv(W1), np.linalg.inv(W2)
-Xw = triangulate(C1, C2, b1[inl], b2[inl])                    # yours, from Step 5
-print(f"your triangulation vs the lab's: max difference {np.abs(Xw - M.triangulate(C1, C2, b1[inl], b2[inl])).max():.1e} m")
+Xw = triangulate(C1, C2, b1[inl], b2[inl])
+print(f"your triangulation vs the lab's: max difference {np.abs(Xw - G.triangulate(C1, C2, b1[inl], b2[inl])).max():.1e} m")
 r1, r2 = Xw - W1[:3, 3], Xw - W2[:3, 3]
 ang = np.degrees(np.arccos(np.sum(r1 * r2, 1) / np.linalg.norm(r1, axis=1) / np.linalg.norm(r2, axis=1)))
 front = np.sum((Xw @ C1[:3, :3].T + C1[:3, 3]) * b1[inl], 1) > 0
-uvL, dL = M.lidar_in_camera(0, img.t[0][i1], W1)
 dist, j = cKDTree(uvL).query(k1[m[inl, 0]], k=1)
 use = front & (dist < 1.5)
 rel = np.abs(np.linalg.norm(r1, axis=1)[use] - dL[j[use]]) / dL[j[use]]
@@ -227,44 +489,155 @@ plt.xscale("log"); plt.yscale("log"); plt.xlabel("triangulation angle (deg)"); p
 
 Of 5,028 triangulated points, 226 have a LiDAR return within 1.5 px. The 111 seen under more than 2° differ from the LiDAR by a median 2.8 %, the 115 under smaller angles by 12.3 %, as the curve of Section 32.3 predicts: depth error grows as the rays become parallel.
 
-## Step 7. The three cameras at one instant {#ch32-step-rig}
+## Step 10. The three cameras at one instant {#ch32-step-rig}
 
-Cam1 faces left and cam2 right. Their images overlap cam0's only in narrow strips at the edges. Matches there must satisfy the essential matrix of the calibration (77 mm baseline, a 90° turn), with no motion involved:
+Cam1 faces left and cam2 right. Their images overlap cam0's only in narrow strips at the edges. Matches there must satisfy the essential matrix of the calibration (77 mm baseline, a 90° turn), with no motion involved. The relative pose of camera $c$ with respect to camera 0 is $T_{cl}\,T_{0l}^{-1}$, from the extrinsics alone. A pure rotation would predict $\mathbf b_c = R\,\mathbf b_0$; the angle between the two is what the rotation leaves unexplained.
 
 ```{python}
-res = M.cross_camera(img, t)
+def cross_camera(img, t):
+    out = {}
+    i0 = img.nearest(0, t); k0, d0 = features(img.gray(0, i0))
+    for c in (1, 2):
+        ic = img.nearest(c, img.t[0][i0]); kc, dc = features(img.gray(c, ic)); mc = match(d0, dc)
+        T = SP.T_CAM_LIDAR[c] @ np.linalg.inv(SP.T_CAM_LIDAR[0])             # <1>
+        E = skew(T[:3, 3]) @ T[:3, :3]
+        b0, bc = CAMS[0].unproject(k0[mc[:, 0]]), CAMS[c].unproject(kc[mc[:, 1]])
+        e = epi_err(E, b0, bc) * 698
+        rot = np.arccos(np.clip(np.sum((b0 @ T[:3, :3].T) * bc, 1), -1, 1)) * 698   # <2>
+        out[f"cam0-cam{c}"] = dict(matches=len(mc), epi_px_median=np.median(e), within_2px=np.mean(e < 2),
+                                   rotation_only_px_median=np.median(rot))
+    return out
+
+res = cross_camera(img, t)
+lab = M.cross_camera(img, t)
 for k, v in res.items():
     print(k, f"{v['matches']} matches, median epipolar distance {v['epi_px_median']:.2f} px, "
              f"{v['within_2px']:.0%} within 2 px; rotation alone leaves {v['rotation_only_px_median']:.2f} px")
+    print("   the lab's:", f"{lab[k]['matches']} matches, {lab[k]['epi_px_median']:.2f} px, {lab[k]['rotation_only_px_median']:.2f} px")
 ```
+1. $\mathbf x_c = T_{cl}\,\mathbf x_l$ and $\mathbf x_l = T_{0l}^{-1}\mathbf x_0$, so this takes camera 0's frame to camera $c$'s
+2. `b0 @ T[:3, :3].T` turns every cam0 ray into cam $c$'s frame; the angle to the matched ray is the error of a rotation-only model
 
 The calibrated essential matrix explains the matches to a median 0.33 px (cam1) and 0.40 px (cam2). A pure rotation, which ignores the 77 mm between the centres, leaves 0.87 px for cam1 and 7.86 px for cam2 on this frame: the surfaces cam0 and cam2 share here are nearer.
 
-## Step 8. Place a third image with PnP {#ch32-step-pnp}
+## Step 11. Write PnP and place a third image {#ch32-step-pnp}
 
-Image 3 is 1.0 s after image 1. Match it against the features of the triangulated points (angle above 2°) and solve for its pose from 2D-3D pairs, with our linear PnP in RANSAC and with COLMAP's P3P:
+Image 3 is 1.0 s after image 1. Its features are matched to those of the triangulated points, and each pair says $\mathbf b \times (R\mathbf X + \mathbf t) = 0$ (Section 32.4), linear in the twelve entries of $P = [R\,|\,\mathbf t]$. With $\tilde{\mathbf X}$ the homogeneous point, $P\tilde{\mathbf X}$ written row by row is $(I_3 \otimes \tilde{\mathbf X}^\top)\,\operatorname{vec}(P)$, so the constraint for one pair is the 3 by 12 block $[\mathbf b]_\times \otimes \tilde{\mathbf X}^\top$. Six pairs fix $P$ up to scale. Its left 3 by 3 block is then only close to a rotation: the SVD $U S V^\top$ gives the nearest rotation $UV^\top$, and the mean singular value is the scale to divide $\mathbf t$ by.
+
+```{python}
+def pnp_dlt(X, b):
+    A = np.vstack([np.kron(skew(u), np.r_[x, 1.0][None]) for x, u in zip(X, b)])   # <1>
+    P = np.linalg.svd(A)[2][-1].reshape(3, 4)
+    U, s, Vt = np.linalg.svd(P[:, :3]); R = U @ Vt; sc = s.mean()
+    if np.linalg.det(R) < 0: R, sc = -R, -sc                                    # <2>
+    T = np.eye(4); T[:3, :3] = R; T[:3, 3] = P[:, 3] / sc
+    return T
+
+T_dlt = pnp_dlt(Xs[:6], bs2[:6])
+print(f"tiny input, six exact pairs: rotation {rot_err(T_dlt[:3, :3], R_true):.1e} deg, "
+      f"position {np.linalg.norm(T_dlt[:3, 3] - t_true):.1e} m from the truth")
+```
+1. `np.kron` of the 3 by 3 $[\mathbf b]_\times$ with the 1 by 4 row $\tilde{\mathbf X}^\top$ is the 3 by 12 block, in the same row-by-row order as `P.reshape(12)`
+2. $P$ is known only up to sign, so a negative determinant means the whole solution should be flipped, scale included
+</content>
+
+The linear solution minimises an algebraic quantity, not the angle between each bearing and its point. Gauss-Newton refines it on that angle. Let $\mathbf y = R\mathbf X + \mathbf t$, $r = \lVert\mathbf y\rVert$ and $\hat{\mathbf y} = \mathbf y / r$. The residual is $\hat{\mathbf y} - \mathbf b$ projected onto the plane tangent to the sphere at $\hat{\mathbf y}$, with projector $\Pi = I - \hat{\mathbf y}\hat{\mathbf y}^\top$; for small errors its length is the angle. A small change of pose on the left, $\delta T = (\boldsymbol\omega, \boldsymbol\nu)$ with $\mathbf y \to \mathbf y + \boldsymbol\omega \times \mathbf y + \boldsymbol\nu$ as in Chapter 27, moves $\hat{\mathbf y}$ by $\Pi\,(-[\mathbf y]_\times \boldsymbol\omega + \boldsymbol\nu)/r$. That gives each point a 3 by 6 Jacobian $J$, and the step solves $(\sum J^\top J)\,\delta = -\sum J^\top \mathbf e$.
+
+```{python}
+def ang_res(T, X, b):
+    Y = X @ T[:3, :3].T + T[:3, 3]; Y /= np.linalg.norm(Y, axis=1, keepdims=True)
+    return np.arccos(np.clip(np.sum(Y * b, 1), -1, 1))
+
+def pnp_refine(T, X, b, iters=20):
+    for _ in range(iters):
+        Y = X @ T[:3, :3].T + T[:3, 3]; r = np.linalg.norm(Y, axis=1); y = Y / r[:, None]
+        Pm = np.eye(3)[None] - y[:, :, None] * y[:, None, :]                      # <1>
+        e = np.einsum("nij,nj->ni", Pm, y - b)
+        J = np.einsum("nij,njk->nik", Pm / r[:, None, None],
+                      np.concatenate([-skew_n(Y), np.tile(np.eye(3), (len(Y), 1, 1))], 2))   # <2>
+        H = np.einsum("nki,nkj->ij", J, J); g = np.einsum("nki,nk->i", J, e)
+        if np.linalg.cond(H) > 1e12:                                              # <3>
+            return None
+        dx = -np.linalg.solve(H, g)
+        dT = np.eye(4); dT[:3, :3] = Rotation.from_rotvec(dx[:3]).as_matrix(); dT[:3, 3] = dx[3:]
+        T = dT @ T                                                                # <4>
+        if np.linalg.norm(dx) < 1e-12:
+            break
+    return T
+
+T_start = np.eye(4); T_start[:3, :3] = Rotation.from_rotvec([0.02, -0.03, 0.01]).as_matrix() @ R_true
+T_start[:3, 3] = t_true + [0.05, -0.04, 0.03]
+T_ref_toy = np.eye(4); T_ref_toy[:3, :3] = R_true; T_ref_toy[:3, 3] = t_true
+T_gn = pnp_refine(T_start, Xs, bs2)
+print(f"tiny input, start 2.1 deg and 7 cm off: after Gauss-Newton {rot_err(T_gn[:3, :3], R_true):.1e} deg and "
+      f"{np.linalg.norm(T_gn[:3, 3] - t_true):.1e} m; largest residual {np.degrees(ang_res(T_gn, Xs, bs2)).max():.1e} deg")
+print(f"start was {rot_err(T_start[:3, :3], R_true):.2f} deg and {np.linalg.norm(T_start[:3, 3] - t_true) * 100:.1f} cm off")
+```
+1. One 3 by 3 projector per point, stacked; `y[:, :, None] * y[:, None, :]` is the outer product $\hat{\mathbf y}\hat{\mathbf y}^\top$
+2. The bracket is the 3 by 6 matrix $[-[\mathbf y]_\times \mid I]$ for each point; `skew_n` is the stacked $[\cdot]_\times$ of Step 7
+3. Too few points, or points on a line: $H$ is singular and no step exists. The function says so rather than return a pose
+4. The update multiplies on the left, the side on which the perturbation was defined
+
+From 2.14° and 7.1 cm off, Gauss-Newton returns the pose to within $10^{-14}$. The largest residual it reports, $1.2\times10^{-6}$°, is not an error of the pose: `ang_res` takes the arccos of a number within $10^{-16}$ of 1, and arccos cannot resolve angles below about $\sqrt{2\times 10^{-16}}$ rad, which is $10^{-6}$°. A test on `ang_res` with a tighter tolerance than that would fail on an exact pose.
+
+RANSAC around the two: draw six pairs, solve linearly, count the pairs whose angle is under the threshold, keep the best, then refine on its inliers, recount, and refine again. A pose that explains fewer than six points is a failure, and the function returns `None` for it, so that a caller cannot average a failed pose into a result.
+
+```{python}
+def ransac_pnp(X, b, rng, thr, iters=500):
+    best = None
+    for _ in range(iters):
+        s = rng.choice(len(X), 6, replace=False)
+        inl = ang_res(pnp_dlt(X[s], b[s]), X, b) < thr
+        if best is None or inl.sum() > best.sum():
+            best = inl
+    if best.sum() < 6:
+        return None, best
+    T = pnp_refine(pnp_dlt(X[best], b[best]), X[best], b[best])
+    if T is None:
+        return None, best
+    inl = ang_res(T, X, b) < thr
+    if inl.sum() < 6:
+        return None, inl
+    return pnp_refine(T, X[inl], b[inl]), inl
+```
+
+Now the real image 3, against the triangulated points seen under more than 2°. COLMAP's P3P is the second implementation; its wrapper needs the pixels, the points and the camera:
+
+```{python}
+def pnp_colmap(uv, X, c, seed=32):
+    o = pycolmap.AbsolutePoseEstimationOptions()
+    o.ransac.random_seed = seed                                                  # <1>
+    r = pycolmap.estimate_and_refine_absolute_pose(np.asarray(uv, np.float64), np.asarray(X, np.float64),
+                                                   colmap_camera(c), o)         # <2>
+    return None if r is None else (r["cam_from_world"].matrix(), np.asarray(r["inlier_mask"]))
+```
+1. A fixed seed makes COLMAP's RANSAC repeatable. Its threshold stays at the default, 12 px, with at least 100 trials and 99.999 % confidence
+2. P3P inside LO-RANSAC, then a non-linear refinement of the pose on the inliers; it returns `None` when no pose is found
 
 ```{python}
 good = front & (ang > 2)
-k3, d3 = M.features(img.gray(0, i3))
-m3 = M.match(d1[m[inl, 0]][good], d3)
+k3, d3 = features(img.gray(0, i3))
+m3 = match(d1[m[inl, 0]][good], d3)
 Xg, b3 = Xw[good][m3[:, 0]], cam.unproject(k3[m3[:, 1]])
 for name, thr in (("ours, 2 px", 2 / 698), ("ours, 12 px", 12 / 698)):
-    T, inl3 = M.ransac_pnp(Xg, b3, np.random.default_rng(3205), thr=thr)
+    T, inl3 = ransac_pnp(Xg, b3, np.random.default_rng(3205), thr=thr)
+    T_lab, inl3_lab = G.ransac_pnp(Xg, b3, np.random.default_rng(3205), thr=thr)
+    same = (T is None and T_lab is None) or (T is not None and T_lab is not None and np.abs(T - T_lab).max() < 1e-9)
     if T is None:
-        print(f"{name}: failed ({inl3.sum()} points agree)"); continue
+        print(f"{name}: failed ({inl3.sum()} points agree); the lab's also failed: {T_lab is None}"); continue
     Wc = np.linalg.inv(T)
     print(f"{name}: {inl3.sum()} of {len(m3)} inliers, {np.linalg.norm(Wc[:3, 3] - W3[:3, 3]) * 100:.1f} cm and "
-          f"{M.rot_err(Wc[:3, :3], W3[:3, :3]):.2f} deg from the reference")
-Tc, mask = M.pnp_colmap(k3[m3[:, 1]], Xg, cam)
+          f"{rot_err(Wc[:3, :3], W3[:3, :3]):.2f} deg from the reference; same pose as the lab's: {same}")
+Tc, mask = pnp_colmap(k3[m3[:, 1]], Xg, cam)
 Wc = np.linalg.inv(np.vstack([Tc, [0, 0, 0, 1]]))
 print(f"COLMAP P3P: {mask.sum()} of {len(m3)} inliers, {np.linalg.norm(Wc[:3, 3] - W3[:3, 3]) * 100:.1f} cm and "
-      f"{M.rot_err(Wc[:3, :3], W3[:3, :3]):.2f} deg")
+      f"{rot_err(Wc[:3, :3], W3[:3, :3]):.2f} deg")
+print(f"at the reference pose, {(ang_res(np.linalg.inv(W3), Xg, b3) < 2 / 698).sum()} points lie within 2 px")
 ```
 
-At 2 px our PnP fails: its best sample gathered only 64 points. At 12 px it keeps 717 of 728 matches and lands 2.2 cm and 0.29° from the reference, next to COLMAP's 2.4 cm and 0.28°. The true pose has 389 points within 2 px, so the points support the true pose; Section 32.4 explains why the threshold has to be wider all the same.
+Your RANSAC and the lab's, given the same seed, fail together at 2 px and return the same pose at 12 px. At 2 px our PnP fails: its best sample gathered only 64 points. At 12 px it keeps 717 of 728 matches and lands 2.2 cm and 0.29° from the reference, next to COLMAP's 2.4 cm and 0.28°. The true pose has 389 points within 2 px, so the points support the true pose; Section 32.4 explains why the threshold has to be wider all the same.
 
-## Step 9. How many RANSAC draws? {#ch32-step-count}
+## Step 12. How many RANSAC draws? {#ch32-step-count}
 
 ```{python}
 w = inl.mean()
@@ -275,13 +648,13 @@ for s, name in ((8, "eight-point"), (5, "five-point"), (3, "P3P")):
 
 At this pair's 98.6 % inliers the three solvers need 1.5 to 2.1 draws for 99 % confidence, against 1,177 for the eight-point method at 50 %. The sample size matters only when the matches are poor.
 
-## Step 10. Your turn: triangulate by the midpoint {#ch32-step-yours}
+## Step 13. Your turn: triangulate by the midpoint {#ch32-step-yours}
 
-The DLT of Step 5 minimises an algebraic error. A more geometric rule takes the two rays in the world, $\mathbf c_1 + s\,\mathbf d_1$ and $\mathbf c_2 + u\,\mathbf d_2$, finds the $s$ and $u$ that bring them closest, and returns the midpoint of the shortest segment between them. Setting the derivatives of $\lVert \mathbf c_1 + s\mathbf d_1 - \mathbf c_2 - u\mathbf d_2 \rVert^2$ to zero gives, with unit directions, $\beta = \mathbf d_1\cdot\mathbf d_2$, $e = \mathbf d_1\cdot(\mathbf c_2 - \mathbf c_1)$ and $f = \mathbf d_2\cdot(\mathbf c_2 - \mathbf c_1)$:
+The DLT of Step 7 minimises an algebraic error. A more geometric rule takes the two rays in the world, $\mathbf c_1 + s\,\mathbf d_1$ and $\mathbf c_2 + u\,\mathbf d_2$, finds the $s$ and $u$ that bring them closest, and returns the midpoint of the shortest segment between them. Setting the derivatives of $\lVert \mathbf c_1 + s\mathbf d_1 - \mathbf c_2 - u\mathbf d_2 \rVert^2$ to zero gives, with unit directions, $\beta = \mathbf d_1\cdot\mathbf d_2$, $e = \mathbf d_1\cdot(\mathbf c_2 - \mathbf c_1)$ and $f = \mathbf d_2\cdot(\mathbf c_2 - \mathbf c_1)$:
 
 $$s = \frac{e - \beta f}{1 - \beta^2}, \qquad u = \frac{\beta e - f}{1 - \beta^2}.$$
 
-Write it, triangulate the same inliers as Step 6, and compare both methods with the LiDAR distances. Predict first: will the two methods differ from each other by more or by less than they differ from the LiDAR?
+Write it, triangulate the same inliers as Step 9, and compare both methods with the LiDAR distances. Predict first: will the two methods differ from each other by more or by less than they differ from the LiDAR?
 
 ```python
 def triangulate_midpoint(W1, W2, b1, b2):
@@ -318,6 +691,8 @@ For points seen under more than 2°, the two methods differ by a median of 0.004
 :::
 
 ## Run the full lab {#ch32-step-full}
+
+The lab runs the same functions over 60 pairs spread over the walk and adds the synthetic check M1 (30 % wrong matches, no noise).
 
 ```bash
 python -W error -m labs.ch32.mvg runs/ch32/mvg --smoke     # 3 pairs, about 3 minutes
