@@ -33,7 +33,7 @@ def test_a_missing_byte_or_stray_tail_fails():
     for buf in (HEAD + a[:-1], HEAD + a + b"\x01"):
         try:
             read_pcd(buf)
-        except AssertionError:
+        except ValueError:
             continue
         raise AssertionError("byte accounting did not fail")
 

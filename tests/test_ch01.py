@@ -39,7 +39,7 @@ def test_pcd_rejects_wrong_byte_count():
     for bad in (buf[:-1], buf + b"\x01\x02"):                        # one byte short; non-zero surplus
         try:
             read_pcd(bad)
-        except AssertionError:
+        except ValueError:
             continue
         raise AssertionError("a PCD with the wrong number of data bytes was accepted")
 
