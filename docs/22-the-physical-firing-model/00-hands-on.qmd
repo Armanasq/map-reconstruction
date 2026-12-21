@@ -31,7 +31,7 @@ S0, SD, SP = 1e-4, 0.5, 0.155            # detection threshold and spread; pulse
 def pdet(S):
     return stats.norm.cdf((np.log(np.maximum(S, 1e-300)) - np.log(S0)) / SD)   # <1>
 ```
-1. The floor `1e-300` keeps `log` finite for a signal of zero: it is then never detected.
+1. The floor `1e-300` keeps `log` finite for a signal of zero: it is then never detected
 
 A wall exists with probability $e$; if it does, its return is detected with probability $p$. The firing reports nothing unless the wall exists and is detected:
 
@@ -76,9 +76,9 @@ def echoes(r, h):
         peaks.append(p)
     return np.sort(np.array(peaks))
 ```
-1. A grid point higher than the one before and at least as high as the one after. The `>=` on one side keeps one point of a flat top.
-2. $f'$ and $f''$ at the current guess.
-3. Newton steps only where $f'' < 0$, that is, near a maximum.
+1. A grid point higher than the one before and at least as high as the one after. The `>=` on one side keeps one point of a flat top
+2. $f'$ and $f''$ at the current guess
+3. Newton steps only where $f'' < 0$, that is, near a maximum
 
 Two equal pulses at $\pm\Delta/2$ make one maximum while $\Delta \le 2\sigma_p$ and two beyond it: at the midpoint the second derivative changes sign exactly at $\Delta = 2\sigma_p$. Check your receiver on 1,000 separations, skipping the boundary itself, where the top is flat:
 
@@ -128,8 +128,8 @@ def signals(F, exist):
         trans = trans * np.where(F["w"][j] > 0, F["t"][j] ** 2, 1.0)       # <2>
     return out
 ```
-1. Front to back, so that `trans` holds what the elements already passed let through.
-2. An element dims only the sub-rays it covers.
+1. Front to back, so that `trans` holds what the elements already passed let through
+2. An element dims only the sub-rays it covers
 
 Now every case: which elements exist (probability $\prod e_j$ or $1 - e_j$), and given that, which of their returns are detected (probability $\prod p_j$ or $1 - p_j$). Each case's detected returns go through your receiver, and its probability is added to the class of no echo, one echo or two and more.
 
@@ -149,10 +149,23 @@ def exact(F):
             P[min(n_echo, 2)] += w                                                   # <2>
     return P
 ```
-1. $2^m$ existence cases times $2^{(\text{existing})}$ detection cases: exact, and fine for the handful of elements of one footprint.
-2. The recording keeps the first and the last echo, so three echoes count as two.
+1. $2^m$ existence cases times $2^{(\text{existing})}$ detection cases: exact, and fine for the handful of elements of one footprint
+2. The recording keeps the first and the last echo, so three echoes count as two
 
-The lab's `exact` also enumerates a foreground object and clutter; with both switched off (`pf = pc = 0`) it computes what yours does. Check yours against it on the chapter's three scenes and on 200 random firings:
+The lab's `exact` also enumerates a foreground object and clutter; with both switched off (`pf = pc = 0`) it computes what yours does. Check yours against it on the chapter's three scenes and on 200 random firings. A random firing is a test input: one to three elements between 1 and 30 m, every property drawn over its plausible range, and in half the firings two elements placed 5 to 60 cm apart so that some of their pulses merge and some do not:
+
+```{python}
+def random_firing(rng, K=4):
+    m = int(rng.integers(1, 4))
+    r = np.sort(rng.uniform(1.0, 30.0, m))
+    if rng.random() < 0.5 and m > 1:
+        r[1] = r[0] + rng.uniform(0.05, 0.6); r = np.sort(r)                  # <1>
+    return dict(r=r, e=rng.uniform(0.3, 1.0, m), b=10 ** rng.uniform(-2, 0.5, m), t=rng.uniform(0, 0.9, m),
+                c=rng.uniform(0.2, 1, m), w=(rng.random((m, K)) < 0.7).astype(float), a=np.full(K, 1 / K))   # <2>
+```
+1. Without this, three elements spread over 29 m would almost never fall within $2\sigma_p$ of each other, and the merging branch of the receiver would go untested
+2. Backscatter spread over 2.5 decades, so that detection probabilities run from near 0 to near 1; each element covers each of the 4 sub-rays with probability 0.7
+
 
 ```{python}
 ex = FM.examples(); K = 4; a = np.full(K, 1 / K); full = np.ones(K)
@@ -166,7 +179,7 @@ for name, sc in scenes.items():
     print(f"{name:16s} none {P[0]:.4f}  one {P[1]:.4f}  two {P[2]:.4f}   lab: {ex[name]['none']:.4f} {ex[name]['one']:.4f} {ex[name]['two']:.4f}, mean one-echo range {ex[name]['one_mean_m'] or float('nan'):.3f} m")
 rng = np.random.default_rng(22); worst = 0.0
 for _ in range(200):
-    Fr = dict(FM.random_firing(rng), pf=0.0, pc=0.0)
+    Fr = dict(random_firing(rng), pf=0.0, pc=0.0, bf=0.1, tf=0.0)        # the lab's foreground and clutter, switched off
     worst = max(worst, np.abs(exact(Fr) - FM.exact(Fr)[0]).max())
 print(f"200 random firings without foreground or clutter: largest difference from the lab's exact {worst:.1e}")
 ```
@@ -181,27 +194,78 @@ The exact probabilities come from enumerating every case. A sampler draws one ca
 
 ## Step 4. An independent check by sampling {#ch22-step-sample}
 
-Your `exact` and the lab's share their logic, so their agreement is consistency, not verification. The lab's sampler is written separately: it draws existence, foreground, clutter and detections, builds the waveform on a grid and finds peaks by parabola fitting. Compare its class frequencies with the lab's exact probabilities, foreground and clutter included, by a chi-square test:
+Your `exact` and the lab's share their logic, so their agreement is consistency, not verification. A sampler checks the enumeration a different way: draw which elements exist and which returns are detected, as the physics would, many times over, and count the classes. Two things in it are independent of `exact`: the probabilities come from random draws, not from products over cases, and the echoes are counted as local maxima of the waveform on a grid, without Newton's method.
+
+Drawing one firing at a time in Python would take minutes for 100,000 draws. But a firing has few distinct outcomes: with $m$ elements at most $2^m$ existence patterns, and for each at most $2^m$ detection patterns. So draw all the random numbers at once, group the draws by pattern, and run the receiver once per distinct pattern:
+
+```{python}
+def count_peaks(r, h):
+    if len(r) == 0:
+        return 0
+    x = np.arange(r.min() - 4 * SP, r.max() + 4 * SP, SP / 50)
+    f = (h[:, None] * np.exp(-(x - r[:, None]) ** 2 / (2 * SP ** 2))).sum(0)
+    return int(((f[1:-1] > f[:-2]) & (f[1:-1] >= f[2:])).sum())
+
+def sample_classes(F, n, rng):
+    m = len(F["r"]); order = np.argsort(F["r"])
+    ex = rng.random((n, m)) < F["e"]                                     # <1>
+    u = rng.random((n, m))                                               # <2>
+    cls = np.zeros(3, np.int64)
+    pats, inv = np.unique(ex, axis=0, return_inverse=True); inv = inv.ravel()
+    for k, pat in enumerate(pats):
+        if not pat.any():                                                # nothing exists: no echo
+            cls[0] += (inv == k).sum(); continue
+        rets = signals(F, pat)                                           # existing elements, front to back
+        j = order[pat[order]]                                            # <3>
+        S = np.array([s_ for _, s_ in rets]); rr = np.array([r_ for r_, _ in rets])
+        det = u[inv == k][:, j] < pdet(S)                                # <4>
+        dp, cnt = np.unique(det.reshape(-1, len(j)), axis=0, return_counts=True)
+        for d_, c_ in zip(dp, cnt):
+            cls[min(count_peaks(rr[d_], S[d_]), 2)] += c_
+    return cls
+```
+1. One row per draw: element $j$ exists in that draw if a uniform number falls below $e_j$
+2. A second uniform number per element decides detection, $u < p$, once its signal is known
+3. The indices of the existing elements in range order, the order in which `signals` lists them, so column `j[i]` of `u` belongs to return `i`
+4. Each draw's detections for this existence pattern; the receiver then runs once per distinct detection pattern, weighted by how many draws share it
+
+The known behaviour of a sampler: a class with probability $p$ is hit with frequency $\hat p$ whose standard error is $\sqrt{p(1-p)/n}$. Run it on the three scenes and on one random firing with 100,000 draws each, and compare with your exact probabilities by a chi-square test (classes of probability 0 left out):
 
 ```{python}
 from scipy import stats
 
+tests = {name: dict(sc, a=a) for name, sc in scenes.items()}
+tests["random firing"] = random_firing(np.random.default_rng(5))
+for name, Ft in tests.items():
+    P = exact(Ft); cls = sample_classes(Ft, 100_000, np.random.default_rng(1))
+    k = P > 0
+    chi = stats.chisquare(cls[k], P[k] * cls.sum()) if k.sum() > 1 else None
+    z = np.abs(cls / cls.sum() - P) / np.sqrt(np.maximum(P * (1 - P), 1e-300) / cls.sum())
+    print(f"{name:16s} exact {np.round(P, 4)}  sampled {np.round(cls / cls.sum(), 4)}  "
+          f"largest gap {z[k].max():.1f} se  chi-square p = {chi.pvalue if chi else float('nan'):.3f}")
+print(f"random firing: {len(tests['random firing']['r'])} elements at {np.round(tests['random firing']['r'], 2)} m")
+```
+
+On all four firings the sampled frequencies lie within one standard error of your exact probabilities, and no chi-square test finds evidence against them (p from 0.596 to 1.000). The random firing has two elements 26 cm apart, inside $2\sigma_p$, so its one-echo class includes their merged pulses, and the sampler's grid count of maxima agrees with your Newton receiver on that branch too.
+
+The lab's model adds two sources the map does not hold (Section [22.6](22-06-sources-the-map-does-not-hold.qmd)): a foreground object in front of the first element, and clutter anywhere in range. Its sampler draws them as well, and its exact enumeration covers them; the same test on one of its random firings with both switched on:
+
+```{python}
 rng = np.random.default_rng(22)
 F = FM.random_firing(rng)
 P, one, two = FM.exact(F)
 cls, ones = FM.sample(F, 100_000, np.random.default_rng(1))
 chi = stats.chisquare(cls[P > 0], P[P > 0] * cls.sum())
-print(f"{len(F['r'])} elements at {np.round(F['r'], 2)} m")
+print(f"{len(F['r'])} elements at {np.round(F['r'], 2)} m, foreground probability {F['pf']:.3f}, clutter {F['pc']:.3f}")
 print("exact  ", np.round(P, 4))
 print("sampled", np.round(cls / cls.sum(), 4), f" chi-square p = {chi.pvalue:.3f}")
-print(f"one standard error at p = 0.6: {np.sqrt(0.6 * 0.4 / 1e5):.4f}")
 ```
 
 The largest gap between sampled and exact, 0.0029 in the one-echo class, is about two standard errors at that probability ($\sqrt{0.24 \times 0.76 / 10^5} = 0.0014$). The chi-square test gives p = 0.080: no evidence against the exact probabilities.
 
 ## Step 5. Your turn: two assumptions, tested on the recording {#ch22-step-recording}
 
-The model assumes that the receiver keeps echo order (of two echoes in one slot, the earlier-stamped is the nearer) and that a coinciding pair is one echo reported twice (same range, same intensity). Both can be checked on the raw slots of any sweep. Plumbing: Chapter 6's `slots` groups a sweep's returns by (ring, azimuth) slot; within a slot the returns sit next to each other.
+The model assumes that the receiver keeps echo order (of two echoes in one slot, the earlier-stamped is the nearer) and that a coinciding pair is one echo reported twice (same range, same intensity). Both can be checked on the raw slots of any sweep. Plumbing: `slots` groups a sweep's returns by (ring, azimuth) slot, the function you wrote in [Chapter 6](../06-lidar-as-a-measuring-instrument/00-hands-on.qmd#ch06-step-slots); within a slot the returns sit next to each other.
 
 ```{python}
 from recon3d.spires import Sweeps
