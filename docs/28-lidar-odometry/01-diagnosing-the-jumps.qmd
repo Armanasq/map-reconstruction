@@ -1,0 +1,190 @@
+---
+title: "Diagnosing the jumps"
+subtitle: "Chapter 28 · LiDAR odometry"
+---
+
+```{python}
+#| include: false
+exec(open("../_setup.py").read())
+```
+
+The odometry of this chapter tracks the reference well for four minutes and then comes apart. Its `cv` variant ends with an ATE of 29.83 m, and the trajectory has steps in it from about 240 s on. [The lab](28-05-the-lab.qmd) tested four explanations before this page was written:
+
+- fast turns, refuted
+- a clock offset between the sweeps and the reference, refuted
+- de-skewing, refuted by the oracle run, which de-skews with the reference and still ends 16 m off
+- a rotation error in the reference rather than in the odometry, refuted. Against the gyroscope, the odometry's per-sweep rotation is off by a median 0.19° before 240 s and 0.59° after, while the reference stays at about 0.06° in both halves
+
+That left a fact and no cause. This page is about the part of engineering that textbooks skip: finding out why a closed-loop pipeline fails, when every component passes its own test. The answer it reaches is partial, and the way it got there matters more than the answer.
+
+## Why the usual method stalls
+
+Debugging a function means feeding it inputs and comparing its output with a known answer. Odometry is not a function of its inputs. Each sweep is registered against a map built from the odometry's own earlier poses, starting from a guess extrapolated from its own earlier motion, after de-skewing with its own estimate of that motion. Every stage reads the outputs of every other stage from the sweep before.
+
+```{mermaid}
+flowchart LR
+  P["guess X0<br/>(previous pose, twist)"] --> R["registration"]
+  T["twist xi"] --> D["de-skew"]
+  D --> R
+  M["map<br/>(own earlier poses)"] --> R
+  R --> X["pose X"]
+  X --> M
+  X --> T
+  X --> P
+```
+
+In a loop like this an error has no single place. A slightly wrong pose puts slightly wrong points into the map; the next registration is pulled towards them; the twist computed from two wrong poses de-skews the next sweep wrongly and extrapolates a wrong guess. Testing the registration on a single sweep, as the lab's O2 check does (1.5 cm, 0.08°), says nothing about what happens when its errors are fed back.
+
+The tool that works is the one a control engineer would reach for: cut the loop. Replace one stage's input with the truth, leave the rest as built, and see whether the failure survives. That needs a reference good enough to stand in for each stage, which Spires has (the trajectory, quoted at 1 to 2 cm), and code in which each stage's input can be swapped without touching the stage. The second requirement is a design decision, and it is easier to make at the start than after the fact.
+
+## The seam
+
+The replay below is the whole diagnostic. It starts from the reference at 230 s with a map built from 3 s of reference-placed sweeps, then runs the odometry on its own for 100 s. Two arguments decide where the guess and the map come from.
+
+```{.python filename="labs/ch28/diag_jumps_replay.py (abridged: warm-up and error formulas left out)"}
+def replay(pred, mapsrc):
+    M = OD.Map(); X_prev = t_prev = xi = None; out = []
+    for i in range(I0 - WARM, I1):
+        p, tau = OD.sweep_points(sw[i])
+        ...
+        t0 = float(np.median(tau)); G0 = ref_pose(t0)      # the reference, used only where a cell asks for it
+        src = OD.voxel_down(OD.deskew(p, tau, t0, xi), OD.VOX_S)
+        X0 = G0 if pred == "ref" else X_prev @ OD.exp6(xi * (t0 - t_prev))
+        X, it = OD.register(src, M, X0)                     # the lab's registration, unchanged
+        xi_new = OD.log6(np.linalg.inv(X_prev) @ X) / (t0 - t_prev)
+        src = OD.voxel_down(OD.deskew(p, tau, t0, xi_new), OD.VOX_S)
+        Xm = G0 if mapsrc == "ref" else X
+        M.add(src @ Xm[:3, :3].T + Xm[:3, 3], Xm[:3, 3])
+        out.append((t0 - sw.t[0], position_error(X, G0), rotation_error(X, G0), it))
+        xi = xi_new; X_prev, t_prev = X, t0
+```
+
+The stages themselves (`deskew`, `register`, `Map.add`) are imported from the lab and not modified. If they had been written as one function with the loop inside it, as odometry code often is, every test on this page would have needed a fork of the pipeline, and a fork can differ from the original in ways nobody notices. That is the engineering point of this section. Give a feedback system seams through which each stage's input can come from outside, and its failures can be taken apart.
+
+Each test below had its rule written into the script's docstring before its first run. The records are in `results/ch28/diag_jumps/`.
+
+## Test 1: is the registration itself worse after 240 s?
+
+Remove the loop entirely. Build the map from reference poses with reference de-skewing, start every registration at the reference pose, and measure how far it moves. Any error left is the registration's own. The rule: if the lab's settings give a median rotation error of 0.10° or more in the window of the first jump, the registration contributes (H_reg). Chapter 27 had found that its registration's normals matter at the 0.1° level, so the same run also tried more neighbours for the normals (KNN 20) and more points per map voxel (MAXPTS 100); if either halved the median, the normals would be named (H_normals).
+
+```{python}
+import json
+
+def record(name):
+    with open(f"results/ch28/diag_jumps/{name}.json") as f:
+        return json.load(f)
+
+reg = record("reg")
+print(f"{'window and settings':48s} {'rotation median':>16s} {'90th':>6s} {'position median':>16s}")
+for k, v in reg.items():
+    print(f"{k:48s} {v['med_r']:13.3f} deg {v['p90_r']:6.3f} {v['med_t_cm']:13.2f} cm")
+```
+
+From a perfect start on a perfect map, the registration moves 0.087° in the median early in the walk and 0.132° in the window of the jump, so H_reg is supported: the scene after 240 s is harder for it. H_normals is refuted. Twenty neighbours change nothing, and a denser map voxel brings 0.132° to 0.112°, a sixth, not a half. The position error falls more with the denser map (2.73 to 1.76 cm) than the rotation does.
+
+A 0.13° error per sweep does not, by itself, explain the failure. Independent errors of that size would add like a random walk, to about 4° over the 1,000 sweeps of the next test's window. The as-built odometry reaches 27.5° in that window (next test), in excursions that rise to ten degrees or more and fall back within seconds (@fig-ch28-eng-replay).
+
+## Test 2: which input carries the failure?
+
+Now put the loop back, one cut at a time. Four cells: the guess from the odometry or from the reference, crossed with the map from the odometry's poses or from the reference. The rule, written first: first check that the replay reproduces the failure at all (the as-built cell passes 1 m of error within the window); then name a factor the cause if replacing it alone brings the largest position error below 0.3 m while the other single replacement does not.
+
+```{python}
+rep = record("replay")
+print(f"{'cell':12s} {'largest position error':>24s} {'first over 1 m':>15s} {'sweeps over 2 deg':>18s} {'largest rotation error':>23s}")
+for k, v in rep.items():
+    a = np.array(v["rows"]); first = "never" if v["first_over_1m_s"] is None else f"{v['first_over_1m_s']:.1f} s"
+    print(f"{k:12s} {v['max_pos_m']:19.2f} m   {first:>15s} {int((a[:, 2] > 2).sum()):12d} of {len(a)} {a[:, 2].max():17.1f} deg")
+```
+
+The replay reproduces the failure. Started from the truth at 230 s, the odometry passes 1 m at 257 s and reaches 9.46 m within the 100 s, so the jump needs no history from the first four minutes. Replacing the guess removes almost all of it: no sweep is off by more than 2°, and the error stays at 0.54 m. Replacing the map leaves 173 sweeps over 2° and 3.37 m.
+
+By the rule, though, no factor is named. The guess cell's 0.54 m is above 0.3 m. And the cell with both replaced reaches 0.39 m, which is above 0.3 m too. The threshold was below the floor that the registration reaches with every input perfect, and no cell could have passed. The mistake was in the order of the work. The floor should have been measured first, with the both-replaced cell alone, and the threshold set above it. The rule stays as written and its verdict stands: undecided. What the table does show, without any rule, is that the guess carries far more of the failure than the map.
+
+```{python}
+#| label: fig-ch28-eng-replay
+#| fig-cap: "Rotation error of each replay cell against the reference, 230 to 330 s, log scale. Only the cells whose registration starts from the odometry's own guess leave the floor of about 0.3°; with the reference map (orange) they return to it between excursions, with the odometry's own map (blue) rarely after 250 s."
+fig, ax = plt.subplots(figsize=(7.5, 3.4))
+for k, c in zip(rep, ["#257de0", "#00b894", "#f47230", "#4a4741"]):
+    a = np.array(rep[k]["rows"]); ax.plot(a[:, 0], a[:, 2], lw=1, color=c, label=k.replace("_", " "))
+ax.set_yscale("log"); ax.set_xlabel("time from the start of the walk (s)"); ax.set_ylabel("rotation error (deg)")
+ax.legend(ncol=4, fontsize=8, loc="upper left"); plt.show()
+```
+
+## Test 3: does the guess throw the registration out of its basin?
+
+The obvious story is that a constant-velocity guess is bad on a walking rig, and that once it lands outside the registration's basin of convergence, the registration locks onto the wrong wall. Two measurements test it. The first is the basin itself, on the reference map, measured by starting the registration from the reference pose turned or shifted by a known amount. The second is how far a constant-velocity guess is off when its history is perfect: extrapolate from the two previous reference poses and compare with the next reference pose. The rule: H_basin is supported if, in the jump window, at least 5 % of perfect-history guesses fall outside the basin, and at least three times as many as early in the walk.
+
+```{python}
+bas = record("basin")
+for k, v in bas.items():
+    print(k)
+    print("  converged, by heading offset: " + ", ".join(f"{d} deg {s:.0%}" for d, s in v["success_heading"].items()))
+    print("  converged, by shift:          " + ", ".join(f"{float(s) * 100:.0f} cm {r:.0%}" for s, r in v["success_shift"].items()))
+    print(f"  guess error with a perfect history: heading median {v['guess_heading_med']:.2f}, 99th {v['guess_heading_p99']:.2f} deg; "
+          f"position median {v['guess_pos_med_cm']:.2f}, 99th {v['guess_pos_p99_cm']:.2f} cm")
+    print(f"  outside the basin ({v['radius_deg']} deg, {v['radius_m'] * 100:.0f} cm): {v['share_outside']:.1%} of {v['n_guess']}")
+```
+
+H_basin is refuted: 2.4 % of guesses fall outside, against 0.4 % early, and the rule asked for 5 %. The registration converges from 5° of heading error and from 50 cm of shift in both windows, and fails from 8°, completely in the jump window (0 of 63) and partly early (75 %). The guess is the weak part in heading, not in position: 1.4 to 1.7° off in the median even with a perfect history, because a walking rig sways and the motion over 0.1 s is not constant. But it is rarely far enough off to leave the basin.
+
+So a perfect history makes the guess good enough. The guess that fails in Test 2 is built from the odometry's own history. Its previous pose and its twist are already wrong.
+
+## Test 4: the previous pose or the twist?
+
+Two cells, both with the map built from the odometry's own poses (the system as built). In one, the twist is replaced by the reference's twist over the previous interval, for the guess and for de-skewing, while the previous pose stays the odometry's own. In the other, the previous pose is replaced by the reference, while the twist stays the odometry's own. The rule: a part is named if replacing it alone cuts the sweeps over 2° by at least 90 %, from 677 to 68 or fewer, while replacing the other does not.
+
+```{python}
+fb = record("feedback")
+print(f"{'as built':12s} sweeps over 2 deg {int((np.array(rep['P_cv M_own']['rows'])[:, 2] > 2).sum()):4d} of 1000, largest position error {rep['P_cv M_own']['max_pos_m']:.2f} m")
+for k, v in fb.items():
+    print(f"{k:12s} sweeps over 2 deg {v['over2deg']:4d} of 1000, largest position error {v['max_pos_m']:.2f} m, rotation median {v['median_rot_deg']:.3f} deg")
+```
+
+Neither part is named. The reference twist cuts the sweeps over 2° from 677 to 195 (71 %), the reference start to 340 (50 %), and the rule asked for 90 %. Each removes part of the failure and neither removes most of it. A guess from the reference pose of the sweep itself (Test 2) removes all of it, and that guess replaces both parts at once.
+
+## What the four tests say together
+
+Stated as findings, with what each rests on:
+
+1. The registration is less accurate in the jump window even with every input perfect (0.132° against 0.087°). The scene there is harder for point-to-plane registration, and the map's normals are not the reason.
+2. The failure is reproduced from a perfect state at 230 s within 30 s. It is local in time, not the end of a slow accumulation over four minutes.
+3. A guess at the true pose prevents it. A true map does not.
+4. The constant-velocity model with a true history stays inside the registration's basin. The failure needs the odometry's own errors in the guess.
+5. Neither the odometry's own previous pose nor its own twist carries the failure alone.
+
+The reading consistent with all five, and not tested as a single hypothesis, is an amplifying loop. In a harder scene the registration leaves errors of a few tenths of a degree. These enter the next guess twice, through the pose it starts from and through the twist it extrapolates with, and that twist also de-skews the sweep. Each error alone stays inside the basin; together, over a few sweeps, they push the registration into a wrong minimum, and its wrong pose feeds the next guess. The cut that breaks the loop is a guess that does not come from the registration's own output.
+
+Chapter 29 supplies exactly that, and its `lio_cv` trajectory has no jumps. Its guess and its de-skewing come from the IMU, which is independent of the registration's errors. Which of the two removes the jumps there is not separated; the [inertial-path page](../29-lidar-inertial-odometry/01-building-the-inertial-path.qmd) leaves it open too.
+
+Two things this page does not claim. It does not show that the loop explanation is the only one consistent with the tests; a test that confirms it would predict something new, for example that adding noise of 0.13° to each registration in the early window, where the scene is easy, reproduces the jump. And Test 2's rule did not name a cause, because its threshold lay below the floor. The page reports that verdict, not the one the table invites.
+
+## The lessons for building one
+
+- Design seams in from the start. Every stage of a feedback pipeline should take its inputs as arguments, so a test can replace any of them with the truth. Here that was a function of under 30 lines around unchanged lab code, and it carried all four tests.
+- Measure the floor before writing a threshold. The best any cell can do, with every input replaced, is the first number to get; a threshold below it decides nothing.
+- Expect component tests to pass on a failing system. The registration's own check (O2) passes, and so does each stage tested alone. A loop's failures live in the coupling, and only a test that puts the coupling back sees them.
+- Keep the refuted hypotheses. Fast turns, a clock offset, de-skewing, the map's normals and the basin were each refuted, and each refutation narrowed the search. The normals hypothesis came from a real finding in Chapter 27 that did not transfer.
+
+## Your turn
+
+The replay records keep every sweep's rotation error. Use them to answer a design question: is the failure a few large events, which a detector could catch and repair (re-register from a wider search, or reset from the IMU), or a continuous degradation, which a detector could not?
+
+Write your rule before computing. One possibility: call it event-like if, in the as-built cell, the 20 largest per-sweep rotation errors account for more than half of the total rotation error over the window. Then compute it for the as-built cell and for the cell with the reference map.
+
+::: {.callout-note collapse="true"}
+## A solution
+
+```{python}
+for k in ("P_cv M_own", "P_cv M_ref"):
+    a = np.array(rep[k]["rows"]); r = np.sort(a[:, 2])[::-1]
+    share = r[:20].sum() / r.sum()
+    print(f"{k:12s} total rotation error {r.sum():8.1f} deg over {len(r)} sweeps; the 20 largest: {share:.1%}; "
+          f"median {np.median(r):.2f} deg -> {'event-like' if share > 0.5 else 'continuous'}")
+```
+
+By that rule neither cell is event-like. In the as-built cell the 20 largest errors make up 9.7 % of the total, and the median sweep is already 4.00° off; with the reference map, 23.7 %. The figure shows why. The error comes in excursions of many sweeps, not in single bad registrations. With the reference map, the odometry falls back to the floor of about 0.3° between excursions; with its own map, it rarely does after 250 s, because it re-registers onto points it placed wrongly. A detector looking for a few bad registrations would find little to repair. Note that the per-sweep error here is the error of the pose against the reference, which accumulates, so a single wrong registration raises every later sweep's error too; a stricter version of this exercise would use the error of each sweep's increment. That is the next thing to compute if you want to design the detector.
+:::
+
+## References
+
+The method on this page, replacing one part of a system with the truth to localise a failure, is the ablation of experimental science applied to a feedback loop; it needs no reference beyond the chapter's own. The registration and odometry are those of [the lab](28-05-the-lab.qmd); the dataset's trajectory accuracy is from Tao et al. (2025), cited there.
