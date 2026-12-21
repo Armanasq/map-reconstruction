@@ -8,7 +8,7 @@ subtitle: "Chapter 11 · Reading the data correctly"
 exec(open("../_setup.py").read())
 ```
 
-A reader that reads the wrong bytes rarely crashes. It returns numbers, the numbers look like coordinates, and everything downstream runs. This page builds a reader for the dataset's binary PCD files from the header up, shows the mistake that makes one silently wrong, and tests the right one against an independent reader and against the file's own size. Then it checks the timestamps the way Chapter 11's lab does. Every output was printed by the cell above it on the course machine.
+A reader that reads the wrong bytes rarely crashes. It returns numbers, the numbers look like coordinates, and everything downstream runs. This page builds a reader for the dataset's binary PCD files from the header up, shows the mistake that makes one silently wrong, and tests the right one against an independent reader and against the file's own size. Then it checks the timestamps the way Chapter 11's lab does. Every output was printed by the cell above it on the course machine. The [engineering page](01-a-reader-that-cannot-be-silently-wrong.qmd) turns this reader into one a repository can rely on (its failure modes, tests and speed); this page does not repeat it.
 
 ```{mermaid}
 flowchart TD
@@ -114,10 +114,27 @@ def read_sweep(buf):
         raise ValueError(f"byte accounting: {extra} bytes left over")         # <3>
     return np.frombuffer(buf, dtype=dt, count=n, offset=end)                  # <4>
 ```
-1. The PCD format allows COUNT to be left out, in which case every field has one element.
-2. What is left after the header and POINTS records. A reader that ignored COUNT would see a large positive number here.
-3. The one allowance, and nothing else: zero bytes that pad the file to a 4 KiB boundary. A deficit, or a surplus that is not that padding, stops the read.
-4. `count=n` stops after POINTS records, so the padding is never read as points.
+1. The PCD format allows COUNT to be left out, in which case every field has one element
+2. What is left after the header and POINTS records. A reader that ignored COUNT would see a large positive number here
+3. The one allowance, and nothing else: zero bytes that pad the file to a 4 KiB boundary. A deficit, or a surplus that is not that padding, stops the read
+4. `count=n` stops after POINTS records, so the padding is never read as points
+
+Before any real file, a file whose every byte you know: two points, with a field `xy` of COUNT 2, a one-byte padding field `_`, and a 4-byte ring number. Write it by hand, read it back, and check the values and the accounting:
+
+```{python}
+import struct
+hdr = (b"VERSION 0.7\nFIELDS xy _ ring\nSIZE 4 1 4\nTYPE F U U\nCOUNT 2 1 1\nWIDTH 2\nHEIGHT 1\n"
+       b"VIEWPOINT 0 0 0 1 0 0 0\nPOINTS 2\nDATA binary\n")
+body = struct.pack("<2fBI", 1.5, -2.0, 0, 7) + struct.pack("<2fBI", 3.0, 4.25, 0, 63)   # 13 bytes per record
+r2 = read_sweep(hdr + body)
+print("xy", r2["xy"].tolist(), "ring", r2["ring"].tolist(), "record", r2.dtype.itemsize, "bytes (hand answer 4 x 2 + 1 + 4 = 13)")
+try:
+    read_sweep(hdr + body + b"\x00")
+except ValueError as e:
+    print("one stray byte:", e)
+```
+
+`struct.pack` with `<` writes little-endian with no alignment padding, as the PCD format does; the stray zero byte does not bring the file to a 4 KiB boundary, so the reader refuses it.
 
 Check it twice: against the course's reader `recon3d.pcd.read_pcd` on 50 sweeps spread over the walk (the records must be byte for byte the same), and, because agreement with the course's own code is only consistency, against Open3D's PCD reader, a different implementation:
 
@@ -189,7 +206,7 @@ per_bin = np.bincount((az[a["ring"] == 35] / 0.6).astype(int) % 600, minlength=6
 print("ring 35, returns per 0.6 deg bin:", dict(enumerate(np.bincount(per_bin))))
 ```
 
-The firings of ring 35 fall on the 0.6° bin edges, so its bins hold 0 or 4 returns instead of 2, and the empty bins show as a dotted line. A map of empty slots must therefore group returns by firing, as `labs.ch06.firing.slots` does: within a ring it starts a new slot wherever the azimuth jumps by more than 0.05°, so the two echoes of one firing share a slot wherever the bin edges fall.
+The firings of ring 35 fall on the 0.6° bin edges, so of its 600 bins 305 hold no return and 132 hold 4, against 161 with the expected 2 (and 2 bins with 1); the empty bins show as a dotted line. A map of empty slots must therefore group returns by firing, as `labs.ch06.firing.slots` does: within a ring it starts a new slot wherever the azimuth jumps by more than 0.05°, so the two echoes of one firing share a slot wherever the bin edges fall.
 
 ## Step 7. Your turn: group returns by firing {#ch11-step-firing}
 
@@ -209,7 +226,7 @@ print(f"{firing.max() + 1:,} firings, {per_firing.mean():.3f} returns per firing
 ## Solution and its output
 
 ```{python}
-from labs.ch06.firing import slots
+from labs.ch06.firing import slots                 # the lab's grouping, to check yours against
 ring = a["ring"].astype(np.int64)
 o = np.lexsort((az, ring))
 ring_s, az_s = ring[o], az[o]
@@ -224,7 +241,7 @@ f35 = np.bincount(firing[ring_s == 35] - firing[ring_s == 35].min())
 print(f"ring 35: {len(f35)} firings, {np.bincount(f35, minlength=4)[1:4].tolist()} with 1, 2, 3 returns")
 ```
 
-Every one of the 28,433 firings of sweep 3000 left exactly two returns, none one or three, and your grouping gives the same firings as the lab's `slots`, return for return. The sensor runs in dual-return mode (Chapter 6), and in this sweep it wrote both returns for every firing it recorded, whether or not they differ. Ring 35's 426 firings group cleanly too, although its 0.6° bins held 0, 2 or 4 returns.
+Every one of the 28,433 firings of sweep 3000 left exactly two returns, none one or three, and your grouping gives the same firings as the lab's `slots`, return for return. The sensor runs in dual-return mode (Chapter 6), and in this sweep it wrote both returns for every firing it recorded, whether or not they differ. Ring 35's 426 firings group cleanly too, although its 0.6° bins held anything from 0 to 4 returns.
 
 :::
 

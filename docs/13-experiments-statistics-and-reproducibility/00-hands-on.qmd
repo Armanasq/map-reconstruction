@@ -8,7 +8,7 @@ subtitle: "Chapter 13 · Experiments, statistics and reproducibility"
 exec(open("../_setup.py").read())
 ```
 
-Two maps built by the same method from the same walk will not score the same. Before any comparison of methods means anything, you need to know how far apart two equal maps land by chance. This page builds two such maps, measures their difference, and estimates its uncertainty three ways, two of them wrong. Every output was printed by the cell above it on the course machine.
+Two maps built by the same method from the same walk will not score the same. Before any comparison of methods means anything, you need to know how far apart two equal maps land by chance. This page builds two such maps, measures their difference, and estimates its uncertainty three ways, two of them wrong. You write the block bootstrap that the rest of the course uses for every comparison: `block_key` and `paired_boot`, each first on a case small enough to check by hand. Every output was printed by the cell above it on the course machine. The [engineering page](01-engineering-the-comparison.qmd) tests whether these error bars hold on replicate maps; this page does not repeat it.
 
 ```{mermaid}
 flowchart LR
@@ -22,7 +22,7 @@ flowchart LR
 
 ## Step 1. Two maps that should be equal {#ch13-step-maps}
 
-Map A takes 50 sweeps, every 40th from sweep 2000. Map B takes the sweeps 10 later, one second after each of A's. Same method, same scene, disjoint data. Both get the Chapter 12 preprocessing:
+Map A takes 50 sweeps, every 40th from sweep 2000. Map B takes the sweeps 10 later, one second after each of A's. Same method, same scene, disjoint data. Both get the preprocessing of [Chapter 12's hands-on page](../12-evaluating-a-3d-reconstruction/00-hands-on.qmd#ch12-step-map) (de-skewed sweeps, cropped to the survey's box, 1 cm voxels). This cell is plumbing, and so is the scoring: a point is a hit if it lies within 5 cm of the survey.
 
 ```{python}
 import open3d as o3d
@@ -80,13 +80,34 @@ def block_key(p, side=10.0):
     k = np.floor((p[:, :2] - origin) / side).astype(np.int64)   # <1>
     return k[:, 0] * 100_000 + k[:, 1]                          # <2>
 
+tiny = np.c_[origin + np.array([[0.5, 0.5], [9.9, 9.9], [10.0, 0.5], [25.0, 31.0], [-0.1, 0.5]]), np.zeros(5)]
+print("tiny keys:", block_key(tiny).tolist(), "(hand answer: 0, 0, 100000, 200003, -100000)")
 kA, kB = block_key(A), block_key(B)
 print(f"squares holding points of A: {np.unique(kA).size}, of B: {np.unique(kB).size}, of either: {np.unique(np.r_[kA, kB]).size}")
 ```
-1. Column and row of the square, counted from the survey's corner, so both maps share one grid.
-2. One integer per square. The factor only has to exceed the number of rows; 100,000 squares of 10 m is 1,000 km.
+1. Column and row of the square, counted from the survey's corner, so both maps share one grid
+2. One integer per square. The factor only has to exceed the number of rows; 100,000 squares of 10 m is 1,000 km
 
-Then the resampling. To compare A with B, draw the weights once and apply the same draw to both maps. That is the paired bootstrap: a square that is hard for A is drawn exactly as often for B.
+The tiny case shows both: a point at 10.0 m sits on the boundary and goes to the next square, and a point 10 cm west of the origin lands in column −1. `floor`, not `astype(int)`, is what puts it there: truncation would send −0.01 to square 0, and squares 0 and −1 would merge into one 20 m wide square.
+
+Then the resampling. `paired_boot(keys, hits, n_boot, rng)` takes, for each of several maps, every point's square key (n) and hit flag (n booleans), and returns for each map `n_boot` resampled precisions. To compare A with B, it draws the weights once and applies the same draw to both maps. That is the paired bootstrap: a square that is hard for A is drawn exactly as often for B.
+
+The simplest version takes one draw of weights and loops over squares, with the sums written out as in the equation. Three squares, small enough for a hand answer: square 0 has 2 points with 1 hit, square 1 has 4 points with 2 hits, square 2 has 4 points with 3 hits. Draw square 0 twice, square 1 never and square 2 once, $w = (2, 0, 1)$: $p^* = (2 \cdot 1 + 0 \cdot 2 + 1 \cdot 3) / (2 \cdot 2 + 0 \cdot 4 + 1 \cdot 4) = 5/8$.
+
+```{python}
+def p_star_loop(keys, hits, w, squares):
+    num = den = 0.0
+    for b, wb in zip(squares, w):
+        in_b = keys == b
+        num += wb * hits[in_b].sum(); den += wb * in_b.sum()
+    return num / den
+
+k3 = np.array([7, 7, 3, 3, 3, 3, 9, 9, 9, 9]); h3 = np.array([1, 0, 1, 1, 0, 0, 1, 1, 1, 0], bool)
+sq3 = np.array([7, 3, 9])                                   # square 0, 1, 2 of the text
+print(f"p* = {p_star_loop(k3, h3, [2, 0, 1], sq3)} (hand answer {5 / 8})")
+```
+
+The real version draws all 2,000 weight vectors at once and replaces the loop over squares with `bincount` and a matrix product:
 
 ```{python}
 def paired_boot(keys, hits, n_boot, rng):
@@ -100,10 +121,21 @@ def paired_boot(keys, hits, n_boot, rng):
         out.append(W @ hb / (W @ nb))                             # <4>
     return out
 ```
-1. The squares of both maps together: a square that only one map reaches still gets drawn, and the other map simply has no points there.
-2. One row per resample: how many times each square was drawn. A multinomial draw of `len(u)` squares with equal chances is the same as drawing squares with replacement.
-3. Hits per square ($h_b$), and in the next line points per square ($n_b$).
-4. The ratio of sums for every resample at once: `W @ hb` is $\sum_b w_b h_b$ for each row of `W`.
+1. The squares of both maps together: a square that only one map reaches still gets drawn, and the other map simply has no points there
+2. One row per resample: how many times each square was drawn. A multinomial draw of `len(u)` squares with equal chances is the same as drawing squares with replacement
+3. Hits per square ($h_b$), and in the next line points per square ($n_b$)
+4. The ratio of sums for every resample at once: `W @ hb` is $\sum_b w_b h_b$ for each row of `W`
+
+Check it on the three squares against the loop. One draw of `paired_boot` with a seeded generator gives its weights; recompute the same generator's first draw and feed it to the loop:
+
+```{python}
+pb = paired_boot([k3], [h3], 5, np.random.default_rng(1))[0]
+u3 = np.unique(k3)
+W3 = np.random.default_rng(1).multinomial(len(u3), np.full(len(u3), 1 / len(u3)), size=5)
+pl = np.array([p_star_loop(k3, h3, w, u3) for w in W3])
+print("weights of the 5 draws:", W3.tolist())
+print(f"vectorised vs loop: largest difference {np.abs(pb - pl).max():.1e}")
+```
 
 Run it, and check it against the lab's `boot` with the same random seed. The two draw the same squares, so every resampled value must be the same.
 
