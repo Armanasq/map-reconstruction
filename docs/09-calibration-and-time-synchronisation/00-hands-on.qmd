@@ -70,6 +70,17 @@ def score(D, uv):
 2. `distance_transform_edt` measures the distance to the nearest zero, so the edge mask is inverted first
 3. Rows of an image are $v$, columns $u$: `D[v, u]`
 
+Check both on inputs small enough to work out by hand. On a 7 × 7 mask with one edge pixel in the centre, the distance at the middle of the left border is 3 px and at a corner $\sqrt{3^2 + 3^2} = 4.243$ px. Sixty returns all landing on that corner score 4.243; forty-nine score nothing; and returns that land outside the image are ignored, not scored:
+
+```{python}
+m7 = np.zeros((7, 7), bool); m7[3, 3] = True
+D7 = ndimage.distance_transform_edt(~m7)
+print(f"left border middle {D7[3, 0]:.3f} px, corner {D7[0, 0]:.3f} px")
+print("60 at the corner:", round(score(D7, np.zeros((60, 2))), 3),
+      "| 49 at the corner:", score(D7, np.zeros((49, 2))),
+      "| 60 at the corner and 40 outside:", round(score(D7, np.r_[np.zeros((60, 2)), np.full((40, 2), 50.0)]), 3))
+```
+
 ```{python}
 #| label: fig-ch09-hands-dmap
 #| fig-cap: "The camera-1 image (left) and its distance map, the distance in pixels from each pixel to the nearest Canny edge, capped at 15 px (right). Sky and lawn are far from any edge."
@@ -106,7 +117,16 @@ def edge_returns(a):
 2. `same[i]` says whether sorted returns `i` and `i + 1` are neighbours: the same ring and less than 1° apart
 3. Return `i` is an edge if its right-hand neighbour is far behind it; the next line does the same for the left-hand neighbour
 
-The returns that matter were taken within 0.05 s of the image. Take them from the three sweeps nearest in time and put each into the world with the pose at its own timestamp, the de-skew of Chapter 1:
+A ring small enough to check by hand: six returns on ring 0 at azimuths 0, 0.6, 1.2, 1.8, 2.4 and 5.0°, with ranges 5, 5, 10, 10, 5 and 20 m. Returns 1 and 4 are the near sides of two jumps of 5 m (more than $\max(0.3, 0.5)$ m) and must be edges; returns 2 and 3 are the far sides and must not; return 5 is 2.6° from its neighbour, so it has no neighbour at all.
+
+```{python}
+DT_SWEEP = np.dtype([("x", "f4"), ("y", "f4"), ("z", "f4"), ("intensity", "f4"), ("timestamp", "f8"), ("ring", "u2")])
+az_t, r_t = np.radians([0, 0.6, 1.2, 1.8, 2.4, 5.0]), np.array([5, 5, 10, 10, 5, 20.0])
+ring_t = np.zeros(6, DT_SWEEP); ring_t["x"], ring_t["y"] = r_t * np.cos(az_t), r_t * np.sin(az_t)
+print("edges at", edge_returns(ring_t)[0], "with ranges", edge_returns(ring_t)[1])
+```
+
+The returns that matter were taken within 0.05 s of the image. Take them from the three sweeps nearest in time and put each into the world with the pose at its own timestamp. That is the de-skew you wrote as `to_world` on the [Chapter 1 page](../01-what-3d-map-reconstruction-is/00-hands-on.qmd#ch01-step-deskew); `SP.interp` is the slerp you wrote on the [Chapter 4 page](../04-rotations-and-frames/00-hands-on.qmd#ch04-step-interp). Then compare the edge returns of all three sweeps, and the world points, with the lab's:
 
 ```{python}
 sweeps = SP.Sweeps("kb04")
@@ -123,6 +143,9 @@ def world_returns(ti):
         ok = np.isfinite(w[:, 0]); pw.append(w[ok]); rr.append(r[ok])
     return np.concatenate(pw), np.concatenate(rr)
 
+near3 = np.argsort(np.abs(sweeps.t - ti))[:3]
+same_e = all(all(np.array_equal(x_, y_) for x_, y_ in zip(edge_returns(sweeps[int(j)]), PJ.edge_returns(sweeps[int(j)]))) for j in near3)
+print("your edge_returns equal the lab's on the three sweeps:", same_e)
 pw, rr = world_returns(ti)
 pw_lab, rr_lab = PJ.world_returns(sweeps, ts, T, ti)
 print(f"your returns and the lab's: {len(pw)} and {len(pw_lab)}, largest difference {np.abs(pw - pw_lab).max():.1e} m")
@@ -138,6 +161,8 @@ $$
 \mathbf P_c = T_{\text{cam},\text{lidar}}\;T_{\text{base},\text{lidar}}^{-1}\;T_{\text{world},\text{base}}(t_i)^{-1}\;\mathbf p_W .
 $$ {#eq-ch09-hands-chain}
 
+A known answer for the chain: the LiDAR's own origin at time $t_i$, carried into the world by $T_{\text{world},\text{base}}(t_i)\,T_{\text{base},\text{lidar}}$ and back to the camera by the chain, must land at the translation part of $T_{\text{cam},\text{lidar}}$, the LiDAR's position in camera coordinates. The cell below checks that before projecting anything. The projection is `project` from the [Chapter 7 page](../07-cameras/00-hands-on.qmd#ch07-step-roundtrip); the library's `Fisheye.project` is the same code.
+
 ```{python}
 #| label: fig-ch09-hands-overlay
 #| fig-cap: "Depth-edge returns projected into the camera-1 image with the published calibration, coloured by range (yellow near, purple far)."
@@ -147,10 +172,14 @@ def to_cam(dt=0.0):
     return T_cl @ np.linalg.inv(SP.interp(ts, T, [ti + dt])[0])
 
 Tc = to_cam()
+o_lidar = (SP.interp(ts, T, [ti])[0] @ SP.T_BASE_LIDAR)[:3, 3]
+o_cam = Tc[:3, :3] @ o_lidar + Tc[:3, 3]
+print("LiDAR origin through the chain:", o_cam, " T_cam_lidar translation:", SP.T_CAM_LIDAR[cam_id][:3, 3],
+      f" largest difference {np.abs(o_cam - SP.T_CAM_LIDAR[cam_id][:3, 3]).max():.1e} m")
 Pc = pw @ Tc[:3, :3].T + Tc[:3, 3]
 front = Pc[:, 2] > 0.2                            # in front of the lens
 Pc, pwf, rrf = Pc[front], pw[front], rr[front]
-uv = cam.project(Pc)                              # the fisheye projection you wrote in Chapter 7
+uv = cam.project(Pc)                              # the fisheye projection of Chapter 7
 land = (uv[:, 0] >= 0) & (uv[:, 0] < cam.w) & (uv[:, 1] >= 0) & (uv[:, 1] < cam.h)
 print(f"{front.sum()} in front of the camera, {land.sum()} land in the image")
 s0 = score(D, uv)

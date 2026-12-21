@@ -68,38 +68,102 @@ The smallest singular value is small against the other two, so the points are ne
 
 ## Step 3. How well can a plane be fitted? {#ch03-step-crb}
 
-For $N$ points with isotropic noise $\sigma$, no unbiased estimator can determine the tilt about an in-plane axis $u$ with variance below
+For $N$ points with isotropic noise $\sigma$ on a plane, write $\theta_u$ for the plane's slope along the in-plane axis $u$ (a small rotation about the in-plane axis perpendicular to $u$). No unbiased estimator can determine it with variance below
 
 $$
 \operatorname{var}(\hat\theta_u) \ge \frac{\sigma^2}{\sum_i (u_i - \bar u)^2},
 $$ {#eq-ch03-hands-crb}
 
-the Cramér-Rao bound of Section 3.3. Its consequence is practical: a long thin patch fixes the tilt about its long axis badly. Check that total least squares reaches the bound with `labs/ch03/crb.py`, 400 simulated planes of 100 points each. The driver is plumbing: each trial fits its plane with the same three lines of SVD you wrote in Step 2.
+the Cramér-Rao bound of Section 3.3. Its consequence is practical: a long thin patch fixes the slope across its width badly, because the $w_i$ hardly spread. The question for this step is whether the SVD fit of Step 2 reaches the bound, and the way to answer it is a Monte Carlo experiment: simulate many noisy planes whose truth you know, fit each, and compare the spread of the fitted slopes with the bound.
+
+The experiment is three functions. The first two are pure arithmetic, so test them on inputs small enough to do by hand.
+
+`bound(uw, sigma)` takes the true in-plane positions, shape $(N, 2)$ in metres, and returns the bound for both slopes in rad². Four points at $u = \pm 1$ m and $w = \pm 0.1$ m (two on each axis) give $\sum (u - \bar u)^2 = 2$ and $\sum (w - \bar w)^2 = 0.02$, so with $\sigma = 2$ cm the bounds are $0.0004/2 = 2\times10^{-4}$ and $0.0004/0.02 = 0.02$ rad².
+
+`slopes(nrm, Rp)` turns a fitted unit normal into the two slopes. `Rp` is the rotation that took the plane's own frame (normal along $z$) to the world. In the plane's frame the true normal is $(0, 0, 1)$; a fitted normal $(n_x, n_y, n_z)$ there has slopes $(-n_x, -n_y)$ to first order. A noise-free plane $z = 0.01\,u$ has normal $(-0.01, 0, 1)/\lVert\cdot\rVert$, so the first slope should be $0.01/\sqrt{1.0001} = 0.0099995$.
+
+```{python}
+def bound(uw, sigma):
+    return sigma ** 2 / ((uw - uw.mean(0)) ** 2).sum(0)
+
+def slopes(nrm, Rp):
+    local = Rp.T @ nrm                         # <1>
+    return np.array([-local[0], -local[1]])
+
+def tls_normal(p):
+    return np.linalg.svd(p - p.mean(0), full_matrices=False)[2][-1]
+
+uw4 = np.array([[-1, 0], [1, 0], [0, -0.1], [0, 0.1]])
+print("bound of the four-point patch (rad^2):", bound(uw4, 0.02))
+g = np.random.default_rng(0).uniform(-1, 1, (50, 2))
+nrm = tls_normal(np.c_[g, 0.01 * g[:, 0]]); nrm *= np.sign(nrm[2])
+print("slopes of the noise-free plane z = 0.01 u: {:.7f} {:.7f}".format(*slopes(nrm, np.eye(3))))
+```
+1. `Rp.T` takes the world normal back into the plane's own frame, where the truth is $(0, 0, 1)$
+
+The third function simulates one plane. It draws the true positions uniformly on an $L \times aL$ patch ($a$ is the aspect), rotates the patch by a tilt about the $y$ axis, adds noise $\sigma$ to all three coordinates, and fits. It also fits the same points by ordinary least squares, regressing $z$ on $x$ and $y$, for Step 4. The patch sizes and noise follow the lab: $L = 2$ m, $\sigma = 2$ cm.
+
+```{python}
+def trial(rng, n, L, aspect, sigma, tilt_deg=0.0):
+    uw = np.c_[rng.uniform(-L / 2, L / 2, n), rng.uniform(-aspect * L / 2, aspect * L / 2, n)]
+    t = np.radians(tilt_deg)
+    Rp = np.array([[np.cos(t), 0, -np.sin(t)], [0, 1, 0], [np.sin(t), 0, np.cos(t)]])   # <1>
+    p = np.c_[uw, np.zeros(n)] @ Rp.T + rng.normal(0, sigma, (n, 3))                 # <2>
+    nrm = tls_normal(p); nrm *= np.sign(nrm @ Rp[:, 2])                              # <3>
+    ab = np.linalg.lstsq(np.c_[p[:, :2], np.ones(n)], p[:, 2], rcond=None)[0]        # <4>
+    ols = np.array([-ab[0], -ab[1], 1.0]); ols /= np.linalg.norm(ols)
+    return slopes(nrm, Rp), bound(uw, sigma), slopes(ols, Rp)
+
+def mc(n, aspect, M, sigma=0.02, L=2.0, tilt=0.0, seed=1):
+    rng = np.random.default_rng(seed + n + int(aspect * 1000) + int(tilt))           # <5>
+    T, B, O = map(np.array, zip(*(trial(rng, n, L, aspect, sigma, tilt) for _ in range(M))))
+    return dict(ratio=T.var(0) / B.mean(0), mean_bound=B.mean(0),                    # <6>
+                bias_tls=T.mean(0), se_tls=T.std(0) / np.sqrt(M), bias_ols=O.mean(0), se_ols=O.std(0) / np.sqrt(M))
+```
+1. A rotation by `tilt_deg` about $y$. Its third column is the true normal in the world
+2. Points as rows, so the rotation is applied as `@ Rp.T`; then noise on every coordinate, the in-plane ones included
+3. An SVD's singular vector has no fixed sign. Flip it to the side of the true normal before reading slopes off it
+4. Ordinary least squares: $z = a x + b y + d$, solved for $(a, b, d)$. Its normal is $(-a, -b, 1)$
+5. A different random stream for each configuration, so that changing one row of the experiment does not change the others
+6. The tilt's variance over $M$ trials, divided by the bound averaged over the same trials: 1 means the fit is as good as any unbiased one can be
+
+The prediction, before running: the ratio lies within 0.85 to 1.15 of 1 for both slopes on the square patch. With 400 trials a variance has a relative standard error of $\sqrt{2/400} = 7\%$, so that band is about two standard errors wide. On the strip of aspect 0.1, the bound for the slope across the strip should be about $1/0.1^2 = 100$ times the square patch's.
 
 ```{python}
 from labs.ch03 import crb
 
+rows = {}
 for aspect in (1.0, 0.1):
-    res = crb.run(n=100, aspect=aspect, M=400, sigma=0.02)
-    ratio = np.array(res["ratio"])
-    print(f"aspect {aspect:4}: variance / bound = {ratio.round(3)}  "
-          f"bound (mrad^2) = {(np.array(res['mean_bound']) * 1e6).round(3)}")
+    rows[aspect] = res = mc(n=100, aspect=aspect, M=400)
+    print(f"aspect {aspect:4}: variance / bound = {res['ratio'].round(3)}  "
+          f"bound (mrad^2) = {(res['mean_bound'] * 1e6).round(3)}")
+    lab = crb.run(n=100, aspect=aspect, M=400, sigma=0.02)
+    print(f"              the lab's crb.run: ratios {np.round(lab['ratio'], 3)}, "
+          f"largest difference from yours {np.abs(res['ratio'] - lab['ratio']).max():.1e}")
+print(f"growth of the cross-strip bound: {rows[0.1]['mean_bound'][1] / rows[1.0]['mean_bound'][1]:.1f}x")
 ```
 
-A ratio near 1 means the estimator is as good as any can be. With 400 trials a variance has a relative standard error of $\sqrt{2/400} = 7\%$, so ratios between about 0.85 and 1.15 agree with 1. Shrinking the patch to one tenth of its width multiplies the bound about the long axis by about 100, as $\sum (w_i - \bar w)^2$ predicts.
+All four ratios fall inside the predicted band (0.903 to 1.094), so on these patches the SVD fit is as good as any unbiased estimator can be. Narrowing the patch to a tenth of its width multiplied the bound for the slope across it by 99.2, against 100 predicted, and left the other slope's bound unchanged. Your Monte Carlo and the lab's `crb.run` give the same ratios to the last bit, because both draw the same random numbers in the same order. The lab's full run repeats this with 4,000 trials and up to 10,000 points per plane.
 
 ## Step 4. Why not ordinary least squares? {#ch03-step-ols}
 
-Regressing $z$ on $x$ and $y$ treats $x$ and $y$ as exact. On a steep plane the noise in them is large, and the estimate is biased. Run both estimators on a plane tilted by 60°:
+Regressing $z$ on $x$ and $y$ treats $x$ and $y$ as exact. On a steep plane the noise in them is large, and the slope comes out too small. The size of that bias has a textbook form, the attenuation of a regression slope by errors in the regressor: the fitted slope is the true one times $\operatorname{var}(x_\text{true}) / (\operatorname{var}(x_\text{true}) + \sigma^2)$. On a patch tilted by 60°, $x_\text{true} = u\cos 60^\circ$ with $u$ uniform on $\pm 1$ m, so $\operatorname{var}(x_\text{true}) = \tfrac13 \cdot \tfrac14$. Work out the predicted bias first, then run both estimators:
 
 ```{python}
-res = crb.run(n=100, aspect=1.0, M=400, sigma=0.02, tilt=60)
+f = (1 / 12) / (1 / 12 + 0.02 ** 2)
+pred = np.degrees(np.arctan(np.tan(np.radians(60)) * f)) - 60
+print(f"predicted OLS bias: attenuation factor {f:.5f}, slope angle off by {pred:+.4f} deg")
+res = mc(n=100, aspect=1.0, M=400, tilt=60)
 for name in ("tls", "ols"):
-    b = np.degrees(res[f"bias_{name}_rad"][0])
-    se = np.degrees(res[f"se_{name}_rad"][0])
+    b, se = np.degrees(res[f"bias_{name}"][0]), np.degrees(res[f"se_{name}"][0])
     print(f"{name.upper()}: mean tilt error {b:+.4f} deg (standard error {se:.4f}), "
           f"{abs(b) / se:.1f} standard errors")
+lab = crb.run(n=100, aspect=1.0, M=400, sigma=0.02, tilt=60)
+print("the lab's crb.run on the same trials: OLS bias equal to yours:",
+      np.array_equal(res["bias_ols"], lab["bias_ols_rad"]))
 ```
+
+The prediction holds. OLS underestimates the slope by 0.1224°, 12.3 standard errors from zero and 0.0035° from the attenuation formula's 0.1189°, well within one standard error of 0.0100°. TLS is 0.3 standard errors from zero: no bias detectable with 400 trials.
 
 ## Step 5. A nonlinear fit and where it starts {#ch03-step-lm}
 
@@ -136,13 +200,27 @@ def lm(p, x, lam=1e-3, damp=True, iters=60):
 3. Plain Gauss-Newton takes every step, whether the cost falls or not
 4. Stop when the gradient $J^\top\mathbf r$ or the step has vanished
 
-The points cover a 20° cap of a sphere of radius 1 m centred at the origin, with 2 cm noise, so the radius and the centre's height are hard to separate. `LM.cap` draws them (plumbing). Try three starts, with and without damping, and run the lab's `lm` on the same starts to check yours:
+The points cover a 20° cap of a sphere of radius 1 m centred at the origin, with 2 cm noise, so the radius and the centre's height are hard to separate. Draw them as Chapter 2 drew its rays, uniform in $\cos\theta$ so that they are uniform over the cap's area. The known answer for the noise-free cap: every point at radius 1, and a mean height of $(1 + \cos 20^\circ)/2$, the middle of the range of $\cos\theta$.
 
 ```{python}
 from labs.ch03 import lm as LM
 
-rng = np.random.default_rng(3)
-pts = LM.cap(rng, 500, 20.0)            # true centre (0, 0, 0), R = 1 m
+def cap(rng, n, alpha_deg, sigma=0.02):
+    ct = rng.uniform(np.cos(np.radians(alpha_deg)), 1, n)          # <1>
+    st = np.sqrt(1 - ct ** 2); ph = rng.uniform(0, 2 * np.pi, n)
+    return np.c_[st * np.cos(ph), st * np.sin(ph), ct] + rng.normal(0, sigma, (n, 3))
+
+q = cap(np.random.default_rng(0), 100_000, 20.0, sigma=0.0)
+print(f"noise-free cap: radius {np.linalg.norm(q, axis=1).min():.12f} .. {np.linalg.norm(q, axis=1).max():.12f}, "
+      f"mean height {q[:, 2].mean():.4f} (hand: {(1 + np.cos(np.radians(20))) / 2:.4f})")
+pts = cap(np.random.default_rng(3), 500, 20.0)           # true centre (0, 0, 0), R = 1 m
+print("your cap and the lab's, same generator:", np.array_equal(pts, LM.cap(np.random.default_rng(3), 500, 20.0)))
+```
+1. $\cos\theta$ uniform between $\cos\alpha$ and 1, as in Chapter 2's scanner
+
+Try three starts, with and without damping, and run the lab's `lm` on the same starts to check yours:
+
+```{python}
 starts = {"near": [0.3, -0.2, -0.5, 1.6],
           "far": [1.0, 1.0, -2.0, 3.0],
           "wrong side": [0.0, 0.0, 3.0, 2.0]}
@@ -288,7 +366,7 @@ Run it on ground points moved 1 km from the origin, against distances computed i
 from labs.ch03 import fp32
 
 x64 = ground[:2000] + np.array([1e3, 1e3, 0])   # 1 km from the origin
-y64 = x64 + rng.normal(0, 0.05, x64.shape)       # neighbours about 9 cm away
+y64 = x64 + rng.normal(0, 0.05, x64.shape)       # neighbours about 8 cm away
 ref = np.linalg.norm(x64 - y64, axis=1)          # float64: the reference
 diff, expand = dist32(x64, y64)
 e_d, e_e = np.abs(diff - ref), np.abs(expand - ref)

@@ -8,7 +8,7 @@ subtitle: "Chapter 7 · Cameras"
 exec(open("../_setup.py").read())
 ```
 
-The rig carries three fisheye cameras. This page opens one image, projects and unprojects with the dataset's calibration, undistorts the image to a pinhole view, measures how straight real edges come out, and compares the dataset's calibration with a second, independent one. You write the camera model yourself, projection and its inverse, and the straightness measure; the course library's versions are used to check yours. Every output was printed by the cell above it on the course machine.
+The rig carries three fisheye cameras. This page opens one image, projects and unprojects with the dataset's calibration, undistorts the image to a pinhole view, measures how straight real edges come out, and compares the dataset's calibration with a second, independent one. You write the camera model yourself, projection and its inverse, the edge chains, the straightness measure and the reader of COLMAP's calibration; the course library's versions are used to check yours. Every output was printed by the cell above it on the course machine.
 
 ```{mermaid}
 flowchart LR
@@ -142,15 +142,97 @@ A pinhole view keeps a narrower field: at 500 px over 1000 px width it covers $2
 A straight line in space projects to a great circle on the sphere of rays. So unproject the pixels of an edge, fit the plane through the origin that best contains the rays, and take the RMS angle of the rays from that plane, times $f$ to put it in pixels. The plane through the origin needs no centring: its normal is the last right singular vector of the stacked rays, and the last singular value divided by $\sqrt N$ is the RMS distance of the rays from the plane, which for unit rays is the sine of the angle. For comparison, the same measure in the raw image fits a straight line to the pixels: centre them, and the second singular value over $\sqrt N$ is the RMS distance from the best line.
 
 ```{python}
+def circle_rms(r):
+    return float(np.linalg.svd(r, compute_uv=False)[2] / np.sqrt(len(r)))           # <1>
+
 def straight(cam, uv):
-    r = unproject(cam, uv)
-    return float(np.linalg.svd(r, compute_uv=False)[2] / np.sqrt(len(r)) * cam.fx)
+    return circle_rms(unproject(cam, uv)) * cam.fx
 
 def raw_rms(uv):
     return float(np.linalg.svd(uv - uv.mean(0), compute_uv=False)[1] / np.sqrt(len(uv)))
 ```
+1. `compute_uv=False` returns only the singular values, largest first; index 2 is the smallest of the three
 
-The chains of Canny edges come from `labs/ch07/lines.py` (plumbing: edge detection and linking, then a length filter). Score them with your two measures and check against the lab's:
+Two known answers before any real edge. The pixels of a 3D straight line, projected with your `project`, must score 0 with `straight` up to rounding, and they must score well above 0 with `raw_rms`, because the fisheye bends them. And rays tipped by a fixed angle $\alpha$ out of a plane through the origin lie on a small circle whose RMS sine distance from the plane is $\sin\alpha$, so `straight` must return $f\sin\alpha$:
+
+```{python}
+X = np.array([-1.5, -0.4, 2.0]) + np.linspace(0, 1, 400)[:, None] * np.array([3.0, 0.5, 0.5])   # a 3 m segment, 2 m ahead
+uv_line = project(cam, X)
+print(f"3D line: straight {straight(cam, uv_line):.1e} px, raw_rms {raw_rms(uv_line):.1f} px")
+al = np.radians(0.1); ph = np.linspace(-0.6, 0.6, 400)
+r_tip = np.c_[np.sin(ph) * np.cos(al), np.full_like(ph, np.sin(al)), np.cos(ph) * np.cos(al)]   # 0.1 deg above the x-z plane
+print(f"rays 0.1 deg off a plane: straight {straight(cam, project(cam, r_tip)):.4f} px, "
+      f"f sin(0.1 deg) = {cam.fx * np.sin(al):.4f} px")
+```
+
+The first holds: $3\times10^{-14}$ px for the line, against 1.9 px for the same pixels judged as a straight line in the image. The second prediction fails by a factor of 18, and the cause is the prediction, which this test shows. The best plane through the origin need not be the $x$-$z$ plane the rays were tipped from. On an arc of $\pm 34°$ a tilted plane passes closer to the small circle, and the SVD finds that plane. On the full circle no tilted plane does better, so there the RMS must be $\sin\alpha$ exactly. The rays are passed straight to `circle_rms`, because a full circle includes rays behind the camera, which have no pixel:
+
+```{python}
+n_fit = np.linalg.svd(r_tip)[2][-1]
+print(f"best plane for the arc: normal tilted {np.degrees(np.arccos(abs(n_fit[1]))):.2f} deg from the y axis, "
+      f"RMS {circle_rms(r_tip) * cam.fx:.4f} px")
+ph = np.linspace(-np.pi, np.pi, 4000, endpoint=False)
+r_full = np.c_[np.sin(ph) * np.cos(al), np.full_like(ph, np.sin(al)), np.cos(ph) * np.cos(al)]
+print(f"full circle: RMS {circle_rms(r_full) * cam.fx:.4f} px, f sin(0.1 deg) = {cam.fx * np.sin(al):.4f} px")
+```
+
+So `straight` measures the distance from the best great circle, which on a short chain can absorb part of a real curvature. That matters for Step 6.
+
+Now the edges themselves. A chain is a set of connected edge pixels that, once undistorted, spans at least 150 px. Finding them takes four small steps, each one function.
+
+First, edge pixels. scikit-image's `canny` smooths the image with a Gaussian, takes the gradient, thins the edges to one pixel and links them by hysteresis. The parameters set here: `sigma=2.0` smooths over about 2 px, enough to suppress JPEG noise without merging neighbouring edges; `use_quantiles=True` makes the two thresholds fractions of the image's own gradient distribution, so that a dark and a bright image keep about the same share of pixels; `high_threshold=0.9` starts an edge only at pixels in the top 10 % of gradient magnitude, and `low_threshold=0.8` lets it continue through pixels in the top 20 %.
+
+```{python}
+from skimage.feature import canny
+
+def edge_pixels(gray):
+    return canny(gray, sigma=2.0, low_threshold=0.8, high_threshold=0.9, use_quantiles=True)
+```
+
+Second, cut the edge map at junctions. Where two edges meet, a pixel has three or more edge neighbours, and a chain through it would mix two lines. Counting the neighbours of every pixel at once is a convolution with a 3 × 3 block of ones, minus the pixel itself:
+
+```{python}
+def split_at_junctions(e):
+    nb = ndimage.convolve(e.astype(np.int8), np.ones((3, 3), np.int8), mode="constant") - e   # <1>
+    return e & (nb <= 2)                                                                       # <2>
+```
+1. `int8` holds counts up to 9 without overflow and keeps the convolution cheap; `mode="constant"` treats pixels beyond the border as empty
+2. A pixel inside a line has 2 neighbours, an end 1; anything more is a junction. All counts are taken on the original map, in one pass
+
+Third, connected pieces, with diagonal neighbours counting as connected (`structure=np.ones((3, 3))`); pieces under 80 px are dropped. Check the last two on a hand-drawn T: a row of 20 pixels with a column of 14 hanging from its middle. The junction pixel and the three pixels next to it each have 3 or 4 neighbours, so four pixels go, leaving pieces of 9, 8 and 13 pixels.
+
+```{python}
+def pieces(e, min_px):
+    lab, n = ndimage.label(e, structure=np.ones((3, 3)))
+    out = []
+    for sl, i in zip(ndimage.find_objects(lab), range(1, n + 1)):                   # <1>
+        r, c = np.nonzero(lab[sl] == i)
+        if len(r) >= min_px:
+            out.append(np.c_[c + sl[1].start, r + sl[0].start].astype(float))       # <2>
+    return out
+
+T_ = np.zeros((25, 25), bool); T_[5, 0:20] = True; T_[6:20, 10] = True
+print("piece sizes:", [len(q) for q in pieces(split_at_junctions(T_), 1)])
+```
+1. `find_objects` gives the bounding box of each labelled piece, so each piece is searched only inside its own box
+2. Pixel coordinates as $(u, v)$ = (column, row), the order `unproject` expects
+
+Fourth, the length, measured where it matters: in a pinhole view. The rays of the piece become pinhole coordinates $f\,(x/z, y/z)$, and the extent along the piece's main direction is its standard deviation there times $\sqrt{12}$, the extent of evenly spread points. For 151 points one pixel apart that gives 151, as the check prints.
+
+```{python}
+def pinhole_extent(cam, uv):
+    r = unproject(cam, uv); a = r[:, :2] / r[:, 2:] * cam.fx
+    return float(np.linalg.svd(a - a.mean(0), compute_uv=False)[0] / np.sqrt(len(a)) * np.sqrt(12))
+
+def chains(gray, cam, min_px=80, min_len=150):
+    return [q for q in pieces(split_at_junctions(edge_pixels(gray)), min_px)
+            if pinhole_extent(cam, q) >= min_len]
+
+xs = np.arange(151.0)
+print(f"extent of 151 evenly spaced points on a line: {np.linalg.svd(np.c_[xs, 0 * xs] - [75, 0], compute_uv=False)[0] / np.sqrt(151) * np.sqrt(12):.1f}")
+```
+
+Run it on the image and check the chains, and your two scores, against the lab's:
 
 ```{python}
 #| label: fig-ch07-hands-chains
@@ -158,10 +240,13 @@ The chains of Canny edges come from `labs/ch07/lines.py` (plumbing: edge detecti
 from labs.ch07 import lines as L
 
 gray = im @ [0.299, 0.587, 0.114]
-ch = L.chains(gray, cam)
+ch = chains(gray, cam)
+ch_lab = L.chains(gray, cam)
+print(f"your chains: {len(ch)}, the lab's: {len(ch_lab)}; identical pixel lists: "
+      f"{len(ch) == len(ch_lab) and all(np.array_equal(p_, q_) for p_, q_ in zip(ch, ch_lab))}")
 s_raw = np.array([raw_rms(q) for q in ch])
 s_cal = np.array([straight(cam, q) for q in ch])
-print(f"{len(ch)} chains; your scores against the lab's: largest difference "
+print(f"your scores against the lab's: largest difference "
       f"{max(np.abs(s_raw - [L.raw_rms(q) for q in ch]).max(), np.abs(s_cal - [L.straight(cam, q) for q in ch]).max()):.1e} px")
 print(f"median RMS off a straight line in the raw image: {np.median(s_raw):.2f} px")
 print(f"median RMS off a great circle with the calibration: {np.median(s_cal):.2f} px")
@@ -176,12 +261,32 @@ The calibrated measure is smaller, and it does not fall to zero: not every edge 
 
 ## Step 5. Two calibrations of the same camera {#ch07-step-two}
 
-The dataset ships two independent estimates of each camera's intrinsics: Kalibr's, from a calibration target, and COLMAP's self-calibration from the sequence itself. Map every 20th pixel to a ray with Kalibr's model (your `unproject`) and back to a pixel with COLMAP's (read by the lab's `colmap_cams`, plumbing). If both were right, the pixel would not move:
+The dataset ships two independent estimates of each camera's intrinsics: Kalibr's, from a calibration target, and COLMAP's self-calibration from the sequence itself. COLMAP's are stored in `processed/colmap/transforms_colmap.json`, one entry per image under `frames`, each with its file name (which contains `_cam0`, `_cam1` or `_cam2`), the focal lengths `fl_x`, `fl_y`, the principal point `cx`, `cy`, the four coefficients `k1` to `k4` of the same equidistant model, and the image size `w`, `h`. Write the reader. It keeps the first entry of each camera, so it must also check that every other entry of that camera agrees, or the choice of "first" would matter:
+
+```{python}
+import json
+from pathlib import Path
+
+def colmap_cams(path):
+    out, seen = {}, {}
+    for f in json.loads(Path(path).read_text())["frames"]:
+        c = int(f["file_path"].split("_cam")[1][0])                                  # <1>
+        par = (f["fl_x"], f["fl_y"], f["cx"], f["cy"], f["k1"], f["k2"], f["k3"], f["k4"], f["w"], f["h"])
+        seen.setdefault(c, set()).add(par)
+        out.setdefault(c, Fisheye(*par[:4], list(par[4:8]), *par[8:]))
+    return out, {c: len(v) for c, v in seen.items()}
+```
+1. The camera number is the character after `_cam` in the file name
+
+Map every 20th pixel to a ray with Kalibr's model (your `unproject`) and back to a pixel with COLMAP's. If both were right, the pixel would not move:
 
 ```{python}
 #| label: fig-ch07-hands-c2
 #| fig-cap: "How far a pixel moves when its Kalibr ray is projected with COLMAP's model of camera 0 (left) and of camera 1 (right)."
-col = L.colmap_cams(seq_dir("kb04") / "processed/colmap/transforms_colmap.json")
+col, n_sets = colmap_cams(seq_dir("kb04") / "processed/colmap/transforms_colmap.json")
+col_lab = L.colmap_cams(seq_dir("kb04") / "processed/colmap/transforms_colmap.json")
+print("distinct parameter sets per camera:", n_sets, "| equal to the lab's reader:",
+      all(vars(col[c]).keys() == vars(col_lab[c]).keys() and all(np.array_equal(vars(col[c])[k_], vars(col_lab[c])[k_]) for k_ in vars(col[c])) for c in col_lab))
 u, v = np.meshgrid(np.arange(0, 1440, 20), np.arange(0, 1080, 20))
 g = np.c_[u.ravel(), v.ravel()].astype(float)
 fig, axs = plt.subplots(1, 2, figsize=(10, 3.6))

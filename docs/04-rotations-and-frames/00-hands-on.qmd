@@ -8,7 +8,7 @@ subtitle: "Chapter 4 · Rotations, rigid motion and coordinate frames"
 exec(open("../_setup.py").read())
 ```
 
-A wrong frame convention seldom crashes anything. The map comes out, it just sits in the wrong place. This page puts one real sweep into the world through the rig's chain of frames, then breaks the chain on purpose in the ways that happen in practice and measures each break against the survey. It ends with the error of interpolating poses between the trajectory's samples. You write the conversions yourself: quaternion to matrix, matrix to angle and axis, the exponential map, the broken chains and the interpolation test. Each is checked against the course library or SciPy on the real data. Every output was printed by the cell above it on the course machine.
+A wrong frame convention seldom crashes anything. The map comes out, it just sits in the wrong place. This page puts one real sweep into the world through the rig's chain of frames, then breaks the chain on purpose in the ways that happen in practice and measures each break against the survey. It ends with the error of interpolating poses between the trajectory's samples. You write the conversions yourself: quaternion to matrix, matrix to angle and axis, the exponential map, the broken chains, pose interpolation by slerp and the interpolation test. Each is checked against the course library or SciPy on the real data. Every output was printed by the cell above it on the course machine.
 
 ```{mermaid}
 flowchart LR
@@ -23,7 +23,7 @@ The steps:
 3. Put a sweep into the world with the right and the wrong chains
 4. Measure each chain against the survey
 5. Write the exponential map and find the smallest yaw error the survey can see
-6. Interpolate poses and measure the error
+6. Write slerp for a whole trajectory, then interpolate poses and measure the error
 7. Your turn: a chain with the trajectory's rotations transposed
 
 ## Step 1. The extrinsic {#ch04-step-extrinsic}
@@ -134,7 +134,7 @@ chains = {"V0": (make(quat_to_rot(q), t_bl), T),
 ```
 1. Only the rotations change; the positions are read correctly
 
-Check your chains against the lab's (`labs/ch04/extrinsic.py`), then de-skew sweep 3000 through each. The de-skew is the per-return transform you wrote in Chapter 1; here the library's `SP.deskew` runs it with the chain's two matrices.
+Check your chains against the lab's (`labs/ch04/extrinsic.py`), then de-skew sweep 3000 through each. The de-skew is plumbing: it is the per-return transform $T(t_k)\,T_{BL}\,\mathbf p_k$ you wrote as `to_world` on the [Chapter 1 hands-on page](../01-what-3d-map-reconstruction-is/00-hands-on.qmd#ch01-step-deskew), and the library's `SP.deskew` is the same code with the two matrices as arguments.
 
 ```{python}
 from labs.ch04.extrinsic import variants
@@ -251,12 +251,105 @@ A yaw error $\theta$ moves a return at horizontal range $\rho$ by $2\rho\sin(\th
 
 ## Step 6. Interpolating poses {#ch04-step-interp}
 
-The trajectory has a pose every 50 ms (median spacing), and a sweep's returns fall between them, so every return's pose is interpolated: linearly for position, by slerp for rotation. You wrote that in Chapter 1; here `SP.interp` runs it. How large is its error? Keep every $k$-th pose, interpolate the pose in the middle of each gap from its two neighbours, and compare it with the recorded one. The rotation error is the angle of $R_\text{interp}^\top R_\text{recorded}$, from the trace as in Step 1:
+The trajectory has a pose every 50 ms (median spacing), and a sweep's returns fall between them, so every return's pose is interpolated: linearly for position, and for rotation by slerp,
+
+$$R(w) = R_0 \exp\!\big(w \log(R_0^\top R_1)\big), \qquad \mathbf p(w) = (1-w)\,\mathbf p_0 + w\,\mathbf p_1, \qquad w = \frac{t - t_0}{t_1 - t_0}.$$
+
+The rotation turns from $R_0$ towards $R_1$ about the one fixed axis of their relative rotation, a fraction $w$ of its angle. On the [Chapter 1 page](../01-what-3d-map-reconstruction-is/00-hands-on.qmd#ch01-step-trajectory) you wrote this as `pose_at` with SciPy's `Rotation` doing the $\log$ and $\exp$. You now have both yourself: $\log$ is `angle_axis` (angle times axis) and $\exp$ is `exp_so3`. The simplest slerp of one pair of poses uses them directly. The known answer: halfway from the identity to a quarter turn about $z$, with the position going from the origin to $(2, 0, 0)$, is an eighth of a turn about $z$ at $(1, 0, 0)$.
+
+```{python}
+def slerp_pose(T0, T1, w):
+    th, ax = angle_axis(T0[:3, :3].T @ T1[:3, :3])                  # <1>
+    return make(T0[:3, :3] @ exp_so3(w * th * ax), (1 - w) * T0[:3, 3] + w * T1[:3, 3])
+
+Tq = make(exp_so3(np.radians(90) * np.array([0, 0, 1.0])), [2, 0, 0])
+for w in (0.5, 0.25):
+    G = slerp_pose(np.eye(4), Tq, w); th, ax = angle_axis(G[:3, :3])
+    print(f"w = {w}: {np.degrees(th):.6f} deg about {ax}, position {G[:3, 3]}")
+```
+1. $R_0^\top R_1$, the rotation still to go, as angle and axis
+
+For a trajectory the same has to happen for thousands of query times at once. Two pieces change. The pair of poses around each query time is found with `np.searchsorted`, as in Chapter 1. And the $\exp$ and $\log$ have to work on stacks of matrices. The batched $\exp$ is Rodrigues' formula with every coefficient an array. The batched $\log$ is the generic branch of `angle_axis` only: neighbouring poses 50 ms apart never differ by anything near a half turn, so instead of carrying the half-turn branch it refuses such input, loudly.
+
+```{python}
+def exp_batch(W):
+    th = np.linalg.norm(W, axis=1)[:, None, None]
+    K = np.zeros((len(W), 3, 3))
+    K[:, 0, 1], K[:, 0, 2], K[:, 1, 2] = -W[:, 2], W[:, 1], -W[:, 0]
+    K -= np.transpose(K, (0, 2, 1))                                            # <1>
+    small = th < 1e-8; ths = np.where(small, 1.0, th)                           # <2>
+    a = np.where(small, 1.0, np.sin(ths) / ths)
+    b = np.where(small, 0.5, (1 - np.cos(ths)) / ths ** 2)
+    return np.eye(3) + a * K + b * K @ K
+
+def log_batch(Rs):
+    th = np.arccos(np.clip((np.trace(Rs, axis1=1, axis2=2) - 1) / 2, -1, 1))
+    if (np.pi - th < 1e-3).any():
+        raise ValueError("a rotation within 0.06 deg of a half turn: use angle_axis")   # <3>
+    v = np.stack([Rs[:, 2, 1] - Rs[:, 1, 2], Rs[:, 0, 2] - Rs[:, 2, 0], Rs[:, 1, 0] - Rs[:, 0, 1]], 1) / 2
+    f = np.where(th < 1e-6, 1.0, th / np.sin(np.where(th < 1e-6, 1.0, th)))           # <4>
+    return v * f[:, None]
+
+def interp(ts, T, tq, max_gap=0.15):
+    tq = np.atleast_1d(np.asarray(tq, float))
+    j = np.clip(np.searchsorted(ts, tq), 1, len(ts) - 1); i = j - 1
+    w = np.clip((tq - ts[i]) / np.maximum(ts[j] - ts[i], 1e-12), 0, 1)
+    R0 = T[i, :3, :3]
+    rel = np.einsum("nji,njk->nik", R0, T[j, :3, :3])                                # <5>
+    G = np.tile(np.eye(4), (len(tq), 1, 1))
+    G[:, :3, :3] = R0 @ exp_batch(w[:, None] * log_batch(rel))
+    G[:, :3, 3] = (1 - w)[:, None] * T[i, :3, 3] + w[:, None] * T[j, :3, 3]
+    G[(tq < ts[0]) | (tq > ts[-1]) | (ts[j] - ts[i] > max_gap)] = np.nan             # <6>
+    return G
+```
+1. Fill the upper triangle of $[\boldsymbol\omega]_\times$ and subtract the transpose: the lower triangle comes out with the opposite signs
+2. Where $\theta$ is tiny, a placeholder of 1 is divided by instead, so no division by zero is ever evaluated, and the series limits $1$ and $1/2$ are used
+3. The contract: this function handles angles up to just below $\pi$. A wrong answer near a half turn would be silent; an exception is not
+4. $\boldsymbol\omega = \theta\,\mathbf a = \mathbf v\,\theta / \sin\theta$; for tiny $\theta$ the factor is 1
+5. $R_0^\top R_1$ for every pair, as in `midpoint` below
+6. Outside the trajectory, or across a gap longer than `max_gap`, the pose is NaN, as in Chapter 1
+
+Three checks before using it. The batched functions must agree with the one-matrix ones. `interp` must reproduce the hand example. And it must be exact for the motion it models, a constant rotation rate together with a constant velocity, sampled on the real file's time stamps: that known answer is the lab's check I2.
+
+```{python}
+Wt = np.random.default_rng(4).normal(0, 1, (500, 3)); Wt[:5] *= 1e-10
+Rt = exp_batch(Wt / 3)                                   # five of these angles are below 1e-9 rad
+gap = np.abs(log_batch(Rt) - np.array([t * x for t, x in map(angle_axis, Rt)])).max(axis=1)
+print(f"exp_batch against exp_so3: {np.abs(exp_batch(Wt) - np.array([exp_so3(x) for x in Wt])).max():.1e}")
+print(f"log_batch against angle_axis: {gap[5:].max():.1e} on the 495 ordinary angles, {gap[:5].max():.1e} on the 5 tiny ones;",
+      f"log_batch on the tiny ones returns them to {np.abs(log_batch(Rt[:5]) - Wt[:5] / 3).max():.1e}")
+G = interp(np.array([0.0, 1.0]), np.stack([np.eye(4), Tq]), [0.5], max_gap=np.inf)[0]
+print(f"hand example: {np.degrees(angle_axis(G[:3, :3])[0]):.6f} deg, position {G[:3, 3]}")
+om, vel = np.array([0.1, -0.2, 0.5]), np.array([1.2, -0.4, 0.1])                  # rad/s and m/s
+Ts = np.stack([make(exp_batch(((t - ts[0]) * om)[None])[0], (t - ts[0]) * vel) for t in ts[:2000]])
+tm = (ts[:1999] + ts[1:2000]) / 2
+truth = np.stack([make(exp_batch(((t - ts[0]) * om)[None])[0], (t - ts[0]) * vel) for t in tm])
+print(f"constant-rate motion, 1,999 midpoints: largest error {np.abs(interp(ts[:2000], Ts, tm) - truth).max():.1e}")
+```
+
+All three hold: the hand example gives 45° at $(1, 0, 0)$, and on the constant-rate motion every entry is within $1.4\times10^{-14}$ of the truth. The one gap between the batched and the one-matrix $\log$ is instructive. On the five tiny rotations, `angle_axis` is off by $5.5\times10^{-11}$ rad, which is the whole rotation: it takes the angle from the trace, and for $\theta$ below about $10^{-8}$ rad, $\cos\theta = 1 - \theta^2/2$ rounds to exactly 1, so the angle comes out as 0. `log_batch` reads the small angle from the antisymmetric part, which still holds it, and returns the rotations exactly. For a pose 50 ms from its neighbour that difference is far below anything measurable; for a solver iterating on tiny updates it is not.
+
+Now the real trajectory. Your `interp` against the library's `SP.interp` (SciPy's slerp) at the time of every return of sweep 3000, and a demonstration of the refusal:
+
+```{python}
+tq = a["timestamp"].astype(np.float64)
+mine, lab = interp(ts, T, tq), SP.interp(ts, T, tq)
+print(f"{len(tq):,} times: NaN poses yours {np.isnan(mine[:, 0, 0]).sum()}, lab {np.isnan(lab[:, 0, 0]).sum()};",
+      f"largest difference {np.nanmax(np.abs(mine - lab)):.1e}")
+try:
+    interp(np.array([0.0, 0.1]), np.stack([np.eye(4), SP.T_BASE_LIDAR]), [0.05])
+except ValueError as e:
+    print("half-turn input refused:", e)
+```
+
+Your slerp and SciPy's agree on all 29,309 return times to $7.8\times10^{-16}$, and the extrinsic's half turn, given as the "next pose", is refused instead of interpolated.
+
+How large is the interpolation error? Keep every $k$-th pose, interpolate the pose in the middle of each gap from its two neighbours, and compare it with the recorded one. The rotation error is the angle of $R_\text{interp}^\top R_\text{recorded}$, from the trace as in Step 1:
 
 ```{python}
 def midpoint(ts, T, k):
     keep = np.arange(0, len(ts), k); mid = keep[:-1] + k // 2                    # <1>
-    G = SP.interp(ts[keep], T[keep], ts[mid], max_gap=np.inf)
+    G = interp(ts[keep], T[keep], ts[mid], max_gap=np.inf)
     ok = np.isfinite(G[:, 0, 0]); mid, G = mid[ok], G[ok]
     pos = np.linalg.norm(G[:, :3, 3] - T[mid, :3, 3], axis=1)
     Rr = np.einsum("nji,njk->nik", G[:, :3, :3], T[mid, :3, :3])                  # <2>
@@ -266,7 +359,7 @@ def midpoint(ts, T, k):
 1. The recorded pose halfway (in index) between two kept poses. It was not used for the interpolation, so it is an independent reference
 2. `"nji,njk->nik"` is $G^\top T$ for each of the $n$ pairs at once
 
-Check it against the lab's version, then drop more and more poses:
+The prediction, from the lab's docstring: for motion with a continuous second derivative the midpoint error of linear interpolation is $|a|\,dt^2/8$, so the slope of the error against the gap on log axes should be 2. Check against the lab's version, then drop more and more poses:
 
 ```{python}
 #| label: fig-ch04-hands-interp
@@ -275,13 +368,14 @@ from labs.ch04 import interp as INT
 
 dt0 = np.median(np.diff(ts))
 print(f"native pose spacing {dt0 * 1000:.1f} ms")
-rows, agree = [], 0
+rows, gaps = [], []
 for k in (2, 4, 8, 16, 32):
     pos_mm, rot_deg = midpoint(ts, T, k)
-    agree += (pos_mm, rot_deg) == INT.midpoint(ts, T, k)
+    lab_pos, lab_rot = INT.midpoint(ts, T, k)
+    gaps.append(max(abs(pos_mm - lab_pos) / pos_mm, abs(rot_deg - lab_rot) / rot_deg))
     rows.append((k * dt0, pos_mm, rot_deg))
     print(f"gap {k * dt0 * 1000:6.0f} ms: midpoint error {pos_mm:7.3f} mm, {rot_deg:.4f} deg")
-print(f"your midpoint and the lab's agree exactly for {agree} of 5 gap lengths")
+print(f"your midpoint and the lab's: largest relative difference {max(gaps):.1e} over 5 gap lengths")
 g, e, _ = np.array(rows).T
 slope = np.polyfit(np.log(g[:2]), np.log(e[:2]), 1)[0]
 print(f"slope between the two shortest gaps: {slope:.2f}")
@@ -316,7 +410,7 @@ dist, _ = tree.query(d5["p"][near], distance_upper_bound=2.0)
 m = np.median(dist)
 print(f"V5 median distance {m * 100:.1f} cm" if np.isfinite(m) else "V5 median distance > 2 m",
       f"| within 5 cm {np.mean(dist < 0.05):.1%} | nothing within 2 m {np.mean(~np.isfinite(dist)):.1%}")
-G = SP.interp(ts, T, [np.median(a["timestamp"])])[0]
+G = interp(ts, T, [np.median(a["timestamp"])])[0]
 th, ax = angle_axis(G[:3, :3])
 print(f"base rotation at sweep 3000: {np.degrees(th):.1f} deg about {ax.round(3)}")
 th2, ax2 = angle_axis(G[:3, :3].T @ G[:3, :3].T)        # takes R p to R^T p

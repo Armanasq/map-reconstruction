@@ -45,6 +45,32 @@ def slots(a):
 3. `lexsort` sorts by its last key first: by ring, then by azimuth within a ring
 4. `cumsum` of the "new slot" flags numbers the slots 0, 1, 2, ... in sorted order
 
+Before the real sweep, a sweep small enough to check by hand. Three firings: ring 0 at azimuth 0° with echoes at 5 and 7 m, ring 0 at 0.6° with two echoes at 5 m, ring 1 at 0° with two echoes, plus one return on ring 1 that came back empty (NaN). The answer: six returns in three slots of two, and the NaN dropped. The rows are shuffled, because a real sweep is not stored in slot order.
+
+```{python}
+DT_SWEEP = np.dtype([("x", "f4"), ("y", "f4"), ("z", "f4"), ("intensity", "f4"), ("timestamp", "f8"), ("ring", "u2")])
+
+def fake(rows):
+    out = np.zeros(len(rows), DT_SWEEP)
+    for i, (ring_, az_deg, rng_) in enumerate(rows):
+        out[i]["x"], out[i]["y"] = rng_ * np.cos(np.radians(az_deg)), rng_ * np.sin(np.radians(az_deg))
+        out[i]["ring"] = ring_
+    return out
+
+tiny = fake([(0, 0.0, 5.0), (0, 0.0, 7.0), (0, 0.6, 5.0), (0, 0.6, 5.0), (1, 0.0, 4.0), (1, 0.0, 4.0), (1, 0.3, np.nan)])
+tiny = tiny[np.random.default_rng(1).permutation(len(tiny))]
+tr, taz, trr, *_, tsid = slots(tiny)
+print("ring", tr, " azimuth", taz.round(2), " slot", tsid, " echoes per slot", np.bincount(tsid))
+```
+
+The `% 360` in the function is there for one direction, straight behind the sensor. `atan2` returns values just below $+180°$ and just above $-180°$ for two echoes of the same firing whose $y$ coordinates differ by rounding, and the sort then puts them at the two ends of the ring:
+
+```{python}
+pair = fake([(0, 0.0, 5.0), (0, 0.0, 5.0)]); pair["x"] = -5.0; pair["y"] = [1e-6, -1e-6]
+az_raw = np.degrees(np.arctan2(pair["y"].astype(float), pair["x"].astype(float)))
+print("without % 360:", az_raw.round(4), " with % 360:", (az_raw % 360).round(4), " slots:", np.bincount(slots(pair)[-1]))
+```
+
 Run it on sweep 3000 and check every array against the lab's `slots`:
 
 ```{python}
@@ -155,7 +181,7 @@ print(f"with 5 % at 1 m: robust sd {robust_sd(g_bad) * 100:.3f} cm, plain sd {g_
 print("equal to the lab's robust_sd:", robust_sd(g_bad) == lab_robust_sd(g_bad))
 ```
 
-Plumbing: steps 1 and 2 use the de-skew of Chapter 1, the survey reader, and the local PCA and labels you wrote in Chapter 5 (here the library's versions). Steps 3 and 4 are the method, written out in full:
+Plumbing: steps 1 and 2 use the per-return de-skew you wrote on the [Chapter 1 page](../01-what-3d-map-reconstruction-is/00-hands-on.qmd#ch01-step-deskew) (`SP.deskew`), and `voxel_first`, `local_pca` and `label`, which you wrote on the [Chapter 5 page](../05-geometry-of-3d-data/00-hands-on.qmd#ch05-step-pca); the library's versions, which your own matched there, run here.
 
 ```{python}
 from scipy.spatial import cKDTree
@@ -172,26 +198,113 @@ tree = cKDTree(sv)
 lam, nrm, cnt = geom.local_pca(sv, tree)
 planar = geom.label(lam, cnt, flat=0.004, thin=0.02, scatter=0.4) == 1
 print(f"{len(sv):,} survey points, {planar.mean():.0%} planar")
+```
+
+Steps 3 and 4 are the method. Step 3 takes returns `p` with their sensor positions `o`, the matched survey points `q` and the survey normals `n` there, all $(M, 3)$, and returns the signed residual along the normal, the cosine of the incidence angle and the range. A PCA normal has no particular sign, so the function first turns each normal towards the sensor; then $d = (\mathbf p - \mathbf q)\cdot\mathbf n > 0$ means the return fell short of the surface.
+
+```{python}
+def wall_residuals(p, o, q, n):
+    beam = p - o; rng_m = np.linalg.norm(beam, axis=1); u = beam / rng_m[:, None]
+    n = n * -np.sign((u * n).sum(1))[:, None]                     # <1>
+    return ((p - q) * n).sum(1), np.abs((u * n).sum(1)), rng_m
+```
+1. The beam $\mathbf u$ points away from the sensor, so a normal facing the sensor has $\mathbf u\cdot\mathbf n < 0$; any normal with the other sign is flipped
+
+Step 4 subtracts each patch's median. The simplest version loops over the patches and picks each patch's residuals with a mask:
+
+```{python}
+def patch_medians_loop(res, inv, n_patches):
+    return np.array([np.median(res[inv == g]) for g in range(n_patches)])
+```
+
+Each mask scans every residual, so the work grows as (returns × patches). The real version sorts the residuals by patch once; each patch is then a contiguous slice, found from the counts:
+
+```{python}
+def patch_medians(res, inv, cnt):
+    srt = res[np.argsort(inv, kind="stable")]                     # <1>
+    starts = np.r_[0, np.cumsum(cnt)[:-1]]                         # <2>
+    return np.array([np.median(srt[s:s + c]) for s, c in zip(starts, cnt)])
+
+def centre_per_patch(res, key, min_n=10):
+    _, inv, cnt = np.unique(key, axis=0, return_inverse=True, return_counts=True)   # <3>
+    med = patch_medians(res, inv, cnt)
+    ok = cnt[inv] >= min_n                                         # <4>
+    return (res - med[inv])[ok], ok, med, cnt
+```
+1. After sorting by patch number, the residuals of patch $g$ sit next to each other
+2. Patch $g$ starts after all the residuals of patches $0..g-1$
+3. `key` is one row per return, (0.5 m cell, sweep); `inv` gives each return's patch number, `cnt` each patch's size
+4. A median of fewer than 10 residuals is itself noisy, and subtracting it would shrink the spread; those patches are left out
+
+A known answer first. A synthetic wall at $x = 5$ m, seen from 10 sensor positions near the origin, with 1 cm Gaussian range noise and, per sweep, a 3 cm Gaussian offset of everything (a pose error). The survey points are the true hit points, with normals of random sign. The prediction, before running: after centring, the robust standard deviation along the beam comes out at 1.00 cm within 5 % (the centring shrinks it by at most $\sqrt{9/10}$, 5 %, as the lab's docstring states). Without centring it should be near $\sqrt{1^2 + 3^2} = 3.2$ cm or larger, since the offset is constant per patch but different between sweeps.
+
+```{python}
+def synthetic_wall(M, seed=2):
+    g = np.random.default_rng(seed); sweep_of = g.integers(0, 10, M)
+    o_s = g.normal(0, 0.5, (10, 3))[sweep_of]
+    off = g.normal(0, 0.03, (10, 3))                                                      # one pose error per sweep
+    h = np.c_[np.full(M, 5.0), g.uniform(-4, 4, M), g.uniform(-1, 3, M)]                  # true hits on the wall
+    u_s = (h - o_s) / np.linalg.norm(h - o_s, axis=1)[:, None]
+    p_s = h + u_s * g.normal(0, 0.01, M)[:, None] + off[sweep_of]
+    n_s = np.tile([1.0, 0, 0], (M, 1)) * g.choice([-1, 1], M)[:, None]
+    d_s, cos_s, _ = wall_residuals(p_s, o_s, h, n_s)
+    return d_s, cos_s, np.c_[np.floor(h / 0.5).astype(np.int64), sweep_of], off
+
+d_s, cos_s, key_s, off = synthetic_wall(20_000)
+cent_s, ok_s, _, cnt_s = centre_per_patch(d_s, key_s)
+print(f"centred: {robust_sd(cent_s / cos_s[ok_s]) * 100:.3f} cm (truth 1 cm, prediction 0.95 to 1.05); "
+      f"uncentred: {robust_sd(d_s / cos_s) * 100:.2f} cm (prediction about 3.2 or more)")
+print(f"median patch size {np.median(cnt_s):.0f} returns; the 10 sweep offsets along x: robust sd {robust_sd(off[:, 0]) * 100:.2f} cm")
+_, inv_s, _ = np.unique(key_s, axis=0, return_inverse=True, return_counts=True)
+print("loop and sorted medians equal:", np.array_equal(patch_medians_loop(d_s, inv_s, len(cnt_s)), patch_medians(d_s, inv_s, cnt_s)))
+```
+
+Both predictions fail. The uncentred one was badly posed: ten draws of a 3 cm offset do not have a spread of 3 cm, and these ten have a robust spread of the size printed, so the mixture is narrower than predicted. The centred one is the serious failure, because it is the estimator the page uses on the real data. A hypothesis: the patches are small, and subtracting a median taken from the same few residuals pulls them towards zero by more than the $\sqrt{(m-1)/m}$ the docstring quotes, which is the factor for a mean. Written before the next cell runs: if patch size is the cause, the same wall with ten times the returns per patch gives 1.00 cm within 1 %, and pure Gaussian noise centred on the median of groups of 10 shows a shrink well beyond 5 %.
+
+```{python}
+d_b, cos_b, key_b, _ = synthetic_wall(200_000)
+cent_b, ok_b, _, cnt_b = centre_per_patch(d_b, key_b)
+print(f"200,000 returns, median patch size {np.median(cnt_b):.0f}: centred {robust_sd(cent_b / cos_b[ok_b]) * 100:.3f} cm")
+for m in (10, 20, 50):
+    z = np.random.default_rng(0).normal(0, 1, (20_000, m))
+    print(f"groups of {m:2d}: robust sd after median centring {robust_sd((z - np.median(z, 1, keepdims=True)).ravel()):.3f}"
+          f" (the mean-centring factor sqrt((m-1)/m) = {np.sqrt((m - 1) / m):.3f})")
+```
+
+Both parts of the rule hold. With a median patch of 157 returns the estimate is 0.991 cm, inside 1 %. Pure Gaussian noise centred on the median of groups of 10 keeps 0.874 of its spread, a shrink of 13 %, where the mean-centring factor the docstring quotes gives 5 %. So the first prediction failed because of the patch size: with median centring and a MAD estimate, groups of 15, this page's median, read about 9 % low. The uncentred prediction failed for a plainer reason: these ten sweep offsets along $x$ have a robust spread of 0.82 cm, not 3 cm. The prediction stays failed on the page; the estimator is used below with its shrink measured rather than with the patch size changed after the fact.
+
+Now the real returns. Each return is matched to its nearest survey point and kept if that point is planar and within 15 cm:
+
+```{python}
+import time
 
 rows = []
 for k, d in enumerate(D):
     dq, j = tree.query(d["p"], workers=-1)
     m = planar[j] & (dq < 0.15)
-    beam = d["p"][m] - d["o"][m]
-    rng_m = np.linalg.norm(beam, axis=1); u = beam / rng_m[:, None]
-    n = nrm[j[m]] * -np.sign((u * nrm[j[m]]).sum(1))[:, None]
-    res = ((d["p"][m] - sv[j[m]]) * n).sum(1)
-    cosi = np.abs((u * n).sum(1))
-    cell = np.floor(sv[j[m]] / 0.5).astype(np.int64)
-    rows.append((res, cosi, rng_m, cell, np.full(len(res), k)))
+    res_k, cosi_k, rng_k = wall_residuals(d["p"][m], d["o"][m], sv[j[m]], nrm[j[m]])
+    rows.append((res_k, cosi_k, rng_k, np.floor(sv[j[m]] / 0.5).astype(np.int64), np.full(m.sum(), k)))
 res, cosi, rng_m, cell, sw = (np.concatenate(c) for c in zip(*rows))
 key = np.c_[cell, sw]
-_, inv, cnt_ = np.unique(key, axis=0, return_inverse=True, return_counts=True)
-med = np.array([np.median(res[inv == g]) for g in range(cnt_.size)])
-ok = cnt_[inv] >= 10
-centred = (res - med[inv])[ok]
+t0 = time.perf_counter(); centred, ok, med, cnt_ = centre_per_patch(res, key); t_fast = time.perf_counter() - t0
+_, inv, _ = np.unique(key, axis=0, return_inverse=True, return_counts=True)
+t0 = time.perf_counter(); med_loop = patch_medians_loop(res, inv, len(cnt_)); t_loop = time.perf_counter() - t0
+print(f"{len(res):,} residuals in {len(cnt_):,} patches: loop and sorted medians equal {np.array_equal(med, med_loop)}, "
+      f"the loop takes {t_loop / t_fast:.0f} times as long")
 print(f"{ok.sum():,} returns on planar survey in {(cnt_ >= 10).sum()} patches")
 ```
+
+The same shrink must then act on the real patches, whose sizes vary. Measure it directly: give every real return pure Gaussian noise of standard deviation 1, keep the real patch structure and the selection used below (2 to 10 m, incidence under 30°), centre, and estimate. The result is the factor by which this estimator reads low on these patches if the real noise were Gaussian and independent; whether it is was not tested.
+
+```{python}
+z = np.random.default_rng(4).normal(0, 1, len(res))
+cz, okz, _, _ = centre_per_patch(z, key)
+sel = (cosi[okz] > np.cos(np.radians(30))) & (rng_m[okz] >= 2) & (rng_m[okz] < 10)
+shrink = robust_sd(cz[sel])
+print(f"pure noise of sd 1 on the real patches reads {shrink:.3f}")
+```
+
+On the real patches the estimator reads 0.931 of the truth. The range-noise values below are therefore low by about 7 % if the noise is Gaussian and independent between returns.
 
 ```{python}
 #| label: fig-ch06-hands-noise
@@ -212,6 +325,19 @@ plt.axhline(2, ls="--", c="k")
 plt.xlabel("range (m)"); plt.ylabel("range noise (cm)"); plt.ylim(0, None); plt.show()
 ```
 
+The lab checks its own estimator with arithmetic (check N2): add 3 cm of Gaussian noise along each beam and the estimate must rise to $\sqrt{s_0^2 + 3^2}$ within 10 %, where $s_0$ is the estimate without it. Noise $e$ along the beam moves a return by $e\cos i$ along the normal. Run the same check on your pipeline, with the prediction printed first:
+
+```{python}
+s0 = robust_sd(centred[b] / cosi[ok][b]) * 100
+print(f"prediction: {np.hypot(s0, 3):.2f} cm, within 10 %")
+res_n = res + np.random.default_rng(3).normal(0, 0.03, len(res)) * cosi
+cent_n, ok_n, _, _ = centre_per_patch(res_n, key)
+s1 = robust_sd(cent_n[b] / cosi[ok_n][b]) * 100
+print(f"with 3 cm added: {s1:.2f} cm, ratio to the prediction {s1 / np.hypot(s0, 3):.3f}")
+```
+
+The check passes, with a ratio of 0.946. It passes even though the estimator reads about 7 % low, because its 10 % band is wider than that shrink: N2 confirms that added noise combines in quadrature, and cannot see a bias of this size.
+
 Only two range bins have the 200 returns the lab requires. Near this spot the flat surfaces closer than 6 m, mostly ground, are seen at more than 30° incidence. So the "2-10 m" line is in effect a 6-10 m value, and 10 sweeps from one place are a small sample of the walk. The lab's full run used every 20th sweep of the recording, 342 in all, and gives the fuller picture (`results/ch06/noise/full/noise.json`, incidence below 15°):
 
 | range | 1-2 m | 2-4 m | 4-6 m | 6-10 m | 10-15 m | 15-25 m |
@@ -219,7 +345,7 @@ Only two range bins have the 200 returns the lab requires. Near this spot the fl
 | range noise (cm) | 1.25 | 1.23 | 1.20 | 1.07 | 0.87 | 0.80 |
 | median intensity | 255 | 255 | 247 | 217 | 169 | 112 |
 
-Both say the same thing: the noise is about 1 cm, half the manual's typical 2 cm, and it falls with range rather than rising. The intensity row shows the near returns saturated at 255. The lab's check N1 (1 to 3 cm at 2-10 m) passed with 1.20 cm, and its arithmetic check N2 confirmed the estimator: adding 3 cm of Gaussian noise raised the estimate to 3.17 cm, against 3.23 cm predicted.
+Both say the same thing: the noise is about 1 cm, half the manual's typical 2 cm, and it falls with range rather than rising. The intensity row shows the near returns saturated at 255. The lab's check N1 (1 to 3 cm at 2-10 m) passed with 1.20 cm, and its arithmetic check N2 passed: adding 3 cm of Gaussian noise raised the estimate to 3.17 cm, against 3.23 cm predicted. The lab centres on patches built the same way, so its values carry the same kind of shrink; its size on the lab's patches was not measured.
 
 ## Step 6. Your turn: why centre each patch? {#ch06-step-yourturn}
 
