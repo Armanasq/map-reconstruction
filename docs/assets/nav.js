@@ -92,7 +92,9 @@
     var a = nav.querySelector("#TOC a.active") || nav.querySelector('.cn-pages [aria-current]'); if (!a) return;
     var r = a.getBoundingClientRect(), n = nav.getBoundingClientRect(); if (r.top < n.top + 40 || r.bottom > n.bottom - 60) nav.scrollTop += r.top - n.top - n.height / 3;
   }
-  follow(); var wait; addEventListener("scroll", function () { clearTimeout(wait); wait = setTimeout(follow, 120); }, { passive: true });
+  // the letters of the page arrive after its script and change the heights, so the place is found again then
+  follow(); addEventListener("load", follow); if (document.fonts) document.fonts.ready.then(follow);
+  var wait; addEventListener("scroll", function () { clearTimeout(wait); wait = setTimeout(follow, 120); }, { passive: true });
 
   // where the reader stopped, kept as the block at the top of the screen so that it survives another window size
   var blocks = Array.prototype.slice.call(main.querySelectorAll("h2, h3, p, .cell, figure, table, div.sourceCode, li"));

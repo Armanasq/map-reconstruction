@@ -11,6 +11,7 @@ H9 the 3D model of Chapter 2 is drawn
 H10 a missing address, however deep, shows the page for it with the course's look and a working way back
 H12 with letters twice as large nothing is pushed out of the window, on a laptop and on a phone, and the head's controls do not overlap
 H11 a short formula in a line of text is not cut at the line end
+H13 the navigator shows the current page also when its letters arrive late and make the list longer
 """
 import collections, functools, re, sys, threading
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
@@ -74,6 +75,11 @@ with sync_playwright() as p:
                 seen = now; g.wait_for_timeout(700)
             cut += g.evaluate("""() => [...document.querySelectorAll('main p mjx-container:not([display])')].filter(e => { const r = [...e.getClientRects()], n = r.reduce((s, x) => s + x.width, 0); return n < 230 && Math.max(...r.map(x => x.top)) - Math.min(...r.map(x => x.top)) > 12 }).map(e => (e.querySelector('[data-latex]') || e).getAttribute('data-latex'))""")
     say("H11", not cut, f"cut: {cut[:5]}")
+    c.close(); c = b.new_context(viewport={"width": 1366, "height": 800}); c.add_init_script("""new MutationObserver((m, o) => { if (!document.head) return; o.disconnect(); const s = document.createElement('style');
+      s.textContent = '#cn a { font-size: 12px !important }'; document.head.append(s); document.addEventListener('DOMContentLoaded', () => s.remove()) }).observe(document, {childList: true, subtree: true})""")
+    g = c.new_page(); go("18-truncated-signed-distance-fusion/state-of-this-chapter.html")
+    room = g.evaluate("() => { const n = document.getElementById('cn'), a = n.querySelector('[aria-current]').getBoundingClientRect(), b = n.getBoundingClientRect(); return [a.top - b.top, b.bottom - a.bottom].map(Math.round) }")
+    say("H13", min(room) >= 0, f"room above and below the current page: {room}")
     c.close(); c = b.new_context(viewport={"width": 390, "height": 844}, color_scheme="dark"); g = c.new_page(); go(LONG)
     g.click(".cn-open"); lab = g.inner_text(".cn-open"); home = g.locator(".cn-quick a").first.is_visible(); g.keyboard.press("Escape"); f = g.evaluate("document.activeElement.className"); g.click(".cn-here summary"); k = g.locator(".cn-here a").count()
     say("H4", lab == "Close" and home and "cn-open" in f and k > 5, f"label {lab}, home visible {home}, focus on {f}, {k} headings")

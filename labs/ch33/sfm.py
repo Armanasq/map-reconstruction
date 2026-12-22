@@ -84,7 +84,9 @@ def frames(img, smoke):
     return out
 
 
-def build(out, img, fr):
+def build(out, img, fr, pp_offset=0.0):
+    """pp_offset (px) is added to both principal point coordinates before COLMAP sees them. 0.0 passes Kalibr's values
+    unchanged, as every published record of this chapter did; COLMAP's documentation asks for 0.5 (diag_half_pixel.py)."""
     imdir = out / "images"; imdir.mkdir(parents=True, exist_ok=True); names = [[], [], []]
     for k, (t, idx) in enumerate(fr):
         for c, i in enumerate(idx):
@@ -97,7 +99,7 @@ def build(out, img, fr):
     eo = pycolmap.FeatureExtractionOptions(); eo.sift.max_num_features = 8192; eo.num_threads = THREADS
     for c in range(3):
         ro = pycolmap.ImageReaderOptions(); ro.camera_model = "OPENCV_FISHEYE"
-        ro.camera_params = ",".join(str(v) for v in [CAMS[c].fx, CAMS[c].fy, CAMS[c].cx, CAMS[c].cy, *CAMS[c].k])
+        ro.camera_params = ",".join(str(v) for v in [CAMS[c].fx, CAMS[c].fy, CAMS[c].cx + pp_offset, CAMS[c].cy + pp_offset, *CAMS[c].k])
         pycolmap.extract_features(db, imdir, image_names=names[c], camera_mode=pycolmap.CameraMode.SINGLE,
                                   reader_options=ro, extraction_options=eo, device=pycolmap.Device.cpu)
     mo = pycolmap.FeatureMatchingOptions(); mo.num_threads = THREADS
