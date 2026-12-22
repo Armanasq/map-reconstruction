@@ -7,10 +7,10 @@ A hands-on course on building 3D maps from real LiDAR, camera and inertial data,
 [Oxford Spires dataset](https://dynamic.robots.ox.ac.uk/datasets/oxford-spires/). Each method is derived, implemented,
 run on the raw recordings and scored against a terrestrial laser survey of the same site.
 
-**Read it at <https://armanasq.github.io/map-reconstruction/>.**
+Read it at <https://armanasq.github.io/map-reconstruction/>.
 
 The course is written for researchers and engineers who know linear algebra, probability and Python, and nothing yet
-about 3D reconstruction. The [outline](docs/toc/index.qmd) has 42 chapters in ten parts, all published except Chapter 25,
+about 3D reconstruction. The [course map](docs/toc/index.qmd) lists 42 chapters in ten parts, all published except Chapter 25,
 which was stopped when the method it depends on failed its own checks (Chapter 23 says how).
 
 ## Quick start
@@ -24,7 +24,8 @@ pip install --no-deps -r configs/requirements-pip.txt          # numba, gtsam, p
 python -m pytest tests                                         # known-answer tests, no data needed
 ```
 
-Then download the data a chapter needs and follow its "Run it yourself" section. [Setup](docs/setup/index.qmd) covers the
+Then download the data a chapter needs and follow the commands on its "Run it yourself" page or at the end of its
+hands-on page. [Setup](docs/setup/index.qmd) covers the
 requirements, Blender for the figures and the dataset download.
 
 ## Layout
@@ -41,9 +42,9 @@ requirements, Blender for the figures and the dataset download.
 
 ## How results are produced
 
-Every number and figure in the course comes from a script in `labs/` run on the dataset. Each script is run on a small
-part of the data first (`--smoke`), and the full run starts only if its acceptance tests pass. A test that fails on the full run stays
-in the text, together with its measured cause. Chapter 1 was rebuilt in a fresh copy of the repository with a newly created
+Every number and figure in the course comes from a run on the dataset: of a script in `labs/`, or of the code printed on
+the page itself. A script is run on a small part of the data first (`--smoke`), against acceptance tests written before the
+run. A test that fails stays in the text, with its cause where a further test found one. Chapter 1 was rebuilt in a fresh copy of the repository with a newly created
 environment, and every number it prints came out the same.
 
 ## Licences

@@ -80,8 +80,9 @@ def load_tls(lo, hi):
 def main(out, smoke):
     t0 = time.time(); out = Path(out); out.mkdir(parents=True, exist_ok=True); st = {}
     ts, T = S.tum(S.seq_dir(KEY) / "processed/trajectory/gt-tum.txt")
-    q = Rotation.from_matrix(T[:, :3, :3]).as_quat()
-    st["S4_quat_norm_maxdev"] = float(np.abs(np.linalg.norm(q, axis=1) - 1).max())
+    q = Rotation.from_matrix(T[:, :3, :3]).as_quat()                  # of unit length by construction, so S4 reads the file's own
+    raw = np.loadtxt(S.seq_dir(KEY) / "processed/trajectory/gt-tum.txt", ndmin=2)[:, 4:8]
+    st["S4_quat_norm_maxdev"] = float(np.abs(np.linalg.norm(raw, axis=1) - 1).max())
     # motion statistics over 0.1 s windows (one sweep), from the 20 Hz reference
     t1 = np.arange(ts[0], ts[-1] - 0.1, 0.1); A = S.interp(ts, T, t1); B = S.interp(ts, T, t1 + 0.1)
     ok = np.isfinite(A[:, 0, 0]) & np.isfinite(B[:, 0, 0]); A, B = A[ok], B[ok]

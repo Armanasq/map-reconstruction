@@ -13,11 +13,15 @@ G1 the article, the links at the page end and the footer have the same left and 
 G2 the navigator starts its words on at most three edges, and shows the current page
 G3 code fits its box on a laptop: no line hides more than two characters
 G4 no markup of the source is printed as text ({.class}, :::, [@key])
+G6 running text, notes and works cited keep the measure of 38.5 rem, and start on the article's edge
+G7 no words smaller than 11 px, drawings apart
+G8 nothing in the page's flow touches what follows it, and the lines of the footer are set evenly
+G9 a number and its unit are not parted at a line end, also below an interactive part
 G5 the search opened on a phone or tablet lies inside the window
 R6 with --axe: no WCAG 2.2 A or AA violation that axe-core can find
 Exit status 1 if any check fails.
 """
-import argparse, functools, json, os, sys, threading
+import argparse, functools, json, os, re, sys, threading
 from concurrent.futures import ProcessPoolExecutor
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -73,7 +77,7 @@ WIDEN = """async () => { document.querySelectorAll('#narrow').forEach(e => e.rem
   return [...document.querySelectorAll('main table')].filter(x => x.scrollWidth > x.clientWidth + 1 && !x.hasAttribute('tabindex')).map(x => ['R7', 'a scrolling table without a tab stop']) }"""
 
 
-FRAME = r"""() => {
+FRAME = r"""frameOnly => {
   const out = [], vis = e => e && e.getClientRects().length && getComputedStyle(e).visibility !== 'hidden', W = document.documentElement.clientWidth;
   const m = document.querySelector('main.content'), box = e => { const r = e.getBoundingClientRect(); return [Math.round(r.left), Math.round(r.right)]; };
   if (!m || !document.getElementById('cn')) return out;
@@ -90,11 +94,23 @@ FRAME = r"""() => {
     const c = nav.querySelector('[aria-current]'); if (c && vis(c)) { const q = c.getBoundingClientRect(); if (q.top < n.top - 1 || q.bottom > n.bottom + 1) out.push(['G2', 'the current page is outside the navigator']); }
   }
   if (W >= 1300) m.querySelectorAll('pre.sourceCode').forEach(p => { const h = p.scrollWidth - p.clientWidth; if (h > 16) out.push(['G3', `${h} px hidden: ${p.textContent.split('\\n').sort((x, y) => y.length - x.length)[0].trim().slice(0, 80)}`]); });
-  const w = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT); let x;
-  while (x = w.nextNode()) { const e = x.parentElement; if (e.closest('pre, code, script, style, textarea, svg, .bench, mjx-container, noscript')) continue; const k = x.data.match(/\{\.[a-z][\w-]*\}|^:::+|\[-?@\w+|\{#[a-z]+-/); if (k) out.push(['G4', k[0] + ' in: ' + x.data.trim().slice(0, 80)]); }
+  const px = parseFloat(getComputedStyle(document.documentElement).fontSize), name = e => e.tagName.toLowerCase() + '.' + (e.getAttribute('class') || '') + ': ' + e.textContent.trim().slice(0, 50), L = Math.round(m.getBoundingClientRect().left);
+  m.querySelectorAll('p, li, dd, figcaption, .csl-entry').forEach(e => { if (!vis(e) || e.closest('table, .bench, .cb-roadmap') || e.classList.contains('cn-widemath') || e.textContent.trim().length < 100) return;
+    const r = e.getBoundingClientRect(); if (r.width > 38.5 * px + 2) out.push(['G6', `${Math.round(r.width)} px wide, ${name(e)}`]); });
+  m.querySelectorAll('.csl-entry, section > p, section > h2, section > h3, .cb-landing > *').forEach(e => { if (!vis(e) || e.closest('li, details, .bench, .callout, .tippy-box, .panel-tabset, .column-margin, aside')) return;
+    const s = getComputedStyle(e), at = Math.round(e.getBoundingClientRect().left + parseFloat(s.paddingLeft) + parseFloat(s.textIndent)); if (Math.abs(at - L) > 1) out.push(['G6', `starts ${at - L} px from the edge, ${name(e)}`]); });
+  const flat = []; (function go(p) { for (const c of p.children) { if (!vis(c) || /absolute|fixed/.test(getComputedStyle(c).position)) continue; if ((c.tagName === 'SECTION' && !c.classList.contains('bench')) || /(^| )cell/.test(c.className)) go(c); else flat.push(c); } })(m);
+  flat.slice(1).forEach((e, i) => { const g = e.getBoundingClientRect().top - flat[i].getBoundingClientRect().bottom; if (g < 3 && !flat[i].contains(e)) out.push(['G8', `${Math.round(g)} px between ${name(flat[i])} | ${name(e)}`]); });
+  const f = [...document.querySelectorAll('.nav-footer p')].pop(); if (f) { const g = document.createRange(); g.selectNodeContents(f); const l = [...new Set([...g.getClientRects()].map(r => Math.round(r.bottom)))].sort((x, y) => x - y), z = parseFloat(getComputedStyle(f).fontSize);
+    if (l.some((v, i) => i && v - l[i - 1] > 1.9 * z)) out.push(['G8', 'lines of the footer are ' + l.map((v, i) => i ? v - l[i - 1] : 0).slice(1) + ' px apart']); }
+  if (frameOnly) return out;
+  const w = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT), seen = new Set(); let x;
+  while (x = w.nextNode()) { const e = x.parentElement; if (x.data.trim() && !seen.has(e) && seen.add(e) && !(e.tagName === 'SPAN' && e.closest('pre')) && !e.closest('script, style, noscript, svg, mjx-container, .visually-hidden, option, sup, sub') && vis(e)) { const z = parseFloat(getComputedStyle(e).fontSize); if (z < 11) out.push(['G7', `${z.toFixed(1)} px, ${name(e)}`]); }
+    if (m.contains(e) && !e.closest('pre, code, script, style, h1, h2, h3, h4, h5, a, svg, summary, label, button, .bench, mjx-container')) { const q = x.data.match(/(?:^|[^\w.])[\d.,]*\d (?:mm|cm|km|m|ms|s|Hz|%|GB|MB)(?!\w)/); if (q) out.push(['G9', q[0].trim() + ' in: ' + x.data.trim().slice(0, 60)]); }
+    if (e.closest('pre, code, script, style, textarea, svg, .bench, mjx-container, noscript')) continue; const k = x.data.match(/\{\.[a-z][\w-]*\}|^:::+|\[-?@\w+|\{#[a-z]+-/); if (k) out.push(['G4', k[0] + ' in: ' + x.data.trim().slice(0, 80)]); }
   return out;
 }""".replace("\\\\", "\\")
-SEARCH = """() => { const e = document.querySelector('.aa-DetachedContainer'), q = document.querySelector('.aa-DetachedContainer .aa-Panel'); if (!e) return [['G5', 'the search did not open']];
+SEARCH = """() => { const e = document.querySelector('.aa-DetachedContainer'), q = document.querySelector('.aa-Panel'); if (!e && !q) return [['G5', 'the search did not open']];
   return [e, q].filter(Boolean).map(x => [x.className, x.getBoundingClientRect()]).filter(([n, r]) => r.left < -1 || r.right > innerWidth + 1).map(([n, r]) => ['G5', `${n.split(' ')[0]} from ${Math.round(r.left)} to ${Math.round(r.right)} in ${innerWidth} px`]); }"""
 
 
@@ -122,7 +138,7 @@ def look(job):
                 if (theme, w) == ("light", 1366):
                     for wide in (320, 768, 1199, 1201, 1280, 1920, 2560):
                         pg.set_viewport_size({"width": wide, "height": 900}); pg.wait_for_timeout(60)
-                        found += [(u, f"light/{wide}", *x) for x in pg.evaluate(FRAME) if x[0] in ("G1", "G2")]
+                        found += [(u, f"light/{wide}", *x) for x in pg.evaluate(FRAME, True) if x[0] in ("G1", "G2", "G6", "G8")]
                 found += [(u, tag, "R5", x) for x in errs]; pg.close()
             cx.close()
         cx = b.new_context(viewport={"width": 390, "height": 844}); cx.add_init_script(NARROW)
@@ -132,7 +148,7 @@ def look(job):
             for wide in (320, 390, 768, 1000):
                 pg = cx.new_page(); pg.set_viewport_size({"width": wide, "height": 800}); pg.goto(f"{base}/{u}", wait_until="networkidle", timeout=60000)
                 try:
-                    pg.click(".aa-DetachedSearchButton", timeout=5000); pg.keyboard.type("truncation"); pg.wait_for_selector(".aa-Panel .aa-Item, .aa-DetachedContainer .aa-Item", timeout=20000); pg.wait_for_timeout(300)
+                    pg.click(".cb-head .aa-DetachedSearchButton, .cb-head .aa-Input", timeout=5000); pg.keyboard.type("truncation"); pg.wait_for_selector(".aa-Panel .aa-Item, .aa-DetachedContainer .aa-Item", timeout=20000); pg.wait_for_timeout(300)
                     found += [(u, f"light/{wide}", *x) for x in pg.evaluate(SEARCH)]
                 except Exception as e:
                     found.append((u, f"light/{wide}", "G5", repr(e)[:160]))
@@ -146,6 +162,9 @@ if __name__ == "__main__":
 
     class Quiet(SimpleHTTPRequestHandler):
         def log_message(self, *x): pass
+
+        def translate_path(self, path):                           # the page for missing addresses names its files from the site's root
+            m = re.match(r"/map-reconstruction(?=/|$)", path); return super().translate_path((path[m.end():] or "/") if m else path)
 
         def copyfile(self, a, b):                                 # a browser that has moved on closes its connection
             try:
@@ -165,7 +184,7 @@ if __name__ == "__main__":
         Path(o.json).write_text(json.dumps(found, indent=0))
     print(f"{len(pages)} pages, {len(VIEWS)} views each")
     for r, what in [("R0", "page and theme load"), ("R1", "drawings are styled"), ("R2", "drawing contrast"), ("R3", "images"), ("R4", "no sideways scroll"), ("R5", "no script error"), ("R7", "late widening"),
-                    ("G1", "one frame"), ("G2", "navigator edges"), ("G3", "code fits"), ("G4", "no source markup"), ("G5", "search on small screens")] + ([("R6", "axe-core")] if axe else []):
+                    ("G1", "one frame"), ("G2", "navigator edges"), ("G3", "code fits"), ("G4", "no source markup"), ("G5", "search on small screens"), ("G6", "measure and edge"), ("G7", "size of letters"), ("G8", "vertical spacing"), ("G9", "numbers keep their units")] + ([("R6", "axe-core")] if axe else []):
         f = [x for x in found if x[2] == r]; print(r, "FAIL" if f else "PASS", what, f"{len(f)} on {len({x[0] for x in f})} pages" if f else "")
         for x in sorted(set((x[0], x[1], x[3]) for x in f))[:12]: print("   ", *x)
     sys.exit(bool(found))

@@ -19,20 +19,23 @@
   function diagrams() {
     main.querySelectorAll(".mermaid svg, svg.flowchart, svg.mermaid-js").forEach(function (g) {
       var v = g.viewBox && g.viewBox.baseVal; if (!v || !v.width || g.dataset.kept) return; g.dataset.kept = 1; g.style.minWidth = Math.round(v.width * .75) + "px";
-      var b = document.createElement("div"); b.className = "cn-scroll"; g.before(b); b.appendChild(g); reach();
+      var b = document.createElement("div"); b.className = "cn-scroll"; g.before(b); b.appendChild(g); if (seenBy) seenBy.observe(b); reach();
     });
   }
   // whatever scrolls sideways can be reached by keyboard; measured again when fonts, contents or the window change its width
   function reach() {
-    main.querySelectorAll("table, .chart-scroll, .cn-scroll, .cell-output pre").forEach(function (x) {
+    main.querySelectorAll("table, pre, div.sourceCode, .chart-scroll, .cn-scroll").forEach(function (x) {
+      if (x.closest(".bench")) return;                              // a bench sees to its own boxes
       var table = x.tagName === "TABLE"; if (table) { x.classList.remove("cn-wide"); if (x.getBoundingClientRect().right > main.getBoundingClientRect().right + 1) x.classList.add("cn-wide"); }
-      var wide = x.scrollWidth > x.clientWidth + 1; if (wide === x.hasAttribute("tabindex")) return;
-      if (wide) { x.tabIndex = 0; if (!table) x.setAttribute("role", "group"); if (!(table && x.caption)) x.setAttribute("aria-label", (table ? "Table" : x.tagName === "PRE" ? "Printed output" : "Chart") + ", scrolls sideways"); }
-      else { x.removeAttribute("tabindex"); x.removeAttribute("aria-label"); x.removeAttribute("role"); }
+      var s = getComputedStyle(x), can = /auto|scroll/, side = x.scrollWidth > x.clientWidth && can.test(s.overflowX), down = x.scrollHeight > x.clientHeight && can.test(s.overflowY);
+      if ((side || down) === x.hasAttribute("tabindex")) return;
+      if (side || down) { x.tabIndex = 0; x.dataset.reach = 1; if (!table) x.setAttribute("role", "group");
+        if (!(table && x.caption)) x.setAttribute("aria-label", (table ? "Table" : x.classList.contains("cn-scroll") ? "Diagram" : x.classList.contains("chart-scroll") ? "Chart" : x.closest(".cell-output") ? "Printed output" : "Code") + (side ? ", scrolls sideways" : ", scrolls")); }
+      else if (x.dataset.reach) { delete x.dataset.reach; x.removeAttribute("tabindex"); x.removeAttribute("aria-label"); x.removeAttribute("role"); }
     });
   }
   reach(); addEventListener("load", reach); addEventListener("resize", reach); if (document.fonts) document.fonts.ready.then(reach);
-  if ("ResizeObserver" in window) { var seenBy = new ResizeObserver(reach); main.querySelectorAll("table, .chart-scroll").forEach(function (x) { seenBy.observe(x.tBodies && x.tBodies[0] || x); }); }
+  var seenBy; if ("ResizeObserver" in window) { seenBy = new ResizeObserver(reach); main.querySelectorAll("table, .chart-scroll").forEach(function (x) { seenBy.observe(x.tBodies && x.tBodies[0] || x); }); }
 
   diagrams(); addEventListener("load", diagrams);
   new MutationObserver(diagrams).observe(main, { childList: true, subtree: true });
@@ -128,7 +131,9 @@
 
   // formulas are not controls: only one that scrolls sideways needs the keyboard
   // a wide displayed one first takes the width that code and tables have
-  function formulas() { main.querySelectorAll('mjx-container[display="true"]').forEach(function (m) { var p = m.closest("p"); if (p && m.scrollWidth > m.clientWidth + 1) p.classList.add("cn-widemath"); });
+  // a short one in a line of text stays on one line ("(1 - q)" was cut after the 1); a long one may still break
+  function formulas() { main.querySelectorAll("mjx-container:not([display])").forEach(function (m) { var w = 0; Array.prototype.forEach.call(m.getClientRects(), function (r) { w += r.width; }); m.classList.toggle("cn-keep", w < Math.min(260, .7 * main.clientWidth)); });
+    main.querySelectorAll('mjx-container[display="true"]').forEach(function (m) { var p = m.closest("p"); if (p && m.scrollWidth > m.clientWidth + 1) p.classList.add("cn-widemath"); });
     main.querySelectorAll("mjx-container").forEach(function (m) { if (m.scrollWidth > m.clientWidth + 1 && m.getAttribute("display") === "true") m.tabIndex = 0; else m.removeAttribute("tabindex"); }); }
   addEventListener("load", function () { if (window.MathJax && MathJax.startup && MathJax.startup.promise) MathJax.startup.promise.then(function () { formulas(); setTimeout(formulas, 800); }); });
   var submit = function () { document.querySelectorAll(".cb-head .aa-SubmitButton").forEach(function (x) { x.tabIndex = -1; }); }; submit(); addEventListener("load", submit);

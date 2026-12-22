@@ -8,6 +8,8 @@ H6 the search names the chapter of each result, and "chapter 27" finds Chapter 2
 H7 no page shares its title with another
 H8 the printed page is dark on light when it is printed from the dark theme
 H9 the 3D model of Chapter 2 is drawn
+H10 a missing address, however deep, shows the page for it with the course's look and a working way back
+H11 a short formula in a line of text is not cut at the line end
 """
 import collections, functools, re, sys, threading
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
@@ -17,6 +19,10 @@ from playwright.sync_api import sync_playwright
 site = Path(sys.argv[1]).resolve(); bad = []
 class Quiet(SimpleHTTPRequestHandler):
     def log_message(self, *x): pass
+
+    def translate_path(self, path):                               # as on GitHub: the site stands below /map-reconstruction/, and a missing address gets 404.html
+        m = re.match(r"/map-reconstruction(?=/|$)", path); f = super().translate_path((path[m.end():] or "/") if m else path)
+        return f if not m or Path(f).exists() else str(site / "404.html")
 
     def copyfile(self, a, b):
         try:
@@ -52,6 +58,16 @@ with sync_playwright() as p:
     say("H6", any("Chapter 27" in x for x in r) and len(set(r2)) == len(r2) > 2, f"{r[:3]} | {r2[:3]}")
     go("02-tools-and-environment/02-03-viewing-3d-data.html"); g.locator("model-viewer").scroll_into_view_if_needed(); g.wait_for_timeout(6000)
     m = g.evaluate("() => { const e = document.querySelector('model-viewer'); return [!!customElements.get('model-viewer'), e.loaded, e.clientWidth, e.clientHeight] }"); say("H9", m[0] and m[1] and m[3] > 200, f"registered, loaded, size: {m}")
+    errs = []; g.on("pageerror", lambda e: errs.append(str(e))); go("map-reconstruction/an-old/deep/address.html")
+    m = g.evaluate("() => { const a = document.querySelector('main a'), n = document.getElementById('cn'); return [getComputedStyle(n).position, getComputedStyle(document.body).fontFamily.slice(0, 14), document.querySelector('.cb-head-nav').getBoundingClientRect().height < 60, new URL(a.href).pathname] }")
+    ok = g.request.get(B + m[3].lstrip("/")).ok; say("H10", m[0] == "fixed" and "Source Serif" in m[1] and m[2] and ok and not errs, f"navigator, letters, head in one line, link: {m}, script errors {errs}")
+    cut = []
+    for w in (1366, 390):
+        g.set_viewport_size({"width": w, "height": 800})
+        for u in ("18-truncated-signed-distance-fusion/18-04-the-weighted-running-average-as-a-least-squares.html", "27-point-cloud-registration/27-02-iterating-icp-and-its-variants.html"):
+            go(u); g.wait_for_selector("main mjx-container", timeout=30000); g.wait_for_timeout(1500)
+            cut += g.evaluate("""() => [...document.querySelectorAll('main p mjx-container:not([display])')].filter(e => { const r = [...e.getClientRects()], n = r.reduce((s, x) => s + x.width, 0); return n < 230 && Math.max(...r.map(x => x.top)) - Math.min(...r.map(x => x.top)) > 12 }).map(e => (e.querySelector('[data-latex]') || e).getAttribute('data-latex'))""")
+    say("H11", not cut, f"cut: {cut[:5]}")
     c.close(); c = b.new_context(viewport={"width": 390, "height": 844}, color_scheme="dark"); g = c.new_page(); go(LONG)
     g.click(".cn-open"); lab = g.inner_text(".cn-open"); home = g.locator(".cn-quick a").first.is_visible(); g.keyboard.press("Escape"); f = g.evaluate("document.activeElement.className"); g.click(".cn-here summary"); k = g.locator(".cn-here a").count()
     say("H4", lab == "Close" and home and "cn-open" in f and k > 5, f"label {lab}, home visible {home}, focus on {f}, {k} headings")

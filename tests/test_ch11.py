@@ -38,6 +38,15 @@ def test_a_missing_byte_or_stray_tail_fails():
         raise AssertionError("byte accounting did not fail")
 
 
+def test_a_header_without_its_fields_is_refused_with_a_reason():
+    for line in (b"FIELDS x y z _ intensity _ timestamp ring _\n", b"POINTS 3\n"):
+        try:
+            read_pcd(HEAD.replace(line, b"") + records().tobytes())
+        except ValueError as e:
+            assert "lacks" in str(e); continue
+        raise AssertionError("a header without " + line.split()[0].decode() + " was accepted")
+
+
 if __name__ == "__main__":
     for k, fn in list(globals().items()):
         if k.startswith("test_"):

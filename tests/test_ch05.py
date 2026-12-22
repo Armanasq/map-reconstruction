@@ -83,6 +83,34 @@ def test_components_and_edges():
     assert components(fan)[2] == 1 and components(fan)[0] == 1
 
 
+def test_point_triangle_without_area():
+    """A triangle whose corners coincide or lie on a line is a segment, or a point; the answer is the nearest point on it."""
+    p = np.array([[1.0, 1, 0]]); at = lambda *t: geom.point_triangle(p, *(np.array([v], float) for v in t))[0]
+    O, X = [0, 0, 0], [2, 0, 0]                                       # the segment from O to X; p stands over its middle
+    for tri in ((O, X, X), (O, O, X), (O, X, O), (X, O, O), (O, X, [0.5, 0, 0]), (O, [0.5, 0, 0], X), ([0.5, 0, 0], O, X)):
+        assert np.allclose(at(*tri), [1, 0, 0], atol=1e-12), (tri, at(*tri))
+    assert np.allclose(at(X, X, X), X)
+    rng = np.random.default_rng(5); n = 2000; q, a, b = (rng.normal(size=(n, 3)) for _ in range(3)); c = a + rng.uniform(-1, 2, (n, 1)) * (b - a)
+    S = np.concatenate([(a + s * (e - a))[None] for e in (b, c) for s in np.linspace(0, 1, 401)] + [(b + s * (c - b))[None] for s in np.linspace(0, 1, 401)])
+    dense = np.linalg.norm(S - q, axis=2).min(0); d = np.linalg.norm(geom.point_triangle(q, a, b, c) - q, axis=1)
+    assert np.all(d <= dense + 1e-9) and np.all(dense - d < 0.02)
+
+
+def test_triangles_without_area_come_from_voxels_that_are_exactly_zero():
+    from labs.ch01 import facade as F
+    rng = np.random.default_rng(0); n = 2000; hit = np.c_[rng.uniform(-1, 1, n), np.zeros(n), rng.uniform(1, 3, n)]
+    org = np.c_[rng.uniform(-1, 1, n), rng.uniform(2, 4, n), rng.uniform(1, 3, n)]; u = hit - org; r = np.linalg.norm(u, axis=1)
+    p = org + u / r[:, None] * (r + rng.normal(0, 0.02, n))[:, None]; lo, hi = np.array([-1.5, -1.0, 0.5]), np.array([1.5, 1.0, 3.5])
+    D, W, _ = F.tsdf(org, p, lo, hi); zero = (W > 0) & (np.abs(D) < 1e-12)
+
+    def areas(**k):
+        v, f = F.mesh_from(D, W, lo, **k); v = v.astype(np.float64); return 0.5 * np.linalg.norm(np.cross(v[f[:, 1]] - v[f[:, 0]], v[f[:, 2]] - v[f[:, 0]]), axis=1)
+    a, b = areas(), areas(allow_degenerate=False)
+    assert zero.sum() > 50 and (a <= 1e-12).sum() > 50                 # the cause and the effect are both present
+    assert (b <= 1e-12).sum() <= 0.01 * (a <= 1e-12).sum() and abs(a.sum() - b.sum()) < 1e-5 * a.sum()        # same surface without them
+    D[zero] = 1e-4; assert (areas() <= 1e-12).sum() == 0               # 0.1 mm away from zero, none
+
+
 if __name__ == "__main__":
     for k, fn in list(globals().items()):
         if k.startswith("test_"):

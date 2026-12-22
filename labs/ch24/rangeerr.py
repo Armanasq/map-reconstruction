@@ -171,7 +171,9 @@ def main(runs, smoke):
         X3c = center(X, gs, ng); sv = np.linalg.svd(X3c / np.linalg.norm(X3c, axis=0), compute_uv=False)
         rank3 = dict(rank=int(np.linalg.matrix_rank(X3c / np.linalg.norm(X3c, axis=0))), singular_values=sv.tolist(), condition_number=float(sv[0] / sv[-1]))
         try:
-            fit(y, X, gs, ng, nb, rng); C1 = dict(PASS=True)
+            g1 = np.random.default_rng(2401); t1 = np.array([-0.002, 0.02, 0.01])      # own generator: the draws below stay the published ones
+            y1 = g1.normal(0, 0.01, npatch)[pp] + X @ t1 + g1.normal(0, 0.015, len(y)); e1, q1, *_ = fit(y1, X, gs, ng, nb, g1)
+            C1 = dict(truth=t1.tolist(), estimate=e1.tolist(), se=q1.tolist(), PASS=bool(np.all(np.abs(e1 - t1) <= 3 * q1)))
         except np.linalg.LinAlgError as e:
             C1 = dict(error=str(e), PASS=False)
         X2 = X[:, :2]                                                     # kappa and b - c: the identifiable part

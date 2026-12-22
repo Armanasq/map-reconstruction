@@ -56,7 +56,9 @@ def plane_system(S, Q, N):
 
 
 def icp(source, target, guess=None, max_distance=1.0, iterations=60, tolerance=1e-6, target_normals=None):
-    """Point-to-plane ICP. Returns a Fit; raises ValueError if fewer than six points find a partner."""
+    """Point-to-plane ICP. Returns a Fit; raises ValueError if fewer than six points find a partner. A target whose normals
+    are all exactly equal fixes only three of the six motions and raises numpy's LinAlgError; real normals differ a
+    little, the fit then returns, and `weakest` tells how free it was to slide."""
     T = np.eye(4) if guess is None else np.array(guess, float)
     N = normals(target) if target_normals is None else target_normals
     tree, converged = cKDTree(target), False

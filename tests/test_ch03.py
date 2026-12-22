@@ -58,6 +58,13 @@ def test_one_long_loop_fills_one_column():
         assert graph.nnz_chol(H, np.arange(n))[0] == 3 * n - 3
 
 
+def test_ransac_does_not_stop_on_a_hopeless_first_draw():
+    # 40,000 points without a plane: the first draw explains only its own 3, a share below 1e-4, and the formula for the
+    # number of draws then rounded to a negative count and ended the search after one
+    p = np.random.default_rng(0).uniform(-50, 50, (40_000, 3))
+    assert robust.ransac(p, thr=1e-6, rng=np.random.default_rng(0))[3] == 1000
+
+
 if __name__ == "__main__":
     for k, f in list(globals().items()):
         if k.startswith("test_"):

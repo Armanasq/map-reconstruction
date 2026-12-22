@@ -101,7 +101,8 @@ def fp32(f):
         o.append(f'{mark}<text class="lab" x="{W - R + 28}" y="{yy + 4:.1f}">{name}</text>')
     o.append("</svg>")
     mmf = lambda v: f"{v * 1e3:.3g}"
-    rows = "\n".join(f"| {c[2]} | {mmf(c[1]['f32_diff']['median_m'])} | {mmf(c[1]['f32_diff']['max_m'])} | {mmf(c[1]['f32_expand']['median_m'])} | "
+    bars = lambda s: s.replace("|x|", r"$\lvert x\rvert$")          # a bare bar would end the table cell
+    rows = "\n".join(f"| {bars(c[2])} | {mmf(c[1]['f32_diff']['median_m'])} | {mmf(c[1]['f32_diff']['max_m'])} | {mmf(c[1]['f32_expand']['median_m'])} | "
                      f"{mmf(c[1]['f32_expand']['p99_m'])} | {c[1]['expand_zero_share'] * 100:.0f} % |" for c in cols)
     table = ("| Origin | direct, median (mm) | direct, max (mm) | expanded, median (mm) | expanded, 99th pct (mm) | expanded, computed as 0 |\n"
              "|---|---:|---:|---:|---:|---:|\n" + rows)

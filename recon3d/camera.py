@@ -17,7 +17,8 @@ class Fisheye:
         with open(path) as fh:
             d = yaml.safe_load(fh)
         K = d["camera_matrix"]["data"]
-        assert d["distortion_model"] == "equidistant", d["distortion_model"]
+        if d["distortion_model"] != "equidistant":
+            raise ValueError(f"{path}: distortion model {d['distortion_model']!r}, this class is the equidistant one")
         return cls(K[0], K[4], K[2], K[5], d["distortion_coefficients"]["data"], d["image_width"], d["image_height"])
 
     def with_k(self, k):
@@ -33,14 +34,20 @@ class Fisheye:
         s = np.where(rho > 0, td / np.where(rho > 0, rho, 1), 0.0)
         return np.c_[self.fx * s * P[:, 0] + self.cx, self.fy * s * P[:, 1] + self.cy]
 
-    def unproject(self, uv, iters=20):
-        """Pixels (N, 2) -> unit rays (N, 3), by Newton's method on theta_d(theta) = |m|."""
+    def unproject(self, uv, iters=20, nan_outside=False):
+        """Pixels (N, 2) -> unit rays (N, 3), by Newton's method on theta_d(theta) = |m|.
+
+        A pixel farther out than the largest theta_d of the polynomial has no ray: Newton's method then stops anywhere and
+        the result is meaningless. nan_outside=True marks such rays NaN. Every pixel of the rig's images has a ray with
+        the published coefficients; with k1 lowered by 0.03 (Chapter 7's scan) the corners do not."""
         uv = np.asarray(uv, float); mx, my = (uv[:, 0] - self.cx) / self.fx, (uv[:, 1] - self.cy) / self.fy
         td = np.hypot(mx, my); t = td.copy(); k1, k2, k3, k4 = self.k
         for _ in range(iters):
             t2 = t * t
             f = self.theta_d(t) - td; df = 1 + t2 * (3 * k1 + t2 * (5 * k2 + t2 * (7 * k3 + t2 * 9 * k4)))
             t = t - f / df
+        if nan_outside:
+            t = np.where((np.abs(self.theta_d(t) - td) < 1e-9) & (t >= 0) & (t <= np.pi), t, np.nan)
         s = np.where(td > 0, np.sin(t) / np.where(td > 0, td, 1), 0.0)
         return np.c_[s * mx, s * my, np.cos(t)]
 

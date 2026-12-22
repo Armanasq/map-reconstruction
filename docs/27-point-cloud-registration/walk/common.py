@@ -13,7 +13,18 @@ def top(A, name, colour, n=450):
 def move(T, P):
     return P @ T[:3, :3].T + T[:3, 3]
 def scene(T):
-    return dict(layers=[top(target, 'target', 'target'), top(move(T, source), 'source, moved', 'source')], grid=False, pad=2)
+    return dict(layers=[top(target, 'target', 'target'), top(move(T, source), 'source, moved', 'source')], x='x (m)', y='y (m)', equal=True)
+def _map(code, names, k=8):
+    '''The reader's loop with the same sweeps in the frame of a map, where the pose is large: the error at its end, or 0 if it does not start from np.eye(4).'''
+    G = np.array([[0, -1, 0, 30.], [1, 0, 0, 20.], [0, 0, 1, 0], [0, 0, 0, 1]]); used = []
+    class Np:
+        def __getattr__(self, name): return getattr(np, name)
+        def eye(self, n, *a): return (used.append(1), G.copy())[1] if n == 4 else np.eye(n, *a)
+    e = dict(names); e.update(np=Np(), print=lambda *a, **q: None, error=lambda T: (0.0, 0.0), source=source[::k], target=move(G, target))
+    e["tree"] = cKDTree(e["target"])
+    if "N" in e: e["N"] = N @ G[:3, :3].T
+    exec(code, e)
+    return error(np.linalg.inv(G) @ e["T"])[0] if used else 0.0
 """
 import importlib.util
 from pathlib import Path

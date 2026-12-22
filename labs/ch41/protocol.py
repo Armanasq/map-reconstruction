@@ -22,6 +22,9 @@ Checks, written before running:
     how many it kept
 Predictions (not checks): the ranking of the five trajectories is the same under A, B, C, D and F; E is larger than A
 for every trajectory, by more than a factor of 2 for the three LiDAR-only ones.
+Notes, 22 Dec 2026. P3's text excepts only C, the code also leaves out D: D scores the reference's times, so its count (14,708
+for VILENS-SLAM) cannot equal the estimate's. And D leaves out 66 reference times at which VILENS-SLAM has a pose exactly,
+because spires.interp gives NaN there after a gap (keep_exact); with them D is 0.1558 m over 14,774 times, not 0.1557 m.
 """
 import json, sys
 from pathlib import Path

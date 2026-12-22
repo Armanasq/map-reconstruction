@@ -28,7 +28,7 @@ def rings(f):
     o = [f'<svg class="chart" viewBox="0 0 {W} {H}" role="img" aria-labelledby="f61t f61d">',
          '<title id="f61t">Per channel: measured elevation minus the manual\'s design value, and the share of firings with no point</title>',
          '<desc id="f61d">Top panel: the difference falls smoothly from about minus 0.45 degrees for the bottom channels to near zero '
-         'and slightly above for the top channels. Bottom panel: the share of firings without a point is about 11 % for the three '
+         'and slightly above for the top channels. Bottom panel: the share of firings without a point is 8 to 11 % for the three '
          'lowest channels, near zero from channel 8 to 22, and rises steadily to about 69 % for the top channel. Values in the table below.</desc>']
     for v in (0.1, 0, -0.1, -0.2, -0.3, -0.4, -0.5):
         o.append(f'<line class="grid" x1="{L}" x2="{W - Rr}" y1="{y1(v):.1f}" y2="{y1(v):.1f}"/><text class="tick" x="{L - 6}" y="{y1(v) + 4:.1f}" text-anchor="end">{v:+.1f}°</text>'.replace("+0.0", "0").replace(">-", ">−"))

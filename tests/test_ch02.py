@@ -61,12 +61,6 @@ def test_failed_run_is_recorded():
     assert json.loads((d / "run.json").read_text())["status"] == "ValueError: deliberate"
 
 
-if __name__ == "__main__":
-    tests = [(n, f) for n, f in sorted(globals().items()) if n.startswith("test_")]
-    for n, f in tests:
-        f(); print("PASS", n)
-    print(f"{len(tests)} passed")
-
 
 def test_public_path_never_leaks_the_machine_layout():
     assert runrec.public_path("/somewhere/outside/x.npz") == "x.npz"
@@ -90,3 +84,22 @@ def test_glb_writer_follows_the_spec():
     p = Path(tempfile.mkdtemp()) / "t.glb"; write_glb(p, v, n, f)
     r = glb_check(p, 4, 4)
     assert r["PASS"] and r["file_bytes"] % 4 == 0 and r["file_bytes"] == r["declared_length"]
+
+
+def test_a_record_without_git_does_not_claim_a_clean_tree(monkeypatch, tmp_path):
+    monkeypatch.setattr(runrec, "REPO", tmp_path); monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path.parent))      # no repository here
+    with runrec.RunRecord(tmp_path / "run"):
+        pass
+    assert json.loads((tmp_path / "run/run.json").read_text())["code"] == dict(commit="", dirty=None)
+
+
+def test_public_path_reads_the_data_root_as_the_data_module_does(monkeypatch):
+    monkeypatch.setenv("SPIRES_ROOT", "~/no-such-data")                    # recon3d.spires expands the tilde
+    assert runrec.public_path(Path("~/no-such-data/sequences/x.zip").expanduser()) == "data/sequences/x.zip"
+
+
+if __name__ == "__main__":
+    tests = [(n, f) for n, f in sorted(globals().items()) if n.startswith("test_") and not f.__code__.co_argcount]   # the rest need pytest
+    for n, f in tests:
+        f(); print("PASS", n)
+    print(f"{len(tests)} passed")

@@ -79,7 +79,7 @@ The graph is small, and it still says three things about the solver.
 
 The redundancy, 996, is six per loop. Odometry alone is a chain: every factor is needed to place the next pose and none can be checked against the others. Only loops add information that can disagree with something, which is why everything this page learns about the weights comes from 166 loops and not from 968 factors.
 
-$H$ is 99.6 % zeros. A dense $H$ costs 186 MB here, which a laptop can hold, but the cost grows with the square of the keyframes: 29 GB at ten thousand, 2.9 TB at a hundred thousand. A solver that is meant to outlive one college must store and factor $H$ sparsely, and Section [Ordering](#ch30-eng-order) shows that sparse is not enough on its own.
+$H$ is 99.6 % zeros. A dense $H$ costs 186 MB here, which a laptop can hold, but the cost grows with the square of the keyframes: 29 GB at ten thousand, 2.9 TB at a hundred thousand. A solver that is meant to outlive one college must store and factor $H$ sparsely, and [the section on ordering](#ch30-eng-order) shows that sparse is not enough on its own.
 
 A pose graph only constrains relative poses, so $H$ is singular until something fixes the frame. The hands-on page added a stiff prior and moved on. This page measures what happens without one, because the failure is not the same in every library.
 
@@ -283,7 +283,7 @@ def solve(X, fac, iters=30, tol=1e-10, log=False, **kw):
 X_gn, its, cost = solve(Xk, fac, log=True)
 ```
 
-The step falls from 2.0 to $10^{-2}$, $3\times10^{-4}$, $10^{-7}$, $7\times10^{-10}$: each one roughly the square of the one before, which is what Gauss–Newton does near a minimum whose residuals are small. Now the same graph in gtsam, with tolerances tight enough that its stopping rule cannot decide the comparison:
+The step falls from 2.0 to $2\times10^{-2}$, $3\times10^{-4}$ and $10^{-7}$, each of the last two roughly the square of the one before, and then by a factor of 230 and 110. Gauss–Newton converges quadratically only when the residuals vanish at the minimum. Here they are small and not zero, so squaring gives way to a fast linear rate. Now the same graph in gtsam, with tolerances tight enough that its stopping rule cannot decide the comparison:
 
 ```{python}
 def gtsam_graph(loops, sig=SIG):
@@ -420,7 +420,7 @@ print(
 )
 ```
 
-Only two of the five refuse. NumPy's `solve` and SciPy's `spsolve` return steps of several metres without a warning, and they do not even agree with each other, because each picks up a different multiple of the null space from rounding. gtsam's Levenberg–Marquardt solves the problem: its damping makes every system it factors regular, and it reaches the same cost as the solution above (21.516). The frame has drifted by 1.32 m on the way. Trajectory metrics that align before scoring will not notice; anything that compares absolute positions between two runs, or composes this trajectory with another frame, will.
+Only two of the five refuse. NumPy's `solve` and SciPy's `spsolve` return a step without a warning, and they do not even agree with each other on its size, 8.27 against 1.16, because each picks up a different multiple of the null space from rounding. gtsam's Levenberg–Marquardt solves the problem: its damping makes every system it factors regular, and it reaches the same cost as the solution above (21.516). The frame has drifted by 1.32 m on the way. Trajectory metrics that align before scoring will not notice; anything that compares absolute positions between two runs, or composes this trajectory with another frame, will.
 
 The cure is to fix the gauge, and there are two ways. Eliminating the first pose's six unknowns removes the null space exactly. The lab's stiff prior keeps the unknowns and makes them expensive to move. A prior with a tiny sigma looks dangerous, because it makes $H$ badly conditioned on paper:
 
@@ -501,7 +501,7 @@ for label, loops_ in (("odometry chain only", []), ("chain + 166 loops", acc)):
 1. Orderings computed on the 803-node pose graph are expanded to the six unknowns of each pose, which always belong together
 2. `splu` is an LU factorisation; symmetric mode with no pivoting by value keeps the elimination order equal to the ordering given, so `L` has the pattern of the Cholesky factor
 
-On the chain, the walk order produces no fill at all: each pose talks only to its neighbours in time, and $L$ has exactly the entries of $H$. The loops change that completely. In walk order, $L$ grows from 51,711 entries to 1,285,935, 25 times the matrix, because every loop ties a pose to one minutes earlier and elimination in time order drags that tie through every pose in between. A random order gives a factor ten times smaller than the walk's. Minimum degree [@dellaert2017factor, sec. 4.4.1] on $H$ gives the smallest factor, 86,125 entries; the reverse of the ordering of @cuthill1969reducing factored fastest in this run, and the walk order took tens of times longer than either.
+On the chain, the walk order produces no fill at all: each pose talks only to its neighbours in time, and $L$ has exactly the entries of $H$. The loops change that completely. In walk order, $L$ grows from 51,711 entries to 1,285,935, 25 times the matrix, because every loop ties a pose to one minutes earlier and elimination in time order drags that tie through every pose in between. A random order gives a factor ten times smaller than the walk's. Minimum degree [@dellaert2017factor, sec. 4.4.1] on $H$ gives the smallest factor, 86,125 entries, and factored fastest in this run; the reverse of the ordering of @cuthill1969reducing took 1.6 times as long, and the walk order tens of times longer than either.
 
 `splu` reports its own fill, so check the count with a tool that knows nothing about orderings: a dense Cholesky of the permuted matrix, whose structural zeros stay exactly zero. The first version of this check failed: it permuted with `perm_c` as SciPy returns it and counted far more non-zeros for minimum degree than `splu` reported. The test that decided between a wrong count and a wrong permutation was to rebuild $LU$ and compare it with $H$ under each reading of the array:
 
@@ -612,7 +612,7 @@ The table is the argument for keeping all three tests:
 
 - $J_r^{-1} \approx I$ fails the finite-difference check by 0.43 on the random poses and passes everything else. On this graph it is harmless: the whole cost at the solution is 21.5 over 5,814 whitened residuals, so the residuals are small, $J_r^{-1}(\mathbf e)$ differs from $I$ by terms of their size, and the solution moves by 0.031 mm. The approximation is sound here because the residuals are small, and only a measurement says they are
 - the wrong adjoint fails the finite-difference check and C1, and diverges on the real graph. Any test sees it
-- flipping the loops passes the finite-difference check, because the Jacobian is right for the factor it is given, and it passes C1 to $10^{-13}$ m, because every loop of C1 is the identity and an identity reads the same in both directions. On the real graph the solver stops at the 30-iteration cap with a cost of about 470,000 against 21.5, 129 m from gtsam, ATE 43.7 m
+- flipping the loops passes the finite-difference check, because the Jacobian is right for the factor it is given, and it passes C1 to better than $10^{-12}$ m, because every loop of C1 is the identity and an identity reads the same in both directions. On the real graph the solver stops at the 30-iteration cap with a cost of about 470,000 against 21.5, 129 m from gtsam, ATE 43.7 m
 
 The lab's C1 is a good test of the optimiser and a blind one for the convention. Loops that tie different places, so that their relative poses are not the identity, close that gap; the [tests](#ch30-eng-tests) at the end use `square(offset=2)`. The cost at the solution is the cheapest detector of all, as the next section shows: a graph whose weights mean something has a predictable cost, and 470,000 is not it.
 
@@ -669,7 +669,7 @@ for name, E_ in (("odometry", eo), ("loops", el)):
     )
 ```
 
-For the odometry's translation the estimate from the graph and the reference agree to the hundredth of a centimetre printed. The rotations and the loops are about 1.7 times worse against the reference than the graph says. The graph's estimate assumes one factor per group, with rotation and translation in the lab's fixed 0.5° : 5 cm proportion, so it cannot separate them; and the reference has errors of its own of the order of a centimetre, which inflate the loop figure. Which of the two explains the gap was not tested.
+For the odometry's translation the estimate from the graph and the reference agree to the hundredth of a centimetre printed. The rotations and the loops are 1.7 to 1.9 times worse against the reference than the graph says. The graph's estimate assumes one factor per group, with rotation and translation in the lab's fixed 0.5° : 5 cm proportion, so it cannot separate them; and the reference has errors of its own of the order of a centimetre, which inflate the loop figure. Which of the two explains the gap was not tested.
 
 Does it matter that the sigmas are about seven times too large? For least squares, no. Multiplying every sigma by the same number multiplies the cost by a constant and leaves its minimum where it was. For a robust optimiser, yes, because its threshold is in whitened units: the truncated least squares of GNC [@yang2020graduated, sec. III] switches a factor off when its $\mathbf r^\top\mathbf r$ exceeds 16.8, the 99 % point of $\chi^2_6$, which is gtsam's default [@gtsam-docs, `GncOptimizer.h`]. A threshold in whitened units is a threshold in metres times the sigmas, so sigmas seven times too large make a gate seven times too wide.
 
@@ -846,7 +846,7 @@ plt.show()
 The predictions, one by one:
 
 - least squares grows in proportion to $d$: held in both cases, 89 cm of movement at 5 m in case A and 254 cm in case B
-- GNC keeps the loop below $d^*$ and drops it above: failed in a narrow band. In case A it kept the loop at 0.245 m and dropped it at 0.25 m, below the predicted 0.252 m; in case B it kept it at 0.52 m and dropped it at 0.54 m, below the predicted 0.554 m. GNC switches 1 to 3 % earlier than the truncated least squares rule. Why was not tested; GNC stops its continuation at a tolerance, so it does not reach the exact minimum of the truncated cost
+- GNC keeps the loop below $d^*$ and drops it above: failed in a narrow band. In case A it kept the loop at 0.245 m and dropped it at 0.25 m, below the predicted 0.252 m; in case B it kept it at 0.52 m and dropped it at 0.54 m, below the predicted 0.554 m. GNC switches 1 to 6 % earlier than the truncated least squares rule. Why was not tested; GNC stops its continuation at a tolerance, so it does not reach the exact minimum of the truncated cost
 - the own-residual rule failed outright (0.311 m and 1.50 m)
 - the damage is largest just below the switch: held. Case A's worst kept loop moves keyframes by 4.4 cm, case B's by 26.6 cm, and no loop GNC kept on this grid moved them further
 
@@ -931,7 +931,7 @@ for name, Xg in (
 
 Loop closure raises the local precision at 10 cm from 0.508 to 0.540. The one false loop that GNC keeps takes it to 0.463, below the odometry without any loop closure, while recall barely moves. The global ATE of that trajectory was better than without the false loop. So the error this page cannot rule out with a robust optimiser shows up in the map and not in the trajectory metric, and it is exactly the size of error that verification (Section 30.1) has to catch, because the optimiser will not: anything under about half a metre in a thinly looped stretch, with the lab's sigmas.
 
-Duplicated surfaces would lower precision in this way, and the drop is consistent with the two visits being placed 0.5 m apart, but this page did not separate the map into its two visits to show it. That stays a symptom.
+Duplicated surfaces would lower precision in this way, and the drop is consistent with the false loop pushing the two visits apart, but this page did not separate the map into its two visits to show it. That stays a symptom.
 
 ## Testing it {#ch30-eng-tests}
 

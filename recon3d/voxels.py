@@ -3,8 +3,11 @@ import numpy as np
 
 
 def pack(k):
-    """One 64-bit key per row of integer indices (n, 3); sorting the keys sorts the rows. Indices from -2**20 to 2**20 - 1."""
-    k = k + (1 << 20)
+    """One 64-bit key per row of integer indices (n, 3); sorting the keys sorts the rows. Indices from -2**20 to 2**20 - 1;
+    any other index would silently share its key with another voxel, so it is refused."""
+    k = np.asarray(k).astype(np.int64, casting="safe") + (1 << 20)   # 32-bit indices would lose the first one in the shift
+    if len(k) and not (0 <= k.min() and k.max() < 1 << 21):
+        raise ValueError("voxel index outside -2**20 to 2**20 - 1")
     return (k[:, 0] << 42) | (k[:, 1] << 21) | k[:, 2]
 
 

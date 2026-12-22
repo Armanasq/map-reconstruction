@@ -105,8 +105,29 @@ def test_colour_ramp():
     assert rgb[3].tolist() == list(fig_data.NO_SURVEY)
 
 
+def test_interp_at_a_stored_pose_behind_a_gap():
+    # Poses at 0, 0.1, 1.0 and 1.1 s. The one at 1.0 s is stored, so nothing has to be interpolated over the 0.9 s before it.
+    ts = np.array([0.0, 0.1, 1.0, 1.1]); T = np.tile(np.eye(4), (4, 1, 1)); T[:, 0, 3] = [0, 1, 2, 3]
+    seen = lambda **k: np.isfinite(S.interp(ts, T, [0.1, 0.5, 1.0, 1.05], **k)[:, 0, 3]).tolist()
+    assert seen() == [True, False, False, True]                          # the published behaviour
+    assert seen(keep_exact=True) == [True, False, True, True]
+    assert np.allclose(S.interp(ts, T, [1.0], keep_exact=True)[0], T[2], atol=1e-12)
+    assert np.isfinite(S.interp(ts[1:], T[1:], [0.1], keep_exact=True)).all()    # the first pose, with the gap behind it
+
+
+def test_tum_refuses_times_that_do_not_increase(tmp_path):
+    f = tmp_path / "t.txt"; f.write_text("0.0 0 0 0 0 0 0 1\n0.2 1 0 0 0 0 0 1\n"); assert len(S.tum(f)[0]) == 2
+    for bad in ("0.2 0 0 0 0 0 0 1\n0.1 1 0 0 0 0 0 1\n", "0.1 0 0 0 0 0 0 1\n0.1 1 0 0 0 0 0 1\n"):
+        f.write_text(bad)
+        try:
+            S.tum(f)
+        except ValueError:
+            continue
+        raise AssertionError("an unsorted trajectory was accepted")
+
+
 if __name__ == "__main__":
-    tests = [(n, f) for n, f in sorted(globals().items()) if n.startswith("test_")]
+    tests = [(n, f) for n, f in sorted(globals().items()) if n.startswith("test_") and not f.__code__.co_argcount]   # the rest need pytest
     for n, f in tests:
         f(); print("PASS", n)
     print(f"{len(tests)} passed")

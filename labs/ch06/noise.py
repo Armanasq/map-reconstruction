@@ -10,8 +10,11 @@ survey point; it is used for noise if that point is labelled planar and lies wit
 Pose error moves all returns of one patch together, so residuals are centred per patch: the median d of each (sweep,
 0.5 m survey cell) with at least 10 returns is subtracted. The spread left is the sensor's, plus the survey's own
 roughness at the 4 mm level. Range noise along the beam is sigma_n / cos(incidence), with sigma_n = 1.4826 x MAD of the
-centred residuals in a bin. Patch centring with m returns shrinks the spread by sqrt((m - 1) / m); with m >= 10 that
-is at most 5 % and is not corrected.
+centred residuals in a bin. Patch centring with m returns shrinks the spread, and it is not corrected. This docstring first gave
+the factor as sqrt((m - 1) / m), at most 5 % for m >= 10. That is the factor of mean centring. For the median centring and
+the MAD used here it is lower: unit Gaussian noise reads 0.87 at m = 10, 0.92 at 15, 0.94 at 20, 0.96 at 30 and 0.98 at 50
+(4 million draws each), because the median of a small patch is one of its own residuals or lies between two. The column
+`shrink` measures it per bin (H_shrink below).
 
 Checks, written before running:
  N1 (manual) the range noise at 2 to 10 m and incidence below 30 deg is between 1 and 3 cm; the QT64 manual states a

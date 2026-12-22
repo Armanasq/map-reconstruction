@@ -26,6 +26,11 @@ the last firing block and its second echo, and those intervals vary from 97.7 to
 varies; T2 assumed it never exceeds 0.1 s. T2 stays as written.
 The first occupancy map binned raw azimuths into 3 deg sectors and showed a dotted row on rings 34 and 35, whose
 firings sit at the 0.6 deg grid's bin edges; slots are now binned by firing column, each ring's phase removed.
+T3's PASS was always written as true, whatever the spacings (found 22 Dec 2026), and the published record says so. spacing()
+now applies its text: every interval is a whole number of 0.1 s steps to within 1 ms. The full run's record has 710
+intervals of 96 to 102 ms, so T3 fails, for T2's reason: the sweeps are cut by angle and the revolution period varies.
+No sweep is missing. labs/ch11/diag_t3.py measures the spacing again from the file names. B1's text is
+wrong in one word: header plus padding, not the whole file, is a multiple of 4,096 B (4,096 exactly), as recon3d.pcd checks.
 Writes survey.json and occupancy.npy. SMOKE (--smoke): 50 sweeps spread over the sequence.
 """
 import json, sys
@@ -42,6 +47,14 @@ S = None
 def init():
     global S
     S = Sweeps("kb04")
+
+
+def spacing(t):
+    """Check T3 on the sweeps' file times (s, in order). An interval that is not one 0.1 s step within 1 ms is listed; T3
+    passes if each of those is a counted gap, a larger whole number of steps within 1 ms."""
+    d = np.diff(t); off = d[np.abs(d - 0.1) > 1e-3]; steps = np.round(off / 0.1)
+    return dict(off_spacing=len(off), spacings=sorted(set(np.round(off, 3).tolist())), missing_sweeps=int(steps.sum() - len(off)),
+                PASS=bool(np.all((steps > 1) & (np.abs(off - 0.1 * steps) <= 1e-3))))
 
 
 def one(i):
@@ -81,8 +94,7 @@ def main(out, smoke):
         res = dict(points=int(n.sum()), points_per_sweep=dict(min=int(n.min()), p50=float(np.median(n)), max=int(n.max())), echoes_per_slot_0_1_2_3plus=hist.tolist(),
                    empty_share=float(empty), pairs=int(pairs), share_pairs_identical=same / max(pairs, 1), B1=B1, T1=T1, T2=T2)
         if not smoke:
-            d = np.diff(tn); gaps = d[np.abs(d - 0.1) > 1e-3]
-            res["T3"] = dict(off_spacing=len(gaps), spacings=sorted(set(np.round(gaps, 3).tolist())), missing_sweeps=int(np.round(gaps / 0.1).sum() - len(gaps)), PASS=True)
+            res["T3"] = spacing(tn)
             res["R1"] = dict(empty_share=float(empty), chapter6=0.24376, identical=same / pairs, chapter6_identical=0.95731,
                              PASS=bool(abs(empty - 0.24376) <= 0.005 and abs(same / pairs - 0.95731) <= 0.005))
         near = np.sum([x["near"] for x in R], 0)

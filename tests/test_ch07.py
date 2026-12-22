@@ -44,6 +44,15 @@ def test_pinhole_map_keeps_straight_lines_straight():
     assert s[1] / s[0] > 1e-3                                                   # curved in the fisheye image
 
 
+def test_a_pixel_without_a_ray_is_marked():
+    # theta_d(theta) = theta - 0.1 theta^3 is largest at theta = sqrt(10 / 3) = 1.826, where it is 1.217: no ray lands farther out
+    cam = Fisheye(100.0, 100.0, 0.0, 0.0, [-0.1, 0, 0, 0]); uv = np.array([[100.0, 0], [121.0, 0], [122.5, 0], [200.0, 0]])
+    r = cam.unproject(uv, iters=60, nan_outside=True)
+    assert np.isfinite(r[:, 0]).tolist() == [True, True, False, False] and np.abs(cam.project(r[:2]) - uv[:2]).max() < 1e-6
+    assert np.isfinite(cam.unproject(uv[2:])).all()                    # the default says nothing about it
+    inside = np.array([[0.0, 0], [719, 500]]); assert np.array_equal(CAM.unproject(inside), CAM.unproject(inside, nan_outside=True))
+
+
 if __name__ == "__main__":
     for k, fn in list(globals().items()):
         if k.startswith("test_"):

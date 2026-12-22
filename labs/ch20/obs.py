@@ -83,6 +83,11 @@ A1 failed on the full run, 73,859,405 returns against 73,859,403; it had passed 
 chapter places a return in its square from the float32 value, Chapter 16 from float64, and 2 returns within 0.64
 micrometres of an outer edge of the region enter it this way, none leave. A1 stays failed. The fusions are unchanged,
 since those returns are halo in Chapter 18 and enter the same fusion; R1 passes exactly.
+Found 22 Dec 2026: 20.4's rays are sampled every 2 cm (range bias) and 5 cm (mixed pixel, foreground), too coarse for its
+tolerances of 2 and 3 cm: a survey point near the edge of the tolerance falls between two samples. On 20,000 off-survey
+returns of the region's first square, every 12th chunk of the full run, samples every 0.5 and 1 cm (attribute(..., fine=True))
+move range bias from 27.1 to 29.8 %, unsurveyed from 20.9 to 19.3 %, foreground from 28.4 to 27.2 % and mixed pixel from 3.2 to
+3.4 %; second surface does not depend on it. The published table keeps the coarse samples.
 Prediction, not a check: under condition 1 the slope is between -0.5 and -0.3 (the survey's own noise sets a floor);
 under conditions 3 and 4 the curve flattens; under condition 5 its slope is closer to 0 than under condition 1.
 SMOKE (--smoke): the 60 sweeps of Chapter 16's smoke run, 200 resamples. Writes obs.json.
@@ -339,15 +344,16 @@ def s1():
     return dict(returns=[int(x) for x in n], median_abs_mm=[1e3 * m for m in med], slope=sl, PASS=bool(abs(sl + 0.5) <= 0.1))
 
 
-def attribute(rows, rng, n):
-    """20.4 on a random sample of off-survey real returns of the region."""
+def attribute(rows, rng, n, fine=False):
+    """20.4 on a random sample of off-survey real returns of the region. fine: rays sampled every 0.5 and 1 cm, not 2 and 5."""
+    short, long = (0.005, 0.01) if fine else (0.02, 0.05)
     P, O = G["P"][rows].astype(np.float64), G["O"][G["g"][rows]]; d = G["tree"].query(P, distance_upper_bound=M.TAU, workers=-1)[0]
     off = np.nonzero(~(d < M.TAU))[0]; pick = rng.choice(off, min(n, len(off)), replace=False); P, O = P[pick], O[pick]
     f = G["f"][rows][pick]; u = (P - O) / np.linalg.norm(P - O, axis=1)[:, None]; T = G["tree"]
     second = (f & 2) > 0
     def near_ray(s0, s1, tol):
         hit = np.zeros(len(P), bool)
-        for s in np.arange(s0, s1, 0.02 if s1 - s0 < 0.5 else 0.05):
+        for s in np.arange(s0, s1, short if s1 - s0 < 0.5 else long):
             hit |= T.query(P + u * s, distance_upper_bound=tol, workers=-1)[0] < tol
         return hit
     bias = near_ray(-0.15, -0.05, 0.02) | near_ray(0.05, 0.15, 0.02)

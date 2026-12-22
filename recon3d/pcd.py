@@ -34,9 +34,11 @@ def pcd_header(buf):
         if line.strip() and not line.startswith("#"):
             k, *v = line.split()
             hd[k] = v
+    _require(all(k in hd for k in ("FIELDS", "SIZE", "TYPE", "POINTS")), "the header lacks FIELDS, SIZE, TYPE or POINTS")
     f, sz, ty = hd["FIELDS"], [int(x) for x in hd["SIZE"]], hd["TYPE"]
     cn = [int(x) for x in hd.get("COUNT", ["1"] * len(f))]
     _require(len(f) == len(sz) == len(ty) == len(cn), "FIELDS/SIZE/TYPE/COUNT lengths differ")
+    _require(set(ty) <= set(_KIND), f"TYPE other than {', '.join(_KIND)}")
     dt = np.dtype([(f"_pad{i}" if n == "_" else n, _KIND[t] + str(s), (c,) if c > 1 else ())
                    for i, (n, s, t, c) in enumerate(zip(f, sz, ty, cn))])
     _require(dt.itemsize == sum(s * c for s, c in zip(sz, cn)), "record size != sum(SIZE x COUNT)")

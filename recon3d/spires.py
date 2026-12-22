@@ -53,19 +53,26 @@ def tls_path(key):
 
 
 def tum(path):
-    """TUM trajectory -> (t [s], T [N,4,4]). Quaternions are x, y, z, w (scalar last)."""
+    """TUM trajectory -> (t [s], T [N,4,4]). Quaternions are x, y, z, w (scalar last). The times must increase: interp
+    looks them up by bisection and would return wrong poses or NaN from an unsorted file without an error."""
     x = np.loadtxt(path, ndmin=2)
+    if not (np.diff(x[:, 0]) > 0).all():
+        raise ValueError(f"{Path(path).name}: the times do not increase from line to line")
     T = np.tile(np.eye(4), (len(x), 1, 1))
     T[:, :3, :3] = Rotation.from_quat(x[:, 4:8]).as_matrix()
     T[:, :3, 3] = x[:, 1:4]
     return x[:, 0], T
 
 
-def interp(ts, T, tq, max_gap=0.15):
-    """Poses at times tq: slerp rotation, linear translation. NaN outside the trajectory or across gaps > max_gap s."""
+def interp(ts, T, tq, max_gap=0.15, keep_exact=False):
+    """Poses at times tq: slerp rotation, linear translation. NaN outside the trajectory or across gaps > max_gap s.
+
+    A time that is itself in ts needs no interpolation, yet by default it also gives NaN when the gap before it is longer
+    than max_gap (the time is looked up in the interval that ends at it; the first pose, in the one that starts there). keep_exact=True returns the stored pose there.
+    The default stays as the published runs used it; it cost Chapter 39 137 of its 2,944 clouds, whose stamps are pose stamps."""
     tq = np.atleast_1d(np.asarray(tq, float))
     j = np.clip(np.searchsorted(ts, tq), 1, len(ts) - 1); i = j - 1
-    ok = (tq >= ts[0]) & (tq <= ts[-1]) & (ts[j] - ts[i] <= max_gap)
+    ok = (tq >= ts[0]) & (tq <= ts[-1]) & ((ts[j] - ts[i] <= max_gap) | (keep_exact & ((tq == ts[i]) | (tq == ts[j]))))
     w = np.clip((tq - ts[i]) / np.maximum(ts[j] - ts[i], 1e-12), 0, 1)
     R0 = Rotation.from_matrix(T[i, :3, :3]); R1 = Rotation.from_matrix(T[j, :3, :3])
     R = R0 * Rotation.from_rotvec((R0.inv() * R1).as_rotvec() * w[:, None])

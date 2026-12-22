@@ -191,6 +191,12 @@ def text_pass(t, here, targets, missing):
             if m and m[2].lower() in ("p", "li", "td", "div"):
                 before = ""
             out.append(piece); continue
+        if re.match(r"\s*\\[(\[]", piece):                          # a formula: its spaces are its own
+            out.append(piece); before += piece; continue
+        if out[-1:] == ["</span>"] and out[-2:-1] and re.search(r"\\\)$", out[-2]):
+            piece = re.sub(rf"^ (?={UNIT}(?![\w]))", "\u00a0", piece)      # the unit after a formula stays with it
+        if depth.get("a") and not any(v > 0 for k, v in depth.items() if k != "a"):
+            piece = re.sub(r"\b(Chapter|Section|Figure|Table|Equation)[ \n](?=\d)", "\\1\u00a0", piece)
         if not piece.strip() or any(v > 0 for v in depth.values()):
             out.append(piece); before += piece; continue
 
@@ -283,6 +289,12 @@ def plates(t):
     return re.sub(r'(<figure class="plate">.*?</figure>)', lambda m: re.sub(r'<img\b[^>]*?src="([^"]+)"[^>]*>', lambda k: f'<a class="cn-full" href="{k[1]}" title="Open at full size">{k[0]}</a>', m[1]) if "<a" not in m[1].split("<figcaption")[0] else m[1], t, flags=re.S)
 
 
+def cited(t):
+    """The works a page cites stand under a heading of their own; on the page they followed the last sentence without a break."""
+    i = t.find('<div id="refs"')
+    return t if i < 0 or re.search(r"</h[23]>\s*$", t[max(0, i - 200):i]) else t[:i] + '<h2 class="cn-refs">Cited on this page</h2>' + t[i:]
+
+
 def targets_of(parts):
     """Chapter 18 -> its first page; Section 18.4 -> that page. Paths from the site's root."""
     out = {}; clean = lambda h: h.split("../")[-1]
@@ -316,6 +328,8 @@ def rewrite(path, missing):
     keep = '<nav id="quarto-sidebar" hidden aria-hidden="true">' + (tools[0] if tools else "") + '<div id="quarto-search" title="Search"></div></nav>'
     t = t[:i] + keep + nav + t[j:]
     root = "../" * here.count("/")
+    if here == "404.html":                                     # served for a missing address at any depth, so its paths start at the site's root
+        root = re.search(r'href="(/[^"]*?)site_libs/', t)[1]
 
     # the page end: one box, the width of the article
     m = re.search(r'<nav class="page-navigation"[^>]*>', t)
@@ -340,14 +354,19 @@ def rewrite(path, missing):
             t = t.replace('<h1 class="title">', f'<p class="cn-over"><a href="{esc(chapters[k][1])}">Chapter {n_}: {esc(title)}</a></p><h1 class="title">', 1)
         t = re.sub(r"<title>.*?</title>", lambda _: f"<title>{esc(page_name(parts, here))} | 3D Map Reconstruction</title>", t, count=1, flags=re.S)
 
-    t = long_code(plates(flows(t))); t = tables(text_pass(t, here, targets_of(parts), missing))
+    # scripts are set aside while the text is worked on: a bench keeps its steps, with their markup, in one
+    held = []
+    t = re.sub(r"<script\b[^>]*>.*?</script>", lambda m: held.append(m[0]) or f"<script data-held={len(held) - 1}></script>", t, flags=re.S)
+    t = cited(long_code(plates(flows(t)))); t = describe(tables(text_pass(t, here, targets_of(parts), missing)))
+    t = re.sub(r"<code>(?=[^<]*[ -])([^<\n]{3,22})</code>", r'<code class="cn-keep">\1</code>', t)          # a short expression stays in one piece
+    t = re.sub(r"<script data-held=(\d+)></script>", lambda m: held[int(m[1])], t)
     head = f'<link rel="stylesheet" href="{root}assets/nav.css"><script>document.documentElement.classList.add("cn-js")</script>'
     t = t.replace("</head>", head + "</head>", 1)
     t = t.replace('<nav class="cb-head-nav" aria-label="Course">', trail + '<nav class="cb-head-nav" aria-label="Tools">', 1).replace(">Road map</a>", ">Course map</a>", 1)
     if here == "toc/index.html":
         t = re.sub(r'(<nav class="cb-head-nav"[^>]*><a )', r'\1aria-current="page" ', t, count=1)
     t = t.replace("</body>", f'<script defer src="{root}assets/nav.js" data-root="{root}"></script></body>', 1)
-    path.write_text(describe(t), encoding="utf-8")
+    path.write_text(t, encoding="utf-8")
     return True
 
 

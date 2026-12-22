@@ -1,12 +1,12 @@
 """Chapter 34: multi-view stereo by plane sweeping on the GPU, with geometric-consistency fusion, on the dataset's
 undistorted images of Keble College 04; scored against the survey next to a LiDAR map under the same protocol.
 
-    python -W error -m labs.ch34.mvs OUT_DIR [--smoke]          (the gs environment: torch 2.11 with CUDA)
+    python -W error -m labs.ch34.mvs OUT_DIR [--smoke] [--float32]          (the gs environment: torch 2.11 with CUDA)
 
 Input: the 1,007 pinhole images (1000 x 534 or 539 px) of the dataset's novel-view benchmark for this sequence, with
 its COLMAP poses (labs/ch35/nvs.py), carried to the survey frame by the similarity that aligns their centres with the
-reference trajectory (metres; the survey is not used for this). The same images and the same kind of poses are what
-the dataset paper's OpenMVS result was made from (Tao et al. 2025, Sect. 5.3).
+reference trajectory (metres; the survey is not used for this). The dataset paper scores OpenMVS on this sequence (Tao et al. 2025,
+Table 4) but does not say from which images; they need not be these 1,007 (Section 34.6).
 
 Method (Collins 1996; Gallup et al. 2007 for the sweep; Schoenberger et al. 2016 for the fusion rule):
  neighbours  for each reference image, the 4 nearest images whose centres are 0.3-3 m away and whose optical axes
@@ -26,7 +26,7 @@ Chapters 35 and 36); precision at 5 and 10 cm against the survey; recall of the 
 25 m of a camera.
 All settings above were fixed before the first run and none is tuned on the survey.
 
-Answerability, before the first run. The survey resolves 5 cm. The paper's OpenMVS on these images has precision
+Answerability, before the first run. The survey resolves 5 cm. The paper's OpenMVS on this sequence has precision
 0.766 and recall 0.606 at 5 cm (Tao et al. 2025, Table 4); with millions of points, differences of 0.05 between two
 methods on the same region are far above sampling noise.
 
@@ -58,6 +58,10 @@ killed at the limit while scoring. By accounting, scoring held the float64 cloud
 GB) and a tree with its own float64 copy and indices (about 5 GB) on top of the 15 GB. Scoring now frees the depth
 maps and images first, keeps the cloud in float32, computes the region and precision in chunks, and builds one tree
 (scores_lean); the smoke run was repeated and compared.
+Depth maps wait for the fusion in float16, which the text above did not say (found 22 Dec 2026): a stored depth is off by up to 4 mm
+at 8 to 16 m, 8 mm at 16 to 32 m and 31 mm beyond 64 m. Measured on six reference images and their neighbours against the
+survey: 1,244,995 points instead of 1,245,419, precision at 5 cm 0.5671 instead of 0.5674, median 44.80 mm instead of
+44.78 mm. --float32 stores them unrounded (about 1 GB more memory); the published runs did not.
 SMOKE (--smoke): 12 consecutive reference images (their neighbours drawn from all images), 50 LiDAR sweeps.
 """
 import json, sys, time
@@ -319,7 +323,7 @@ def lidar_map(fr, every, n_max=None):
     return vs.pts, len(idx)
 
 
-def main(out, smoke):
+def main(out, smoke, float32=False):
     from recon3d.runrec import RunRecord
     out = Path(out) / ("smoke" if smoke else "full"); out.mkdir(parents=True, exist_ok=True)
     with RunRecord(out, dict(smoke=smoke, planes=ND, zmin=ZMIN, zmax=ZMAX, win=WIN, keep=KEEP, sources=NSRC, topk=TOPK), []) as rec:
@@ -338,7 +342,7 @@ def main(out, smoke):
                 continue
             Rs, ts = zip(*[rel_pose(poses[i], poses[j]) for j in nb[i]]); h, w = hw[i]
             z, s = sweep(stack[i, :h, :w], Kt[i], stack[list(nb[i])], Kt[list(nb[i])], torch.stack(Rs), torch.stack(ts), hwt[list(nb[i])])
-            z = torch.where(s >= KEEP, z, torch.zeros_like(z)); deps[i] = z.half().cpu(); scores[i] = float((s >= KEEP).float().mean())
+            z = torch.where(s >= KEEP, z, torch.zeros_like(z)); deps[i] = (z if float32 else z.half()).cpu(); scores[i] = float((s >= KEEP).float().mean())
             if n % 50 == 0:
                 log(f"depth map {n}/{len(need)} kept {scores[i]:.2f} {time.time() - t0:.0f}s")
         vs, pts, kept_total, keep_masks, appended = ShardSet(), [], 0, {}, 0
@@ -376,4 +380,4 @@ def main(out, smoke):
 
 
 if __name__ == "__main__":
-    main(sys.argv[1], "--smoke" in sys.argv)
+    main(sys.argv[1], "--smoke" in sys.argv, "--float32" in sys.argv)

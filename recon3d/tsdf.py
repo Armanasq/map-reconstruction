@@ -50,8 +50,11 @@ def fuse(o, p, size=0.05, trunc=0.15, kind="proj"):
     return u, np.bincount(inv, d, len(u)) / W, W
 
 
-def mesh(key, D, W, lo_k, hi_k, size=0.05, trunc=0.15):
-    """Vertices (m, 3) in metres and triangles (f, 3) of the zero level in the columns lo_k to hi_k; only between voxels that were seen."""
+def mesh(key, D, W, lo_k, hi_k, size=0.05, trunc=0.15, allow_degenerate=True):
+    """Vertices (m, 3) in metres and triangles (f, 3) of the zero level in the columns lo_k to hi_k; only between voxels that were seen.
+
+    A voxel whose distance is exactly 0 puts one vertex per edge on its own centre, and triangles between them have no area.
+    They do not change the surface, only code that divides by an area; allow_degenerate=False leaves them out (scikit-image)."""
     k = unpack(key)
     sel = np.all((k[:, :2] >= lo_k) & (k[:, :2] <= hi_k), 1)
     k, D, W = k[sel], D[sel], W[sel]
@@ -59,7 +62,8 @@ def mesh(key, D, W, lo_k, hi_k, size=0.05, trunc=0.15):
     shape = np.r_[hi_k - lo_k + 1, k[:, 2].max() - lo[2] + 1]
     Dd = np.full(shape, trunc); Wd = np.zeros(shape)
     ix = tuple((k - lo).T); Dd[ix] = D; Wd[ix] = W
-    vs, fs, _, _ = marching_cubes(Dd, level=0.0, spacing=(size, size, size))
+    vs, fs, _, _ = marching_cubes(Dd, level=0.0, allow_degenerate=allow_degenerate)
+    vs = vs.astype(np.float64) * size            # scaled here: with a spacing, allow_degenerate=False returns float32, too coarse for the test below
     seen = Wd > 0; g = vs / size; top = shape - 1
     a = np.clip(np.floor(g + 1e-6).astype(int), 0, top)
     b = np.clip(np.ceil(g - 1e-6).astype(int), 0, top)

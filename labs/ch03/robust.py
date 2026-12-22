@@ -107,7 +107,7 @@ def ransac(p, thr=0.05, conf=0.999, rng=None):
         if np.linalg.norm(n) < 1e-12: continue
         n /= np.linalg.norm(n); m = np.abs((p - p[i[0]]) @ n) < thr
         if best is None or m.sum() > best.sum():
-            best = m; frac = m.mean(); n_iter = min(1000, int(np.ceil(np.log(1 - conf) / np.log(1 - frac ** 3 + 1e-12))))
+            best = m; frac = m.mean(); n_iter = min(1000, int(np.ceil(np.log(1 - conf) / min(np.log(1 - frac ** 3 + 1e-12), -1e-12))))   # a share below 1e-4 must not end the search
     return tls(p[best]) + (int(best.sum()), it)
 
 

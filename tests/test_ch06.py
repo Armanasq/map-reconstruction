@@ -48,6 +48,14 @@ def test_no_more_than_600_azimuths():
     assert all((first & (ring == n)).sum() == 600 for n in range(64))
 
 
+def test_how_low_median_centring_and_the_mad_read():
+    """The factors the docstring of labs.ch06.noise gives for its estimator, from Gaussian noise sent through it."""
+    from labs.ch06.noise import robust_sd
+    rng = np.random.default_rng(6)
+    for m, factor in ((10, 0.87), (15, 0.92), (20, 0.94), (50, 0.98)):
+        x = rng.normal(size=(200_000 // m, m)); assert abs(robust_sd((x - np.median(x, 1, keepdims=True)).ravel()) - factor) < 0.015
+
+
 if __name__ == "__main__":
     for k, fn in list(globals().items()):
         if k.startswith("test_"):

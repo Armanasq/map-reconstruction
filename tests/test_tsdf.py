@@ -1,5 +1,6 @@
 """recon3d.voxels (Chapter 17) and recon3d.tsdf (Chapter 18)."""
 import numpy as np
+import pytest
 from labs.ch15 import accumulate as A
 from labs.ch17 import carve
 from labs.ch18 import fusion as F
@@ -42,3 +43,22 @@ def test_updates_fusion_and_mesh_agree_with_the_lab():
     key, D, W = tsdf.fuse(o, p); lo, hi = np.array([-20, -20]), np.array([20, 20])
     V, T = tsdf.mesh(key, D, W, lo, hi); _, T2 = F.mesh(key, D, W, lo, hi)
     assert len(T) == len(T2) and np.abs(np.median(V[:, 2]) - 0.013) < 1e-3
+
+
+def test_packed_keys_do_not_collide_silently():
+    k = np.array([[1, 2, 3], [9, 2, 3], [-5, 7, 9]])
+    assert np.array_equal(voxels.pack(k.astype(np.int32)), voxels.pack(k)) and len(set(voxels.pack(k.astype(np.int32)).tolist())) == 3
+    edge = np.array([[(1 << 20) - 1, -(1 << 20), 0]]); assert np.array_equal(voxels.unpack(voxels.pack(edge)), edge)
+    for bad, error in ((np.array([[0, 0, 1 << 20]]), ValueError), (np.array([[0, -(1 << 20) - 1, 0]]), ValueError), (np.array([[0.5, 1, 2]]), TypeError)):
+        with pytest.raises(error):
+            voxels.pack(bad)
+
+
+def test_mesh_of_a_sheet_of_voxels_that_are_exactly_zero():
+    # three layers of 10 x 10 voxels at +5, 0 and -5 cm: the surface is the plane through the centres of the middle layer
+    k = np.stack(np.meshgrid(np.arange(10), np.arange(10), np.arange(3), indexing="ij"), -1).reshape(-1, 3)
+    D = 0.05 * (1.0 - k[:, 2]); key = voxels.pack(k); lo, hi = np.array([0, 0]), np.array([9, 9])
+    area = lambda V, T: 0.5 * np.linalg.norm(np.cross(V[T[:, 1]] - V[T[:, 0]], V[T[:, 2]] - V[T[:, 0]]), axis=1)
+    for option in (True, False):
+        V, T = tsdf.mesh(key, D, np.ones(len(k)), lo, hi, allow_degenerate=option)
+        assert np.allclose(V[:, 2], 0.075) and np.isclose(area(V, T).sum(), 0.45 ** 2) and (option or area(V, T).min() > 1e-9)

@@ -13,6 +13,10 @@ A part is named the carrier if replacing it alone cuts the sweeps with rotation 
 (from 677 to at most 68) while replacing the other does not. Both: either suffices (undecided between them);
 neither: the carrier is the map built from the odometry's own poses together with the pose (diag_jumps_replay showed a
 reference map alone leaves 173).
+
+Note, 22 Dec 2026: in start_ref the twist is not wholly the odometry's own. It is computed from the reference's previous pose to
+the new estimate, so the error of the odometry's previous pose is taken out of it too. The cell replaces more than its
+name says; since it still did not remove the jumps, "neither" stands.
 """
 import os, sys, time, json
 from pathlib import Path

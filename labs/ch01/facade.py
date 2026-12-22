@@ -107,12 +107,16 @@ def occupancy(o, p, lo=LO, hi=HI, v=VO, chunk=50_000):
     return L.reshape(shape)
 
 
-def mesh_from(D, W, lo=LO, v=V):
+def mesh_from(D, W, lo=LO, v=V, allow_degenerate=True):
     from skimage.measure import marching_cubes
+    # tsdf() samples each ray at its end point, so a voxel that holds only that sample has the value 0: every edge that
+    # meets it gets a vertex at the voxel's centre, and the triangles between those vertices have no area. They do not
+    # change the surface; allow_degenerate=False leaves them out.
     # Each vertex lies on the edge between two voxel centres. Keep a face only if all its vertices lie on edges between
     # two observed voxels: an unobserved voxel (filled with +tau) next to the -tau edge of the band behind a surface
     # would otherwise add a false surface tau + v/2 behind the real one. (scikit-image's mask= did not remove it.)
-    vs, fs, _, _ = marching_cubes(D, level=0.0, spacing=(v, v, v))
+    vs, fs, _, _ = marching_cubes(D, level=0.0, allow_degenerate=allow_degenerate)
+    vs = vs.astype(np.float64) * v               # scaled here: with a spacing, allow_degenerate=False returns float32, too coarse for the test below
     o = W > 0; k = vs / v; hi_ = np.array(o.shape) - 1
     k0 = np.clip(np.floor(k + 1e-6).astype(int), 0, hi_); k1 = np.clip(np.ceil(k - 1e-6).astype(int), 0, hi_)
     good = o[tuple(k0.T)] & o[tuple(k1.T)]; fs = fs[good[fs].all(1)]

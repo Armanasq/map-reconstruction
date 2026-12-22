@@ -19,6 +19,11 @@ within 10 cm).
 Added after the first full run, reported with a prediction and no check: the share of each class kept by voxel
 downsampling at 10 and 20 cm (first point per voxel). Prediction by counting cells: a surface sampled every 4 cm keeps
 about (4 / v)^2 of its points, a line about 4 / v, so planar near 16 % and 4 %, thin near 40 % and 20 %.
+Added 22 Dec 2026, the cause of the 3,796 triangles without area (degenerate_triangles): 3,791 have two corners at the same
+place, the other five have three on a line, and in 3,794 a corner of the shortest edge is a voxel centre. Chapter 1's tsdf() samples each ray at its end point, so a
+voxel that holds only that sample averages to 0, and marching cubes gives each of its edges a vertex at its centre.
+Tested on facade.synthetic_check's plane with 20,000 rays: 1,155 such voxels and 2,731 triangles without area; with those
+voxels moved to 0.1 mm, none (tests/test_ch05.py). mesh_from(..., allow_degenerate=False) leaves them out.
 """
 import json, sys, time
 from pathlib import Path

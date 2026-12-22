@@ -3,7 +3,8 @@
     with RunRecord(run_dir, config={"voxel": 0.05}, inputs=[path_a, path_b]) as rec:
         ...                       # the run; rec.extra["..."] = ... adds fields
     # run_dir/run.json now holds:
-    #   code     git commit of the repository and whether the working tree had uncommitted changes
+    #   code     git commit of the repository and whether the working tree had uncommitted changes ("" and null if git
+    #            could not be asked, for example in a downloaded archive)
     #   config   the configuration and a SHA-256 of its canonical JSON form (key order does not matter)
     #   inputs   size and SHA-256 of each input file, its path relative to the data folder or the repository
     #   machine  OS, Python, CPU model and count, memory, GPUs and the versions of the main packages
@@ -44,7 +45,7 @@ def public_path(p):
     """Path as published: relative to the dataset root or the repository, else as given if it is relative and stays
     below the working folder, else the bare file name. Never absolute."""
     given = Path(p); p = given.resolve()
-    for root, tag in ((Path(os.environ.get("SPIRES_ROOT", REPO / "data/spires")).resolve(), "data"), (REPO, "")):
+    for root, tag in ((Path(os.environ.get("SPIRES_ROOT", REPO / "data/spires")).expanduser().resolve(), "data"), (REPO, "")):
         try:
             return str(Path(tag) / p.relative_to(root)) if tag else str(p.relative_to(root))
         except ValueError:
@@ -53,10 +54,12 @@ def public_path(p):
 
 
 def _git(*args):
+    """What git prints, or None if it could not answer: an empty answer to `git status` means a clean tree, no answer does not."""
     try:
-        return subprocess.run(["git", *args], cwd=REPO, capture_output=True, text=True, timeout=10).stdout.strip()
+        r = subprocess.run(["git", *args], cwd=REPO, capture_output=True, text=True, timeout=10)
     except (OSError, subprocess.TimeoutExpired):
-        return ""
+        return None
+    return r.stdout.strip() if r.returncode == 0 else None
 
 
 def machine():
@@ -85,7 +88,8 @@ class RunRecord:
 
     def __enter__(self):
         self.t0 = time.time(); self.dir.mkdir(parents=True, exist_ok=True)
-        self.rec: dict = dict(code=dict(commit=_git("rev-parse", "HEAD"), dirty=bool(_git("status", "--porcelain"))),
+        changes = _git("status", "--porcelain")
+        self.rec: dict = dict(code=dict(commit=_git("rev-parse", "HEAD") or "", dirty=None if changes is None else bool(changes)),
                         config=dict(values=self.config, sha256=config_hash(self.config)),
                         inputs=[dict(path=public_path(p), bytes=p.stat().st_size, sha256=sha256_file(p)) for p in self.inputs],
                         machine=machine())

@@ -38,9 +38,14 @@ def label(lam, n, flat, thin, scatter):
     return out
 
 
+def _on_segment(p, a, b):
+    d = b - a; t = np.clip(((p - a) * d).sum(1) / np.maximum((d * d).sum(1), 1e-300), 0, 1); return a + t[:, None] * d
+
+
 def point_triangle(p, a, b, c):
     """Closest point on triangle abc to each point p (all arrays (N, 3)), by Voronoi regions of the vertices, edges
-    and face (Ericson, Real-Time Collision Detection, 5.1.5). Returns the closest points."""
+    and face (Ericson, Real-Time Collision Detection, 5.1.5). Returns the closest points. A triangle without area has no
+    regions to tell apart (the tests all read 0); its closest point is the nearest one on its three edges."""
     ab, ac, ap = b - a, c - a, p - a
     d1, d2 = (ab * ap).sum(1), (ac * ap).sum(1)
     bp = p - b; d3, d4 = (ab * bp).sum(1), (ac * bp).sum(1)
@@ -58,4 +63,9 @@ def point_triangle(p, a, b, c):
     t = (d4 - d3) / np.where((d4 - d3) + (d5 - d6) == 0, 1e-300, (d4 - d3) + (d5 - d6))
     put((va <= 0) & (d4 - d3 >= 0) & (d5 - d6 >= 0), b + (c - b) * t[:, None])     # edge bc
     put((d1 <= 0) & (d2 <= 0), a); put((d3 >= 0) & (d4 <= d3), b); put((d6 >= 0) & (d5 <= d6), c)   # vertices
+    flat = np.nonzero(np.linalg.norm(np.cross(ab, ac), axis=1) <= 1e-10 * np.maximum((ab * ab).sum(1), (ac * ac).sum(1)))[0]
+    if len(flat):                                                                   # no area: the nearest of the three edges
+        p, a, b, c = p[flat], a[flat], b[flat], c[flat]
+        e = np.stack([_on_segment(p, a, b), _on_segment(p, b, c), _on_segment(p, c, a)])
+        out[flat] = e[((e - p) ** 2).sum(2).argmin(0), np.arange(len(flat))]
     return out

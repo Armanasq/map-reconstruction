@@ -35,6 +35,18 @@ def test_pairing_cancels_shared_variation():
     assert a.std() > 0 and np.all(a == b)
 
 
+def test_points_that_agree_within_a_block_count_once():
+    # 400 blocks of 50 points that all share one outcome hold 400 observations, not 20,000: the binomial error is 7 times too small
+    rng = np.random.default_rng(2); n, m = 400, 50; b = rng.random(n) < 0.3; k = np.repeat(np.arange(n), m); h = np.repeat(b, m)
+    (r,) = boot([k], [h], 2000, rng); p = b.mean()
+    assert abs(r.std() / np.sqrt(p * (1 - p) / n) - 1) < 0.1 and r.std() > 6 * np.sqrt(p * (1 - p) / (n * m))
+
+
+def test_sets_that_are_equal_differ_by_nothing():
+    rng = np.random.default_rng(3); k = rng.integers(0, 50, 1000); h = rng.random(1000) < 0.5
+    a, b = boot([k, k], [h, h], 100, rng); assert np.array_equal(a, b)
+
+
 if __name__ == "__main__":
     test_one_point_per_block_gives_the_binomial_error(); test_identical_blocks_count_once()
     test_pairing_cancels_shared_variation(); print("ok")

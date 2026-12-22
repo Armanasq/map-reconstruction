@@ -10,7 +10,7 @@ exec(open("../_setup.py").read())
 
 The hands-on page wrote TSDF fusion in about fifteen lines, and those lines are correct. They are not yet a program that fuses 202.7 million returns on one machine, gives the same answer whichever order the sweeps arrive in, and tells you when it is wrong. This page is about the distance between the two. It works on a 10 m square around the middle of the same 100 sweeps as the hands-on page, measures every claim it makes, and keeps the experiments whose result went against the prediction.
 
-Loading the square is plumbing, as in the hands-on page's Step 5, with one difference explained below the cell:
+The first cell after the setup loads the square. That is plumbing, as in the hands-on page's Step 5, with one difference explained below it.
 
 Start Python in the repository root, in the environment from [Setup](../setup/index.qmd), with these three lines. Every cell below assumes them.
 
@@ -89,7 +89,7 @@ per_return = len(d) / len(P)
 lab = json.loads(Path("results/ch18/fusion/full/fusion.json").read_text())
 n_ret, n_vox = lab["A1"]["returns_read"], lab["voxels"]["proj"]
 # a box around the survey, in 5 cm voxels
-box = np.array([500, 450, 60]) / 0.05
+box = np.array([274, 259, 79]) / 0.05
 print(f"updates per return on the square: {per_return:.2f}")
 print(
     f"whole walk: {n_ret:,} returns -> about {n_ret * per_return / 1e9:.1f} billion"
@@ -97,7 +97,7 @@ print(
 )
 print(f"voxels the full run actually updated: {n_vox:,}")
 print(
-    f"a dense grid over a 500 x 450 x 60 m box: {box.prod() / 1e9:.1f} billion voxels, "
+    f"a dense grid over the survey's 274 x 259 x 79 m box: {box.prod() / 1e9:.1f} billion voxels, "
     f"{box.prod() * 16 / 1e9:,.0f} GB at 8 bytes for D and 8 for W"
 )
 print(f"share of that grid ever touched: {n_vox / box.prod():.2%}")
@@ -105,9 +105,9 @@ print(f"share of that grid ever touched: {n_vox / box.prod():.2%}")
 
 Three requirements follow from these lines, and each one shapes a part of the code.
 
-The store must be sparse. A dense grid would hold about 1.7 TB, of which 0.06 % carries data. Whatever structure holds the voxels has to cost memory in proportion to the voxels touched, not to the volume.
+The store must be sparse. A dense grid over the survey's bounding box ([Section 17.3](../17-occupancy-and-free-space/17-03-octree-occupancy-maps.qmd)) would hold 45 billion voxels and take 0.7 TB, of which 0.14 % carries data. Whatever structure holds the voxels has to cost memory in proportion to the voxels touched, not to the volume.
 
-The update path must be vectorised or compiled. Two billion updates through a Python loop at even a microsecond each is over half an hour of interpreter overhead before any arithmetic, and the next section measures far worse than a microsecond.
+The update path must be vectorised or compiled. Two billion updates at a microsecond each take over half an hour, and a Python loop is about that slow: [the store in a dictionary](#ch18-eng-store) spends most of a microsecond per update on the accumulation alone.
 
 The answer must not depend on how the work is cut. The lab fuses in 25 m tiles on three processes, and a real system fuses sweep by sweep as they arrive. If tiling or order changed a voxel, every comparison in the course between two fusions would carry a hidden difference that has nothing to do with the method. This is a requirement you can test exactly, and the lab does (T3, and the hands-on page's last step).
 
@@ -191,7 +191,7 @@ print(f"{len(d):,} updates into {len(u):,} voxels")
 2. A dense array over the bounding box of the keys. Cost $O(m)$ plus the size of the box, which is where it breaks
 3. A hash map. Constant expected time per update, but every update is a trip through the interpreter
 
-On this square the dense box is fastest, because the box is small: about 11.3 million cells, 91 MB of sums. Over the site it would be the 1.7 TB of the first section. The dictionary is the right data structure in the wrong language: a hash map is what compiled systems use, as a table of voxel blocks [@niessner2013real, sec. 4] or at the root of OpenVDB's tree [@museth2013vdb, sec. 2] described in Section 18.7, but in Python each update costs hundreds of nanoseconds or more of interpreter work, tens of minutes for the walk's updates before anything else happens, several times what the vectorised stores take. The printed times move with the machine's load; on the runs of this page the dictionary has been about ten times slower than the dense box or more.
+On this square the dense box is fastest, because the box is small: about 11.3 million cells, 91 MB of sums. Over the site it would be the 0.7 TB of the first section. The dictionary is the right data structure in the wrong language: a hash map is what compiled systems use, as a table of voxel blocks [@niessner2013real, sec. 4] or at the root of OpenVDB's tree [@museth2013vdb, sec. 2] described in Section 18.7, but in Python each update costs hundreds of nanoseconds or more of interpreter work, tens of minutes for the walk's updates before anything else happens, several times what the vectorised stores take. The printed times move with the machine's load; on the runs of this page the dictionary has been about ten times slower than the dense box or more.
 
 The lab chose sorted keys for reasons the timing does not show. The output comes out sorted, which the meshing needs to find each block's voxels. Partial results merge by concatenating and accumulating again, which is how `F.fuse` combines its chunks and how the tiles could be combined. And the memory is proportional to the updates of one chunk, not to the volume. A compiled hash map would beat it on speed; nothing in this course needed that speed badly enough to leave NumPy.
 
@@ -216,7 +216,7 @@ print(
 print(f"returns with at least one negative coordinate: {np.mean(np.any(P < 0, 1)):.0%}")
 ```
 
-The site's frame puts this square at negative $x$ and $y$, so truncation moves every single return to the wrong voxel. It does not crash and it does not look wrong in a plot of the map. Every negative coordinate shifts by up to one voxel towards the origin, and the voxel that straddles zero is twice as wide as the others. Whether the lab's plane test, T2, would notice is measured two sections down.
+The site's frame puts this square at negative $x$ and $y$, so truncation moves every single return to the wrong voxel. It does not crash and it does not look wrong in a plot of the map. Every negative coordinate shifts by up to one voxel towards the origin, and the voxel that straddles zero is twice as wide as the others. Whether the lab's plane test, T2, would notice is measured in [Three mistakes](#ch18-eng-mistakes).
 
 The packed key has a limit too. `A.pack` gives each axis 21 bits around an offset of $2^{20}$:
 
@@ -310,7 +310,7 @@ Chapter 21 met the other side of this: its check K2 failed at $7.5 \times 10^{-9
 
 ## Three mistakes and which test sees them {#ch18-eng-mistakes}
 
-Each of these is a one-character change to `updates`. Run the plane of T2 through each:
+Each of these is a small change to `updates`. Run the plane of T2 through each:
 
 ```{python}
 from labs.ch17.carve import ray_keys
@@ -418,7 +418,7 @@ plt.show()
 
 The prediction held at 20 and 30 cm and failed at 15 cm, where the top face is 10.3 mm off, just outside the 1 cm band. Below the truncation it fails badly, and in one direction: both faces move outwards. Every plate thinner than 20 cm comes out between 15.5 and 16.5 cm thick, so below the truncation the fused surface no longer measures the object at all. Clipping instead of dropping moves the faces further out below 20 cm, by 5 to 11 mm at 10 and 15 cm, which is the test the plane could not provide.
 
-The page did not test why the faces move outwards rather than inwards, so it does not offer a mechanism. @curless1996volumetric [sec. 7] name thin surfaces, which their method thickens, among its limits. What this page shows is the boundary, and a design consequence: the truncation distance is not just a smoothing parameter. It sets the thinnest object the map can represent correctly from two sides, so it should be chosen from the scene as well as from the sensor noise. On Spires the walls are thicker than 15 cm, but railings, hedges and window frames are not.
+[Section 18.3](18-03-truncation-and-weighting.qmd#too-wide-walls-grow) derives why. Where both sides reach a voxel their mean is negative, whatever the depth, so each face sits where the band of the other side ends, and a plate thinner than the band comes out $2\tau - T$ thick: 28, 25, 20 and 15 cm for the first four plates. The faces here lie closer together than that, and two tests outside this page show what holds them back. With rays along the normal instead of slanted ones, the same code gives 20.7, 21.6, 19.4 and 18.3 cm: a slanted band reaches less deep. In one column with voxels of 1 cm instead of 5 cm it is 27.1, 24.4, 20.0 and 15.9 cm. @curless1996volumetric [sec. 7] name thin surfaces, which their method thickens, among its limits. The design consequence: the truncation distance is not just a smoothing parameter. It sets the thinnest object the map can represent correctly from two sides, so it should be chosen from the scene as well as from the sensor noise. Railings, doors and window frames are usually thinner than 15 cm.
 
 ## How trajectory error reaches the map {#ch18-eng-pose}
 
@@ -462,7 +462,7 @@ for sig in (0.0, 0.01, 0.02, 0.05):
 
 Up to 2 cm the map barely notices: the median distance grows by 2.4 mm, precision falls by 0.014 and recall by 0.002. The averaging absorbs pose noise that is small against the truncation, as it absorbs range noise. At 5 cm and 0.5° precision drops to 0.715, recall to 0.903, and the mesh nearly doubles in triangles, 197,393 against 101,099. Duplicated surfaces would add triangles that way, but this page did not separate them from noise blobs, so it leaves the count as a symptom. Chapter 31 measured the same direction on real trajectories, a thicker map from a worse trajectory; here the error is known.
 
-This is the system-level reason the course measures trajectory and map separately (Section 12.8). A fusion engine with every test above passing will still produce a doubled map from a trajectory that is 5 cm wrong, and nothing inside the engine can tell.
+This is the system-level reason the course measures trajectory and map separately (Section 12.8). A fusion engine with every test above passing will still produce a wrong map from a trajectory that is 5 cm wrong, and nothing inside the engine can tell.
 
 ## Testing it {#ch18-eng-tests}
 
