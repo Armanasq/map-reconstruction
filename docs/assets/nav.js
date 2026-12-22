@@ -12,13 +12,19 @@
     b.setAttribute("role", "button"); b.tabIndex = 0;
     b.addEventListener("keydown", function (e) { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); b.click(); } });
   });
-  main.querySelectorAll("table").forEach(function (x) { if (x.scrollWidth > x.clientWidth + 1) { x.tabIndex = 0; if (!x.caption) x.setAttribute("aria-label", "Table, scrolls sideways"); } });
 
-  // a wide drawing keeps its size on a phone and scrolls inside its own box, which the keyboard can reach
-  main.querySelectorAll("svg.chart").forEach(function (g) {
-    var b = document.createElement("div"); b.className = "chart-scroll"; g.before(b); b.appendChild(g);
-    if (b.scrollWidth > b.clientWidth + 1) { b.tabIndex = 0; b.setAttribute("role", "group"); b.setAttribute("aria-label", "Chart, scrolls sideways"); }
-  });
+  // a wide drawing keeps its size on a phone and scrolls inside its own box
+  main.querySelectorAll("svg.chart").forEach(function (g) { var b = document.createElement("div"); b.className = "chart-scroll"; g.before(b); b.appendChild(g); });
+  // whatever scrolls sideways can be reached by keyboard; measured again when fonts, contents or the window change its width
+  function reach() {
+    main.querySelectorAll("table, .chart-scroll").forEach(function (x) {
+      var wide = x.scrollWidth > x.clientWidth + 1, table = x.tagName === "TABLE"; if (wide === x.hasAttribute("tabindex")) return;
+      if (wide) { x.tabIndex = 0; if (!table) x.setAttribute("role", "group"); if (!(table && x.caption)) x.setAttribute("aria-label", (table ? "Table" : "Chart") + ", scrolls sideways"); }
+      else { x.removeAttribute("tabindex"); x.removeAttribute("aria-label"); x.removeAttribute("role"); }
+    });
+  }
+  reach(); addEventListener("load", reach); addEventListener("resize", reach); if (document.fonts) document.fonts.ready.then(reach);
+  if ("ResizeObserver" in window) { var seenBy = new ResizeObserver(reach); main.querySelectorAll("table, .chart-scroll").forEach(function (x) { seenBy.observe(x.tBodies && x.tBodies[0] || x); }); }
 
   // small screens: the navigator is a panel opened from the page head
   var open = document.createElement("button"); open.className = "cn-open"; open.type = "button"; open.textContent = "Contents";

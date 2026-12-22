@@ -8,6 +8,7 @@ R2 text of inline drawings has 4.5:1 contrast with the page, marks 3:1 (grid lin
 R3 every image loads, and no picture with a transparent background is dark on the dark page
 R4 nothing makes the page scroll sideways
 R5 no script error
+R7 a table that starts narrow and widens later (a late font does that) can still be reached by keyboard
 R6 with --axe: no WCAG 2.2 A or AA violation that axe-core can find
 Exit status 1 if any check fails.
 """
@@ -60,6 +61,13 @@ LOOK = r"""async () => {
 AXE = "async () => (await axe.run(document, {runOnly: {type: 'tag', values: ['wcag2a','wcag2aa','wcag21a','wcag21aa','wcag22aa']}})).violations.map(v => ['R6', v.id + ' x' + v.nodes.length + ': ' + v.nodes[0].html.slice(0, 160)])"
 
 
+# R7: tables are drawn at 4 px until the page has loaded; the script that makes them focusable must notice the change
+NARROW = """new MutationObserver((m, o) => { if (!document.head) return; o.disconnect(); const s = document.createElement('style'); s.id = 'narrow';
+  s.textContent = 'main table * { font-size: 4px !important }'; document.head.append(s); }).observe(document, {childList: true, subtree: true})"""
+WIDEN = """async () => { document.querySelectorAll('#narrow').forEach(e => e.remove()); await new Promise(r => setTimeout(r, 400));
+  return [...document.querySelectorAll('main table')].filter(x => x.scrollWidth > x.clientWidth + 1 && !x.hasAttribute('tabindex')).map(x => ['R7', 'a scrolling table without a tab stop']) }"""
+
+
 def look(job):
     base, pages, axe = job
     from playwright.sync_api import sync_playwright
@@ -83,6 +91,9 @@ def look(job):
                     found.append((u, tag, "R0", repr(e)[:200]))
                 found += [(u, tag, "R5", x) for x in errs]; pg.close()
             cx.close()
+        cx = b.new_context(viewport={"width": 390, "height": 844}); cx.add_init_script(NARROW)
+        for u in [x for x in pages if x.startswith(("toc/", "08-")) or "the-lab" in x]:                    # the pages with the widest tables
+            pg = cx.new_page(); pg.goto(f"{base}/{u}", wait_until="load", timeout=60000); found += [(u, "light/390", *x) for x in pg.evaluate(WIDEN)]; pg.close()
         b.close()
     return found
 
@@ -110,7 +121,7 @@ if __name__ == "__main__":
     if o.json:
         Path(o.json).write_text(json.dumps(found, indent=0))
     print(f"{len(pages)} pages, {len(VIEWS)} views each")
-    for r, what in [("R0", "page and theme load"), ("R1", "drawings are styled"), ("R2", "drawing contrast"), ("R3", "images"), ("R4", "no sideways scroll"), ("R5", "no script error")] + ([("R6", "axe-core")] if axe else []):
+    for r, what in [("R0", "page and theme load"), ("R1", "drawings are styled"), ("R2", "drawing contrast"), ("R3", "images"), ("R4", "no sideways scroll"), ("R5", "no script error"), ("R7", "late widening")] + ([("R6", "axe-core")] if axe else []):
         f = [x for x in found if x[2] == r]; print(r, "FAIL" if f else "PASS", what, f"{len(f)} on {len({x[0] for x in f})} pages" if f else "")
         for x in sorted(set((x[0], x[1], x[3]) for x in f))[:12]: print("   ", *x)
     sys.exit(bool(found))
