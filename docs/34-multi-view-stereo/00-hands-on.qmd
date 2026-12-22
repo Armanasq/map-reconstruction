@@ -29,7 +29,7 @@ from pathlib import Path
 
 ## Step 1. Read the benchmark's poses, and put them in metres {#ch34-step-poses}
 
-The images and poses come from the dataset's novel-view benchmark: undistorted pinhole images at 1000 × 534 px and COLMAP poses, written in the `transforms_train_eval.json` format of nerfstudio. Each frame lists its image file, its intrinsics `fl_x, fl_y, cx, cy`, and `transform_matrix`, the camera-to-world pose with OpenGL camera axes: $x$ right, $y$ up, the camera looking down $-z$. This course uses OpenCV axes ($x$ right, $y$ down, looking down $+z$), so the reader flips $y$ and $z$ on the camera side. The file name says whether a frame is for training or evaluation, its time stamp, and its camera.
+The images and poses come from the dataset's novel-view benchmark [@tao2025oxford]: undistorted pinhole images at 1000 × 534 px and COLMAP poses [@schonberger2016structure], written in the `transforms.json` format of nerfstudio [@tancik2023nerfstudio] as the file `transforms_train_eval.json`. Each frame lists its image file, its intrinsics `fl_x, fl_y, cx, cy`, and `transform_matrix`, the camera-to-world pose with OpenGL camera axes: $x$ right, $y$ up, the camera looking down $-z$ [@nerfstudio-docs, data conventions]. This course uses OpenCV axes ($x$ right, $y$ down, looking down $+z$), so the reader flips $y$ and $z$ on the camera side. The file name says whether a frame is for training or evaluation, its time stamp, and its camera.
 
 ```{python}
 import json, re
@@ -39,20 +39,34 @@ ROOT = Path("runs/nvs/nvs_keble_04")
 GL2CV = np.diag([1.0, -1.0, -1.0, 1.0])
 
 def frames(root=ROOT):
-    d = json.loads((root / "transforms_train_eval.json").read_text()); out = []
+    d = json.loads((root / "transforms_train_eval.json").read_text())
+    out = []
     for f in d["frames"]:
-        name = f["file_path"].split("/")[-1]                                     # e.g. train_1710256664.928854835.jpg
-        out.append(dict(path=str(root / f["file_path"]), kind=name.split("_")[0],
-                        t=float(re.search(r"_(\d+\.\d+)\.jpg", name).group(1)),
-                        cam=int(re.search(r"cam(\d)", f["file_path"]).group(1)),
-                        K=np.array([[f["fl_x"], 0, f["cx"]], [0, f["fl_y"], f["cy"]], [0, 0, 1.0]]), w=int(f["w"]), h=int(f["h"]),
-                        c2w=np.array(f["transform_matrix"]) @ GL2CV))           # <1>
-    out.sort(key=lambda x: x["path"])                                            # <2>
+        # e.g. train_1710256664.928854835.jpg
+        name = f["file_path"].split("/")[-1]
+        out.append(
+            dict(
+                path=str(root / f["file_path"]),
+                kind=name.split("_")[0],
+                t=float(re.search(r"_(\d+\.\d+)\.jpg", name).group(1)),
+                cam=int(re.search(r"cam(\d)", f["file_path"]).group(1)),
+                K=np.array(
+                    [[f["fl_x"], 0, f["cx"]], [0, f["fl_y"], f["cy"]], [0, 0, 1.0]]
+                ),
+                w=int(f["w"]),
+                h=int(f["h"]),
+                c2w=np.array(f["transform_matrix"]) @ GL2CV,
+            )
+        )  # <1>
+    out.sort(key=lambda x: x["path"])  # <2>
     return out
 
 fr = frames()
-print(f"{len(fr)} images: {sum(f['kind'] == 'train' for f in fr)} train, {sum(f['kind'] == 'eval' for f in fr)} eval; "
-      f"first image {fr[0]['w']} x {fr[0]['h']} px, focal length {fr[0]['K'][0, 0]:.1f} px")
+print(
+    f"{len(fr)} images: {sum(f['kind'] == 'train' for f in fr)} train,"
+    f" {sum(f['kind'] == 'eval' for f in fr)} eval; first image {fr[0]['w']} x"
+    f" {fr[0]['h']} px, focal length {fr[0]['K'][0, 0]:.1f} px"
+)
 ```
 1. Multiplying on the right changes the camera's own axes and leaves its position alone: column 3 (the centre) is untouched, columns 2 and 3 of the rotation change sign
 2. Sorted by path, so that the index of a frame (Step 1's image 300) is the same every time the file is read
@@ -61,48 +75,79 @@ A convention flip is easy to get backwards, and nothing downstream would fail lo
 
 ```{python}
 c0 = sorted((f for f in fr if f["cam"] == 0), key=lambda f: f["t"])
-Cc = np.array([f["c2w"][:3, 3] for f in c0]); Z = np.array([f["c2w"][:3, 2] for f in c0])
-v = np.diff(Cc, axis=0); n = np.linalg.norm(v, axis=1); moving = n > 1e-3
+Cc = np.array([f["c2w"][:3, 3] for f in c0])
+Z = np.array([f["c2w"][:3, 2] for f in c0])
+v = np.diff(Cc, axis=0)
+n = np.linalg.norm(v, axis=1)
+moving = n > 1e-3
 cos = np.sum(Z[:-1][moving] * v[moving], 1) / n[moving]
-print(f"{len(c0)} cam0 frames: median cosine between the optical axis and the direction of travel {np.median(cos):.3f}; "
-      f"without the flip it would be {np.median(-cos):.3f}")
+print(
+    f"{len(c0)} cam0 frames: median cosine between the optical axis and the direction"
+    f" of travel {np.median(cos):.3f}; without the flip it would be"
+    f" {np.median(-cos):.3f}"
+)
 ```
 
-The benchmark's COLMAP poses are in an arbitrary scale and frame. The similarity that best maps their camera centres onto the reference trajectory's gives metres: it is Umeyama's alignment with scale, which you wrote on the [Chapter 33 page](../33-structure-from-motion/00-hands-on.qmd#ch33-step-s1), written again here. The reference camera centre at an image's time chains the reference pose with the rig calibration, as `cam_pose` did on the [Chapter 32 page](../32-multi-view-geometry/00-hands-on.qmd#ch32-step-data). No survey point is read.
+The benchmark's COLMAP poses are in an arbitrary scale and frame. The similarity that best maps their camera centres onto the reference trajectory's gives metres: it is Umeyama's alignment with scale [@umeyama1991least, eqs. 40-42], which you wrote on the [Chapter 33 page](../33-structure-from-motion/00-hands-on.qmd#ch33-step-s1), written again here. The reference camera centre at an image's time chains the reference pose with the rig calibration, as `cam_pose` did on the [Chapter 32 page](../32-multi-view-geometry/00-hands-on.qmd#ch32-step-data). No survey point is read.
 
 ```{python}
 from recon3d import spires as SP
 
-def umeyama(src, dst):                                                           # dst ~ s R src + t
-    ms, md = src.mean(0), dst.mean(0); X, Y = src - ms, dst - md
-    U, D, Vt = np.linalg.svd(Y.T @ X / len(src)); Sg = np.eye(3)
+# dst ~ s R src + t
+def umeyama(src, dst):
+    ms, md = src.mean(0), dst.mean(0)
+    X, Y = src - ms, dst - md
+    U, D, Vt = np.linalg.svd(Y.T @ X / len(src))
+    Sg = np.eye(3)
     if np.linalg.det(U) * np.linalg.det(Vt) < 0:
         Sg[2, 2] = -1
-    R = U @ Sg @ Vt; s = float(np.trace(np.diag(D) @ Sg) / X.var(0).sum())
+    R = U @ Sg @ Vt
+    s = float(np.trace(np.diag(D) @ Sg) / X.var(0).sum())
     return s, R, md - s * R @ ms
 
 def to_survey(fr):
-    ts, T = SP.tum(SP.seq_dir("kb04") / "processed/trajectory/gt-tum.txt"); C, G = [], []
+    ts, T = SP.tum(SP.seq_dir("kb04") / "processed/trajectory/gt-tum.txt")
+    C, G = [], []
     for f in fr:
-        W = SP.interp(ts, T, [f["t"]])[0] @ SP.T_BASE_LIDAR @ np.linalg.inv(SP.T_CAM_LIDAR[f["cam"]])
-        if np.isfinite(W).all():                                                 # <1>
-            C.append(f["c2w"][:3, 3]); G.append(W[:3, 3])
-    C, G = np.array(C), np.array(G); s, R, t = umeyama(C, G); e = G - (s * C @ R.T + t)
-    return (s, R, t), dict(cameras=len(C), rms_m=float(np.sqrt((e ** 2).sum(1).mean())), scale=s)
+        W = (
+            SP.interp(ts, T, [f["t"]])[0]
+            @ SP.T_BASE_LIDAR
+            @ np.linalg.inv(SP.T_CAM_LIDAR[f["cam"]])
+        )
+        if np.isfinite(W).all():  # <1>
+            C.append(f["c2w"][:3, 3])
+            G.append(W[:3, 3])
+    C, G = np.array(C), np.array(G)
+    s, R, t = umeyama(C, G)
+    e = G - (s * C @ R.T + t)
+    return (s, R, t), dict(
+        cameras=len(C), rms_m=float(np.sqrt((e**2).sum(1).mean())), scale=s
+    )
 
 (s, Rm, t), fit = to_survey(fr)
 from labs.ch35 import nvs
+
 (s_lab, R_lab, t_lab), fit_lab = nvs.to_survey(nvs.frames())
-print(f"{fit['cameras']} cameras; scale {fit['scale']:.4f}, centre RMS {fit['rms_m'] * 100:.2f} cm")
-print(f"your frames and to_survey vs the lab's: scale {abs(s - s_lab):.1e}, rotation {np.abs(Rm - R_lab).max():.1e}, translation {np.abs(t - t_lab).max():.1e} m")
+print(
+    f"{fit['cameras']} cameras; scale {fit['scale']:.4f}, centre RMS"
+    f" {fit['rms_m'] * 100:.2f} cm"
+)
+print(
+    f"your frames and to_survey vs the lab's: scale {abs(s - s_lab):.1e}, rotation"
+    f" {np.abs(Rm - R_lab).max():.1e}, translation {np.abs(t - t_lab).max():.1e} m"
+)
 
 def camera_from_world(f):
-    Rw = Rm @ f["c2w"][:3, :3]; Cw = s * Rm @ f["c2w"][:3, 3] + t
-    T = np.eye(4); T[:3, :3] = Rw.T; T[:3, 3] = -Rw.T @ Cw
+    Rw = Rm @ f["c2w"][:3, :3]
+    Cw = s * Rm @ f["c2w"][:3, 3] + t
+    T = np.eye(4)
+    T[:3, :3] = Rw.T
+    T[:3, 3] = -Rw.T @ Cw
     return T
 
 poses = np.array([camera_from_world(f) for f in fr])
-C = np.array([-P[:3, :3].T @ P[:3, 3] for P in poses]); A = poses[:, 2, :3]
+C = np.array([-P[:3, :3].T @ P[:3, 3] for P in poses])
+A = poses[:, 2, :3]
 ```
 1. Images in a gap of the reference get no partner and are left out of the fit
 
@@ -112,10 +157,15 @@ Now pick a reference image and its neighbours: images whose centres are 0.3 to 3
 
 ```{python}
 i = 300
-d = np.linalg.norm(C - C[i], axis=1); ang = np.degrees(np.arccos(np.clip(A @ A[i], -1, 1)))
-c = np.nonzero((d >= 0.3) & (d <= 3.0) & (ang < 30))[0]; nb = c[np.argsort(d[c])][:4]
+d = np.linalg.norm(C - C[i], axis=1)
+ang = np.degrees(np.arccos(np.clip(A @ A[i], -1, 1)))
+c = np.nonzero((d >= 0.3) & (d <= 3.0) & (ang < 30))[0]
+nb = c[np.argsort(d[c])][:4]
 print(f"reference {i}, camera {fr[i]['cam']}; neighbours {nb.tolist()}")
-print(f"baselines {np.round(d[nb], 2).tolist()} m, axis angles {np.round(ang[nb], 1).tolist()} deg")
+print(
+    f"baselines {np.round(d[nb], 2).tolist()} m, axis angles"
+    f" {np.round(ang[nb], 1).tolist()} deg"
+)
 ```
 
 Image 300 has four neighbours between 0.99 and 2.18 m away, all looking within 4.3° of its own direction: wide enough baselines to triangulate, similar enough views for windows to match.
@@ -128,15 +178,20 @@ Averaging 4 × 4 blocks divides the focal length by 4 and moves the principal po
 from PIL import Image
 
 F = 4
+
 def small(f):
     g = np.asarray(Image.open(f["path"]).convert("L"), np.float64) / 255
     h, w = g.shape[0] // F * F, g.shape[1] // F * F
     g = g[:h, :w].reshape(h // F, F, w // F, F).mean((1, 3))
-    K = f["K"].copy(); K[:2] /= F
-    K[0, 2] = (f["K"][0, 2] + 0.5) / F - 0.5; K[1, 2] = (f["K"][1, 2] + 0.5) / F - 0.5
+    K = f["K"].copy()
+    K[:2] /= F
+    K[0, 2] = (f["K"][0, 2] + 0.5) / F - 0.5
+    K[1, 2] = (f["K"][1, 2] + 0.5) / F - 0.5
     return g, K
 
-ref, Kr = small(fr[i]); H, W = ref.shape; srcs = [small(fr[j]) for j in nb]
+ref, Kr = small(fr[i])
+H, W = ref.shape
+srcs = [small(fr[j]) for j in nb]
 print(f"reference {W} x {H} px, focal length {Kr[0, 0]:.1f} px")
 ```
 
@@ -144,20 +199,26 @@ At 250 × 133 px and a focal length of 67 px, a 1 m baseline moves a point at 10
 
 ## Step 3. ZNCC by box filters, checked by hand {#ch34-step-zncc}
 
-The score of Section 34.1 over every 7 × 7 window at once, from five box filters:
+The score of Section 34.1, ZNCC [@szeliski2022computer, eq. 9.11], over every 7 × 7 window at once, from five box filters of SciPy [@virtanen2020scipy]:
 
 ```{python}
 from scipy.ndimage import uniform_filter
 
 def zncc(a, b, w=7):
-    ma, mb = uniform_filter(a, w), uniform_filter(b, w)            # <1>
-    cov = uniform_filter(a * b, w) - ma * mb                        # <2>
-    va = uniform_filter(a * a, w) - ma ** 2; vb = uniform_filter(b * b, w) - mb ** 2
-    return cov / np.sqrt(np.maximum(va * vb, 1e-12))               # <3>
+    ma, mb = uniform_filter(a, w), uniform_filter(b, w)  # <1>
+    cov = uniform_filter(a * b, w) - ma * mb  # <2>
+    va = uniform_filter(a * a, w) - ma**2
+    vb = uniform_filter(b * b, w) - mb**2
+    return cov / np.sqrt(np.maximum(va * vb, 1e-12))  # <3>
 
-rng = np.random.default_rng(0); b = 0.7 * ref + 0.1 + 0.02 * rng.standard_normal(ref.shape)
-Z = zncc(ref, b); y, x = 60, 120
-pa, pb = ref[y - 3:y + 4, x - 3:x + 4].ravel(), b[y - 3:y + 4, x - 3:x + 4].ravel()
+rng = np.random.default_rng(0)
+b = 0.7 * ref + 0.1 + 0.02 * rng.standard_normal(ref.shape)
+Z = zncc(ref, b)
+y, x = 60, 120
+pa, pb = (
+    ref[y - 3 : y + 4, x - 3 : x + 4].ravel(),
+    b[y - 3 : y + 4, x - 3 : x + 4].ravel(),
+)
 print(f"box filters {Z[y, x]:.6f}, direct {np.corrcoef(pa, pb)[0, 1]:.6f}")
 print(f"gain and offset alone: {zncc(ref, 0.7 * ref + 0.1)[y, x]:.6f}")
 ```
@@ -181,23 +242,36 @@ For each of 64 depths $z$, every reference pixel's ray is cut at depth $z$, the 
 from scipy.ndimage import map_coordinates
 
 def sweep(n_planes, srcs):
-    zs = 1 / np.linspace(1.0, 0.01, n_planes)                                           # <1>
-    v, u = np.mgrid[0:H, 0:W]; rays = np.stack([u, v, np.ones_like(u)], -1) @ np.linalg.inv(Kr).T   # <2>
+    zs = 1 / np.linspace(1.0, 0.01, n_planes)  # <1>
+    v, u = np.mgrid[0:H, 0:W]
+    rays = np.stack([u, v, np.ones_like(u)], -1) @ np.linalg.inv(Kr).T  # <2>
     S = np.full((n_planes, len(nb), H, W), -1.0)
     for k, z in enumerate(zs):
         for m, j in enumerate(nb):
-            T = poses[j] @ np.linalg.inv(poses[i]); g, K = srcs[m]                      # <3>
+            T = poses[j] @ np.linalg.inv(poses[i])
+            g, K = srcs[m]  # <3>
             Y = (rays * z) @ T[:3, :3].T + T[:3, 3]
-            uu = K[0, 0] * Y[..., 0] / Y[..., 2] + K[0, 2]; vv = K[1, 1] * Y[..., 1] / Y[..., 2] + K[1, 2]
-            wp = map_coordinates(g, [vv, uu], order=1, mode="constant", cval=np.nan)    # <4>
+            uu = K[0, 0] * Y[..., 0] / Y[..., 2] + K[0, 2]
+            vv = K[1, 1] * Y[..., 1] / Y[..., 2] + K[1, 2]
+            wp = map_coordinates(
+                g, [vv, uu], order=1, mode="constant", cval=np.nan
+            )  # <4>
             ok = np.isfinite(wp) & (Y[..., 2] > 0)
-            S[k, m] = np.where(uniform_filter(ok.astype(float), 7) > 0.999, zncc(ref, np.where(ok, wp, 0)), -1)   # <5>
-    best2 = np.sort(S, axis=1)[:, -2:].mean(1)                                           # <6>
+            S[k, m] = np.where(
+                uniform_filter(ok.astype(float), 7) > 0.999,
+                zncc(ref, np.where(ok, wp, 0)),
+                -1,
+            )  # <5>
+    best2 = np.sort(S, axis=1)[:, -2:].mean(1)  # <6>
     return zs, best2
 
 zs64, vol64 = sweep(64, srcs)
-depth, score = zs64[vol64.argmax(0)], vol64.max(0); keep = score >= 0.5
-print(f"kept {keep.mean():.3f} of pixels (score >= 0.5); median kept depth {np.median(depth[keep]):.2f} m")
+depth, score = zs64[vol64.argmax(0)], vol64.max(0)
+keep = score >= 0.5
+print(
+    f"kept {keep.mean():.3f} of pixels (score >= 0.5); median kept depth"
+    f" {np.median(depth[keep]):.2f} m"
+)
 ```
 1. Planes uniform in inverse depth from 1 to 100 m: near planes close together, far ones far apart, which spaces them about evenly in pixel shift
 2. `rays` holds $K^{-1}(u, v, 1)^\top$ for every pixel: the point at depth 1 on its ray. Times $z$ it is the point on the plane
@@ -212,10 +286,14 @@ print(f"kept {keep.mean():.3f} of pixels (score >= 0.5); median kept depth {np.m
 #| label: fig-ch34-hands-sweep
 #| fig-cap: "Reference image at quarter resolution, its plane-sweep depth where the score is at least 0.5, and the best score."
 fig, ax = plt.subplots(1, 3, figsize=(10, 2.2))
-ax[0].imshow(ref, cmap="gray"); ax[0].set_title("reference")
-im = ax[1].imshow(np.where(keep, depth, np.nan), cmap="viridis", vmin=1, vmax=40); ax[1].set_title("depth (m)")
+ax[0].imshow(ref, cmap="gray")
+ax[0].set_title("reference")
+im = ax[1].imshow(np.where(keep, depth, np.nan), cmap="viridis", vmin=1, vmax=40)
+ax[1].set_title("depth (m)")
 fig.colorbar(im, ax=ax[1], fraction=0.03)
-im = ax[2].imshow(score, cmap="magma", vmin=-0.2, vmax=1); ax[2].set_title("best ZNCC"); fig.colorbar(im, ax=ax[2], fraction=0.03)
+im = ax[2].imshow(score, cmap="magma", vmin=-0.2, vmax=1)
+ax[2].set_title("best ZNCC")
+fig.colorbar(im, ax=ax[2], fraction=0.03)
 for a in ax:
     a.axis("off")
 plt.show()
@@ -227,33 +305,62 @@ Before trusting the depth map, give the sweep a scene whose depth you know. Make
 def plane_world(z0):
     out = []
     for m, j in enumerate(nb):
-        g, K = srcs[m]; T = poses[j] @ np.linalg.inv(poses[i]); R, t = T[:3, :3], T[:3, 3]
-        v, u = np.mgrid[0:g.shape[0], 0:g.shape[1]]
-        d = np.stack([u, v, np.ones_like(u)], -1) @ np.linalg.inv(K).T @ R           # <1>
-        lam = (z0 + (R.T @ t)[2]) / d[..., 2]                                       # <2>
+        g, K = srcs[m]
+        T = poses[j] @ np.linalg.inv(poses[i])
+        R, t = T[:3, :3], T[:3, 3]
+        v, u = np.mgrid[0 : g.shape[0], 0 : g.shape[1]]
+        d = np.stack([u, v, np.ones_like(u)], -1) @ np.linalg.inv(K).T @ R  # <1>
+        lam = (z0 + (R.T @ t)[2]) / d[..., 2]  # <2>
         X = lam[..., None] * d - R.T @ t
-        uu = Kr[0, 0] * X[..., 0] / X[..., 2] + Kr[0, 2]; vv = Kr[1, 1] * X[..., 1] / X[..., 2] + Kr[1, 2]
-        out.append((np.nan_to_num(map_coordinates(ref, [vv, uu], order=1, mode="constant", cval=np.nan)), K))   # <3>
+        uu = Kr[0, 0] * X[..., 0] / X[..., 2] + Kr[0, 2]
+        vv = Kr[1, 1] * X[..., 1] / X[..., 2] + Kr[1, 2]
+        out.append((
+            np.nan_to_num(
+                map_coordinates(ref, [vv, uu], order=1, mode="constant", cval=np.nan)
+            ),
+            K,
+        ))  # <3>
     return out
 
-def n_seeing(z0):                                          # how many neighbours see the plane point of each pixel
-    v, u = np.mgrid[0:H, 0:W]; X = (np.stack([u, v, np.ones_like(u)], -1) @ np.linalg.inv(Kr).T) * z0; n = 0
+# how many neighbours see the plane point of each pixel
+def n_seeing(z0):
+    v, u = np.mgrid[0:H, 0:W]
+    X = (np.stack([u, v, np.ones_like(u)], -1) @ np.linalg.inv(Kr).T) * z0
+    n = 0
     for m, j in enumerate(nb):
-        g, K = srcs[m]; T = poses[j] @ np.linalg.inv(poses[i]); Y = X @ T[:3, :3].T + T[:3, 3]
-        uu = K[0, 0] * Y[..., 0] / Y[..., 2] + K[0, 2]; vv = K[1, 1] * Y[..., 1] / Y[..., 2] + K[1, 2]
-        n = n + ((Y[..., 2] > 0) & (uu >= 0) & (vv >= 0) & (uu < g.shape[1] - 1) & (vv < g.shape[0] - 1))
+        g, K = srcs[m]
+        T = poses[j] @ np.linalg.inv(poses[i])
+        Y = X @ T[:3, :3].T + T[:3, 3]
+        uu = K[0, 0] * Y[..., 0] / Y[..., 2] + K[0, 2]
+        vv = K[1, 1] * Y[..., 1] / Y[..., 2] + K[1, 2]
+        n = n + (
+            (Y[..., 2] > 0)
+            & (uu >= 0)
+            & (vv >= 0)
+            & (uu < g.shape[1] - 1)
+            & (vv < g.shape[0] - 1)
+        )
     return n
 
 for idx in (20, 50):
-    z0 = zs64[idx]; _, vol_k = sweep(64, plane_world(z0))
-    d_k, keep_k = zs64[vol_k.argmax(0)], vol_k.max(0) >= 0.5; hit = d_k == z0
-    print(f"plane {idx} at {z0:.2f} m: {keep_k.sum():,} pixels kept; {hit[keep_k].mean():.1%} on the true plane, "
-          f"{np.mean(np.abs(np.searchsorted(-1 / zs64, -1 / d_k[keep_k]) - idx) <= 1):.1%} within one plane")
+    z0 = zs64[idx]
+    _, vol_k = sweep(64, plane_world(z0))
+    d_k, keep_k = zs64[vol_k.argmax(0)], vol_k.max(0) >= 0.5
+    hit = d_k == z0
+    print(
+        f"plane {idx} at {z0:.2f} m: {keep_k.sum():,} pixels kept;"
+        f" {hit[keep_k].mean():.1%} on the true plane,"
+        f" {np.mean(np.abs(np.searchsorted(-1 / zs64, -1 / d_k[keep_k]) - idx) <= 1):.1%}"
+        " within one plane"
+    )
     nv = n_seeing(z0)
     for c in range(2, 5):
         sel = keep_k & (nv == c)
         if sel.sum():
-            print(f"    seen by {c} of 4 neighbours: {sel.sum():6,} pixels, {hit[sel].mean():.1%} on the true plane")
+            print(
+                f"    seen by {c} of 4 neighbours: {sel.sum():6,} pixels,"
+                f" {hit[sel].mean():.1%} on the true plane"
+            )
 ```
 1. The neighbour's pixel rays, rotated into the reference frame: $R^\top K^{-1}(u, v, 1)^\top$
 2. A point on that ray is $\lambda\,\mathbf d - R^\top\mathbf t$ in the reference frame. Its depth is $z_0$ when $\lambda d_z - (R^\top\mathbf t)_z = z_0$
@@ -268,32 +375,44 @@ The LiDAR sweep nearest in time, de-skewed with the reference trajectory (Chapte
 ```{python}
 from recon3d import spires as SP
 
-sw = SP.Sweeps("kb04"); ts, TT = SP.tum(SP.seq_dir("kb04") / "processed/trajectory/gt-tum.txt")
-jj = int(np.argmin(np.abs(sw.t - fr[i]["t"]))); Pl = SP.deskew(sw[jj], ts, TT)["p"]; Pl = Pl[np.isfinite(Pl).all(1)]
-print(f"sweep {jj}, {abs(sw.t[jj] - fr[i]['t']) * 1e3:.0f} ms from the image, {len(Pl):,} returns")
-Y = Pl @ poses[i][:3, :3].T + poses[i][:3, 3]; Y = Y[Y[:, 2] > 0.5]
-uu = Kr[0, 0] * Y[:, 0] / Y[:, 2] + Kr[0, 2]; vv = Kr[1, 1] * Y[:, 1] / Y[:, 2] + Kr[1, 2]
+sw = SP.Sweeps("kb04")
+ts, TT = SP.tum(SP.seq_dir("kb04") / "processed/trajectory/gt-tum.txt")
+jj = int(np.argmin(np.abs(sw.t - fr[i]["t"])))
+Pl = SP.deskew(sw[jj], ts, TT)["p"]
+Pl = Pl[np.isfinite(Pl).all(1)]
+print(
+    f"sweep {jj}, {abs(sw.t[jj] - fr[i]['t']) * 1e3:.0f} ms from the image, {len(Pl):,}"
+    " returns"
+)
+Y = Pl @ poses[i][:3, :3].T + poses[i][:3, 3]
+Y = Y[Y[:, 2] > 0.5]
+uu = Kr[0, 0] * Y[:, 0] / Y[:, 2] + Kr[0, 2]
+vv = Kr[1, 1] * Y[:, 1] / Y[:, 2] + Kr[1, 2]
 ok = (uu >= -0.5) & (vv >= -0.5) & (uu < W - 0.5) & (vv < H - 0.5)
 ui, vi, zl = np.round(uu[ok]).astype(int), np.round(vv[ok]).astype(int), Y[ok, 2]
 
 def against_lidar(depth, keep):
-    m = keep[vi, ui]; rel = np.abs(depth[vi[m], ui[m]] - zl[m]) / zl[m]
+    m = keep[vi, ui]
+    rel = np.abs(depth[vi[m], ui[m]] - zl[m]) / zl[m]
     return m.sum(), np.median(rel), np.quantile(rel, 0.9)
 
 for n in (64, 192):
     zs_n, vol_n = (zs64, vol64) if n == 64 else sweep(n, srcs)
     if n == 192:
-        zs192, vol192 = zs_n, vol_n                       # kept for Step 6
+        zs192, vol192 = zs_n, vol_n  # kept for Step 6
     dn, sn = zs_n[vol_n.argmax(0)], vol_n.max(0)
     k, med, p90 = against_lidar(dn, sn >= 0.5)
-    print(f"{n:3d} planes: {k:,} LiDAR pixels at kept depths, relative error median {med:.3f}, 90th percentile {p90:.3f}")
+    print(
+        f"{n:3d} planes: {k:,} LiDAR pixels at kept depths, relative error median"
+        f" {med:.3f}, 90th percentile {p90:.3f}"
+    )
 ```
 
 If the best plane were always the nearest to the truth, the error would be spread evenly between 0 and half a step, and its median would be a quarter step: 2.2 % for 64 planes at 5.5 m, 0.7 % for 192. The measured medians are 4.3 % and 3.3 %, so the plane spacing is not what limits this depth map; tripling the planes removes only 1 percentage point. The lab's full-resolution sweep, with 192 planes and a refinement between them, reached 0.66 % against the LiDAR on its smoke run's 12 images, and 0.2 % on a synthetic plane (check V1, Section 34.5). The page does not test which of the differences (resolution, refinement, the image) accounts for the factor of 5; changing `F` to 2 is the first experiment to try.
 
 ## Step 6. Your turn: between the planes {#ch34-step-yours}
 
-The lab does not stop at the best plane. It fits a parabola through the scores of the best plane and its two neighbours, in inverse depth, and moves to the parabola's top: with scores $s_-, s_0, s_+$, the offset in plane steps is
+The lab does not stop at the best plane. It fits a parabola through the scores of the best plane and its two neighbours, in inverse depth, and moves to the parabola's top, a usual sub-pixel refinement in stereo [@szeliski2022computer, sec. 12.4.1]. With scores $s_-, s_0, s_+$, the offset in plane steps is
 
 $$\delta = \frac{s_- - s_+}{2\,(s_- - 2 s_0 + s_+)}, \qquad |\delta| \le \tfrac12,$$
 
@@ -303,12 +422,15 @@ Predict first: Step 5 found that tripling the planes removed only 1 percentage p
 
 ```python
 def refine(zs, vol):
-    inv = 1 / zs; step = inv[1] - inv[0]
-    b = vol.argmax(0); s0 = vol.max(0)
+    inv = 1 / zs
+    step = inv[1] - inv[0]
+    b = vol.argmax(0)
+    s0 = vol.max(0)
     lo = np.take_along_axis(vol, np.clip(b - 1, 0, len(zs) - 1)[None], 0)[0]
     hi = np.take_along_axis(vol, np.clip(b + 1, 0, len(zs) - 1)[None], 0)[0]
     den = lo - 2 * s0 + hi
-    off = ...                     # gap: the offset, 0 where it does not apply, clipped to +-0.5
+    # gap: the offset, 0 where it does not apply, clipped to +-0.5
+    off = ...
     return 1 / (inv[b] + off * step), s0
 
 for n, zs_n, vol_n in ((64, zs64, vol64), (192, zs192, vol192)):
@@ -321,19 +443,27 @@ for n, zs_n, vol_n in ((64, zs64, vol64), (192, zs192, vol192)):
 
 ```{python}
 def refine(zs, vol):
-    inv = 1 / zs; step = inv[1] - inv[0]
-    b = vol.argmax(0); s0 = vol.max(0)
+    inv = 1 / zs
+    step = inv[1] - inv[0]
+    b = vol.argmax(0)
+    s0 = vol.max(0)
     lo = np.take_along_axis(vol, np.clip(b - 1, 0, len(zs) - 1)[None], 0)[0]
     hi = np.take_along_axis(vol, np.clip(b + 1, 0, len(zs) - 1)[None], 0)[0]
     den = lo - 2 * s0 + hi
     use = (b > 0) & (b < len(zs) - 1) & (den < 0)
-    off = np.clip(np.where(use, 0.5 * (lo - hi) / np.where(use, den, -1.0), 0.0), -0.5, 0.5)
+    off = np.clip(
+        np.where(use, 0.5 * (lo - hi) / np.where(use, den, -1.0), 0.0), -0.5, 0.5
+    )
     return 1 / (inv[b] + off * step), s0
 
 for n, zs_n, vol_n in ((64, zs64, vol64), (192, zs192, vol192)):
     k_, med, p90 = against_lidar(zs_n[vol_n.argmax(0)], vol_n.max(0) >= 0.5)
-    dr, sr = refine(zs_n, vol_n); k2, med2, p902 = against_lidar(dr, sr >= 0.5)
-    print(f"{n:3d} planes: median {med:.3f} -> {med2:.3f} with the refinement, 90th percentile {p90:.3f} -> {p902:.3f} ({k2:,} LiDAR pixels)")
+    dr, sr = refine(zs_n, vol_n)
+    k2, med2, p902 = against_lidar(dr, sr >= 0.5)
+    print(
+        f"{n:3d} planes: median {med:.3f} -> {med2:.3f} with the refinement, 90th"
+        f" percentile {p90:.3f} -> {p902:.3f} ({k2:,} LiDAR pixels)"
+    )
 ```
 
 The refinement helps more than more planes do. With 64 planes it takes the median from 4.3 % to 3.2 %, slightly below the 3.3 % that 192 planes give without it; with 192 planes it reaches 2.8 %. The 90th percentile hardly moves at 192 planes (0.206 to 0.205): the large errors are wrong planes, not positions between planes, and a parabola cannot fix a wrong plane. The lab's full-resolution sweep with the same refinement reached 0.66 % on its smoke run, about four times better than 2.8 %, so the remaining difference is not the spacing of the planes.

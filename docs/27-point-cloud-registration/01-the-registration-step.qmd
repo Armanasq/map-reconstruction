@@ -8,7 +8,7 @@ subtitle: "Chapter 27 · Point-cloud registration"
 exec(open("../_setup.py").read())
 ```
 
-The hands-on page wrote point-to-plane ICP in about forty lines and showed that it agrees with Open3D on a sweep and a moved copy of it. Agreement on a moved copy is a weak test. A copy carries its own surfaces with it, and the motion is small, so code with a wrong Jacobian or an update that is not a rotation passes it, as measured below, and then fails on a pose far from the identity. This page takes the same forty lines and asks what a program built from them has to get right: the derivative where it is used, the coordinates it is fed, the normals it is given, the geometry it needs, and the upstream steps it silently depends on. Each claim is measured on the walk, and the experiments whose result went against the prediction are kept.
+The hands-on page wrote point-to-plane ICP in about forty lines and showed that it agrees with Open3D [@zhou2018open3d] on a sweep and a moved copy of it. Agreement on a moved copy is a weak test. A copy carries its own surfaces with it, and the motion is small, so code with a wrong Jacobian or an update that is not a rotation passes it, as measured below, and then fails on a pose far from the identity. This page takes the same forty lines and asks what a program built from them has to get right: the derivative where it is used, the coordinates it is fed, the normals it is given, the geometry it needs, and the upstream steps it silently depends on. Each claim is measured on the walk, and the experiments whose result went against the prediction are kept.
 
 Plumbing first: the same pair the hands-on page used in Step 6, the middle sweep of the walk and the sweep ten later (1 s), both de-skewed with the reference trajectory and written in their own LiDAR frame.
 
@@ -30,19 +30,31 @@ from concurrent.futures import ProcessPoolExecutor
 import json, time
 from pathlib import Path
 
-RG._init(); n_sw = len(RG._G["sw"]); i = n_sw // 2
-ps, Gs = RG.sweep(i); pt, Gt = RG.sweep(i + 10)
+RG._init()
+n_sw = len(RG._G["sw"])
+i = n_sw // 2
+ps, Gs = RG.sweep(i)
+pt, Gt = RG.sweep(i + 10)
 Sc, Tc = RG.cloud(ps, RG.VOX), RG.cloud(pt, RG.VOX)
 S, T = np.asarray(Sc.points), np.asarray(Tc.points)
-Tref = np.linalg.inv(Gt) @ Gs                          # reference motion from sweep i to sweep i + 10
+# reference motion from sweep i to sweep i + 10
+Tref = np.linalg.inv(Gt) @ Gs
 
-def Exp(x):                                            # (rotation vector, translation) -> 4 x 4
-    D = np.eye(4); D[:3, :3] = Rotation.from_rotvec(x[:3]).as_matrix(); D[:3, 3] = x[3:]
+# (rotation vector, translation) -> 4 x 4
+def Exp(x):
+    D = np.eye(4)
+    D[:3, :3] = Rotation.from_rotvec(x[:3]).as_matrix()
+    D[:3, 3] = x[3:]
     return D
 
-print(f"sweep {i}: {len(ps):,} returns, {len(S):,} after 0.2 m voxels; sweep {i + 10}: {len(T):,}")
-print(f"reference motion between them: {np.linalg.norm(Tref[:3, 3]):.2f} m, "
-      f"{np.degrees(np.linalg.norm(Rotation.from_matrix(Tref[:3, :3]).as_rotvec())):.2f} deg")
+print(
+    f"sweep {i}: {len(ps):,} returns, {len(S):,} after 0.2 m voxels; sweep {i + 10}:"
+    f" {len(T):,}"
+)
+print(
+    f"reference motion between them: {np.linalg.norm(Tref[:3, 3]):.2f} m, "
+    f"{np.degrees(np.linalg.norm(Rotation.from_matrix(Tref[:3, :3]).as_rotvec())):.2f} deg"
+)
 ```
 
 ## What one registration has to deliver {#ch27-eng-size}
@@ -55,15 +67,30 @@ rng_s = np.linalg.norm(S, axis=1)
 Wpts = S @ Gs[:3, :3].T + Gs[:3, 3]
 dist_walk = np.linalg.norm(RG._G["T"][:, :3, 3], axis=1)
 k2 = lab["K2"]
-print(f"sweeps in the walk: {n_sw:,} at 10 Hz -> 100 ms per sweep if registration keeps up with the sensor")
-print(f"range of the thinned points from the sensor: median {np.median(rng_s):.1f} m, largest {rng_s.max():.1f} m")
-print(f"the same points in the walk's frame: median {np.median(np.linalg.norm(Wpts, axis=1)):.1f} m, "
-      f"largest {np.linalg.norm(Wpts, axis=1).max():.1f} m from the origin; "
-      f"the sensor itself is {dist_walk.min():.0f} to {dist_walk.max():.0f} m from it over the walk")
-print(f"lab, Open3D point-to-plane from the reference start, one sweep apart: median {k2['median_t_m'] * 100:.1f} cm "
-      f"and {k2['median_r_deg']:.3f} deg from the reference")
+print(
+    f"sweeps in the walk: {n_sw:,} at 10 Hz -> 100 ms per sweep if registration keeps"
+    " up with the sensor"
+)
+print(
+    f"range of the thinned points from the sensor: median {np.median(rng_s):.1f} m,"
+    f" largest {rng_s.max():.1f} m"
+)
+print(
+    "the same points in the walk's frame: median"
+    f" {np.median(np.linalg.norm(Wpts, axis=1)):.1f} m, largest"
+    f" {np.linalg.norm(Wpts, axis=1).max():.1f} m from the origin; the sensor itself is"
+    f" {dist_walk.min():.0f} to {dist_walk.max():.0f} m from it over the walk"
+)
+print(
+    "lab, Open3D point-to-plane from the reference start, one sweep apart: median"
+    f" {k2['median_t_m'] * 100:.1f} cm and {k2['median_r_deg']:.3f} deg from the"
+    " reference"
+)
 for deg in (0.01, 0.05, 0.285):
-    print(f"a rotation error of {deg:5.3f} deg moves a point at {rng_s.max():.0f} m by {np.radians(deg) * rng_s.max() * 100:5.1f} cm")
+    print(
+        f"a rotation error of {deg:5.3f} deg moves a point at {rng_s.max():.0f} m by"
+        f" {np.radians(deg) * rng_s.max() * 100:5.1f} cm"
+    )
 ```
 
 Rotation is the quantity to watch. A translation error moves every point by the same few centimetres; a rotation error moves the far points most, and the lab's median disagreement with the reference, 0.285°, is 29 cm at the edge of a sweep. To keep the far points inside one 5 cm voxel of a map, a registration has to be right to about 0.05°. That is the precision this page asks of each design choice.
@@ -76,25 +103,46 @@ Time each part of the NumPy ICP alone on the real pair, started from the referen
 
 ```{python}
 t = {}
-t0 = time.perf_counter(); N = icp.normals(T); t["target normals (once)"] = time.perf_counter() - t0
-t0 = time.perf_counter(); tree = cKDTree(T); t["kd-tree build (once)"] = time.perf_counter() - t0
+t0 = time.perf_counter()
+N = icp.normals(T)
+t["target normals (once)"] = time.perf_counter() - t0
+t0 = time.perf_counter()
+tree = cKDTree(T)
+t["kd-tree build (once)"] = time.perf_counter() - t0
 S0 = S @ Tref[:3, :3].T + Tref[:3, 3]
-t0 = time.perf_counter(); d, j = tree.query(S0, distance_upper_bound=1.0); t["nearest neighbours (per iteration)"] = time.perf_counter() - t0
+t0 = time.perf_counter()
+d, j = tree.query(S0, distance_upper_bound=1.0)
+t["nearest neighbours (per iteration)"] = time.perf_counter() - t0
 ok = np.isfinite(d)
-t0 = time.perf_counter(); icp.p2l_step(S0[ok], T[j[ok]], N[j[ok]]); t["Jacobian and 6 x 6 solve (per iteration)"] = time.perf_counter() - t0
+t0 = time.perf_counter()
+icp.p2l_step(S0[ok], T[j[ok]], N[j[ok]])
+t["Jacobian and 6 x 6 solve (per iteration)"] = time.perf_counter() - t0
 for k_, v in t.items():
     print(f"{k_:42s} {v * 1000:7.1f} ms")
 q = S0[:2000]
-t0 = time.perf_counter(); jb = ((q[:, None, :] - T[None]) ** 2).sum(-1).argmin(1); t_brute = time.perf_counter() - t0   # <1>
-print(f"brute force for 2,000 points: same matches {np.array_equal(jb, tree.query(q)[1])}; "
-      f"for the whole sweep it would be {t_brute * len(S) / 2000 / t['nearest neighbours (per iteration)']:.0f} x the kd-tree query")
-t0 = time.perf_counter(); Xn, it_n = icp.icp_p2l(S, T, Tref); t_np = time.perf_counter() - t0
-t0 = time.perf_counter(); Xo = RG.local("p2l", Sc, Tc, Tref); t_o3 = time.perf_counter() - t0
-print(f"whole registration: NumPy {it_n} iterations, {t_np * 1000:.0f} ms; Open3D {t_o3 * 1000:.0f} ms (normals precomputed there)")
+t0 = time.perf_counter()
+jb = ((q[:, None, :] - T[None]) ** 2).sum(-1).argmin(1)
+t_brute = time.perf_counter() - t0  # <1>
+print(
+    "brute force for 2,000 points: same matches"
+    f" {np.array_equal(jb, tree.query(q)[1])}; for the whole sweep it would be"
+    f" {t_brute * len(S) / 2000 / t['nearest neighbours (per iteration)']:.0f} x the"
+    " kd-tree query"
+)
+t0 = time.perf_counter()
+Xn, it_n = icp.icp_p2l(S, T, Tref)
+t_np = time.perf_counter() - t0
+t0 = time.perf_counter()
+Xo = RG.local("p2l", Sc, Tc, Tref)
+t_o3 = time.perf_counter() - t0
+print(
+    f"whole registration: NumPy {it_n} iterations, {t_np * 1000:.0f} ms; Open3D"
+    f" {t_o3 * 1000:.0f} ms (normals precomputed there)"
+)
 ```
 1. Every source point against every target point: 2,000 x 13,504 squared distances. Its matches are the yardstick for the kd-tree's
 
-The normals cost more than everything else in a registration from a good start, because the NumPy version builds a 3 x 3 scatter matrix and an eigen-decomposition for every target point. The matching per iteration is the next largest; the Jacobian and the solve of a 6 x 6 system are a small share. A brute-force search gives the same matches and costs hundreds of times the kd-tree query, so the tree is not optional at this size. The design consequence is that normals and tree belong to the target cloud, built once when it arrives and never inside the iteration loop; a scan-to-map design pays for them once per map update instead of once per sweep. The NumPy normals alone take about the whole 100 ms budget. Open3D's registration, the same algorithm in compiled code with the normals computed beforehand, took less time than the NumPy one in every run of this cell, by a factor that varied widely between runs on a machine shared with other jobs.
+The normals cost more than everything else in a registration from a good start, because the NumPy version builds a 3 x 3 scatter matrix and an eigen-decomposition for every target point. The matching per iteration is the next largest; the Jacobian and the solve of a 6 x 6 system are a small share. A brute-force search gives the same matches and costs hundreds of times the query of a k-d tree [@bentley1975multidimensional], so the tree is not optional at this size. The design consequence is that normals and tree belong to the target cloud, built once when it arrives and never inside the iteration loop; a scan-to-map design pays for them once per map update instead of once per sweep. The NumPy normals alone take about the whole 100 ms budget. Open3D's registration, the same algorithm in compiled code with the normals computed beforehand, took less time than the NumPy one in every run of this cell, by a factor that varied widely between runs on a machine shared with other jobs.
 
 ## The Jacobian, checked where it is used {#ch27-eng-jacobian}
 
@@ -108,28 +156,52 @@ The test for a Jacobian on a Lie group compares it with the derivative it claims
 def resid(Tx, src, Q, Nq):
     return np.einsum("ij,ij->i", src @ Tx[:3, :3].T + Tx[:3, 3] - Q, Nq)
 
-def jac_right(Tx, src, Q, Nq):                         # as derived: moved points
-    s = src @ Tx[:3, :3].T + Tx[:3, 3]; return np.hstack([np.cross(s, Nq), Nq])
-def jac_sign(Tx, src, Q, Nq):                          # cross product the other way round
-    s = src @ Tx[:3, :3].T + Tx[:3, 3]; return np.hstack([np.cross(Nq, s), Nq])
-def jac_unmoved(Tx, src, Q, Nq):                       # source points before the estimate moves them
+def jac_right(Tx, src, Q, Nq):  # as derived: moved points
+    s = src @ Tx[:3, :3].T + Tx[:3, 3]
+    return np.hstack([np.cross(s, Nq), Nq])
+
+# cross product the other way round
+def jac_sign(Tx, src, Q, Nq):
+    s = src @ Tx[:3, :3].T + Tx[:3, 3]
+    return np.hstack([np.cross(Nq, s), Nq])
+
+# source points before the estimate moves them
+def jac_unmoved(Tx, src, Q, Nq):
     return np.hstack([np.cross(src, Nq), Nq])
-JACS = {"as derived": jac_right, "sign flipped": jac_sign, "unmoved points": jac_unmoved}
+
+JACS = {
+    "as derived": jac_right,
+    "sign flipped": jac_sign,
+    "unmoved points": jac_unmoved,
+}
 
 def fd_check(jac, Tx, src, Q, Nq, h=1e-6):
     J = np.zeros((len(src), 6))
     for k in range(6):
-        e = np.zeros(6); e[k] = h
-        J[:, k] = (resid(Exp(e) @ Tx, src, Q, Nq) - resid(Exp(-e) @ Tx, src, Q, Nq)) / (2 * h)   # <1>
+        e = np.zeros(6)
+        e[k] = h
+        J[:, k] = (resid(Exp(e) @ Tx, src, Q, Nq) - resid(Exp(-e) @ Tx, src, Q, Nq)) / (
+            2 * h
+        )  # <1>
     return np.abs(jac(Tx, src, Q, Nq) - J).max() / np.abs(J).max()
 
-Tw, Nw = T @ Gt[:3, :3].T + Gt[:3, 3], N @ Gt[:3, :3].T          # target and normals in the walk's frame
-cases = {"identity (source moved first)": (np.eye(4), S0, T, N),
-         "the pair's motion, 1.2 m": (Tref, S, T, N),
-         "scan-to-map pose, 58 m": (Gs, S, Tw, Nw)}
+# target and normals in the walk's frame
+Tw, Nw = T @ Gt[:3, :3].T + Gt[:3, 3], N @ Gt[:3, :3].T
+cases = {
+    "identity (source moved first)": (np.eye(4), S0, T, N),
+    "the pair's motion, 1.2 m": (Tref, S, T, N),
+    "scan-to-map pose, 58 m": (Gs, S, Tw, Nw),
+}
 for cname, (Tx, src, tg, nt) in cases.items():
-    dd, jj = cKDTree(tg).query(src @ Tx[:3, :3].T + Tx[:3, 3], distance_upper_bound=1.0); m = np.isfinite(dd)
-    print(f"{cname:30s}" + "".join(f"  {jn}: {fd_check(jf, Tx, src[m], tg[jj[m]], nt[jj[m]]):.1e}" for jn, jf in JACS.items()))
+    dd, jj = cKDTree(tg).query(src @ Tx[:3, :3].T + Tx[:3, 3], distance_upper_bound=1.0)
+    m = np.isfinite(dd)
+    print(
+        f"{cname:30s}"
+        + "".join(
+            f"  {jn}: {fd_check(jf, Tx, src[m], tg[jj[m]], nt[jj[m]]):.1e}"
+            for jn, jf in JACS.items()
+        )
+    )
 ```
 1. Central differences through `Exp` itself, so the check tests the Jacobian against the update that will actually be applied, not against a formula
 
@@ -141,43 +213,73 @@ What each mistake does to a registration, on the hands-on page's K1 test (a swee
 def icp_variant(src, tgt, Nt, T0, jac=jac_right, rigid=True, iters=60, tol=1e-6):
     tr, Tx = cKDTree(tgt), T0.copy()
     for it in range(iters):
-        s = src @ Tx[:3, :3].T + Tx[:3, 3]; dd, jj = tr.query(s, distance_upper_bound=1.0); m = np.isfinite(dd)
-        A = jac(Tx, src[m], tgt[jj[m]], Nt[jj[m]]); r = resid(Tx, src[m], tgt[jj[m]], Nt[jj[m]])
+        s = src @ Tx[:3, :3].T + Tx[:3, 3]
+        dd, jj = tr.query(s, distance_upper_bound=1.0)
+        m = np.isfinite(dd)
+        A = jac(Tx, src[m], tgt[jj[m]], Nt[jj[m]])
+        r = resid(Tx, src[m], tgt[jj[m]], Nt[jj[m]])
         x = np.linalg.solve(A.T @ A, -A.T @ r)
         if rigid:
             D = Exp(x)
-        else:                                                         # <1>
-            D = np.eye(4); w = x[:3]; D[:3, 3] = x[3:]
-            D[:3, :3] += np.array([[0, -w[2], w[1]], [w[2], 0, -w[0]], [-w[1], w[0], 0]])
+        else:  # <1>
+            D = np.eye(4)
+            w = x[:3]
+            D[:3, 3] = x[3:]
+            D[:3, :3] += np.array(
+                [[0, -w[2], w[1]], [w[2], 0, -w[0]], [-w[1], w[0], 0]]
+            )
         Tx = D @ Tx
         if np.linalg.norm(x) < tol:
             break
     return Tx, it + 1
 
-def err_proj(A, B):                                                   # <2>
-    D = np.linalg.inv(A) @ B; U, _, Vt = np.linalg.svd(D[:3, :3])
-    return np.linalg.norm(D[:3, 3]), np.degrees(np.linalg.norm(Rotation.from_matrix(U @ Vt).as_rotvec()))
+def err_proj(A, B):  # <2>
+    D = np.linalg.inv(A) @ B
+    U, _, Vt = np.linalg.svd(D[:3, :3])
+    return np.linalg.norm(D[:3, 3]), np.degrees(
+        np.linalg.norm(Rotation.from_matrix(U @ Vt).as_rotvec())
+    )
 
-p_mid, _ = RG.sweep(n_sw // 2); rng = np.random.default_rng(27)
-ax = np.array([.3, .2, .93]); ax /= np.linalg.norm(ax)
-Tk = Exp(np.r_[np.radians(3) * ax, [.24, -.15, .1]])
+p_mid, _ = RG.sweep(n_sw // 2)
+rng = np.random.default_rng(27)
+ax = np.array([0.3, 0.2, 0.93])
+ax /= np.linalg.norm(ax)
+Tk = Exp(np.r_[np.radians(3) * ax, [0.24, -0.15, 0.1]])
 k1_tgt = np.asarray(RG.cloud(p_mid + rng.normal(0, 0.01, p_mid.shape), RG.VOX).points)
-k1_src = np.asarray(RG.cloud((p_mid - Tk[:3, 3]) @ Tk[:3, :3] + rng.normal(0, 0.01, p_mid.shape), RG.VOX).points)
+k1_src = np.asarray(
+    RG.cloud(
+        (p_mid - Tk[:3, 3]) @ Tk[:3, :3] + rng.normal(0, 0.01, p_mid.shape), RG.VOX
+    ).points
+)
 k1_N = icp.normals(k1_tgt)
-X_s2m = icp_variant(S, Tw, Nw, Gs)[0]                                 # scan-to-map from the reference pose itself
-for name, kw in (("as derived", {}), ("sign flipped", dict(jac=jac_sign)), ("unmoved points", dict(jac=jac_unmoved)),
-                 ("I + [w]x update", dict(rigid=False))):
+# scan-to-map from the reference pose itself
+X_s2m = icp_variant(S, Tw, Nw, Gs)[0]
+for name, kw in (
+    ("as derived", {}),
+    ("sign flipped", dict(jac=jac_sign)),
+    ("unmoved points", dict(jac=jac_unmoved)),
+    ("I + [w]x update", dict(rigid=False)),
+):
     X, it = icp_variant(k1_src, k1_tgt, k1_N, np.eye(4), **kw)
-    e = err_proj(Tk, X); orth = np.abs(X[:3, :3].T @ X[:3, :3] - np.eye(3)).max()
+    e = err_proj(Tk, X)
+    orth = np.abs(X[:3, :3].T @ X[:3, :3] - np.eye(3)).max()
     k1 = "pass" if e[0] < 0.01 and e[1] < 0.1 else "FAIL"
-    Y, it2 = icp_variant(S, Tw, Nw, Exp(np.r_[0, 0, 0, .3, 0, 0]) @ Gs, **kw)
+    Y, it2 = icp_variant(S, Tw, Nw, Exp(np.r_[0, 0, 0, 0.3, 0, 0]) @ Gs, **kw)
     e2 = err_proj(X_s2m, Y)
-    print(f"{name:15s} K1: {it:2d} it, {e[0] * 1000:9.2f} mm {e[1]:8.4f} deg -> {k1}; |R'R - I| {orth:.0e}, det {np.linalg.det(X[:3, :3]):.5f}"
-          f" | scan-to-map: {it2:2d} it, {e2[0] * 100:8.2f} cm {e2[1]:7.3f} deg from the correct result")
+    print(
+        f"{name:15s} K1: {it:2d} it, {e[0] * 1000:9.2f} mm {e[1]:8.4f} deg -> {k1};"
+        f" |R'R - I| {orth:.0e}, det {np.linalg.det(X[:3, :3]):.5f} | scan-to-map:"
+        f" {it2:2d} it, {e2[0] * 100:8.2f} cm {e2[1]:7.3f} deg from the correct result"
+    )
     if not kw.get("rigid", True):
-        U_, _, Vt_ = np.linalg.svd(X[:3, :3]); far = k1_src[np.argmax(np.linalg.norm(k1_src, axis=1))]
-        print(f"{'':15s} its matrix moves the farthest source point ({np.linalg.norm(far):.0f} m) "
-              f"{np.linalg.norm(far @ (X[:3, :3] - U_ @ Vt_).T) * 100:.1f} cm away from where the nearest rotation puts it")
+        U_, _, Vt_ = np.linalg.svd(X[:3, :3])
+        far = k1_src[np.argmax(np.linalg.norm(k1_src, axis=1))]
+        print(
+            f"{'':15s} its matrix moves the farthest source point"
+            f" ({np.linalg.norm(far):.0f} m)"
+            f" {np.linalg.norm(far @ (X[:3, :3] - U_ @ Vt_).T) * 100:.1f} cm away from"
+            " where the nearest rotation puts it"
+        )
 ```
 1. The first-order rotation $I + [\boldsymbol\omega]_\times$, used as if it were one. It is not orthogonal, and the error compounds over iterations
 2. The error of a matrix that may not be a rotation: its nearest rotation (from the SVD) is compared, so the K1 numbers measure where the points went, not the matrix's defect
@@ -195,17 +297,27 @@ So the Jacobian test belongs at a pose far from the identity, and the result of 
 Each Jacobian row holds $\mathbf s_i\times\mathbf n_i$, which grows with the point's distance from the origin of the frame the problem is written in. The rotation columns of $A$ then dwarf the translation columns and the normal matrix $A^\top A$ is badly conditioned. Measured on the real pair, with the same correspondences written about three origins:
 
 ```{python}
-Sw0 = (S @ Gs[:3, :3].T + Gs[:3, 3]) + [0.3, 0, 0]             # source in the walk's frame, 0.3 m off
-dd, jj = cKDTree(Tw).query(Sw0, distance_upper_bound=1.0); m = np.isfinite(dd)
+# source in the walk's frame, 0.3 m off
+Sw0 = (S @ Gs[:3, :3].T + Gs[:3, 3]) + [0.3, 0, 0]
+dd, jj = cKDTree(Tw).query(Sw0, distance_upper_bound=1.0)
+m = np.isfinite(dd)
 P0, Q0, Nq0 = Sw0[m], Tw[jj[m]], Nw[jj[m]]
 
 def normal_matrix(P, Q, Nq, c):
-    A = np.hstack([np.cross(P - c, Nq), Nq]); r = np.einsum("ij,ij->i", P - Q, Nq)
+    A = np.hstack([np.cross(P - c, Nq), Nq])
+    r = np.einsum("ij,ij->i", P - Q, Nq)
     return A.T @ A, A.T @ r
 
-for name, c in (("walk's origin", np.zeros(3)), ("sensor", Gs[:3, 3]), ("centroid of the points", P0.mean(0))):
+for name, c in (
+    ("walk's origin", np.zeros(3)),
+    ("sensor", Gs[:3, 3]),
+    ("centroid of the points", P0.mean(0)),
+):
     H, g = normal_matrix(P0, Q0, Nq0, c)
-    print(f"about the {name:24s} ({np.linalg.norm(P0.mean(0) - c):5.1f} m from the centroid): cond(A'A) = {np.linalg.cond(H):.1e}")
+    print(
+        f"about the {name:24s} ({np.linalg.norm(P0.mean(0) - c):5.1f} m from the"
+        f" centroid): cond(A'A) = {np.linalg.cond(H):.1e}"
+    )
 ```
 
 The walk's frame costs a factor of about 200 in condition number over the sensor or the centroid. In double precision that is harmless: $10^5$ times $10^{-16}$ leaves eleven good digits. To find where it stops being harmless, shift the whole problem further from the origin, as a georeferenced frame would (UTM eastings are hundreds of kilometres), and run ICP to convergence with the update written about the origin and about the centroid:
@@ -214,25 +326,35 @@ The walk's frame costs a factor of about 200 in condition number over the sensor
 def icp_about(src, tgt, Nt, centred, iters=200, tol=1e-9):
     tr, X = cKDTree(tgt), src.copy()
     for it in range(iters):
-        dd, jj = tr.query(X, distance_upper_bound=1.0); m = np.isfinite(dd)
+        dd, jj = tr.query(X, distance_upper_bound=1.0)
+        m = np.isfinite(dd)
         c = X[m].mean(0) if centred else np.zeros(3)
         H, g = normal_matrix(X[m], tgt[jj[m]], Nt[jj[m]], c)
-        x = np.linalg.solve(H, -g); D = Exp(x)                                  # <1>
+        x = np.linalg.solve(H, -g)
+        D = Exp(x)  # <1>
         X = (X - c) @ D[:3, :3].T + D[:3, 3] + c
-        if np.linalg.norm(x[:3]) * 60 + np.linalg.norm(x[3:]) < tol:           # <2>
+        if np.linalg.norm(x[:3]) * 60 + np.linalg.norm(x[3:]) < tol:  # <2>
             break
     return X, it + 1
 
 X_local, _ = icp_about(Sw0, Tw, Nw, True)
 for off in (0.0, 1e3, 1e4, 1e5, 6.2e5):
-    o = np.array([off, 0.0, 0.0]); row = f"offset {off / 1000:5.0f} km:"
+    o = np.array([off, 0.0, 0.0])
+    row = f"offset {off / 1000:5.0f} km:"
     for centred in (False, True):
         try:
             X, its = icp_about(Sw0 + o, Tw + o, Nw, centred)
-            row += f"  {'centroid' if centred else 'origin  '} {its:3d} it, {np.abs(X - o - X_local).max() * 1000:7.4f} mm from the local result"
+            row += (
+                f"  {'centroid' if centred else 'origin  '} {its:3d} it,"
+                f" {np.abs(X - o - X_local).max() * 1000:7.4f} mm from the local result"
+            )
         except np.linalg.LinAlgError as ex:
             row += f"  {'centroid' if centred else 'origin  '} {ex}"
-    print(row + f" | float32 storage of the points rounds them by up to {np.abs((Sw0 + o).astype(np.float32) - (Sw0 + o)).max() * 1000:.3f} mm")
+    print(
+        row
+        + " | float32 storage of the points rounds them by up to"
+        f" {np.abs((Sw0 + o).astype(np.float32) - (Sw0 + o)).max() * 1000:.3f} mm"
+    )
 ```
 1. `np.linalg.solve` raises `LinAlgError` when the matrix is singular to working precision, which the cell catches and prints
 2. The same stopping rule in both versions: rotation times a 60 m lever arm plus translation, both in metres
@@ -248,12 +370,18 @@ The course's `icp.normals` takes the 20 nearest neighbours of each target point,
 ```{python}
 dist20 = cKDTree(T).query(T, 20)[0][:, -1]
 Nk, No = icp.normals(T), np.asarray(Tc.normals)
-hz = np.abs(No[:, 2]) > 0.9; tilted = hz & (np.abs(Nk[:, 2]) < 0.9)
+hz = np.abs(No[:, 2]) > 0.9
+tilted = hz & (np.abs(Nk[:, 2]) < 0.9)
 print(f"horizontal by Open3D's normals: {hz.sum():,} of {len(T):,} points")
-print(f"of those, k = 20 normals tilt more than 26 deg in {tilted.sum() / hz.sum():.0%}")
-print(f"distance to the 20th neighbour: {np.median(dist20[tilted]):.2f} m for the tilted ones, "
-      f"{np.median(dist20[hz & ~tilted]):.2f} m for the others; median range {np.median(np.linalg.norm(T[tilted], axis=1)):.0f} m "
-      f"against {np.median(np.linalg.norm(T[hz & ~tilted], axis=1)):.0f} m")
+print(
+    f"of those, k = 20 normals tilt more than 26 deg in {tilted.sum() / hz.sum():.0%}"
+)
+print(
+    f"distance to the 20th neighbour: {np.median(dist20[tilted]):.2f} m for the tilted"
+    f" ones, {np.median(dist20[hz & ~tilted]):.2f} m for the others; median range"
+    f" {np.median(np.linalg.norm(T[tilted], axis=1)):.0f} m against"
+    f" {np.median(np.linalg.norm(T[hz & ~tilted], axis=1)):.0f} m"
+)
 ```
 
 So a large part of the far ground gets a normal from a neighbourhood several metres wide. A capped neighbourhood has the opposite problem: far from the sensor it may hold only a few points, and the smallest eigenvector of the scatter of one or two points is arbitrary, of a handful noisy. Which matters for the answer?
@@ -261,81 +389,129 @@ So a large part of the far ground gets a normal from a neighbourhood several met
 The question can be answered on real pairs without the survey. Take 40 sources spread over the walk, register $i \to i{+}1$, $i{+}1 \to i{+}2$ and $i \to i{+}2$ from the reference start, and measure two things for each normal rule: the disagreement with the reference, and the triangle inconsistency of Section 27.3, the rotation of $T_{02}^{-1} T_{12} T_{01}$, which needs no reference at all. The same ICP code runs every time; only the target normals change. The predictions were written before the first run:
 
 ```{python}
-print("""N1  the median rotation disagreement with the reference at one sweep's separation differs by more than
+print(
+    """N1  the median rotation disagreement with the reference at one sweep's separation differs by more than
     0.05 deg between the uncapped k = 20 normals and the same normals capped at 1 m (direction not predicted)
-N2  the rule closer to the reference also has the smaller median triangle inconsistency in rotation""")
+N2  the rule closer to the reference also has the smaller median triangle inconsistency in rotation"""
+)
 
 def normals_capped(Q, k=20, rad=1.0, kmin=0):
-    dist, idx = cKDTree(Q).query(Q, k); inside = dist <= rad
-    cnt = inside.sum(1)[:, None]; mu = np.where(inside[:, :, None], Q[idx], 0.0).sum(1) / cnt
+    dist, idx = cKDTree(Q).query(Q, k)
+    inside = dist <= rad
+    cnt = inside.sum(1)[:, None]
+    mu = np.where(inside[:, :, None], Q[idx], 0.0).sum(1) / cnt
     Y = np.where(inside[:, :, None], Q[idx] - mu[:, None], 0.0)
     Nc = np.linalg.eigh(np.einsum("nki,nkj->nij", Y, Y))[1][:, :, 0]
     if kmin:
-        Nc[cnt[:, 0] < kmin] = np.nan                                  # <1>
+        Nc[cnt[:, 0] < kmin] = np.nan  # <1>
     return Nc
 
 def icp_n(src, tgt, Nt, T0, iters=100, tol=1e-6, rel_rms=None):
-    good = np.isfinite(Nt[:, 0]); tgt, Nt = tgt[good], Nt[good]
+    good = np.isfinite(Nt[:, 0])
+    tgt, Nt = tgt[good], Nt[good]
     tr, Tx, prev = cKDTree(tgt), T0.copy(), None
     for it in range(iters):
-        s = src @ Tx[:3, :3].T + Tx[:3, 3]; dd, jj = tr.query(s, distance_upper_bound=1.0); m = np.isfinite(dd)
-        r = np.einsum("ij,ij->i", s[m] - tgt[jj[m]], Nt[jj[m]]); rms = np.sqrt(np.mean(r ** 2))
-        if rel_rms is not None and prev is not None and abs(prev - rms) / prev < rel_rms:
-            break                                                      # <2>
+        s = src @ Tx[:3, :3].T + Tx[:3, 3]
+        dd, jj = tr.query(s, distance_upper_bound=1.0)
+        m = np.isfinite(dd)
+        r = np.einsum("ij,ij->i", s[m] - tgt[jj[m]], Nt[jj[m]])
+        rms = np.sqrt(np.mean(r**2))
+        if (
+            rel_rms is not None
+            and prev is not None
+            and abs(prev - rms) / prev < rel_rms
+        ):
+            break  # <2>
         prev = rms
         A = np.hstack([np.cross(s[m], Nt[jj[m]]), Nt[jj[m]]])
-        x = np.linalg.solve(A.T @ A, -A.T @ r); Tx = Exp(x) @ Tx
+        x = np.linalg.solve(A.T @ A, -A.T @ r)
+        Tx = Exp(x) @ Tx
         if rel_rms is None and np.linalg.norm(x) < tol:
             break
     return Tx, it + 1
 
-def sweep_raw(j):                                                      # <3>
-    a = RG._G["sw"][j]; a = a[~SP.dual_duplicate_mask(a)]
+def sweep_raw(j):  # <3>
+    a = RG._G["sw"][j]
+    a = a[~SP.dual_duplicate_mask(a)]
     dsk = SP.deskew(a, RG._G["ts"], RG._G["T"], single_pose=True)
     G = SP.interp(RG._G["ts"], RG._G["T"], [np.median(dsk["t"])])[0] @ SP.T_BASE_LIDAR
     Gi = np.linalg.inv(G)
     return dsk["p"] @ Gi[:3, :3].T + Gi[:3, 3]
 
-RULES = {"k = 20, uncapped (course)": icp.normals, "k <= 20 within 1 m": normals_capped,
-         "within 1 m, at least 10": lambda Q: normals_capped(Q, kmin=10), "Open3D's (lab)": None}
+RULES = {
+    "k = 20, uncapped (course)": icp.normals,
+    "k <= 20 within 1 m": normals_capped,
+    "within 1 m, at least 10": lambda Q: normals_capped(Q, kmin=10),
+    "Open3D's (lab)": None,
+}
 
 def pair_job(i0):
     sw = [RG.sweep(i0 + k) for k in (0, 1, 2, 10)]
     if any(s[0] is None for s in sw):
         return None
-    cl = [RG.cloud(s[0], RG.VOX) for s in sw]; C = [np.asarray(c.points) for c in cl]
+    cl = [RG.cloud(s[0], RG.VOX) for s in sw]
+    C = [np.asarray(c.points) for c in cl]
     rel = lambda a, b: np.linalg.inv(sw[b][1]) @ sw[a][1]
-    out = dict(travel=float(np.linalg.norm(rel(0, 1)[:3, 3])),
-               turn=float(np.degrees(np.linalg.norm(Rotation.from_matrix(rel(0, 1)[:3, :3]).as_rotvec()))))
+    out = dict(
+        travel=float(np.linalg.norm(rel(0, 1)[:3, 3])),
+        turn=float(
+            np.degrees(
+                np.linalg.norm(Rotation.from_matrix(rel(0, 1)[:3, :3]).as_rotvec())
+            )
+        ),
+    )
     for name, f in RULES.items():
         Nb = {b: np.asarray(cl[b].normals) if f is None else f(C[b]) for b in (1, 2, 3)}
-        T01 = icp_n(C[0], C[1], Nb[1], rel(0, 1))[0]; T12 = icp_n(C[1], C[2], Nb[2], rel(1, 2))[0]
+        T01 = icp_n(C[0], C[1], Nb[1], rel(0, 1))[0]
+        T12 = icp_n(C[1], C[2], Nb[2], rel(1, 2))[0]
         T02 = icp_n(C[0], C[2], Nb[2], rel(0, 2))[0]
         out[name] = (RG.err(rel(0, 1), T01), RG.err(T02, T12 @ T01))
         if name.startswith("k = 20"):
             T01_loose, it_loose = icp_n(C[0], C[1], Nb[1], rel(0, 1), rel_rms=1e-3)
-            out["stop"] = (RG.err(T01, T01_loose), icp_n(C[0], C[1], Nb[1], rel(0, 1))[1], it_loose)
+            out["stop"] = (
+                RG.err(T01, T01_loose),
+                icp_n(C[0], C[1], Nb[1], rel(0, 1))[1],
+                it_loose,
+            )
             T0k = icp_n(C[0], C[3], Nb[3], rel(0, 3))[0]
-            R0, R1, R10 = (np.asarray(RG.cloud(sweep_raw(i0 + k), RG.VOX).points) for k in (0, 1, 10))
+            R0, R1, R10 = (
+                np.asarray(RG.cloud(sweep_raw(i0 + k), RG.VOX).points)
+                for k in (0, 1, 10)
+            )
             out["raw1"] = RG.err(T01, icp_n(R0, R1, icp.normals(R1), rel(0, 1))[0])
             out["raw10"] = RG.err(T0k, icp_n(R0, R10, icp.normals(R10), rel(0, 3))[0])
     return out
 
 sources = [int(x) for x in np.linspace(200, n_sw - 300, 40)]
-with ProcessPoolExecutor(8, initializer=RG._init) as pool:                # <4>
+with ProcessPoolExecutor(8, initializer=RG._init) as pool:  # <4>
     rows = [r for r in pool.map(pair_job, sources) if r is not None]
 print(f"{len(rows)} triples registered")
 med = {}
 for name in RULES:
-    a = np.array([r[name][0] for r in rows]); b = np.array([r[name][1] for r in rows])
+    a = np.array([r[name][0] for r in rows])
+    b = np.array([r[name][1] for r in rows])
     med[name] = (np.median(a[:, 1]), np.median(b[:, 1]))
-    print(f"{name:27s} vs reference {np.median(a[:, 0]) * 100:4.2f} cm {np.median(a[:, 1]):.3f} deg | "
-          f"triangle {np.median(b[:, 0]) * 100:4.2f} cm {np.median(b[:, 1]):.3f} deg")
+    print(
+        f"{name:27s} vs reference {np.median(a[:, 0]) * 100:4.2f} cm"
+        f" {np.median(a[:, 1]):.3f} deg | triangle {np.median(b[:, 0]) * 100:4.2f} cm"
+        f" {np.median(b[:, 1]):.3f} deg"
+    )
 u_, c_ = med["k = 20, uncapped (course)"], med["k <= 20 within 1 m"]
-print(f"N1: difference {abs(u_[0] - c_[0]):.3f} deg ->", "held" if abs(u_[0] - c_[0]) > 0.05 else "FAILED")
+print(
+    f"N1: difference {abs(u_[0] - c_[0]):.3f} deg ->",
+    "held" if abs(u_[0] - c_[0]) > 0.05 else "FAILED",
+)
 print("N2:", "held" if (u_[0] < c_[0]) == (u_[1] < c_[1]) else "FAILED")
-print(f"cause test (few neighbours): capped with at least 10 is {abs(med['within 1 m, at least 10'][0] - u_[0]):.3f} deg from the uncapped value ->",
-      "supported" if abs(med['within 1 m, at least 10'][0] - u_[0]) <= 0.03 else ("refuted" if med['within 1 m, at least 10'][0] > 0.25 else "undecided"))
+print(
+    "cause test (few neighbours): capped with at least 10 is"
+    f" {abs(med['within 1 m, at least 10'][0] - u_[0]):.3f} deg from the uncapped"
+    " value ->",
+    (
+        "supported"
+        if abs(med['within 1 m, at least 10'][0] - u_[0]) <= 0.03
+        else ("refuted" if med['within 1 m, at least 10'][0] > 0.25 else "undecided")
+    ),
+)
 ```
 1. Target points with fewer than 10 neighbours within 1 m get no normal and take no part in the matching
 2. A stopping rule on the cost instead of the step, used two sections down
@@ -352,7 +528,9 @@ for name, col in zip(RULES, ("#257de0", "#f47230", "#00b894", "#4a4741")):
         ax_.plot(np.arange(1, len(v) + 1) / len(v), v, c=col, label=name)
 axs[0].set(xlabel="share of pairs", ylabel="rotation vs reference (deg)")
 axs[1].set(xlabel="share of pairs", ylabel="triangle inconsistency (deg)")
-axs[0].legend(fontsize=7); plt.tight_layout(); plt.show()
+axs[0].legend(fontsize=7)
+plt.tight_layout()
+plt.show()
 ```
 
 N1 held: the two rules differ by 0.154°, and the uncapped rule is the better one, 0.137° from the reference against 0.291°. N2 held: the uncapped rule is also the more self-consistent, with a triangle of 0.108° against 0.252°. The third row is a cause test, with its rule written before it ran: if dropping the target points with fewer than 10 neighbours within 1 m brings the capped rule within 0.03° of the uncapped one, the few-neighbour points are the cause of the gap. It lands 0.019° away, so the sparse capped neighbourhoods are the cause. Open3D's own normals, the lab's, behave like the capped rule: 0.320° from the reference and a triangle of 0.345°. The figure shows that the gap is not a few bad pairs: the two rules without the count limit are worse across the whole distribution, and their triangles have a long tail that the other two do not.
@@ -363,71 +541,118 @@ The tilted far-ground normals of the uncapped rule did not hurt here. Why a norm
 
 ## A limit: how much vertical structure point-to-plane needs {#ch27-eng-limit}
 
-Point-to-plane constrains a direction only through normals that have a component along it. On flat ground alone, horizontal translation and rotation about the vertical change no residual, and Section 27.3 named this degeneracy. Keble is not a corridor, and the lab found that the smallest eigenvalue of the information predicts failures only weakly. Gelfand et al. (2003) read the eigen-decomposition of the same 6 x 6 matrix to choose the points that constrain its weakest directions. Here, construct the limit instead: keep the horizontal surfaces of a real sweep and only a share $f$ of the rest, register the K1 copy (0.3 m and 3° away, 1 cm noise, 10 noise seeds per $f$), and watch the error along the weakest direction. The target normals are computed on the whole target before thinning, so that a wall point keeps the normal of its wall, with both rules of the previous section that did well on real pairs: the course's uncapped $k = 20$ and the capped rule with at least 10 neighbours.
+Point-to-plane constrains a direction only through normals that have a component along it. On flat ground alone, horizontal translation and rotation about the vertical change no residual, and Section 27.3 named this degeneracy. Keble is not a corridor, and the lab found that the smallest eigenvalue of the information predicts failures only weakly. @gelfand2003geometrically [secs. 2.2 and 3] read the eigen-decomposition of the same 6 x 6 matrix to choose the points that constrain its weakest directions. Here, construct the limit instead: keep the horizontal surfaces of a real sweep and only a share $f$ of the rest, register the K1 copy (0.3 m and 3° away, 1 cm noise, 10 noise seeds per $f$), and watch the error along the weakest direction. The target normals are computed on the whole target before thinning, so that a wall point keeps the normal of its wall, with both rules of the previous section that did well on real pairs: the course's uncapped $k = 20$ and the capped rule with at least 10 neighbours.
 
 ```{python}
-print("""Predictions, written before the first run:
+print(
+    """Predictions, written before the first run:
 L1  f = 0 (horizontal surfaces only): median translation error > 5 cm (the start is 0.3 m off)
 L2  median translation error < 1 cm for every f >= 0.01
 L3  over the 10 seeds, the spread of the error along the weakest eigenvector of the translation block is within a
-    factor 3 of the Cramer-Rao standard deviation sigma / sqrt(lambda_min) at the result""")
+    factor 3 of the Cramer-Rao standard deviation sigma / sqrt(lambda_min) at the result"""
+)
 
 def icp_info(src, tgt, Nt, iters=100, tol=1e-7):
-    good = np.isfinite(Nt[:, 0]); tgt, Nt = tgt[good], Nt[good]
+    good = np.isfinite(Nt[:, 0])
+    tgt, Nt = tgt[good], Nt[good]
     tr, Tx = cKDTree(tgt), np.eye(4)
     for it in range(iters):
-        s = src @ Tx[:3, :3].T + Tx[:3, 3]; dd, jj = tr.query(s, distance_upper_bound=1.0); m = np.isfinite(dd)
-        r = np.einsum("ij,ij->i", s[m] - tgt[jj[m]], Nt[jj[m]]); A = np.hstack([np.cross(s[m], Nt[jj[m]]), Nt[jj[m]]])
-        x = np.linalg.solve(A.T @ A, -A.T @ r); Tx = Exp(x) @ Tx
+        s = src @ Tx[:3, :3].T + Tx[:3, 3]
+        dd, jj = tr.query(s, distance_upper_bound=1.0)
+        m = np.isfinite(dd)
+        r = np.einsum("ij,ij->i", s[m] - tgt[jj[m]], Nt[jj[m]])
+        A = np.hstack([np.cross(s[m], Nt[jj[m]]), Nt[jj[m]]])
+        x = np.linalg.solve(A.T @ A, -A.T @ r)
+        Tx = Exp(x) @ Tx
         if np.linalg.norm(x) < tol:
             break
     return Tx, A, r
 
 limit = {}
-for rule, nf in (("k = 20 (course)", icp.normals), ("within 1 m, at least 10", lambda Q: normals_capped(Q, kmin=10))):
+for rule, nf in (
+    ("k = 20 (course)", icp.normals),
+    ("within 1 m, at least 10", lambda Q: normals_capped(Q, kmin=10)),
+):
     for f in (0.0, 0.003, 0.01, 0.03, 0.1, 1.0):
         E, CR, Wd, nv = [], [], [], []
         for seed in range(10):
             rng = np.random.default_rng(100 + seed)
-            cs = RG.cloud((p_mid - Tk[:3, 3]) @ Tk[:3, :3] + rng.normal(0, 0.01, p_mid.shape), RG.VOX)
+            cs = RG.cloud(
+                (p_mid - Tk[:3, 3]) @ Tk[:3, :3] + rng.normal(0, 0.01, p_mid.shape),
+                RG.VOX,
+            )
             ct = RG.cloud(p_mid + rng.normal(0, 0.01, p_mid.shape), RG.VOX)
             Sl, Tl = np.asarray(cs.points), np.asarray(ct.points)
-            hs, ht = np.abs(np.asarray(cs.normals)[:, 2]) > 0.9, np.abs(np.asarray(ct.normals)[:, 2]) > 0.9
-            ks, kt = hs | (rng.random(len(Sl)) < f), ht | (rng.random(len(Tl)) < f)            # <1>
+            hs, ht = (
+                np.abs(np.asarray(cs.normals)[:, 2]) > 0.9,
+                np.abs(np.asarray(ct.normals)[:, 2]) > 0.9,
+            )
+            ks, kt = hs | (rng.random(len(Sl)) < f), ht | (
+                rng.random(len(Tl)) < f
+            )  # <1>
             X, A, r = icp_info(Sl[ks], Tl[kt], nf(Tl)[kt])
-            e = (np.linalg.inv(Tk) @ X)[:3, 3]; w, V = np.linalg.eigh((A.T @ A)[3:, 3:])
-            E.append(np.linalg.norm(e)); CR.append(np.sqrt(np.mean(r ** 2)) / np.sqrt(w[0]))
-            Wd.append(V[:, 0] @ e); nv.append(int((~hs[ks]).sum()))
+            e = (np.linalg.inv(Tk) @ X)[:3, 3]
+            w, V = np.linalg.eigh((A.T @ A)[3:, 3:])
+            E.append(np.linalg.norm(e))
+            CR.append(np.sqrt(np.mean(r**2)) / np.sqrt(w[0]))
+            Wd.append(V[:, 0] @ e)
+            nv.append(int((~hs[ks]).sum()))
         limit[rule, f] = (np.median(E), np.std(Wd) / np.median(CR))
-        print(f"{rule:24s} f = {f:5.3f}: {np.median(nv):5.0f} non-horizontal source points, error median {np.median(E) * 100:5.2f} cm "
-              f"(largest {np.max(E) * 100:4.2f}), Cramer-Rao sd {np.median(CR) * 1000:4.2f} mm, spread along the weak direction "
-              f"{np.std(Wd) * 1000:5.2f} mm, ratio {np.std(Wd) / np.median(CR):.1f}")
+        print(
+            f"{rule:24s} f = {f:5.3f}: {np.median(nv):5.0f} non-horizontal source"
+            f" points, error median {np.median(E) * 100:5.2f} cm (largest"
+            f" {np.max(E) * 100:4.2f}), Cramer-Rao sd {np.median(CR) * 1000:4.2f} mm,"
+            f" spread along the weak direction {np.std(Wd) * 1000:5.2f} mm, ratio"
+            f" {np.std(Wd) / np.median(CR):.1f}"
+        )
     L = {f: v for (r_, f), v in limit.items() if r_ == rule}
-    print(f"{rule}: L1", "held" if L[0.0][0] > 0.05 else "FAILED",
-          "| L2", "held" if all(L[f][0] < 0.01 for f in L if f >= 0.01) else "FAILED at f = " + ", ".join(str(f) for f in L if f >= 0.01 and L[f][0] >= 0.01),
-          "| L3", "held" if all(L[f][1] <= 3 for f in L) else "FAILED at f = " + ", ".join(str(f) for f in L if L[f][1] > 3))
+    print(
+        f"{rule}: L1",
+        "held" if L[0.0][0] > 0.05 else "FAILED",
+        "| L2",
+        (
+            "held"
+            if all(L[f][0] < 0.01 for f in L if f >= 0.01)
+            else "FAILED at f = "
+            + ", ".join(str(f) for f in L if f >= 0.01 and L[f][0] >= 0.01)
+        ),
+        "| L3",
+        (
+            "held"
+            if all(L[f][1] <= 3 for f in L)
+            else "FAILED at f = " + ", ".join(str(f) for f in L if L[f][1] > 3)
+        ),
+    )
 ```
 1. Source and target are thinned with independent draws, as two real sweeps would see different parts of a wall
 
 L1 failed for both rules: with no wall at all, ICP recovers the 0.3 m motion to 2.5 mm with the course's normals and to 1.2 cm with the capped ones. A first run of this experiment in a scratch script, with the course's normals computed after thinning, failed L1 too. The test for why, with its rule written before it ran: if the points of the horizontal set whose normals tilt by more than about 8° ($|n_z| < 0.99$) supply more than half of the information along the weakest direction, the tilt of the ground is the constraint.
 
 ```{python}
-for rule, Nm in (("k = 20 (course)", icp.normals(T)), ("within 1 m, at least 10", normals_capped(T, kmin=10))):
-    fin = np.isfinite(Nm[:, 0]); Nh = Nm[fin & (np.abs(Nm[:, 2]) > 0.9)]
-    wv, Vv = np.linalg.eigh(Nh.T @ Nh); v_weak = Vv[:, 0]
+for rule, Nm in (
+    ("k = 20 (course)", icp.normals(T)),
+    ("within 1 m, at least 10", normals_capped(T, kmin=10)),
+):
+    fin = np.isfinite(Nm[:, 0])
+    Nh = Nm[fin & (np.abs(Nm[:, 2]) > 0.9)]
+    wv, Vv = np.linalg.eigh(Nh.T @ Nh)
+    v_weak = Vv[:, 0]
     part = np.abs(Nh[:, 2]) < 0.99
     share = ((Nh[part] @ v_weak) ** 2).sum() / wv[0]
-    print(f"{rule}: {len(Nh):,} horizontal points, {part.mean():.0%} of them with |n_z| < 0.99, median tilt "
-          f"{np.degrees(np.arccos(np.median(np.abs(Nh[:, 2])))):.1f} deg; information per point along the weakest direction "
-          f"{wv[0] / len(Nh):.4f} (a wall point facing it gives 1); share from the tilted ones {share:.0%} -> "
-          f"{'supported' if share > 0.5 else 'not supported'}")
+    print(
+        f"{rule}: {len(Nh):,} horizontal points, {part.mean():.0%} of them with |n_z| <"
+        f" 0.99, median tilt {np.degrees(np.arccos(np.median(np.abs(Nh[:, 2])))):.1f}"
+        f" deg; information per point along the weakest direction {wv[0] / len(Nh):.4f}"
+        f" (a wall point facing it gives 1); share from the tilted ones {share:.0%} ->"
+        f" {'supported' if share > 0.5 else 'not supported'}"
+    )
 ```
 
 The tilted part of the ground supplies 75 % and 58 % of that information for the two rules, so the rule calls tilt the constraint. Lawns that slope, kerbs, steps and the camber of paths give the "horizontal" set enough horizontal normal to pin the motion, although along the weakest direction one wall point facing it is worth hundreds of ground points. True degeneracy needs a flatter world than this college; the walk gives no case of it, and this page did not construct one.
 
 The other two predictions split by normal rule. With the course's normals L2 and L3 held: the error stays below half a centimetre at every share, and the spread along the weak direction stays within 2.3 times the Cramér-Rao value. With the capped rule both failed. Its median error is above a centimetre at shares of 1 % and 3 %, the spread is about four times the Cramér-Rao value at shares of 1 to 10 %, and even with every wall kept it ends 0.77 cm from the known motion, where the course's normals end 0.04 cm from it. The same rule did nearly as well as the course's on the 40 real pairs, so the moved-copy test is sensitive to something the real pairs are not. The cause was not tested. One candidate: the capped rule removes the target points that lack 10 neighbours, while their counterparts in the source stay and find some other target point within 1 m.
 
-What the experiment says about the method is narrower than the question it set out with. It did not find the amount of wall point-to-plane needs, because the ground of Keble alone was enough. It found that the Cramér-Rao spread $\sigma/\sqrt{\lambda_{\min}}$ from the Hessian can be four times too small once the correspondences are imperfect. That covariance assumes the matches are right; Censi (2007) derives one that includes the correspondence step.
+What the experiment says about the method is narrower than the question it set out with. It did not find the amount of wall point-to-plane needs, because the ground of Keble alone was enough. It found that the Cramér-Rao spread $\sigma/\sqrt{\lambda_{\min}}$ from the Hessian can be four times too small once the correspondences are imperfect. That covariance assumes the matches are right. @censi2007accurate also finds the bound too optimistic for matching one scan to another (p. 3168), and derives a covariance from the cost function that ICP minimises, in which one measurement may serve in several correspondences.
 
 ## How de-skewing reaches the registration {#ch27-eng-deskew}
 
@@ -436,13 +661,26 @@ The lab registers sweeps de-skewed with the reference trajectory, so it measures
 ```{python}
 for key, lab_ in (("raw1", "one sweep apart"), ("raw10", "ten sweeps apart")):
     a = np.array([r[key] for r in rows])
-    print(f"{lab_:16s}: without de-skewing the result moves a median {np.median(a[:, 0]) * 100:.1f} cm and {np.median(a[:, 1]):.2f} deg "
-          f"(90th percentile {np.percentile(a[:, 0], 90) * 100:.1f} cm, {np.percentile(a[:, 1], 90):.2f} deg)")
-a1 = np.array([r["raw1"] for r in rows]); spd = np.array([r["travel"] for r in rows]) / 0.1; trn = np.array([r["turn"] for r in rows]) / 0.1
+    print(
+        f"{lab_:16s}: without de-skewing the result moves a median"
+        f" {np.median(a[:, 0]) * 100:.1f} cm and {np.median(a[:, 1]):.2f} deg (90th"
+        f" percentile {np.percentile(a[:, 0], 90) * 100:.1f} cm,"
+        f" {np.percentile(a[:, 1], 90):.2f} deg)"
+    )
+a1 = np.array([r["raw1"] for r in rows])
+spd = np.array([r["travel"] for r in rows]) / 0.1
+trn = np.array([r["turn"] for r in rows]) / 0.1
 from scipy.stats import spearmanr
-print(f"walking speed median {np.median(spd):.2f} m/s, turning rate median {np.median(trn):.1f} deg/s")
-print(f"rank correlation of the translation change with speed {spearmanr(a1[:, 0], spd)[0]:+.2f}, "
-      f"of the rotation change with turning rate {spearmanr(a1[:, 1], trn)[0]:+.2f}")
+
+print(
+    f"walking speed median {np.median(spd):.2f} m/s, turning rate median"
+    f" {np.median(trn):.1f} deg/s"
+)
+print(
+    "rank correlation of the translation change with speed"
+    f" {spearmanr(a1[:, 0], spd)[0]:+.2f}, of the rotation change with turning rate"
+    f" {spearmanr(a1[:, 1], trn)[0]:+.2f}"
+)
 ```
 
 The prediction failed on both counts. Without de-skewing, a registration of two sweeps 0.1 s apart moves by a median 6.1 cm and 0.25°, three times the lab's translation disagreement with the reference and close to its rotation disagreement, and ten sweeps apart the median is the same. The distortion does not cancel. Why not was not tested. The size of the change does not follow the walking speed or the turning rate of the pair (rank correlations +0.01 and +0.07), so it is not simply proportional to how fast the sensor moved; candidates left open are a velocity that changes within the 0.1 s, the sweep's seam, and different parts of the scene seen at different times in the two sweeps.
@@ -451,13 +689,21 @@ For the system this is the number that matters: the registration step cannot be 
 
 ## When to stop {#ch27-eng-stop}
 
-The NumPy ICP stops when the step falls below $10^{-6}$. Many implementations stop instead when the cost stops falling, for instance when the RMS residual changes by less than 0.1 % between iterations, which looks reasonable and is cheaper to explain. On the same 40 pairs, one sweep apart, from the reference start:
+The NumPy ICP stops when the step falls below $10^{-6}$. Open3D stops instead when the matched share and the RMS residual stop changing [@open3d-docs]. A rule of that kind, for instance a change of the RMS residual below 0.1 % between iterations, looks reasonable and is cheaper to explain. On the same 40 pairs, one sweep apart, from the reference start:
 
 ```{python}
-st = np.array([r["stop"][0] for r in rows]); it_step = [r["stop"][1] for r in rows]; it_rms = [r["stop"][2] for r in rows]
-print(f"iterations: step rule median {np.median(it_step):.0f}, RMS rule median {np.median(it_rms):.0f}")
-print(f"RMS rule against the step rule: median {np.median(st[:, 0]) * 1000:.2f} mm and {np.median(st[:, 1]):.4f} deg, "
-      f"largest {st[:, 0].max() * 1000:.1f} mm and {st[:, 1].max():.3f} deg")
+st = np.array([r["stop"][0] for r in rows])
+it_step = [r["stop"][1] for r in rows]
+it_rms = [r["stop"][2] for r in rows]
+print(
+    f"iterations: step rule median {np.median(it_step):.0f}, RMS rule median"
+    f" {np.median(it_rms):.0f}"
+)
+print(
+    f"RMS rule against the step rule: median {np.median(st[:, 0]) * 1000:.2f} mm and"
+    f" {np.median(st[:, 1]):.4f} deg, largest {st[:, 0].max() * 1000:.1f} mm and"
+    f" {st[:, 1].max():.3f} deg"
+)
 ```
 
 The prediction written for this, that the cost rule changes the result by a median below 1 mm, held, and the cost rule halves the iterations. The largest changes are 3.3 mm and 0.111°, and 0.111° is more than twice the 0.05° the first section asked of a registration. A median hides them. A cost rule stops when the cost is flat, and a flat cost does not say the pose has stopped moving; whether the remaining error lies along the weakest direction of the information was not measured here, nor how the rule behaves from a start far from the answer. The step rule measures the quantity the requirement is written in, and costs a few more iterations.
@@ -468,32 +714,48 @@ The checks of this page as tests a repository would keep. Each answer comes from
 
 ```{python}
 def test_jacobian_by_finite_differences_away_from_identity():
-    dd, jj = cKDTree(Tw).query(S @ Gs[:3, :3].T + Gs[:3, 3], distance_upper_bound=1.0); m = np.isfinite(dd)
+    dd, jj = cKDTree(Tw).query(S @ Gs[:3, :3].T + Gs[:3, 3], distance_upper_bound=1.0)
+    m = np.isfinite(dd)
     assert fd_check(jac_right, Gs, S[m], Tw[jj[m]], Nw[jj[m]]) < 1e-6
-    assert fd_check(jac_unmoved, Gs, S[m], Tw[jj[m]], Nw[jj[m]]) > 1e-3        # the test can fail
+    # the test can fail
+    assert fd_check(jac_unmoved, Gs, S[m], Tw[jj[m]], Nw[jj[m]]) > 1e-3
 
 def test_known_transform_recovered_exactly_without_noise():
-    tgt = S @ Tk[:3, :3].T + Tk[:3, 3]                              # the same points, moved: exact correspondences exist
+    # the same points, moved: exact correspondences exist
+    tgt = S @ Tk[:3, :3].T + Tk[:3, 3]
     X, _ = icp.icp_p2l(S, tgt, np.eye(4), iters=100, tol=1e-12)
     e = RG.err(Tk, X)
     assert e[0] < 1e-9 and e[1] < 1e-7, e
 
 def test_point_order_does_not_matter():
-    ps_, pt_ = np.random.default_rng(1).permutation(len(S)), np.random.default_rng(2).permutation(len(T))
-    A_, _ = icp.icp_p2l(S, T, Tref); B_, _ = icp.icp_p2l(S[ps_], T[pt_], Tref)
+    ps_, pt_ = np.random.default_rng(1).permutation(len(S)), np.random.default_rng(
+        2
+    ).permutation(len(T))
+    A_, _ = icp.icp_p2l(S, T, Tref)
+    B_, _ = icp.icp_p2l(S[ps_], T[pt_], Tref)
     assert np.abs(A_ - B_).max() < 1e-9
 
 def test_result_is_a_rotation():
     X, _ = icp.icp_p2l(k1_src, k1_tgt)
-    assert np.abs(X[:3, :3].T @ X[:3, :3] - np.eye(3)).max() < 1e-12 and abs(np.linalg.det(X[:3, :3]) - 1) < 1e-12
+    assert (
+        np.abs(X[:3, :3].T @ X[:3, :3] - np.eye(3)).max() < 1e-12
+        and abs(np.linalg.det(X[:3, :3]) - 1) < 1e-12
+    )
 
 def test_large_offset_gives_the_local_answer():
-    o = np.array([1e5, 0, 0]); X, _ = icp_about(Sw0 + o, Tw + o, Nw, True)
+    o = np.array([1e5, 0, 0])
+    X, _ = icp_about(Sw0 + o, Tw + o, Nw, True)
     assert np.abs(X - o - X_local).max() < 1e-6
 
-for test in (test_jacobian_by_finite_differences_away_from_identity, test_known_transform_recovered_exactly_without_noise,
-             test_point_order_does_not_matter, test_result_is_a_rotation, test_large_offset_gives_the_local_answer):
-    test(); print("passed:", test.__name__)
+for test in (
+    test_jacobian_by_finite_differences_away_from_identity,
+    test_known_transform_recovered_exactly_without_noise,
+    test_point_order_does_not_matter,
+    test_result_is_a_rotation,
+    test_large_offset_gives_the_local_answer,
+):
+    test()
+    print("passed:", test.__name__)
 ```
 
 None of them sees the normals finding or the de-skewing finding, because neither is a bug. Both are properties of inputs that the registration code receives and cannot judge. The triangle inconsistency over consecutive sweeps is the closest thing to a test for them, and it needs no reference: a change to the normals or the de-skewing that makes it larger has made the registrations less consistent with each other.
@@ -506,23 +768,30 @@ Predict first: started 0.3 m from the reference pose, will the right-perturbatio
 
 ```python
 def jac_body(Tx, src, Q, Nq):
-    Nb = ...                                          # gap 1: the normals in the sensor frame
-    return np.hstack([..., Nb])                       # gap 2: the rotation columns
+    # gap 1: the normals in the sensor frame
+    Nb = ...
+    return np.hstack([..., Nb])  # gap 2: the rotation columns
 
 def fd_check_right(jac, Tx, src, Q, Nq, h=1e-6):
     J = np.zeros((len(src), 6))
     for k in range(6):
-        e = np.zeros(6); e[k] = h
-        J[:, k] = ...                                 # gap 3: central difference through Tx @ Exp(+-e)
+        e = np.zeros(6)
+        e[k] = h
+        # gap 3: central difference through Tx @ Exp(+-e)
+        J[:, k] = ...
     return np.abs(jac(Tx, src, Q, Nq) - J).max() / np.abs(J).max()
 
 def icp_body(src, tgt, Nt, T0, iters=60, tol=1e-6):
     tr, Tx = cKDTree(tgt), T0.copy()
     for it in range(iters):
-        s = src @ Tx[:3, :3].T + Tx[:3, 3]; dd, jj = tr.query(s, distance_upper_bound=1.0); m = np.isfinite(dd)
-        A = jac_body(Tx, src[m], tgt[jj[m]], Nt[jj[m]]); r = resid(Tx, src[m], tgt[jj[m]], Nt[jj[m]])
+        s = src @ Tx[:3, :3].T + Tx[:3, 3]
+        dd, jj = tr.query(s, distance_upper_bound=1.0)
+        m = np.isfinite(dd)
+        A = jac_body(Tx, src[m], tgt[jj[m]], Nt[jj[m]])
+        r = resid(Tx, src[m], tgt[jj[m]], Nt[jj[m]])
         x = np.linalg.solve(A.T @ A, -A.T @ r)
-        Tx = ...                                      # gap 4: apply the increment on the correct side
+        # gap 4: apply the increment on the correct side
+        Tx = ...
         if np.linalg.norm(x) < tol:
             break
     return Tx, it + 1
@@ -533,40 +802,50 @@ def icp_body(src, tgt, Nt, T0, iters=60, tol=1e-6):
 
 ```{python}
 def jac_body(Tx, src, Q, Nq):
-    Nb = Nq @ Tx[:3, :3]                              # rows of R^T n
+    Nb = Nq @ Tx[:3, :3]  # rows of R^T n
     return np.hstack([np.cross(src, Nb), Nb])
 
 def fd_check_right(jac, Tx, src, Q, Nq, h=1e-6):
     J = np.zeros((len(src), 6))
     for k in range(6):
-        e = np.zeros(6); e[k] = h
-        J[:, k] = (resid(Tx @ Exp(e), src, Q, Nq) - resid(Tx @ Exp(-e), src, Q, Nq)) / (2 * h)
+        e = np.zeros(6)
+        e[k] = h
+        J[:, k] = (resid(Tx @ Exp(e), src, Q, Nq) - resid(Tx @ Exp(-e), src, Q, Nq)) / (
+            2 * h
+        )
     return np.abs(jac(Tx, src, Q, Nq) - J).max() / np.abs(J).max()
 
 def icp_body(src, tgt, Nt, T0, iters=60, tol=1e-6):
     tr, Tx = cKDTree(tgt), T0.copy()
     for it in range(iters):
-        s = src @ Tx[:3, :3].T + Tx[:3, 3]; dd, jj = tr.query(s, distance_upper_bound=1.0); m = np.isfinite(dd)
-        A = jac_body(Tx, src[m], tgt[jj[m]], Nt[jj[m]]); r = resid(Tx, src[m], tgt[jj[m]], Nt[jj[m]])
+        s = src @ Tx[:3, :3].T + Tx[:3, 3]
+        dd, jj = tr.query(s, distance_upper_bound=1.0)
+        m = np.isfinite(dd)
+        A = jac_body(Tx, src[m], tgt[jj[m]], Nt[jj[m]])
+        r = resid(Tx, src[m], tgt[jj[m]], Nt[jj[m]])
         x = np.linalg.solve(A.T @ A, -A.T @ r)
         Tx = Tx @ Exp(x)
         if np.linalg.norm(x) < tol:
             break
     return Tx, it + 1
 
-dd, jj = cKDTree(Tw).query(S @ Gs[:3, :3].T + Gs[:3, 3], distance_upper_bound=1.0); m = np.isfinite(dd)
-print(f"finite differences at the scan-to-map pose: right Jacobian {fd_check_right(jac_body, Gs, S[m], Tw[jj[m]], Nw[jj[m]]):.0e}")
-T0 = Exp(np.r_[0, 0, 0, .3, 0, 0]) @ Gs
-XL, itL = icp_variant(S, Tw, Nw, T0); XR, itR = icp_body(S, Tw, Nw, T0)
+dd, jj = cKDTree(Tw).query(S @ Gs[:3, :3].T + Gs[:3, 3], distance_upper_bound=1.0)
+m = np.isfinite(dd)
+print(
+    "finite differences at the scan-to-map pose: right Jacobian"
+    f" {fd_check_right(jac_body, Gs, S[m], Tw[jj[m]], Nw[jj[m]]):.0e}"
+)
+T0 = Exp(np.r_[0, 0, 0, 0.3, 0, 0]) @ Gs
+XL, itL = icp_variant(S, Tw, Nw, T0)
+XR, itR = icp_body(S, Tw, Nw, T0)
 e = RG.err(XL, XR)
-print(f"left update {itL} iterations, right update {itR}; results differ by {e[0] * 1000:.4f} mm and {e[1]:.6f} deg")
+print(
+    f"left update {itL} iterations, right update {itR}; results differ by"
+    f" {e[0] * 1000:.4f} mm and {e[1]:.6f} deg"
+)
 ```
 
 The right Jacobian passes its own finite-difference check, and the two registrations take the same 8 iterations and end at the same pose to the four printed decimals of a millimetre. Gauss-Newton solves the same linearised problem in two parameterisations related by the adjoint of $T$, so each step is the same to first order, and only the second-order part of applying the step differs. The choice between left and right is a convention. Mixing them, as the unmoved-points mistake does, is the bug, and the finite-difference check catches it only when it is run with the perturbation the update actually uses, at a pose where left and right differ.
 
 :::
 
-## References for this page
-
-- Censi, A. (2007). An accurate closed-form estimate of ICP's covariance. *Proceedings of the IEEE International Conference on Robotics and Automation*, 3167–3172. doi:10.1109/ROBOT.2007.363961
-- Gelfand, N., Ikemoto, L., Rusinkiewicz, S. and Levoy, M. (2003). Geometrically stable sampling for the ICP algorithm. *Fourth International Conference on 3-D Digital Imaging and Modeling*, 260–267. doi:10.1109/IM.2003.1240258

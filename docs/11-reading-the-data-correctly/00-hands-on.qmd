@@ -30,7 +30,7 @@ from pathlib import Path
 
 ## Step 1. Look at the bytes {#ch11-step-bytes}
 
-A PCD file is an ASCII header followed by binary records. Read one sweep's bytes straight out of the zip and print the header:
+A PCD file is an ASCII header [@pcl-pcd] followed, in this dataset, by binary records. Read one sweep's bytes straight out of the zip and print the header:
 
 ```{python}
 import zipfile
@@ -47,13 +47,14 @@ print(buf[:end].decode("ascii"))
 
 ## Step 2. Work out the record size by hand {#ch11-step-record}
 
-Each field has a SIZE in bytes, a TYPE (F float, U unsigned, I signed) and a COUNT. A field named `_` is padding. The record size is $\sum \text{SIZE} \times \text{COUNT}$, not $\sum \text{SIZE}$:
+Each field has a SIZE in bytes, a TYPE (F float, U unsigned, I signed) and a COUNT. A field named `_` is padding in these files. The record size is $\sum \text{SIZE} \times \text{COUNT}$, not $\sum \text{SIZE}$:
 
 ```{python}
 hd = {}
 for line in buf[:end].decode("ascii").splitlines():
     if line and not line.startswith("#"):
-        k, *v = line.split(); hd[k] = v
+        k, *v = line.split()
+        hd[k] = v
 size = [int(s) for s in hd["SIZE"]]
 count = [int(c) for c in hd["COUNT"]]
 for f, s, t, c in zip(hd["FIELDS"], size, hd["TYPE"], count):
@@ -61,14 +62,16 @@ for f, s, t, c in zip(hd["FIELDS"], size, hd["TYPE"], count):
 rec = sum(s * c for s, c in zip(size, count))
 n = int(hd["POINTS"][0])
 print(f"record {rec} bytes (summing SIZE alone gives {sum(size)}); POINTS = {n}")
-print(f"header + POINTS x record = {end + n * rec:,}; file = {len(buf):,}; "
-      f"left over {len(buf) - end - n * rec} bytes")
+print(
+    f"header + POINTS x record = {end + n * rec:,}; file = {len(buf):,}; "
+    f"left over {len(buf) - end - n * rec} bytes"
+)
 ```
 
 The leftover bytes are all zero, and header plus leftover is exactly 4,096 bytes: the writer reserved 4 KiB for the header and left the unused part as zeros at the end of the file. A reader may allow exactly that and nothing else.
 
 ```{python}
-tail = buf[end + n * rec:]
+tail = buf[end + n * rec :]
 print("all zero:", tail.count(0) == len(tail), "| header + tail =", end + len(tail))
 ```
 
@@ -84,16 +87,22 @@ Build the record type as a reader that ignores COUNT would, one element per fiel
 
 ```{python}
 kind = {"F": "f", "U": "u", "I": "i"}
-wrong = np.dtype([(f"_pad{i}" if f == "_" else f, kind[t] + str(s))
-                  for i, (f, s, t) in enumerate(zip(hd["FIELDS"], size, hd["TYPE"]))])
-right = np.dtype([(f"_pad{i}" if f == "_" else f, kind[t] + str(s), (c,) if c > 1 else ())
-                  for i, (f, s, t, c) in enumerate(zip(hd["FIELDS"], size, hd["TYPE"], count))])
+wrong = np.dtype([
+    (f"_pad{i}" if f == "_" else f, kind[t] + str(s))
+    for i, (f, s, t) in enumerate(zip(hd["FIELDS"], size, hd["TYPE"]))
+])
+right = np.dtype([
+    (f"_pad{i}" if f == "_" else f, kind[t] + str(s), (c,) if c > 1 else ())
+    for i, (f, s, t, c) in enumerate(zip(hd["FIELDS"], size, hd["TYPE"], count))
+])
 print("record size: wrong", wrong.itemsize, "right", right.itemsize)
 aw = np.frombuffer(buf, dtype=wrong, count=n, offset=end)
 ar = np.frombuffer(buf, dtype=right, count=n, offset=end)
 for k in (0, 1, 2, 1000):
-    print(f"point {k:4d}  right ({ar['x'][k]:8.3f} {ar['y'][k]:8.3f} {ar['z'][k]:8.3f})   "
-          f"wrong ({aw['x'][k]:10.3g} {aw['y'][k]:10.3g} {aw['z'][k]:10.3g})")
+    print(
+        f"point {k:4d}  right ({ar['x'][k]:8.3f} {ar['y'][k]:8.3f} {ar['z'][k]:8.3f})  "
+        f" wrong ({aw['x'][k]:10.3g} {aw['y'][k]:10.3g} {aw['z'][k]:10.3g})"
+    )
 ```
 
 The first point agrees: the two readers start at the same byte. After that the wrong one slips by the missing bytes at every record, and its numbers soon stop being coordinates. Nothing raised an error. Without `count=n`, `frombuffer` would also have read more "points" than the file holds, from the bytes of later records and the padding.
@@ -111,18 +120,26 @@ def read_sweep(buf):
     hd = {}
     for line in buf[:end].decode("ascii").splitlines():
         if line and not line.startswith("#"):
-            k, *v = line.split(); hd[k] = v
-    size, count = [int(s) for s in hd["SIZE"]], [int(c) for c in hd.get("COUNT", ["1"] * len(hd["FIELDS"]))]  # <1>
-    dt = np.dtype([(f"_pad{i}" if f == "_" else f, kind[t] + str(s), (c,) if c > 1 else ())
-                   for i, (f, s, t, c) in enumerate(zip(hd["FIELDS"], size, hd["TYPE"], count))])
+            k, *v = line.split()
+            hd[k] = v
+    size, count = [int(s) for s in hd["SIZE"]], [
+        int(c) for c in hd.get("COUNT", ["1"] * len(hd["FIELDS"]))
+    ]  # <1>
+    dt = np.dtype([
+        (f"_pad{i}" if f == "_" else f, kind[t] + str(s), (c,) if c > 1 else ())
+        for i, (f, s, t, c) in enumerate(zip(hd["FIELDS"], size, hd["TYPE"], count))
+    ])
     n = int(hd["POINTS"][0])
-    extra = len(buf) - end - n * dt.itemsize                                  # <2>
-    tail = buf[end + n * dt.itemsize:]
-    if not (extra == 0 or (extra > 0 and (end + extra) % 4096 == 0 and tail.count(0) == extra)):
-        raise ValueError(f"byte accounting: {extra} bytes left over")         # <3>
-    return np.frombuffer(buf, dtype=dt, count=n, offset=end)                  # <4>
+    extra = len(buf) - end - n * dt.itemsize  # <2>
+    tail = buf[end + n * dt.itemsize :]
+    if not (
+        extra == 0
+        or (extra > 0 and (end + extra) % 4096 == 0 and tail.count(0) == extra)
+    ):
+        raise ValueError(f"byte accounting: {extra} bytes left over")  # <3>
+    return np.frombuffer(buf, dtype=dt, count=n, offset=end)  # <4>
 ```
-1. The PCD format allows COUNT to be left out, in which case every field has one element
+1. The PCD format allows COUNT to be left out, in which case every field has one element [@pcl-pcd]
 2. What is left after the header and POINTS records. A reader that ignored COUNT would see a large positive number here
 3. The one allowance, and nothing else: zero bytes that bring header plus leftover to 4,096. A deficit, or a surplus that is not that padding, stops the read
 4. `count=n` stops after POINTS records, so the padding is never read as points
@@ -131,36 +148,59 @@ Before any real file, a file whose every byte you know: two points, with a field
 
 ```{python}
 import struct
-hdr = (b"VERSION 0.7\nFIELDS xy _ ring\nSIZE 4 1 4\nTYPE F U U\nCOUNT 2 1 1\nWIDTH 2\nHEIGHT 1\n"
-       b"VIEWPOINT 0 0 0 1 0 0 0\nPOINTS 2\nDATA binary\n")
-body = struct.pack("<2fBI", 1.5, -2.0, 0, 7) + struct.pack("<2fBI", 3.0, 4.25, 0, 63)   # 13 bytes per record
+
+hdr = (
+    b"VERSION 0.7\nFIELDS xy _ ring\nSIZE 4 1 4\nTYPE F U U\nCOUNT 2 1 1\nWIDTH"
+    b" 2\nHEIGHT 1\nVIEWPOINT 0 0 0 1 0 0 0\nPOINTS 2\nDATA binary\n"
+)
+# 13 bytes per record
+body = struct.pack("<2fBI", 1.5, -2.0, 0, 7) + struct.pack("<2fBI", 3.0, 4.25, 0, 63)
 r2 = read_sweep(hdr + body)
-print("xy", r2["xy"].tolist(), "ring", r2["ring"].tolist(), "record", r2.dtype.itemsize, "bytes (hand answer 4 x 2 + 1 + 4 = 13)")
+print(
+    "xy",
+    r2["xy"].tolist(),
+    "ring",
+    r2["ring"].tolist(),
+    "record",
+    r2.dtype.itemsize,
+    "bytes (hand answer 4 x 2 + 1 + 4 = 13)",
+)
 try:
     read_sweep(hdr + body + b"\x00")
 except ValueError as e:
     print("one stray byte:", e)
 ```
 
-`struct.pack` with `<` writes little-endian with no alignment padding, as the PCD format does; one stray zero byte does not bring header plus leftover to 4,096, so the reader refuses it.
+`struct.pack` with `<` writes little-endian with no alignment padding, the layout of this dataset's files. The PCD documentation itself promises less: the binary form is a copy of the writer's memory [@pcl-pcd], so its byte order is the writer's. One stray zero byte does not bring header plus leftover to 4,096, so the reader refuses it.
 
-Check it twice: against the course's reader `recon3d.pcd.read_pcd` on 50 sweeps spread over the walk (the records must be byte for byte the same), and, because agreement with the course's own code is only consistency, against Open3D's PCD reader, a different implementation:
+Check it twice: against the course's reader `recon3d.pcd.read_pcd` on 50 sweeps spread over the walk (the records must be byte for byte the same), and, because agreement with the course's own code is only consistency, against the PCD reader of Open3D [@zhou2018open3d], a different implementation:
 
 ```{python}
 import tempfile, open3d as o3d
 from recon3d.pcd import read_pcd, xyz
 
-same = 0; sample = np.linspace(0, len(names) - 1, 50).astype(int)
+same = 0
+sample = np.linspace(0, len(names) - 1, 50).astype(int)
 for i in sample:
-    b_ = z.read(names[i]); mine = read_sweep(b_)
-    same += mine.dtype == read_pcd(b_).dtype and mine.tobytes() == read_pcd(b_).tobytes()
-print(f"your reader and the course's agree byte for byte on {same} of {len(sample)} sweeps")
+    b_ = z.read(names[i])
+    mine = read_sweep(b_)
+    same += (
+        mine.dtype == read_pcd(b_).dtype and mine.tobytes() == read_pcd(b_).tobytes()
+    )
+print(
+    f"your reader and the course's agree byte for byte on {same} of {len(sample)}"
+    " sweeps"
+)
 a = read_sweep(buf)
 with tempfile.NamedTemporaryFile(suffix=".pcd") as f:
-    f.write(buf); f.flush()
+    f.write(buf)
+    f.flush()
     pc = o3d.t.io.read_point_cloud(f.name)
 p_o3d = pc.point.positions.numpy().astype(np.float64)
-print(f"sweep 3000: yours {len(a)} points, Open3D {len(p_o3d)} points; coordinates identical: {np.array_equal(xyz(a), p_o3d)}")
+print(
+    f"sweep 3000: yours {len(a)} points, Open3D {len(p_o3d)} points; coordinates"
+    f" identical: {np.array_equal(xyz(a), p_o3d)}"
+)
 try:
     read_sweep(buf[:-5000])
 except ValueError as e:
@@ -171,7 +211,7 @@ The cut file fails the accounting and the reader stops instead of returning fewe
 
 ## Step 5. Timestamps {#ch11-step-time}
 
-Three claims to test on every sweep. The dataset paper says the file name's time is the start of the sweep. One revolution at 10 Hz takes 0.1 s. Sweeps follow each other at 0.1 s. Run the first two on 200 sweeps spread over the walk:
+Three claims to test on every sweep. The dataset paper says the file name's time is the start of the sweep [@tao2025oxford, sec. 5.1.2]. One revolution at 10 Hz takes 0.1 s. Sweeps follow each other at 0.1 s. Run the first two on 200 sweeps spread over the walk:
 
 ```{python}
 #| label: fig-ch11-hands-span
@@ -181,16 +221,24 @@ t_name = np.array([float(names[i].split("/")[-1][:-4]) for i in range(len(names)
 start_err, span = [], []
 for i in idx:
     t = read_sweep(z.read(names[i]))["timestamp"].astype(np.float64)
-    start_err.append(t.min() - t_name[i]); span.append(t.max() - t_name[i])
+    start_err.append(t.min() - t_name[i])
+    span.append(t.max() - t_name[i])
 start_err, span = np.array(start_err), np.array(span)
 print(f"earliest point minus file time: largest {np.abs(start_err).max() * 1e6:.2f} us")
-print(f"span: {span.min() * 1000:.2f} to {span.max() * 1000:.2f} ms; "
-      f"{(span > 0.1002).sum()} of {len(span)} over 100.2 ms")
+print(
+    f"span: {span.min() * 1000:.2f} to {span.max() * 1000:.2f} ms; "
+    f"{(span > 0.1002).sum()} of {len(span)} over 100.2 ms"
+)
 gaps = np.diff(t_name)
-print(f"file spacing over the whole walk: median {np.median(gaps) * 1000:.2f} ms, "
-      f"{gaps.min() * 1000:.1f} to {gaps.max() * 1000:.1f} ms")
-plt.hist(span * 1000, bins=40); plt.axvline(100.2, ls="--", c="k")
-plt.xlabel("span of a sweep (ms)"); plt.ylabel("sweeps"); plt.show()
+print(
+    f"file spacing over the whole walk: median {np.median(gaps) * 1000:.2f} ms, "
+    f"{gaps.min() * 1000:.1f} to {gaps.max() * 1000:.1f} ms"
+)
+plt.hist(span * 1000, bins=40)
+plt.axvline(100.2, ls="--", c="k")
+plt.xlabel("span of a sweep (ms)")
+plt.ylabel("sweeps")
+plt.show()
 ```
 
 The first claim holds to a microsecond. The span does not stay under 100.2 ms. The lab's cause test (`labs/ch11/diag_t2.py`) found that each sweep starts at the same azimuth, 82.05°, so sweeps are cut by angle, and the revolution period itself varies between about 97.7 and 100.6 ms. Its check T2 assumed a period of at most 0.1 s and stays failed as written.
@@ -209,7 +257,10 @@ occ[a["ring"].astype(int), (az / 0.6).astype(int) % 600] = True
 print(f"slots with a return: {occ.mean():.1%} of {occ.size}")
 plt.figure(figsize=(9, 3))
 plt.imshow(occ, aspect="auto", origin="lower", cmap="Greys", extent=(0, 360, 0, 64))
-plt.grid(False); plt.xlabel("azimuth (deg)"); plt.ylabel("ring"); plt.show()
+plt.grid(False)
+plt.xlabel("azimuth (deg)")
+plt.ylabel("ring")
+plt.show()
 per_bin = np.bincount((az[a["ring"] == 35] / 0.6).astype(int) % 600, minlength=600)
 print("ring 35, returns per 0.6 deg bin:", dict(enumerate(np.bincount(per_bin))))
 ```
@@ -222,11 +273,12 @@ The fix that Step 6 asks for: within one ring, sort the returns by azimuth and s
 
 ```python
 ring = a["ring"].astype(np.int64)
-o = np.lexsort((az, ring))                         # sort by ring, then by azimuth
+o = np.lexsort((az, ring))  # sort by ring, then by azimuth
 ring_s, az_s = ring[o], az[o]
-new = np.r_[True, ...]                             # gap 1: a new ring, or an azimuth jump over 0.05 deg
+# gap 1: a new ring, or an azimuth jump over 0.05 deg
+new = np.r_[True, ...]
 firing = np.cumsum(new) - 1
-per_firing = ...                                   # gap 2: returns in each firing
+per_firing = ...  # gap 2: returns in each firing
 print(f"{firing.max() + 1:,} firings, {per_firing.mean():.3f} returns per firing")
 ```
 
@@ -234,19 +286,29 @@ print(f"{firing.max() + 1:,} firings, {per_firing.mean():.3f} returns per firing
 ## Solution and its output
 
 ```{python}
-from labs.ch06.firing import slots                 # the lab's grouping, to check yours against
+# the lab's grouping, to check yours against
+from labs.ch06.firing import slots
+
 ring = a["ring"].astype(np.int64)
 o = np.lexsort((az, ring))
 ring_s, az_s = ring[o], az[o]
 new = np.r_[True, (ring_s[1:] != ring_s[:-1]) | (np.diff(az_s) > 0.05)]
 firing = np.cumsum(new) - 1
 per_firing = np.bincount(firing)
-print(f"{firing.max() + 1:,} firings, {per_firing.mean():.3f} returns per firing; "
-      f"firings with 1, 2, 3 returns: {np.bincount(per_firing, minlength=4)[1:4].tolist()}")
+print(
+    f"{firing.max() + 1:,} firings, {per_firing.mean():.3f} returns per firing; firings"
+    f" with 1, 2, 3 returns: {np.bincount(per_firing, minlength=4)[1:4].tolist()}"
+)
 lab_id = slots(a)[-1]
-print(f"lab's slots: {lab_id.max() + 1:,} firings; returns per firing equal: {np.array_equal(per_firing, np.bincount(lab_id))}")
+print(
+    f"lab's slots: {lab_id.max() + 1:,} firings; returns per firing equal:"
+    f" {np.array_equal(per_firing, np.bincount(lab_id))}"
+)
 f35 = np.bincount(firing[ring_s == 35] - firing[ring_s == 35].min())
-print(f"ring 35: {len(f35)} firings, {np.bincount(f35, minlength=4)[1:4].tolist()} with 1, 2, 3 returns")
+print(
+    f"ring 35: {len(f35)} firings, {np.bincount(f35, minlength=4)[1:4].tolist()} with"
+    " 1, 2, 3 returns"
+)
 ```
 
 Every one of the 28,433 firings of sweep 3000 left exactly two returns, none one or three, and your grouping gives the same firings as the lab's `slots`, return for return. The sensor runs in dual-return mode (Chapter 6), and in this sweep it wrote both returns for every firing it recorded, whether or not they differ. Ring 35's 426 firings group cleanly too, although its 0.6° bins held anything from 0 to 4 returns.

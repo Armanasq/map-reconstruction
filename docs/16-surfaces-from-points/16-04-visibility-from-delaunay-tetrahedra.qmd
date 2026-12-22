@@ -28,20 +28,30 @@ import numpy as np
 import matplotlib.pyplot as plt
 
 def votes(beams, cells=6):
-    """beams: how many ended at the front face of each cell. Returns votes for empty and for full, per cell."""
+    """beams: how many ended at the front face of each cell. Returns votes for empty and
+    for full, per cell."""
     empty, full = np.zeros(cells, int), np.zeros(cells, int)
     for behind, count in beams.items():
-        empty[:behind] += count; full[behind] += count
+        empty[:behind] += count
+        full[behind] += count
     return empty, full
 
-def price(label, empty, full, c=1):                                   # label: True means full
+# label: True means full
+def price(label, empty, full, c=1):
     label = np.asarray(label)
     return empty[label].sum() + full[~label].sum() + c * np.sum(label[1:] != label[:-1])
 
 empty, full = votes({4: 3, 5: 1})
 print("votes for empty", empty, " votes for full", full)
-print("cells 4 and 5 full:", price([0, 0, 0, 0, 1, 1] == np.ones(6), empty, full), "  only cell 5 full:", price([0, 0, 0, 0, 0, 1] == np.ones(6), empty, full))
-everything = sorted((price(l, empty, full), l) for l in itertools.product((False, True), repeat=6))
+print(
+    "cells 4 and 5 full:",
+    price([0, 0, 0, 0, 1, 1] == np.ones(6), empty, full),
+    "  only cell 5 full:",
+    price([0, 0, 0, 0, 0, 1] == np.ones(6), empty, full),
+)
+everything = sorted(
+    (price(l, empty, full), l) for l in itertools.product((False, True), repeat=6)
+)
 for p, l in everything[:3]:
     print("price", p, " ", "".join("#" if q else "." for q in l))
 ```
@@ -56,31 +66,51 @@ A map has millions of cells, and trying all labellings is out of the question. H
 
 Now cut pipes until no water can get from $s$ to $t$. Every cell ends up on one side. A cell left on the side of $t$ is full, and its pipe from $s$ had to be cut, at the price of the votes that it is empty. A cell on the side of $s$ is empty, and its pipe to $t$ was cut. Two neighbours on different sides have the pipe between them cut. Add it up and it is $E$, term by term. Each labelling is a cut and each cut a labelling, with the same price. So the best labelling is the cheapest cut.
 
-And the cheapest cut has the size of the largest flow, the theorem of Ford and Fulkerson. A flow can be increased step by step until nothing more fits, which takes polynomial time where the labellings are exponentially many. SciPy does that part:
+And the cheapest cut has the size of the largest flow, a theorem of @ford1956maximal. A flow can be increased step by step until nothing more fits. The algorithm that SciPy uses needs a number of steps that is polynomial in the number of cells and pipes [@scipy-docs], where the labellings are exponentially many:
 
 ```{python}
 from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import breadth_first_order, maximum_flow
 
 def cheapest(empty, full, neighbours, c=1):
-    """The labelling with the lowest price: True where full, and that price. neighbours: (k, 2) pairs of cells."""
-    n = len(empty); s, t = n, n + 1; i = np.arange(n); a, b = np.asarray(neighbours).T
+    """The labelling with the lowest price: True where full, and that price. neighbours:
+    (k, 2) pairs of cells."""
+    n = len(empty)
+    s, t = n, n + 1
+    i = np.arange(n)
+    a, b = np.asarray(neighbours).T
     C = np.broadcast_to(np.asarray(c), len(a))
-    pipes = csr_matrix((np.r_[empty, full, C, C], (np.r_[np.full(n, s), i, a, b], np.r_[i, np.full(n, t), b, a])), (n + 2, n + 2)).astype(np.int32)
+    pipes = csr_matrix(
+        (
+            np.r_[empty, full, C, C],
+            (np.r_[np.full(n, s), i, a, b], np.r_[i, np.full(n, t), b, a]),
+        ),
+        (n + 2, n + 2),
+    ).astype(np.int32)
     flow = maximum_flow(pipes, s, t)
-    left = pipes - flow.flow; left.data[left.data < 0] = 0; left.eliminate_zeros()        # <1>
-    wet = breadth_first_order(left, s, return_predecessors=False)                         # <2>
-    is_full = np.ones(n, bool); is_full[wet[wet < n]] = False
+    left = pipes - flow.flow
+    left.data[left.data < 0] = 0
+    left.eliminate_zeros()  # <1>
+    wet = breadth_first_order(left, s, return_predecessors=False)  # <2>
+    is_full = np.ones(n, bool)
+    is_full[wet[wet < n]] = False
     return is_full, flow.flow_value
 
 row = [(k, k + 1) for k in range(5)]
 label, best = cheapest(empty, full, row)
 print("cheapest cut", best, " ", "".join("#" if q else "." for q in label))
 
-g = np.random.default_rng(0); same = 0
-for _ in range(500):                                                                      # random votes: always the brute-force price?
-    e, f = g.integers(0, 6, 6), g.integers(0, 6, 6); lab, p = cheapest(e, f, row)
-    same += p == min(price(l, e, f) for l in itertools.product((False, True), repeat=6)) == price(lab, e, f)
+g = np.random.default_rng(0)
+same = 0
+# random votes: always the brute-force price?
+for _ in range(500):
+    e, f = g.integers(0, 6, 6), g.integers(0, 6, 6)
+    lab, p = cheapest(e, f, row)
+    same += (
+        p
+        == min(price(l, e, f) for l in itertools.product((False, True), repeat=6))
+        == price(lab, e, f)
+    )
 print(f"{same} of 500 random cases agree with trying all 64 labellings")
 ```
 1. What is left of each pipe after the largest flow. A pipe that is full has nothing left
@@ -91,7 +121,12 @@ Now send more light through the window. How many beams must go through it before
 ```{python}
 for through in range(1, 7):
     label, best = cheapest(*votes({4: 3, 5: through}), row)
-    print(f"3 beams end at the wall, {through} go through: ", "".join("#" if q else "." for q in label), " price", best)
+    print(
+        f"3 beams end at the wall, {through} go through: ",
+        "".join("#" if q else "." for q in label),
+        " price",
+        best,
+    )
 ```
 
 At three against three the two answers cost the same, 4, and the program happens to keep the wall. With the fourth beam the wall opens. That is a vote by majority, and it depends on the beams being independent. A hundred beams of one bad sweep outvote ten good sweeps that sent nine each.
@@ -103,46 +138,78 @@ The cells of the lab are not boxes. They are the Delaunay tetrahedra of the poin
 ```{python}
 from scipy.spatial import Delaunay
 
-g = np.random.default_rng(2); n = 60
-wall = np.concatenate([np.c_[g.uniform(0, 4, n), np.zeros(n)], np.c_[g.uniform(0, 4, n), np.full(n, 3.0)],
-                       np.c_[np.zeros(n), g.uniform(0, 3, n)], np.c_[np.full(n, 4.0), g.uniform(0, 3, n)]]) + g.normal(0, 0.01, (4 * n, 2))
+g = np.random.default_rng(2)
+n = 60
+wall = np.concatenate([
+    np.c_[g.uniform(0, 4, n), np.zeros(n)],
+    np.c_[g.uniform(0, 4, n), np.full(n, 3.0)],
+    np.c_[np.zeros(n), g.uniform(0, 3, n)],
+    np.c_[np.full(n, 4.0), g.uniform(0, 3, n)],
+]) + g.normal(0, 0.01, (4 * n, 2))
 wall = wall[~((wall[:, 0] > 3.9) & (wall[:, 1] > 1.0) & (wall[:, 1] < 2.2))]
-around = np.linspace(0, 2 * np.pi, 24, endpoint=False); ring = np.c_[2 + 3.6 * np.cos(around), 1.5 + 3.1 * np.sin(around)]
-tri = Delaunay(np.r_[wall, ring]); sensor = np.c_[g.uniform(0.8, 3.2, len(wall)), g.uniform(0.8, 2.2, len(wall))]
+around = np.linspace(0, 2 * np.pi, 24, endpoint=False)
+ring = np.c_[2 + 3.6 * np.cos(around), 1.5 + 3.1 * np.sin(around)]
+tri = Delaunay(np.r_[wall, ring])
+sensor = np.c_[g.uniform(0.8, 3.2, len(wall)), g.uniform(0.8, 2.2, len(wall))]
 
 empty, full = np.zeros(len(tri.simplices), int), np.zeros(len(tri.simplices), int)
 for o, p in zip(sensor, wall):
     u = (p - o) / np.linalg.norm(p - o)
-    on_the_way = np.unique(tri.find_simplex(p - np.arange(0.01, np.linalg.norm(p - o), 0.01)[:, None] * u))
-    empty[on_the_way[on_the_way >= 0]] += 1                                              # one vote per beam and triangle
+    on_the_way = np.unique(
+        tri.find_simplex(p - np.arange(0.01, np.linalg.norm(p - o), 0.01)[:, None] * u)
+    )
+    # one vote per beam and triangle
+    empty[on_the_way[on_the_way >= 0]] += 1
     behind = tri.find_simplex(p + 0.05 * u)
     if behind >= 0:
         full[behind] += 1
 pairs = np.array([(a, b) for a, nb in enumerate(tri.neighbors) for b in nb if b > a])
 label, best = cheapest(empty, full, pairs)
-print(f"{len(tri.simplices)} triangles, {len(pairs)} shared sides, price of the best labelling {best}, votes cast {empty.sum() + full.sum()}")
+print(
+    f"{len(tri.simplices)} triangles, {len(pairs)} shared sides, price of the best"
+    f" labelling {best}, votes cast {empty.sum() + full.sum()}"
+)
 ```
 
 ```{python}
 #| label: fig-ch16-cut
 #| fig-cap: "The room as Delaunay triangles. Left: a sixth of the beams, and the number of beams that crossed each triangle. Right: the cheapest labelling, full triangles in orange, and the surface between full and empty as a black line."
 #| fig-alt: "Two panels of a triangulated rectangle inside a ring. Left, the inside is shaded blue by the number of crossing beams, with grey rays. Right, triangles outside the room are orange, and a black line follows the walls; at the gap in the right wall it runs through triangles without points."
-fig, axs = plt.subplots(1, 2, figsize=(8.4, 3.7), sharey=True); Q = tri.points
-axs[0].tripcolor(*Q.T, tri.simplices, facecolors=np.log1p(empty), cmap="Blues", edgecolors="#c9c4b9", lw=0.3)
+fig, axs = plt.subplots(1, 2, figsize=(8.4, 3.7), sharey=True)
+Q = tri.points
+axs[0].tripcolor(
+    *Q.T,
+    tri.simplices,
+    facecolors=np.log1p(empty),
+    cmap="Blues",
+    edgecolors="#c9c4b9",
+    lw=0.3
+)
 for o, p in list(zip(sensor, wall))[::6]:
     axs[0].plot(*np.c_[o, p], c="#4a4741", lw=0.4)
-axs[1].tripcolor(*Q.T, tri.simplices, facecolors=label.astype(float), cmap="Oranges", vmin=0, vmax=2, edgecolors="#c9c4b9", lw=0.3)
+axs[1].tripcolor(
+    *Q.T,
+    tri.simplices,
+    facecolors=label.astype(float),
+    cmap="Oranges",
+    vmin=0,
+    vmax=2,
+    edgecolors="#c9c4b9",
+    lw=0.3
+)
 for a, b in pairs[label[pairs[:, 0]] != label[pairs[:, 1]]]:
     axs[1].plot(*Q[np.intersect1d(tri.simplices[a], tri.simplices[b])].T, "k-", lw=1.4)
 for ax, title in zip(axs, ("beams", "empty and full")):
-    ax.set(aspect="equal", title=title, xlim=(-1.8, 5.8), ylim=(-1.8, 4.8)); ax.grid(False)
-plt.tight_layout(); plt.show()
+    ax.set(aspect="equal", title=title, xlim=(-1.8, 5.8), ylim=(-1.8, 4.8))
+    ax.grid(False)
+plt.tight_layout()
+plt.show()
 ```
 
 The surface follows the points and uses them as corners, without the rounding of Poisson. At the gap it draws a straight line from one end to the other. Beams crossed the room, none crossed the gap, and the triangles behind it have no votes for either label. They are full only because that needs the fewest sides. Two beams through the gap are enough to open it, a test outside this page showed, and one is not: opening the triangle behind the gap replaces one side by two, so a single vote only draws level. The methods of 16.2 and this section both invent a wall here, for different reasons, and a map made with either needs to be told where nobody looked.
 
 ## On the map {#on-the-map}
 
-The method is that of Labatut et al. (2009), as described by Jancosek and Pajdla (2014, Sec. 6). Three details decide whether it works on a LiDAR map. Free space is counted over every tetrahedron a beam intersects (Jancosek and Pajdla, 2014, Eq. 1). The lab samples each beam every centimetre over the last metre before its point, finer than most tetrahedra; its first version sampled every 2.5 cm and failed the known-answer check. A voxel seen in many sweeps carries many beams, so each beam counts with its voxel's number of returns. And a face that beams cross costs more to cut than one they do not, in proportion to the beams, on top of the constant price.
+The scheme is that of @labatut2009robust [sec. 2], which @jancosek2014exploiting [sec. 6] also build on. The votes differ from theirs. In the original only the tetrahedron that holds the sensor is tied to empty, a beam otherwise acts through the faces it crosses, and the price of a face depends on its shape. Here every tetrahedron a beam crosses gets a vote, and the price is constant. Three details decide whether it works on a LiDAR map. Free space is counted over every tetrahedron a beam intersects, as in the free-space support of @jancosek2014exploiting [eq. 1]. The lab samples each beam every centimetre over the last metre before its point, finer than most tetrahedra; its first version sampled every 2.5 cm and failed the known-answer check. A voxel seen in many sweeps carries many beams, so each beam counts with its voxel's number of returns. And a face that beams cross costs more to cut than one they do not, in proportion to the beams, on top of the constant price.
 
-Points on a box 1 m outside each square play the part of the ring. Faces that touch them are dropped. Where no beam passed nothing marks space as empty, and the cut may close it. Jancosek and Pajdla (2014, Sec. 3) call the surfaces that appear at the edge of what was seen "hallucinations", and the method makes no attempt to remove them.
+Points on a box 1 m outside each square play the part of the ring. Faces that touch them are dropped. Where no beam passed nothing marks space as empty, and the cut may close it. @jancosek2014exploiting [sec. 3] call the evidence for a surface that appears at the edge of what was seen "hallucinations", and the method makes no attempt to remove them.

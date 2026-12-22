@@ -38,7 +38,7 @@ The contract of `voxel_first(p, v)`: points `p` of shape $(N, 3)$ in metres and 
 def voxel_first_loop(p, v):
     first = {}
     for i, pt in enumerate(p):
-        first.setdefault(tuple(np.floor(pt / v).astype(int)), i)   # <1>
+        first.setdefault(tuple(np.floor(pt / v).astype(int)), i)  # <1>
     return np.sort(np.array(list(first.values())))
 ```
 1. `setdefault` stores `i` only if the voxel has no entry yet, so the first point wins
@@ -47,14 +47,19 @@ A tiny input with the answer by hand: four points on the $x$ axis at $0.01, 0.03
 
 ```{python}
 def voxel_first(p, v):
-    k = np.floor(p / v).astype(np.int64)                         # <1>
-    _, i = np.unique(k, axis=0, return_index=True)               # <2>
-    return np.sort(i)                                            # <3>
+    k = np.floor(p / v).astype(np.int64)  # <1>
+    _, i = np.unique(k, axis=0, return_index=True)  # <2>
+    return np.sort(i)  # <3>
 
 p4 = np.array([[0.01, 0, 0], [0.03, 0, 0], [0.05, 0, 0], [-0.01, 0, 0]])
 print("loop:", voxel_first_loop(p4, 0.04), " vectorised:", voxel_first(p4, 0.04))
-print("with astype(int) in place of floor, the voxels are", (p4[:, 0] / 0.04).astype(int),
-      "and only", len(np.unique((p4 / 0.04).astype(int), axis=0)), "points survive")
+print(
+    "with astype(int) in place of floor, the voxels are",
+    (p4[:, 0] / 0.04).astype(int),
+    "and only",
+    len(np.unique((p4 / 0.04).astype(int), axis=0)),
+    "points survive",
+)
 ```
 1. `floor`, not `astype(int)`: truncation rounds −0.25 up to 0 and puts the voxels on either side of zero together, as the second line shows
 2. `return_index` gives, for each distinct voxel, the position of its first occurrence in `k`
@@ -71,36 +76,51 @@ ts, T = SP.tum(SP.seq_dir("kb04") / "processed/trajectory/gt-tum.txt")
 centre = SP.interp(ts, T, [SP.Sweeps("kb04").t[3000]])[0][:3, 3]
 lo, hi = centre - [15, 15, 5], centre + [15, 15, 20]
 pts, rgb, n_all = load_tls(lo, hi)
-print("loop and vectorised on 20,000 survey points:",
-      np.array_equal(voxel_first_loop(pts[:20000], 0.04), voxel_first(pts[:20000], 0.04)))
+print(
+    "loop and vectorised on 20,000 survey points:",
+    np.array_equal(voxel_first_loop(pts[:20000], 0.04), voxel_first(pts[:20000], 0.04)),
+)
 keep = voxel_first(pts, 0.04)
-print("your voxel_first equals the lab's on the whole box:", np.array_equal(keep, CL.voxel_first(pts, 0.04)))
+print(
+    "your voxel_first equals the lab's on the whole box:",
+    np.array_equal(keep, CL.voxel_first(pts, 0.04)),
+)
 x, col = pts[keep], rgb[keep]
-print(f"survey: {n_all:,} points in all, {len(pts):,} in the box, "
-      f"{len(x):,} after 4 cm voxels")
+print(
+    f"survey: {n_all:,} points in all, {len(pts):,} in the box, "
+    f"{len(x):,} after 4 cm voxels"
+)
 ```
 
 `load_tls` is plumbing: it reads the survey file and keeps the points inside the box, and `SP.interp` is the pose interpolation you wrote on the [Chapter 4 page](../04-rotations-and-frames/00-hands-on.qmd#ch04-step-interp).
 
 ## Step 2. Neighbours with a k-d tree {#ch05-step-kdtree}
 
-A k-d tree answers "the $k$ nearest points" in about $\log N$ steps instead of $N$. Build one, query it, and check one answer by brute force: a tree that returns a wrong neighbour now and then would corrupt every feature built on it.
+A k-d tree [@bentley1975multidimensional] answers "the $k$ nearest points" in about $\log N$ steps instead of $N$ [@friedman1977algorithm]. Build one, query it, and check one answer by brute force: a tree that returns a wrong neighbour now and then would corrupt every feature built on it.
 
 ```{python}
 import time
 from scipy.spatial import cKDTree
 
-t0 = time.perf_counter(); tree = cKDTree(x); t_build = time.perf_counter() - t0
+t0 = time.perf_counter()
+tree = cKDTree(x)
+t_build = time.perf_counter() - t0
 rng = np.random.default_rng(0)
 q = x[rng.choice(len(x), 1000, replace=False)] + rng.uniform(-0.1, 0.1, (1000, 3))
-t0 = time.perf_counter(); d_tree, _ = tree.query(q); t_query = time.perf_counter() - t0
+t0 = time.perf_counter()
+d_tree, _ = tree.query(q)
+t_query = time.perf_counter() - t0
 t0 = time.perf_counter()
 d_brute = np.array([np.sqrt(((x - p) ** 2).sum(1)).min() for p in q[:50]])
 t_brute = (time.perf_counter() - t0) / 50
-print(f"build {t_build:.2f} s; query {t_query / 1000 * 1e6:.1f} us per point; "
-      f"brute force {t_brute * 1e3:.1f} ms per point")
-print("tree equals brute force on 50 queries, bit for bit:",
-      np.array_equal(d_tree[:50], d_brute))
+print(
+    f"build {t_build:.2f} s; query {t_query / 1000 * 1e6:.1f} us per point; "
+    f"brute force {t_brute * 1e3:.1f} ms per point"
+)
+print(
+    "tree equals brute force on 50 queries, bit for bit:",
+    np.array_equal(d_tree[:50], d_brute),
+)
 ```
 
 ## Step 3. The shape of a neighbourhood {#ch05-step-pca}
@@ -114,20 +134,29 @@ Take each point's 32 nearest neighbours within 25 cm and form their covariance $
 | scatter (leaves) | similar | similar | similar |
 | edge or corner | large | large | between |
 
-The mean of the $n$ neighbours $\mathbf p_j$ is $\boldsymbol\mu$, and $C = \frac1n\sum_j (\mathbf p_j - \boldsymbol\mu)(\mathbf p_j - \boldsymbol\mu)^\top$. A neighbour farther than 25 cm does not count, so $n$ can be less than 32. The eigenvector of the smallest eigenvalue is the direction of least spread: the surface normal. Write it for all points at once, with the tree from Step 2, in chunks so the arrays stay small:
+The mean of the $n$ neighbours $\mathbf p_j$ is $\boldsymbol\mu$, and $C = \frac1n\sum_j (\mathbf p_j - \boldsymbol\mu)(\mathbf p_j - \boldsymbol\mu)^\top$. A neighbour farther than 25 cm does not count, so $n$ can be less than 32. The eigenvector of the smallest eigenvalue is the direction of least spread: the surface normal [@hoppe1992surface, sec. 3.2]. Write it for all points at once, with the tree from Step 2, in chunks so the arrays stay small:
 
 ```{python}
 def local_pca(x, tree, k=32, radius=0.25, chunk=500_000):
-    lam = np.zeros((len(x), 3)); nrm = np.zeros((len(x), 3)); cnt = np.zeros(len(x), np.int32)
+    lam = np.zeros((len(x), 3))
+    nrm = np.zeros((len(x), 3))
+    cnt = np.zeros(len(x), np.int32)
     for s in range(0, len(x), chunk):
-        d, i = tree.query(x[s:s + chunk], k=k, distance_upper_bound=radius, workers=-1)
-        ok = np.isfinite(d); i = np.where(ok, i, 0); w = ok.astype(float); n = w.sum(1)   # <1>
+        d, i = tree.query(
+            x[s : s + chunk], k=k, distance_upper_bound=radius, workers=-1
+        )
+        ok = np.isfinite(d)
+        i = np.where(ok, i, 0)
+        w = ok.astype(float)
+        n = w.sum(1)  # <1>
         P = tree.data[i]
         mu = (P * w[..., None]).sum(1) / np.maximum(n, 1)[:, None]
-        Q = (P - mu[:, None]) * w[..., None]                                          # <2>
+        Q = (P - mu[:, None]) * w[..., None]  # <2>
         C = np.einsum("nki,nkj->nij", Q, Q) / np.maximum(n, 1)[:, None, None]
-        e, v = np.linalg.eigh(C)                                                      # <3>
-        lam[s:s + chunk] = np.maximum(e[:, ::-1], 0); nrm[s:s + chunk] = v[:, :, 0]; cnt[s:s + chunk] = n
+        e, v = np.linalg.eigh(C)  # <3>
+        lam[s : s + chunk] = np.maximum(e[:, ::-1], 0)
+        nrm[s : s + chunk] = v[:, :, 0]
+        cnt[s : s + chunk] = n
     return lam, nrm, cnt
 ```
 1. A neighbour beyond the radius comes back with distance `inf` and an index one past the end. It gets weight 0, and its index is replaced by 0 so that the lookup does not fail
@@ -141,14 +170,22 @@ from recon3d import geom
 
 lam, normal, n = local_pca(x, tree)
 lam_l, normal_l, n_l = geom.local_pca(x, tree)
-print(f"your local_pca and the lab's on {len(x):,} points: eigenvalues differ by at most {np.abs(lam - lam_l).max():.1e} m^2, "
-      f"neighbour counts equal: {np.array_equal(n, n_l)}, normals parallel to 1e-9 on {(np.abs(np.abs((normal * normal_l).sum(1)) - 1) < 1e-9).sum():,}")
+print(
+    f"your local_pca and the lab's on {len(x):,} points: eigenvalues differ by at most"
+    f" {np.abs(lam - lam_l).max():.1e} m^2, neighbour counts equal:"
+    f" {np.array_equal(n, n_l)}, normals parallel to 1e-9 on"
+    f" {(np.abs(np.abs((normal * normal_l).sum(1)) - 1) < 1e-9).sum():,}"
+)
 s = np.sqrt(lam)
-print(f"median s1 {np.median(s[:, 0]) * 100:.1f} cm, s2 {np.median(s[:, 1]) * 100:.1f} cm, "
-      f"s3 {np.median(s[:, 2]) * 1000:.1f} mm")
+print(
+    f"median s1 {np.median(s[:, 0]) * 100:.1f} cm, s2 {np.median(s[:, 1]) * 100:.1f}"
+    f" cm, s3 {np.median(s[:, 2]) * 1000:.1f} mm"
+)
 plt.hist(np.clip(s[:, 2] * 1000, 0, 60), bins=120)
 plt.axvline(4, ls="--", c="k")
-plt.xlabel("s3 (mm, 60 = 60 or more)"); plt.ylabel("points"); plt.show()
+plt.xlabel("s3 (mm, 60 = 60 or more)")
+plt.ylabel("points")
+plt.show()
 ```
 
 ## Step 4. Label each point {#ch05-step-label}
@@ -159,15 +196,21 @@ Turn the three numbers into a label, in this order of precedence: thin if $s_2 <
 NAMES = {0: "unlabelled", 1: "planar", 2: "edge", 3: "thin", 4: "vegetated"}
 
 def label(lam, n, flat=0.004, thin=0.02, scatter=0.4):
-    s = np.sqrt(lam); out = np.full(len(lam), 2, np.uint8)               # edge unless a rule says otherwise
-    out[lam[:, 2] / np.maximum(lam[:, 0], 1e-30) >= scatter] = 4        # <1>
+    # edge unless a rule says otherwise
+    s = np.sqrt(lam)
+    out = np.full(len(lam), 2, np.uint8)
+    out[lam[:, 2] / np.maximum(lam[:, 0], 1e-30) >= scatter] = 4  # <1>
     out[s[:, 2] < flat] = 1
     out[(s[:, 1] < thin) & (s[:, 0] >= 2.5 * s[:, 1])] = 3
     out[n < 10] = 0
     return out
 
 lab = label(lam, n)
-print(f"your labels and the lab's agree on {(lab == geom.label(lam_l, n_l, 0.004, 0.02, 0.4)).sum():,} of {len(lab):,} points")
+print(
+    "your labels and the lab's agree on"
+    f" {(lab == geom.label(lam_l, n_l, 0.004, 0.02, 0.4)).sum():,} of {len(lab):,}"
+    " points"
+)
 ```
 1. The `maximum` guards against a neighbourhood whose points all coincide, where $\lambda_1 = 0$
 
@@ -180,37 +223,43 @@ for c, name in NAMES.items():
 COL = {1: "#b5b0a6", 2: "#257de0", 4: "#00b894", 3: "#f47230"}
 fig, ax = plt.subplots(1, 2, figsize=(10, 4.4))
 sl = np.abs(x[:, 1] - centre[1]) < 1.0
-for c in (1, 2, 4, 3):                      # planar first, the rest on top
+for c in (1, 2, 4, 3):  # planar first, the rest on top
     m = lab == c
     ax[0].scatter(x[m, 0] - centre[0], x[m, 1] - centre[1], s=0.05, c=COL[c])
     m = m & sl
-    ax[1].scatter(x[m, 0] - centre[0], x[m, 2] - centre[2], s=0.3, c=COL[c],
-                  label=NAMES[c])
+    ax[1].scatter(
+        x[m, 0] - centre[0], x[m, 2] - centre[2], s=0.3, c=COL[c], label=NAMES[c]
+    )
 ax[0].set(aspect="equal", xlabel="east (m)", ylabel="north (m)")
 ax[1].set(aspect="equal", xlabel="east (m)", ylabel="up (m)")
 ax[1].legend(markerscale=12, fontsize=8, loc="upper right")
-plt.tight_layout(); plt.show()
+plt.tight_layout()
+plt.show()
 ```
 
 More than half the points come out as edge, not planar. The figure shows where: the lawn at the upper right is blue almost everywhere, while the paved path beside it is grey. Grass is not flat to 4 mm, so its neighbourhoods fail the planar test without being a corner. The lab profiled that class over the whole survey: a quarter of it has $s_3$ below 8 mm, so not far over the 4 mm threshold, and 22 % has a normal within 25° of vertical, ground that is not quite flat at 4 mm. Section 5.4 discusses what the rest holds.
 
 ## Step 5. Check the labels with something they did not use {#ch05-step-exg}
 
-The survey has no reference labels. Colour is an independent signal: the labels never saw it, and leaves are green. The excess-green index $\text{ExG} = 2g - r - b$ of normalised colour should be higher on points labelled vegetated:
+The survey has no reference labels. Colour is an independent signal: the labels never saw it, and leaves are green. The excess-green index $\text{ExG} = 2g - r - b$ of normalised colour, proposed to tell plants from soil [@woebbecke1995color], should be higher on points labelled vegetated:
 
 ```{python}
 rgbn = col / np.maximum(col.sum(1, keepdims=True), 1)
 exg = 2 * rgbn[:, 1] - rgbn[:, 0] - rgbn[:, 2]
 for c in (1, 2, 3, 4):
-    print(f"{NAMES[c]:10s} median ExG {np.median(exg[lab == c]):+.3f}  "
-          f"({(lab == c).sum():,} points)")
+    print(
+        f"{NAMES[c]:10s} median ExG {np.median(exg[lab == c]):+.3f}  "
+        f"({(lab == c).sum():,} points)"
+    )
 gap = np.median(exg[lab == 4]) - np.median(exg[lab == 1])
-print(f"vegetated minus planar: {gap:+.3f} (the lab's check R2 asks for at least +0.05)")
+print(
+    f"vegetated minus planar: {gap:+.3f} (the lab's check R2 asks for at least +0.05)"
+)
 ```
 
 ## Step 6. What the cleaning filters remove {#ch05-step-filters}
 
-Two filters appear in almost every point-cloud pipeline. Statistical outlier removal drops a point whose mean distance to its 16 neighbours is more than two standard deviations above the average. Radius outlier removal drops a point with fewer than 8 neighbours within 10 cm. Both treat sparseness as error. Count what each removes from each class:
+Two filters come with both Open3D [@open3d-docs] and PCL [@pcl-docs]. Statistical outlier removal [@rusu2008towards] drops a point whose mean distance to its 16 neighbours is more than two standard deviations above the average. Radius outlier removal drops a point with fewer than 8 neighbours within 10 cm. Both treat sparseness as error. Count what each removes from each class:
 
 ::: {.callout-tip appearance="simple"}
 ## Predict before you run
@@ -225,8 +274,10 @@ sor = md > md.mean() + 2 * md.std()
 ror = np.array([len(i) for i in tree.query_ball_point(x, 0.10, workers=-1)]) - 1 < 8
 for c in (1, 2, 3, 4):
     m = lab == c
-    print(f"{NAMES[c]:10s} statistical removes {sor[m].mean():6.1%}, "
-          f"radius removes {ror[m].mean():6.1%}")
+    print(
+        f"{NAMES[c]:10s} statistical removes {sor[m].mean():6.1%}, "
+        f"radius removes {ror[m].mean():6.1%}"
+    )
 ```
 
 Both filters remove about three quarters of the thin class and under 3 % of every other. A pole or a wire has few neighbours because it is thin, not because it is noise. Vegetation, which one might expect to suffer, loses barely more than walls: at 4 cm voxels a bush is dense enough to have its 8 neighbours. Later chapters that measure completeness against the survey therefore never filter the survey this way.
@@ -237,11 +288,15 @@ Keeping one point per voxel of size $v$ thins a surface sampled every 4 cm to ab
 
 ```{python}
 for v in (0.10, 0.20):
-    kept = np.zeros(len(x), bool); kept[voxel_first(x, v)] = True       # your function from Step 1
+    # your function from Step 1
+    kept = np.zeros(len(x), bool)
+    kept[voxel_first(x, v)] = True
     pred_plane, pred_line = (0.04 / v) ** 2, 0.04 / v
-    print(f"v = {v * 100:.0f} cm: planar keeps {kept[lab == 1].mean():5.1%} "
-          f"(predicted {pred_plane:5.1%}), thin keeps {kept[lab == 3].mean():5.1%} "
-          f"(predicted {pred_line:5.1%})")
+    print(
+        f"v = {v * 100:.0f} cm: planar keeps {kept[lab == 1].mean():5.1%} "
+        f"(predicted {pred_plane:5.1%}), thin keeps {kept[lab == 3].mean():5.1%} "
+        f"(predicted {pred_line:5.1%})"
+    )
 ```
 
 ## Step 8. Distance from a point to a triangle {#ch05-step-triangle}
@@ -257,17 +312,23 @@ and the foot on the plane with normal $\mathbf n = (\mathbf b - \mathbf a)\times
 ```{python}
 def closest_on_segment(p, a, b):
     ab = b - a
-    t = ((p - a) * ab).sum(1) / np.maximum((ab * ab).sum(1), 1e-300)     # <1>
+    t = ((p - a) * ab).sum(1) / np.maximum((ab * ab).sum(1), 1e-300)  # <1>
     return a + np.clip(t, 0, 1)[:, None] * ab
 
 def point_triangle(p, a, b, c):
-    n = np.cross(b - a, c - a); nn = (n * n).sum(1)
-    q = p - (((p - a) * n).sum(1) / np.where(nn > 0, nn, 1))[:, None] * n           # <2>
+    n = np.cross(b - a, c - a)
+    nn = (n * n).sum(1)
+    q = p - (((p - a) * n).sum(1) / np.where(nn > 0, nn, 1))[:, None] * n  # <2>
     side = lambda u, v: (np.cross(v - u, q - u) * n).sum(1) >= 0
     inside = (nn > 0) & side(a, b) & side(b, c) & side(c, a)
-    cand = np.stack([q, closest_on_segment(p, a, b), closest_on_segment(p, b, c),
-                     closest_on_segment(p, c, a)])                                  # <3>
-    d2 = ((cand - p) ** 2).sum(2); d2[0, ~inside] = np.inf                          # <4>
+    cand = np.stack([
+        q,
+        closest_on_segment(p, a, b),
+        closest_on_segment(p, b, c),
+        closest_on_segment(p, c, a),
+    ])  # <3>
+    d2 = ((cand - p) ** 2).sum(2)
+    d2[0, ~inside] = np.inf  # <4>
     return cand[d2.argmin(0), np.arange(len(p))]
 ```
 1. The `maximum` keeps a segment of zero length (two equal corners) from dividing by zero; then $t = 0$ and the answer is the corner
@@ -280,36 +341,49 @@ Check it by hand on the triangle $(0,0,0), (1,0,0), (0,1,0)$, then against an in
 ```{python}
 from recon3d import geom
 
-A, B, C = np.array([0., 0, 0]), np.array([1., 0, 0]), np.array([0., 1, 0])
-P = np.array([[0.2, 0.2, 1.0],      # above the face: drops straight down
-              [0.6, 0.6, 0.0],      # beyond the long edge: closest is (0.5, 0.5, 0)
-              [2.0, -1.0, 0.0],     # beyond corner B
-              [-1.0, 0.5, 0.3]])    # beyond edge AC
+A, B, C = np.array([0.0, 0, 0]), np.array([1.0, 0, 0]), np.array([0.0, 1, 0])
+P = np.array([
+    [0.2, 0.2, 1.0],  # above the face: drops straight down
+    [0.6, 0.6, 0.0],  # beyond the long edge: closest is (0.5, 0.5, 0)
+    [2.0, -1.0, 0.0],  # beyond corner B
+    [-1.0, 0.5, 0.3],
+])  # beyond edge AC
 hand = np.array([[0.2, 0.2, 0], [0.5, 0.5, 0], [1, 0, 0], [0, 0.5, 0]])
 got = point_triangle(P, *(np.tile(v, (4, 1)) for v in (A, B, C)))
 print(got)
 print("equals the hand answers:", np.allclose(got, hand))
 
 g = np.random.default_rng(5)
-tri = g.normal(0, 1, (3, 3)); h = 0.002
-u, w = np.meshgrid(np.arange(0, 1 + h / 2, h), np.arange(0, 1 + h / 2, h)); m = u + w <= 1 + 1e-12
+tri = g.normal(0, 1, (3, 3))
+h = 0.002
+u, w = np.meshgrid(np.arange(0, 1 + h / 2, h), np.arange(0, 1 + h / 2, h))
+m = u + w <= 1 + 1e-12
 S = tri[0] + u[m][:, None] * (tri[1] - tri[0]) + w[m][:, None] * (tri[2] - tri[0])
 Pq = g.normal(0, 1.5, (300, 3))
 d_brute = cKDTree(S).query(Pq)[0]
-d_mine = np.linalg.norm(point_triangle(Pq, *(np.tile(v, (300, 1)) for v in tri)) - Pq, axis=1)
-print(f"{len(S):,} samples: brute force minus yours, from {(d_brute - d_mine).min():.1e} to {(d_brute - d_mine).max():.1e} m")
+d_mine = np.linalg.norm(
+    point_triangle(Pq, *(np.tile(v, (300, 1)) for v in tri)) - Pq, axis=1
+)
+print(
+    f"{len(S):,} samples: brute force minus yours, from {(d_brute - d_mine).min():.1e}"
+    f" to {(d_brute - d_mine).max():.1e} m"
+)
 ```
 
 The brute-force distance is never shorter than yours, apart from $10^{-16}$ m of rounding, and at most $8.7\times10^{-5}$ m longer: your function finds the true minimum, which the grid can only approach from above.
 
-The library's `geom.point_triangle` takes a different route, Ericson's tests of which of seven regions (the face, three edges, three corners) the point falls in (Ericson 2005, Section 5.1.5). Two different algorithms agreeing on many random cases is a stronger check than one algorithm agreeing with itself:
+The library's `geom.point_triangle` takes a different route, Ericson's tests of which of seven regions (the face, three edges, three corners) the point falls in [@ericson2005real, sec. 5.1.5]. Two different algorithms agreeing on many random cases is a stronger check than one algorithm agreeing with itself:
 
 ```{python}
-g = np.random.default_rng(6); N = 100_000
+g = np.random.default_rng(6)
+N = 100_000
 Pr, Ar, Br, Cr = (g.normal(0, 1, (N, 3)) for _ in range(4))
 mine, lib = point_triangle(Pr, Ar, Br, Cr), geom.point_triangle(Pr, Ar, Br, Cr)
 dd = np.abs(np.linalg.norm(mine - Pr, axis=1) - np.linalg.norm(lib - Pr, axis=1))
-print(f"{N:,} random triangles: distances differ by at most {dd.max():.1e} m, closest points by {np.abs(mine - lib).max():.1e} m")
+print(
+    f"{N:,} random triangles: distances differ by at most {dd.max():.1e} m, closest"
+    f" points by {np.abs(mine - lib).max():.1e} m"
+)
 ```
 
 The two agree on all 100,000 triangles to $1.3\times10^{-15}$ m in distance. Ericson's version decides the region first and computes one candidate; yours computes four and keeps the nearest, more arithmetic per point for a function that is easier to check by reading.
@@ -319,21 +393,25 @@ The two agree on all 100,000 triangles to $1.3\times10^{-15}$ m in distance. Eri
 Step 4's text quotes the lab's profile of the edge class over the whole survey: 22 % of it has a normal within 25° of vertical. Measure the same share in this crop with your normals from Step 3, and the same share for the planar class. Predict first: higher or lower than 22 % here, where the crop holds a lawn?
 
 ```python
-up = ...                                    # gap 1: angle between each normal and the vertical, in degrees
+# gap 1: angle between each normal and the vertical, in degrees
+up = ...
 for c in (1, 2):
     m = lab == c
-    print(f"{NAMES[c]:7s}: {...:.1%} within 25 deg of vertical")   # gap 2
+    print(f"{NAMES[c]:7s}: {...:.1%} within 25 deg of vertical")  # gap 2
 ```
 
 ::: {.callout-note collapse="true"}
 ## Solution and its output
 
 ```{python}
-up = np.degrees(np.arccos(np.clip(np.abs(normal[:, 2]), 0, 1)))     # the sign of a normal is arbitrary
+# the sign of a normal is arbitrary
+up = np.degrees(np.arccos(np.clip(np.abs(normal[:, 2]), 0, 1)))
 for c in (1, 2):
     m = lab == c
-    print(f"{NAMES[c]:7s}: {np.mean(up[m] < 25):.1%} within 25 deg of vertical, "
-          f"{np.mean(up[m] > 65):.1%} within 25 deg of horizontal ({m.sum():,} points)")
+    print(
+        f"{NAMES[c]:7s}: {np.mean(up[m] < 25):.1%} within 25 deg of vertical, "
+        f"{np.mean(up[m] > 65):.1%} within 25 deg of horizontal ({m.sum():,} points)"
+    )
 ```
 
 In this crop 27.3 % of the edge points have a normal within 25° of vertical, more than the 22 % the lab found over the whole survey. Half of them, 50.9 %, face sideways like a wall. The planar class splits almost evenly: 41.7 % ground-like and 45.2 % wall-like. Whether the extra ground-like edge points here are the lawn of Step 4's figure was not tested; to test it, map the edge points with a near-vertical normal and see where they fall.

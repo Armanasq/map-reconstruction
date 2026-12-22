@@ -24,24 +24,37 @@ from pathlib import Path
 #| fig-alt: "Two top views of building walls as point outlines. On the left every wall appears twice, rotated by about six degrees and shifted by about a metre. On the right the two outlines coincide."
 from recon3d import spires as SP
 
-ts, T_ref = SP.tum(SP.seq_dir("kb04") / "processed/trajectory/gt-tum.txt")      # <1>
-sweeps = SP.Sweeps("kb04"); i = len(sweeps) // 2
-source, G_s = SP.sweep_in_lidar_frame(sweeps, i, ts, T_ref)                      # <2>
+ts, T_ref = SP.tum(SP.seq_dir("kb04") / "processed/trajectory/gt-tum.txt")  # <1>
+sweeps = SP.Sweeps("kb04")
+i = len(sweeps) // 2
+source, G_s = SP.sweep_in_lidar_frame(sweeps, i, ts, T_ref)  # <2>
 target, G_t = SP.sweep_in_lidar_frame(sweeps, i + 10, ts, T_ref)
-T_true = np.linalg.inv(G_t) @ G_s                                                # <3>
+T_true = np.linalg.inv(G_t) @ G_s  # <3>
 print("source", source.shape, "target", target.shape, source.dtype)
 print("T_true =\n", T_true.round(3))
 
 def top_view(ax, clouds):
     for P, c, name in clouds:
-        P = P[(P[:, 2] > 1.5) & (P[:, 2] < 6)]                                   # <4>
+        P = P[(P[:, 2] > 1.5) & (P[:, 2] < 6)]  # <4>
         ax.plot(P[:, 0], P[:, 1], ".", ms=1.2, color=c, label=name)
-    ax.set_aspect("equal"); ax.set_xlim(-45, 45); ax.set_ylim(-45, 45); ax.set_xlabel("x (m)")
+    ax.set_aspect("equal")
+    ax.set_xlim(-45, 45)
+    ax.set_ylim(-45, 45)
+    ax.set_xlabel("x (m)")
 
 fig, ax = plt.subplots(1, 2, figsize=(9, 4.6), sharey=True)
 top_view(ax[0], [(target, "#8a8780", "target"), (source, "#d9541e", "source")])
-top_view(ax[1], [(target, "#8a8780", "target"), (source @ T_true[:3, :3].T + T_true[:3, 3], "#d9541e", "source, moved")])
-ax[0].set_ylabel("y (m)"); [a.legend(markerscale=8, loc="lower right") for a in ax]; plt.tight_layout(); plt.show()
+top_view(
+    ax[1],
+    [
+        (target, "#8a8780", "target"),
+        (source @ T_true[:3, :3].T + T_true[:3, 3], "#d9541e", "source, moved"),
+    ],
+)
+ax[0].set_ylabel("y (m)")
+[a.legend(markerscale=8, loc="lower right") for a in ax]
+plt.tight_layout()
+plt.show()
 ```
 1. The reference trajectory: `ts` holds the times, `T_ref` the 4 x 4 poses, world from base ([Chapter 11](../11-reading-the-data-correctly/index.qmd)). Here it serves as the answer sheet and nothing else
 2. The points of sweep `i` in the LiDAR's frame, with the motion during the sweep taken out ([Chapter 14](../14-motion-distortion-and-de-skewing/index.qmd)), and the LiDAR's pose $G$, world from LiDAR
@@ -75,7 +88,10 @@ $$
 A rotation keeps lengths, so the first two sums do not depend on $R$. Only the last one matters, and it should be large. Each of its terms is a number, equal to its own trace, and a trace does not change when its factors are cycled:
 
 $$
-\sum_i \mathbf q_i'^\top R\,\mathbf p'_i = \operatorname{tr}\Big(R \sum_i \mathbf p'_i \mathbf q_i'^\top\Big) = \operatorname{tr}(RH), \qquad H = \sum_i \mathbf p'_i\,\mathbf q_i'^\top .
+\begin{aligned}
+\sum_i \mathbf q_i'^\top R\,\mathbf p'_i &= \operatorname{tr}\Big(R \sum_i \mathbf p'_i \mathbf q_i'^\top\Big) = \operatorname{tr}(RH), \\
+H &= \sum_i \mathbf p'_i\,\mathbf q_i'^\top .
+\end{aligned}
 $$ {#eq-ch27-h}
 
 All the points, however many, have collapsed into one $3 \times 3$ matrix $H$, in m². It remains to find the rotation with the largest $\operatorname{tr}(RH)$. Factor $H = U\Sigma V^\top$ with singular values $\sigma_1 \ge \sigma_2 \ge \sigma_3 \ge 0$ and cycle once more:
@@ -84,9 +100,9 @@ $$
 \operatorname{tr}(RU\Sigma V^\top) = \operatorname{tr}(\Sigma\, \underbrace{V^\top R\, U}_{Z}) = \sum_k \sigma_k Z_{kk} .
 $$
 
-$Z$ is a product of orthogonal matrices, so it is orthogonal and none of its entries exceeds 1. The sum is therefore largest when $Z = I$, which means $R = VU^\top$ (Arun et al. 1987).
+$Z$ is a product of orthogonal matrices, so it is orthogonal and none of its entries exceeds 1. The sum is therefore largest when $Z = I$, which means $R = VU^\top$ [@arun1987least].
 
-One case is left. $VU^\top$ is orthogonal, but it may have determinant $-1$: a mirror image, which no moving sensor can produce. Then $Z$ has to have determinant $-1$ too for $R$ to be a rotation, and the cheapest way to give up something is to flip the sign on the smallest singular value, $Z = \operatorname{diag}(1, 1, -1)$. Both cases in one line:
+One case is left. $VU^\top$ is orthogonal, but it may have determinant $-1$: a mirror image, which no moving sensor can produce. Then $Z$ has to have determinant $-1$ too for $R$ to be a rotation, and the cheapest way to give up something is to flip the sign on the smallest singular value, $Z = \operatorname{diag}(1, 1, -1)$. @umeyama1991least proved that this is the best rotation there is. Both cases in one line:
 
 $$
 R = V \operatorname{diag}\big(1,\, 1,\, \det(VU^\top)\big)\, U^\top .
@@ -120,7 +136,9 @@ Three points are enough to find mistakes and too few to notice slowness. Take 10
 
 ```{python}
 import time
-from recon3d.register import kabsch                         # yours, if you saved it; the repository's version is the same function
+
+# yours, if you saved it; the repository's version is the same function
+from recon3d.register import kabsch
 
 rng = np.random.default_rng(0)
 A = source[rng.integers(0, len(source), 10_000)]
@@ -128,10 +146,15 @@ B = A @ T_true[:3, :3].T + T_true[:3, 3]
 print(f"largest entry off by {np.abs(kabsch(A, B) - T_true).max():.1e}")
 
 A0, B0 = A - A.mean(0), B - B.mean(0)
-t0 = time.perf_counter(); H_loop = sum(np.outer(a, b) for a, b in zip(A0, B0))
-t1 = time.perf_counter(); H = A0.T @ B0
+t0 = time.perf_counter()
+H_loop = sum(np.outer(a, b) for a, b in zip(A0, B0))
+t1 = time.perf_counter()
+H = A0.T @ B0
 t2 = time.perf_counter()
-print(f"the loop takes {(t1 - t0) / (t2 - t1):.0f} times as long, for the same H to {np.abs(H - H_loop).max() / np.abs(H).max():.0e}")
+print(
+    f"the loop takes {(t1 - t0) / (t2 - t1):.0f} times as long, for the same H to"
+    f" {np.abs(H - H_loop).max() / np.abs(H).max():.0e}"
+)
 ```
 
 ## How often would the mirror have struck? {#ch27-reflection}
@@ -145,13 +168,19 @@ for seed in range(1000):
     W = np.c_[g.uniform(0, 2, 20), g.uniform(0, 2, 20), g.normal(0, 0.01, 20)]
     M = W @ T_true[:3, :3].T + T_true[:3, 3] + g.normal(0, 0.05, W.shape)
     U, _, Vt = np.linalg.svd((W - W.mean(0)).T @ (M - M.mean(0)))
-    R_plain = Vt.T @ U.T                                                              # without the sign
+    # without the sign
+    R_plain = Vt.T @ U.T
     if np.linalg.det(R_plain) < 0:
         mirrored += 1
-        rms = lambda R: np.sqrt((((W - W.mean(0)) @ R.T - (M - M.mean(0))) ** 2).sum(1).mean())
+        rms = lambda R: np.sqrt(
+            (((W - W.mean(0)) @ R.T - (M - M.mean(0))) ** 2).sum(1).mean()
+        )
         last = (rms(R_plain), rms(kabsch(W, M)[:3, :3]))
 print(f"without the sign, {mirrored} of 1000 answers are mirror images")
-print(f"the last of them: residual {last[0] * 100:.3f} cm mirrored, {last[1] * 100:.3f} cm as a proper rotation")
+print(
+    f"the last of them: residual {last[0] * 100:.3f} cm mirrored, {last[1] * 100:.3f}"
+    " cm as a proper rotation"
+)
 ```
 
 In one case in five the formula without the sign returns a mirror image. It is not even a worse fit: the mirrored answer has the smaller residual, 7.99 cm against 8.41 cm, because it is the best over a larger set of matrices, one that includes motions no sensor can make. The smallest number is the wrong answer here. That pattern returns in [Section 27.3](27-03-basins-degeneracy-and-the-precision-of-one-regis.qmd) in a form that no one-line sign can repair.
@@ -162,9 +191,9 @@ With partners known, squared point-to-point distance was the natural cost. Witho
 
 | Cost | Residual for a source point $\mathbf s$, partner $\mathbf q$ | Assumes | Pays for |
 |---|---|---|---|
-| point to point (Besl and McKay 1992) | $\mathbf s - \mathbf q$ | the same physical point was measured twice | sliding along a wall, although that is not an error |
-| point to plane (Chen and Medioni 1992) | $(\mathbf s - \mathbf q)\cdot\mathbf n$ | the target is locally flat with normal $\mathbf n$ | distance across the wall only |
-| generalised ICP (Segal et al. 2009) | $\mathbf s - \mathbf q$, weighted by $(C_q + R\,C_s R^\top)^{-1}$ | both clouds are locally flat | distance across either surface |
-| normal distributions transform (Biber and Strasser 2003) | no partner: the Gaussian of the 1 m cell that $\mathbf s$ falls in | each cell holds one simple surface | low density of the target's distribution |
+| point to point [@besl1992method] | $\mathbf s - \mathbf q$ | the same physical point was measured twice | sliding along a wall, although that is not an error |
+| point to plane [@chen1992object] | $(\mathbf s - \mathbf q)\cdot\mathbf n$ | the target is locally flat with normal $\mathbf n$ | distance across the wall only |
+| generalised ICP [@segal2009generalized, sec. III] | $\mathbf s - \mathbf q$, weighted by $(C_q + R\,C_s R^\top)^{-1}$ | both clouds are locally flat | distance across either surface |
+| normal distributions transform [@biber2003normal] | no partner: the Gaussian of the 1 m cell that $\mathbf s$ falls in | each cell holds one simple surface | low density of the target's distribution |
 
 The first two are built in the next section, and the difference between them is measured. Generalised ICP contains both: equal covariances in every direction give the first, a target covariance flattened to a plane gives the second. The transform based on cells has its own [section](27-04-the-normal-distributions-transform-in-practice.qmd).

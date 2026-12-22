@@ -36,7 +36,7 @@ The reference trajectory gives a pose every 0.05 s; a return can be taken at any
 
 $$R(t) = R_0 \exp\!\big(w \log(R_0^\top R_1)\big), \qquad \mathbf t(t) = (1 - w)\,\mathbf t_0 + w\,\mathbf t_1.$$
 
-The rotation part is spherical linear interpolation (slerp): turn from $R_0$ towards $R_1$ by the share $w$ of the relative rotation. `Rotation.from_rotvec` and `as_rotvec` are the $\exp$ and $\log$.
+The rotation part is spherical linear interpolation (slerp) [@shoemake1985animating]: turn from $R_0$ towards $R_1$ by the share $w$ of the relative rotation. `Rotation.from_rotvec` and `as_rotvec` are the $\exp$ and $\log$.
 
 ```{python}
 from scipy.spatial.transform import Rotation
@@ -44,13 +44,15 @@ from recon3d import spires as SP
 
 def pose_at(ts, T, tq, max_gap=0.15):
     tq = np.atleast_1d(np.asarray(tq, float))
-    j = np.clip(np.searchsorted(ts, tq), 1, len(ts) - 1); i = j - 1        # <1>
+    j = np.clip(np.searchsorted(ts, tq), 1, len(ts) - 1)
+    i = j - 1  # <1>
     w = np.clip((tq - ts[i]) / np.maximum(ts[j] - ts[i], 1e-12), 0, 1)
     R0, R1 = Rotation.from_matrix(T[i, :3, :3]), Rotation.from_matrix(T[j, :3, :3])
     R = R0 * Rotation.from_rotvec((R0.inv() * R1).as_rotvec() * w[:, None])  # <2>
     G = np.tile(np.eye(4), (len(tq), 1, 1))
-    G[:, :3, :3] = R.as_matrix(); G[:, :3, 3] = (1 - w)[:, None] * T[i, :3, 3] + w[:, None] * T[j, :3, 3]
-    G[(tq < ts[0]) | (tq > ts[-1]) | (ts[j] - ts[i] > max_gap)] = np.nan      # <3>
+    G[:, :3, :3] = R.as_matrix()
+    G[:, :3, 3] = (1 - w)[:, None] * T[i, :3, 3] + w[:, None] * T[j, :3, 3]
+    G[(tq < ts[0]) | (tq > ts[-1]) | (ts[j] - ts[i] > max_gap)] = np.nan  # <3>
     return G
 ```
 1. `searchsorted` finds the first pose at or after each time; the pose before it is `i`. The clip keeps both indices inside the trajectory
@@ -70,13 +72,14 @@ def place(p, t, ts, T, method):
     if method == "single":
         tq = np.full_like(t, np.median(t))
     elif method.startswith("bins"):
-        K = int(method[4:]); e = np.linspace(t.min(), t.max(), K + 1)
-        b = np.clip(np.searchsorted(e, t, "right") - 1, 0, K - 1)          # <1>
+        K = int(method[4:])
+        e = np.linspace(t.min(), t.max(), K + 1)
+        b = np.clip(np.searchsorted(e, t, "right") - 1, 0, K - 1)  # <1>
         tq = (e[b] + e[b + 1]) / 2
-    else:                                                                  # "point"
+    else:  # "point"
         tq = t
-    G = pose_at(ts, T, tq) @ SP.T_BASE_LIDAR                               # <2>
-    return np.einsum("nij,nj->ni", G[:, :3, :3], p) + G[:, :3, 3]          # <3>
+    G = pose_at(ts, T, tq) @ SP.T_BASE_LIDAR  # <2>
+    return np.einsum("nij,nj->ni", G[:, :3, :3], p) + G[:, :3, 3]  # <3>
 ```
 1. `"right"` puts a return exactly on an edge into the bin that starts there; the clip puts the last return, at `t.max()`, into the last bin
 2. One 4 × 4 matrix per return. `@` multiplies each by the same $T_{BL}$
@@ -87,14 +90,27 @@ def place(p, t, ts, T, method):
 Build a sweep you know the answer to: a wall 10 m away, seen from a base moving at 1.2 m/s and turning at 45°/s, each return taken somewhere in a 0.1 s window. Transform the wall into the sensor at each return's time, then de-skew it back with your `place`. Per-return poses must return every point to rounding, because slerp and linear interpolation are exact for a constant turn rate and speed:
 
 ```{python}
-ts_s = np.arange(0, 1.0001, 0.05); T_s = np.tile(np.eye(4), (len(ts_s), 1, 1))
-T_s[:, :3, :3] = Rotation.from_euler("z", (45 * ts_s)[:, None], degrees=True).as_matrix(); T_s[:, 0, 3] = 1.2 * ts_s
-g = np.random.default_rng(14); n = 5000
-wall = np.c_[np.full(n, 10.0), g.uniform(-5, 5, n), g.uniform(-1, 1, n)]; t_s = g.uniform(0.4, 0.5, n)
-Ginv = np.linalg.inv(pose_at(ts_s, T_s, t_s) @ SP.T_BASE_LIDAR)                 # world -> sensor at each time
+ts_s = np.arange(0, 1.0001, 0.05)
+T_s = np.tile(np.eye(4), (len(ts_s), 1, 1))
+T_s[:, :3, :3] = Rotation.from_euler(
+    "z", (45 * ts_s)[:, None], degrees=True
+).as_matrix()
+T_s[:, 0, 3] = 1.2 * ts_s
+g = np.random.default_rng(14)
+n = 5000
+wall = np.c_[np.full(n, 10.0), g.uniform(-5, 5, n), g.uniform(-1, 1, n)]
+t_s = g.uniform(0.4, 0.5, n)
+# world -> sensor at each time
+Ginv = np.linalg.inv(pose_at(ts_s, T_s, t_s) @ SP.T_BASE_LIDAR)
 p_s = np.einsum("nij,nj->ni", Ginv[:, :3, :3], wall) + Ginv[:, :3, 3]
-print(f"per-return pose: largest error {np.abs(place(p_s, t_s, ts_s, T_s, 'point') - wall).max():.1e} m")
-print(f"one pose per sweep: largest error {np.linalg.norm(place(p_s, t_s, ts_s, T_s, 'single') - wall, axis=1).max() * 100:.1f} cm")
+print(
+    "per-return pose: largest error"
+    f" {np.abs(place(p_s, t_s, ts_s, T_s, 'point') - wall).max():.1e} m"
+)
+print(
+    "one pose per sweep: largest error"
+    f" {np.linalg.norm(place(p_s, t_s, ts_s, T_s, 'single') - wall, axis=1).max() * 100:.1f} cm"
+)
 ```
 
 ## Step 3. Pick a demanding real sweep {#ch14-step-pick}
@@ -105,13 +121,23 @@ Motion distortion grows with how fast the sensor turns. From the reference traje
 ts, T = SP.tum(SP.seq_dir("kb04") / "processed/trajectory/gt-tum.txt")
 sw = SP.Sweeps("kb04")
 t_mid = sw.t + 0.05
-G0, G1 = pose_at(ts, T, sw.t), pose_at(ts, T, sw.t + 0.1)          # your Step 1 function
+# your Step 1 function
+G0, G1 = pose_at(ts, T, sw.t), pose_at(ts, T, sw.t + 0.1)
 ok = np.isfinite(G0[:, 0, 0]) & np.isfinite(G1[:, 0, 0])
 turn = np.full(len(sw.t), np.nan)
-turn[ok] = np.degrees(np.linalg.norm(Rotation.from_matrix(
-    np.einsum("nji,njk->nik", G0[ok, :3, :3], G1[ok, :3, :3])).as_rotvec(), axis=1))
+turn[ok] = np.degrees(
+    np.linalg.norm(
+        Rotation.from_matrix(
+            np.einsum("nji,njk->nik", G0[ok, :3, :3], G1[ok, :3, :3])
+        ).as_rotvec(),
+        axis=1,
+    )
+)
 i = int(np.nanargmax(turn))
-print(f"median turn per sweep {np.nanmedian(turn):.2f} deg; largest {turn[i]:.2f} deg, at sweep {i}")
+print(
+    f"median turn per sweep {np.nanmedian(turn):.2f} deg; largest {turn[i]:.2f} deg, at"
+    f" sweep {i}"
+)
 ```
 
 ## Step 4. Read the returns, check against the lab, then compare the methods {#ch14-step-methods}
@@ -122,10 +148,10 @@ print(f"median turn per sweep {np.nanmedian(turn):.2f} deg; largest {turn[i]:.2f
 from recon3d.pcd import xyz
 
 def read_returns(a, rmin=1.0, rmax=60.0):
-    a = a[~SP.dual_duplicate_mask(a)]                       # <1>
-    p = xyz(a).astype(np.float64)                           # <2>
+    a = a[~SP.dual_duplicate_mask(a)]  # <1>
+    p = xyz(a).astype(np.float64)  # <2>
     r = np.linalg.norm(p, axis=1)
-    k = np.isfinite(r) & (r >= rmin) & (r <= rmax)          # <3>
+    k = np.isfinite(r) & (r >= rmin) & (r <= rmax)  # <3>
     return p[k], a["timestamp"][k].astype(np.float64), r[k]
 ```
 1. Plumbing: True for the second copy of a pair with the same ring, azimuth and range
@@ -137,13 +163,20 @@ A tiny sweep whose answer is known: four returns at 0.5 m, 10 m, 70 m and NaN. O
 ```{python}
 from labs.ch14.deskew import world, returns
 
-tiny = np.zeros(4, dtype=[("x", "f4"), ("y", "f4"), ("z", "f4"), ("timestamp", "f8"), ("ring", "u2")])
-tiny["x"] = [0.5, 10.0, 70.0, np.nan]; tiny["ring"] = [0, 1, 2, 3]; tiny["timestamp"] = [0.0, 0.01, 0.02, 0.03]
+tiny = np.zeros(
+    4,
+    dtype=[("x", "f4"), ("y", "f4"), ("z", "f4"), ("timestamp", "f8"), ("ring", "u2")],
+)
+tiny["x"] = [0.5, 10.0, 70.0, np.nan]
+tiny["ring"] = [0, 1, 2, 3]
+tiny["timestamp"] = [0.0, 0.01, 0.02, 0.03]
 print("tiny sweep keeps ranges", read_returns(tiny)[2].tolist(), "(hand answer [10.0])")
 p, t, rng_ = read_returns(sw[i])
 pl, tl, rl = returns(sw[i])
-print(f"sweep {i}: {len(p):,} returns kept of {len(sw[i]):,}; equal to the lab's returns: "
-      f"{np.array_equal(p, pl) and np.array_equal(t, tl) and np.array_equal(rng_, rl)}")
+print(
+    f"sweep {i}: {len(p):,} returns kept of {len(sw[i]):,}; equal to the lab's returns:"
+    f" {np.array_equal(p, pl) and np.array_equal(t, tl) and np.array_equal(rng_, rl)}"
+)
 ```
 
 Place them with your `place` and with the lab's `world`. They must agree to rounding:
@@ -152,8 +185,11 @@ Place them with your `place` and with the lab's `world`. They must agree to roun
 for m in ("single", "bins2", "bins5", "bins10", "bins25", "point"):
     mine, lab = place(p, t, ts, T, m), world(p, t, ts, T, m)
     both = np.isfinite(mine[:, 0]) & np.isfinite(lab[:, 0])
-    print(f"{m:7s} finite in both: {both.sum():,} of {len(p):,}; NaN in the same returns: "
-          f"{np.array_equal(np.isnan(mine[:, 0]), np.isnan(lab[:, 0]))}; largest difference {np.abs(mine[both] - lab[both]).max():.1e} m")
+    print(
+        f"{m:7s} finite in both: {both.sum():,} of {len(p):,}; NaN in the same returns:"
+        f" {np.array_equal(np.isnan(mine[:, 0]), np.isnan(lab[:, 0]))}; largest"
+        f" difference {np.abs(mine[both] - lab[both]).max():.1e} m"
+    )
 ```
 
 Every method has to be compared on the same returns, so a return whose pose is missing under any method is dropped from all. `place_all` does that once:
@@ -163,7 +199,7 @@ METHODS = ("single", "bins2", "bins5", "bins10", "bins25", "point")
 
 def place_all(p, t, ts, T, methods=METHODS):
     W = {m: place(p, t, ts, T, m) for m in methods}
-    ok = np.logical_and.reduce([np.isfinite(w[:, 0]) for w in W.values()])     # <1>
+    ok = np.logical_and.reduce([np.isfinite(w[:, 0]) for w in W.values()])  # <1>
     return {m: w[ok] for m, w in W.items()}, ok
 ```
 1. A return is kept only if every method placed it; `ok` is returned so the caller can select the same returns' ranges
@@ -177,17 +213,31 @@ W, ok = place_all(p, t, ts, T)
 rr = rng_[ok]
 bands = [1, 5, 10, 20, 40, 60]
 mid = [(a + b) / 2 for a, b in zip(bands[:-1], bands[1:])]
-print("returns per band:", [int(((rr >= a) & (rr < b)).sum()) for a, b in zip(bands[:-1], bands[1:])])
+print(
+    "returns per band:",
+    [int(((rr >= a) & (rr < b)).sum()) for a, b in zip(bands[:-1], bands[1:])],
+)
 
 def band_medians(d):
-    return [np.median(d[(rr >= a) & (rr < b)]) if np.any((rr >= a) & (rr < b)) else np.nan
-            for a, b in zip(bands[:-1], bands[1:])]
+    return [
+        np.median(d[(rr >= a) & (rr < b)]) if np.any((rr >= a) & (rr < b)) else np.nan
+        for a, b in zip(bands[:-1], bands[1:])
+    ]
 
 for j, m in enumerate(METHODS[:-1]):
     med = band_medians(np.linalg.norm(W[m] - W["point"], axis=1))
-    print(f"{m:7s} " + "  ".join(f"{a}-{b} m: {x * 100:6.2f} cm" for a, b, x in zip(bands[:-1], bands[1:], med)))
+    print(
+        f"{m:7s} "
+        + "  ".join(
+            f"{a}-{b} m: {x * 100:6.2f} cm"
+            for a, b, x in zip(bands[:-1], bands[1:], med)
+        )
+    )
     plt.semilogy(mid, np.array(med) * 100, "o-", c=plt.cm.viridis(j / 4), label=m)
-plt.xlabel("range (m)"); plt.ylabel("median displacement (cm)"); plt.legend(ncol=2); plt.show()
+plt.xlabel("range (m)")
+plt.ylabel("median displacement (cm)")
+plt.legend(ncol=2)
+plt.show()
 ```
 
 The displacement of `single` grows with range, because a rotation error moves a point by angle times range. At 1 to 5 m, where 32,682 of the 37,099 returns are, $K$ time bins divide it by about $K$: 18.04 cm becomes 8.53, 3.34, 1.64 and 0.65 cm for 2, 5, 10 and 25 bins. Farther out the medians do not fall in step, and some rise with more bins: at 40 to 60 m, 10 bins (53.40 cm) land farther from `point` than 5 bins (11.88 cm). Those bands hold 293 and 32 returns, so each median rests on a few surfaces; why it rises there was not tested on this page.
@@ -200,7 +250,8 @@ plt.figure(figsize=(6, 6))
 plt.scatter(*W["single"][near, :2].T, s=0.3, c="#f47230", label="one pose")
 plt.scatter(*W["point"][near, :2].T, s=0.3, c="#257de0", label="pose per return")
 plt.gca().set(aspect="equal", xlabel="x (m)", ylabel="y (m)")
-plt.legend(markerscale=15); plt.show()
+plt.legend(markerscale=15)
+plt.show()
 ```
 
 ## Step 5. Judge the methods without the survey {#ch14-step-judge}
@@ -208,7 +259,7 @@ plt.legend(markerscale=15); plt.show()
 The survey is reserved for evaluation, so the choice of method must come from the data. Two measures need no ground truth:
 
 1. Consecutive sweeps see the same walls 0.1 s apart. The better the de-skew, the closer the returns of sweep $i+1$ lie to those of sweep $i$
-2. The dataset ships its own de-skewed clouds, made by VILENS with its own odometry. VILENS is only partly independent of the reference (Section 14.4), so agreement with it is weaker evidence than agreement with the survey
+2. The dataset ships its own de-skewed clouds, made by VILENS [@wisth2023vilens] with its own odometry [@tao2025oxford, sec. 5.1.4]. VILENS is only partly independent of the reference (Section 14.4), so agreement with it is weaker evidence than agreement with the survey
 
 ```{python}
 from scipy.spatial import cKDTree
@@ -227,13 +278,18 @@ from recon3d.pcd import read_pcd
 
 zv = zipfile.ZipFile(SP.seq_dir("kb04") / "processed/vilens-slam/undist-clouds.zip")
 vn = sorted(n for n in zv.namelist() if n.endswith(".pcd"))
-tv = np.array([int(a) + int(b) * 1e-9 for a, b in (re.search(r"cloud_(\d+)_(\d+)\.pcd", n).groups() for n in vn)])
+tv = np.array([
+    int(a) + int(b) * 1e-9
+    for a, b in (re.search(r"cloud_(\d+)_(\d+)\.pcd", n).groups() for n in vn)
+])
 k = int(np.argmin(np.abs(tv - sw.t[i])))
-j = int(np.searchsorted(sw.t, tv[k]) - 1)                # the raw sweep this cloud was made from
+# the raw sweep this cloud was made from
+j = int(np.searchsorted(sw.t, tv[k]) - 1)
 V = xyz(read_pcd(zv.read(vn[k])))
 pj, tj, rj = read_returns(sw[j])
 Wj, okj = place_all(pj, tj, ts, T)
-Gr = np.linalg.inv(pose_at(ts, T, [tv[k]])[0])         # world -> base frame at the cloud's time
+# world -> base frame at the cloud's time
+Gr = np.linalg.inv(pose_at(ts, T, [tv[k]])[0])
 tree = cKDTree(V)
 print(f"VILENS cloud {vn[k].split('/')[-1]} ({len(V):,} points) <-> raw sweep {j}")
 for m in METHODS:
@@ -249,14 +305,15 @@ The lab's rule, written before running: choose the method with the lowest median
 
 ## Step 6. Your turn: constant velocity {#ch14-step-cv}
 
-Many pipelines have no trajectory at 20 Hz while the sweep is being de-skewed; they know only the pose at the sweep's start and end. Constant velocity interpolates between those two poses: take the poses at the first and last return, $G(t_\text{first})$ and $G(t_\text{last})$, and interpolate between them, as in `pose_at`, at each return's time. Fill in the gaps, then compare your result with the lab's `world(..., "cv")`. Predict first: on this sweep, will constant velocity land within 1 mm of `point` for the median return, or farther?
+A pipeline that is still estimating its trajectory has no 20 Hz poses while it de-skews a sweep. LOAM therefore models the motion within a sweep with constant angular and linear velocity [@zhang2014loam, sec. V‑C]. Here that means interpolating between two poses: take the poses at the first and last return, $G(t_\text{first})$ and $G(t_\text{last})$, and interpolate between them, as in `pose_at`, at each return's time. Fill in the gaps, then compare your result with the lab's `world(..., "cv")`. Predict first: on this sweep, will constant velocity land within 1 mm of `point` for the median return, or farther?
 
 ```python
 def place_cv(p, t, ts, T):
     t0, t1 = t.min(), t.max()
-    ends = ...                                         # gap 1: the two poses at t0 and t1
+    # gap 1: the two poses at t0 and t1
+    ends = ...
     G = pose_at(np.array([t0, t1]), ends, t, max_gap=1.0) @ SP.T_BASE_LIDAR
-    return ...                                         # gap 2: R p + t for every return
+    return ...  # gap 2: R p + t for every return
 
 cv = place_cv(p, t, ts, T)
 ```
@@ -271,16 +328,42 @@ def place_cv(p, t, ts, T):
     G = pose_at(np.array([t0, t1]), ends, t, max_gap=1.0) @ SP.T_BASE_LIDAR
     return np.einsum("nij,nj->ni", G[:, :3, :3], p) + G[:, :3, 3]
 
-cv, lab_cv, pt = place_cv(p, t, ts, T), world(p, t, ts, T, "cv"), place(p, t, ts, T, "point")
+cv, lab_cv, pt = (
+    place_cv(p, t, ts, T),
+    world(p, t, ts, T, "cv"),
+    place(p, t, ts, T, "point"),
+)
 both = np.isfinite(cv[:, 0]) & np.isfinite(lab_cv[:, 0]) & np.isfinite(pt[:, 0])
-print(f"your cv vs the lab's: largest difference {np.abs(cv[both] - lab_cv[both]).max():.1e} m over {both.sum():,} returns")
+print(
+    "your cv vs the lab's: largest difference"
+    f" {np.abs(cv[both] - lab_cv[both]).max():.1e} m over {both.sum():,} returns"
+)
 d = np.linalg.norm(cv[both] - pt[both], axis=1)
-print(f"cv vs point: median {np.median(d) * 1000:.1f} mm, 95th percentile {np.percentile(d, 95) * 1000:.1f} mm, largest {d.max() * 100:.1f} cm")
-print("cv     " + "  ".join(f"{a}-{b} m: {x * 100:6.2f} cm" for a, b, x in
-                         zip(bands[:-1], bands[1:], band_medians(np.linalg.norm(place_cv(p, t, ts, T)[ok] - W["point"], axis=1)))))
-d1 = cKDTree(place_cv(p, t, ts, T)[ok][n0]).query(place_cv(p1, t1, ts, T)[ok1][n1], workers=-1)[0]
+print(
+    f"cv vs point: median {np.median(d) * 1000:.1f} mm, 95th percentile"
+    f" {np.percentile(d, 95) * 1000:.1f} mm, largest {d.max() * 100:.1f} cm"
+)
+print(
+    "cv     "
+    + "  ".join(
+        f"{a}-{b} m: {x * 100:6.2f} cm"
+        for a, b, x in zip(
+            bands[:-1],
+            bands[1:],
+            band_medians(
+                np.linalg.norm(place_cv(p, t, ts, T)[ok] - W["point"], axis=1)
+            ),
+        )
+    )
+)
+d1 = cKDTree(place_cv(p, t, ts, T)[ok][n0]).query(
+    place_cv(p1, t1, ts, T)[ok1][n1], workers=-1
+)[0]
 dv = tree.query(place_cv(pj, tj, ts, T)[okj] @ Gr[:3, :3].T + Gr[:3, 3], workers=-1)[0]
-print(f"cv     sweep i+1 to sweep i: median {np.median(d1) * 1000:.1f} mm; median distance to the VILENS cloud {np.median(dv) * 1000:.1f} mm")
+print(
+    f"cv     sweep i+1 to sweep i: median {np.median(d1) * 1000:.1f} mm; median"
+    f" distance to the VILENS cloud {np.median(dv) * 1000:.1f} mm"
+)
 ```
 
 Your `place_cv` and the lab's agree exactly on all 37,099 returns. Constant velocity lands far from `point` on this sweep: the median return is 19.1 mm away, one in twenty more than 47.8 mm, and the farthest 34.6 cm. By range it sits near 10 bins at short range (1.76 cm at 1 to 5 m, against 1.64 cm) and worse than 25 bins everywhere. The two measures without the survey rank it the same way: consecutive sweeps 35.8 mm apart (32.4 mm for `point`), and 12.6 mm from the VILENS cloud, between 5 bins (11.4 mm) and 2 bins (19.4 mm). Both methods use the same reference trajectory; the only difference is that `cv` sees two of its poses and `point` all of those inside the sweep. So the gap measures how far the rig's turn rate changed within 0.1 s on the sweep that turned most, as the reference trajectory records it.
@@ -295,12 +378,27 @@ The lab ran both measures over every covered sweep and the VILENS clouds, wrote 
 ```{python}
 import json
 from pathlib import Path
+
 r = json.loads(Path("results/ch14/deskew/full/deskew.json").read_text())
-print(f"choice: consecutive sweeps -> {r['decision']['best_B']}, VILENS clouds -> {r['decision']['best_C']}, chosen {r['decision']['chosen']}")
-print(f"D0 {r['D0']['PASS']}: per-return error {r['D0']['point_max_error_m']:.1e} m; {r['B']['pairs']} sweep pairs, {r['C']['clouds']} VILENS clouds")
+print(
+    f"choice: consecutive sweeps -> {r['decision']['best_B']}, VILENS clouds ->"
+    f" {r['decision']['best_C']}, chosen {r['decision']['chosen']}"
+)
+print(
+    f"D0 {r['D0']['PASS']}: per-return error {r['D0']['point_max_error_m']:.1e} m;"
+    f" {r['B']['pairs']} sweep pairs, {r['C']['clouds']} VILENS clouds"
+)
 for k in ("V1", "V2"):
-    v = r[k]; print(f"{k} {v['PASS']}: precision at 5 cm, {v['method']} minus {v['control']} {v['difference']:+.3f} ({v['z']:.0f} paired standard errors)")
-print(f"D2 {r['D2']['PASS']}: point's median distance to VILENS {r['D2']['point_median_mm']:.1f} mm, better than single on {r['D2']['point_better_than_single']:.1%} of clouds")
+    v = r[k]
+    print(
+        f"{k} {v['PASS']}: precision at 5 cm, {v['method']} minus {v['control']}"
+        f" {v['difference']:+.3f} ({v['z']:.0f} paired standard errors)"
+    )
+print(
+    f"D2 {r['D2']['PASS']}: point's median distance to VILENS"
+    f" {r['D2']['point_median_mm']:.1f} mm, better than single on"
+    f" {r['D2']['point_better_than_single']:.1%} of clouds"
+)
 ```
 
 Both measures chose `point`, the pose per return, and it is the setting for the rest of the course. The survey then confirmed it: precision at 5 cm rose by 0.136 over one pose per sweep and by 0.253 over the control that uses the pose 50 ms late. Against the VILENS clouds, `point` had a median distance of 4.5 mm and beat `single` on 99.7 % of clouds.

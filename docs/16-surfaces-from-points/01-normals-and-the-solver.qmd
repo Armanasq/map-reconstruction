@@ -8,7 +8,7 @@ subtitle: "Chapter 16 · Surfaces from points"
 exec(open("../_setup.py").read())
 ```
 
-The hands-on page ran screened Poisson on one courtyard corner and trimmed it at 10 cm, and the trimmed mesh came out slightly more precise than the points it was built from. Everything that decided that result happened before the solver was called or after it returned. The solver read positions and normals, and the normals were estimated by the lab from 20 neighbours and turned towards the sensor. Then a distance of 10 cm decided which of the solver's triangles to keep. This page measures those decisions on the same square: how wrong the normals are, whether the solver cares, which mistakes in them matter and which test sees each one, what the octree depth and the screening weight buy, where the method merges two faces into one, how to choose the trim without reading the survey, and how a pose error reaches all of it.
+The hands-on page ran screened Poisson [@kazhdan2013screened] on one courtyard corner and trimmed it at 10 cm, and the trimmed mesh came out slightly more precise than the points it was built from. Everything that decided that result happened before the solver was called or after it returned. The solver read positions and normals, and the normals were estimated by the lab from 20 neighbours and turned towards the sensor. Then a distance of 10 cm decided which of the solver's triangles to keep. This page measures those decisions on the same square: how wrong the normals are, whether the solver cares, which mistakes in them matter and which test sees each one, what the octree depth and the screening weight buy, where the method merges two faces into one, how to choose the trim without reading the survey, and how a pose error reaches all of it.
 
 Loading the square is plumbing, the hands-on page's Step 1 with each return's sweep number kept as well:
 
@@ -35,52 +35,88 @@ sw = SP.Sweeps("kb04")
 W, Org, Sid = [], [], []
 for i in range(3000, 3200):
     p, t, r = returns(sw[i])
-    w = world(p, t, ts, T, "point"); o = (SP.interp(ts, T, t) @ SP.T_BASE_LIDAR)[:, :3, 3]
-    ok = np.isfinite(w[:, 0]); W.append(w[ok]); Org.append(o[ok]); Sid.append(np.full(ok.sum(), i))
+    w = world(p, t, ts, T, "point")
+    o = (SP.interp(ts, T, t) @ SP.T_BASE_LIDAR)[:, :3, 3]
+    ok = np.isfinite(w[:, 0])
+    W.append(w[ok])
+    Org.append(o[ok])
+    Sid.append(np.full(ok.sum(), i))
 W, Org, Sid = np.concatenate(W), np.concatenate(Org), np.concatenate(Sid)
 c = SP.interp(ts, T, [sw.t[3100]])[0][:3, 3]
-sq = np.all(np.abs(W[:, :2] - c[:2]) < 10, 1); W, Org, Sid = W[sq], Org[sq], Sid[sq]
+sq = np.all(np.abs(W[:, :2] - c[:2]) < 10, 1)
+W, Org, Sid = W[sq], Org[sq], Sid[sq]
 
 def voxels(W, Org, v=0.05):
-    """5 cm voxels: mean return, mean sensor origin, return count, and each return's voxel."""
-    _, inv, n = np.unique(np.floor(W / v).astype(np.int64), axis=0, return_inverse=True, return_counts=True)
+    """5 cm voxels: mean return, mean sensor origin, return count, and each return's
+    voxel."""
+    _, inv, n = np.unique(
+        np.floor(W / v).astype(np.int64),
+        axis=0,
+        return_inverse=True,
+        return_counts=True,
+    )
     inv = inv.ravel()
-    mean = lambda X: np.stack([np.bincount(inv, X[:, j]) for j in range(3)], 1) / n[:, None]
+    mean = (
+        lambda X: np.stack([np.bincount(inv, X[:, j]) for j in range(3)], 1)
+        / n[:, None]
+    )
     return mean(W), mean(Org), n, inv
 
 P, O, n, inv = voxels(W, Org)
-G = xyz(read_pcd(SP.tls_path("kb04")))                                   # survey: scoring only
-Gs = G[np.all(np.abs(G[:, :2] - c[:2]) < 10, 1) & (G[:, 2] > P[:, 2].min() - 1) & (G[:, 2] < P[:, 2].max() + 1)]
+# survey: scoring only
+G = xyz(read_pcd(SP.tls_path("kb04")))
+Gs = G[
+    np.all(np.abs(G[:, :2] - c[:2]) < 10, 1)
+    & (G[:, 2] > P[:, 2].min() - 1)
+    & (G[:, 2] < P[:, 2].max() + 1)
+]
 tg = cKDTree(G)
-print(f"{len(W):,} returns -> {len(P):,} voxels; {len(Gs):,} survey points in the square")
+print(
+    f"{len(W):,} returns -> {len(P):,} voxels; {len(Gs):,} survey points in the square"
+)
 ```
 
 The scoring is the hands-on page's: precision is the share of mesh samples within 5 cm of the survey, recall the share of the square's survey points with a sample within 5 cm. Three helpers wrap the lab's own functions so that every experiment below changes one thing:
 
 ```{python}
 def normals(P, O, k=20):
-    """The lab's normals with k as a parameter: Open3D PCA over k neighbours, turned towards the voxel's sensor."""
-    pc = o3d.geometry.PointCloud(); pc.points = o3d.utility.Vector3dVector(P)
-    pc.estimate_normals(o3d.geometry.KDTreeSearchParamKNN(k)); N = np.asarray(pc.normals).copy()
+    """The lab's normals with k as a parameter: Open3D PCA over k neighbours, turned
+    towards the voxel's sensor."""
+    pc = o3d.geometry.PointCloud()
+    pc.points = o3d.utility.Vector3dVector(P)
+    pc.estimate_normals(o3d.geometry.KDTreeSearchParamKNN(k))
+    N = np.asarray(pc.normals).copy()
     N[np.einsum("ij,ij->i", N, O - P) < 0] *= -1
     return N
 
 def poisson(P, N, depth=10, **kw):
-    pc = o3d.geometry.PointCloud(); pc.points = o3d.utility.Vector3dVector(P); pc.normals = o3d.utility.Vector3dVector(N)
-    m, dens = o3d.geometry.TriangleMesh.create_from_point_cloud_poisson(pc, depth=depth, scale=1.1, linear_fit=False,
-                                                                        n_threads=1, **kw)
+    pc = o3d.geometry.PointCloud()
+    pc.points = o3d.utility.Vector3dVector(P)
+    pc.normals = o3d.utility.Vector3dVector(N)
+    m, dens = o3d.geometry.TriangleMesh.create_from_point_cloud_poisson(
+        pc, depth=depth, scale=1.1, linear_fit=False, n_threads=1, **kw
+    )
     return np.asarray(m.vertices), np.asarray(m.triangles), np.asarray(dens)
 
 def score(V, F):
     X = M.sample(V, F, np.random.default_rng(16))
-    return np.mean(tg.query(X, workers=-1)[0] < 0.05), np.mean(cKDTree(X).query(Gs, workers=-1)[0] < 0.05)
+    return np.mean(tg.query(X, workers=-1)[0] < 0.05), np.mean(
+        cKDTree(X).query(Gs, workers=-1)[0] < 0.05
+    )
 
 N20 = normals(P, O)
-print("same normals as the lab's:", np.array_equal(N20, np.asarray(M.normals(P, O).normals)))
-t0 = time.perf_counter(); V0, F0, D0 = poisson(P, N20); t_base = time.perf_counter() - t0
+print(
+    "same normals as the lab's:",
+    np.array_equal(N20, np.asarray(M.normals(P, O).normals)),
+)
+t0 = time.perf_counter()
+V0, F0, D0 = poisson(P, N20)
+t_base = time.perf_counter() - t0
 base = score(*M.trim(V0, F0, P))
-print(f"lab settings, trimmed at 10 cm: precision {base[0]:.3f}, recall {base[1]:.3f}; "
-      f"points (control): precision {np.mean(tg.query(P, workers=-1)[0] < 0.05):.3f}")
+print(
+    f"lab settings, trimmed at 10 cm: precision {base[0]:.3f}, recall {base[1]:.3f}; "
+    f"points (control): precision {np.mean(tg.query(P, workers=-1)[0] < 0.05):.3f}"
+)
 ```
 
 These are the hands-on page's numbers, and every variant below is compared with them.
@@ -89,11 +125,17 @@ These are the hands-on page's numbers, and every variant below is compared with 
 
 ```{python}
 lab = json.loads(Path("results/ch16/surfaces/full/surfaces.json").read_text())
-n_full = 23_715_980                                             # voxels of the full map (16.1)
-print(f"this square: {len(P):,} voxels, Poisson {t_base / len(P) * 1e6:.0f} µs per voxel on one thread")
-print(f"the full map at that rate: {n_full * t_base / len(P) / 3600:.1f} h; "
-      f"the lab's record of Poisson over all tiles: {lab['seconds']['poisson_s'] / 3600:.1f} h, "
-      f"{lab['triangles']['poisson']:,} triangles")
+# voxels of the full map (16.1)
+n_full = 23_715_980
+print(
+    f"this square: {len(P):,} voxels, Poisson {t_base / len(P) * 1e6:.0f} µs per voxel"
+    " on one thread"
+)
+print(
+    f"the full map at that rate: {n_full * t_base / len(P) / 3600:.1f} h; the lab's"
+    f" record of Poisson over all tiles: {lab['seconds']['poisson_s'] / 3600:.1f} h,"
+    f" {lab['triangles']['poisson']:,} triangles"
+)
 ```
 
 Poisson is not the expensive part of the lab: the full run spent about twice as long on the visibility cut. Speed is therefore not what constrains the design. Three other requirements are:
@@ -104,7 +146,7 @@ Poisson is not the expensive part of the lab: the full run spent about twice as 
 
 ## Normals are the input {#ch16-eng-normals}
 
-Poisson does not see points as positions alone. It reads each normal as a sample of the gradient of an indicator function, so the normals are the data and the positions say where the data sit. A PCA normal is a fit, and its error has two sources with opposite dependence on the neighbourhood size $k$. Noise tilts the fitted plane less when the neighbourhood is wider. Curvature, edges and a second surface nearby tilt it more.
+Poisson does not see points as positions alone. It reads each normal as a sample of the gradient of an indicator function [@kazhdan2006poisson, sec. 1], so the normals are the data and the positions say where the data sit. A PCA normal is a fit, and its error has two sources with opposite dependence on the neighbourhood size $k$. Noise tilts the fitted plane less when the neighbourhood is wider. Curvature, edges and a second surface nearby tilt it more.
 
 The noise part has a hand formula. Points of density $\rho$ on a plane, with perpendicular noise $\sigma$: the $k$ nearest fill a disc of radius $R = \sqrt{k / \pi\rho}$, and the in-plane coordinates have $\sum x^2 \approx kR^2/4$ per axis. A least-squares slope then has variance $\sigma^2 / \sum x^2$ per axis, so the tilt angle is Rayleigh-distributed with median
 
@@ -116,17 +158,25 @@ The error falls as $1/k$, not $1/\sqrt k$, because a wider neighbourhood adds po
 def pca_normals(X, k, at=None):
     nb = cKDTree(X).query(X if at is None else at, k=k, workers=-1)[1]
     Q = X[nb] - X[nb].mean(1, keepdims=True)
-    ev, evec = np.linalg.eigh(np.einsum("nki,nkj->nij", Q, Q))                # <1>
+    ev, evec = np.linalg.eigh(np.einsum("nki,nkj->nij", Q, Q))  # <1>
     return evec[:, :, 0], ev
 
-rho, sig = 400, 0.01                                                           # one point per 5 cm square, 1 cm noise
-rng = np.random.default_rng(2); xy = rng.uniform(0, 10, (rho * 100, 2))
-X = np.c_[xy, rng.normal(0, sig, len(xy))]; inner = X[np.all((xy > 1) & (xy < 9), 1)]
-formula = lambda k, sig: np.degrees(np.sqrt(2 * np.log(2)) * 2 * sig * np.sqrt(np.pi * rho) / k)
+# one point per 5 cm square, 1 cm noise
+rho, sig = 400, 0.01
+rng = np.random.default_rng(2)
+xy = rng.uniform(0, 10, (rho * 100, 2))
+X = np.c_[xy, rng.normal(0, sig, len(xy))]
+inner = X[np.all((xy > 1) & (xy < 9), 1)]
+formula = lambda k, sig: np.degrees(
+    np.sqrt(2 * np.log(2)) * 2 * sig * np.sqrt(np.pi * rho) / k
+)
 for k in (10, 20, 60, 160):
     Nk, _ = pca_normals(X, k, inner)
     med = np.median(np.degrees(np.arccos(np.abs(Nk[:, 2]))))
-    print(f"k = {k:3d}: measured median tilt {med:5.2f}°, formula {formula(k, sig):5.2f}°, ratio {med / formula(k, sig):.3f}")
+    print(
+        f"k = {k:3d}: measured median tilt {med:5.2f}°, formula"
+        f" {formula(k, sig):5.2f}°, ratio {med / formula(k, sig):.3f}"
+    )
 ```
 1. One 3 × 3 scatter matrix per point; `eigh` sorts eigenvalues ascending, so column 0 is the normal and `ev[:, 0]` the residual sum of squares
 
@@ -137,32 +187,59 @@ On the real square, the reference is the survey: at each voxel within 3 cm of a 
 ```{python}
 #| label: fig-ch16-eng-normals
 #| fig-cap: "Median angle between the voxel map's PCA normals and the survey's, against the neighbourhood size, for voxels on planar survey surface and the rest. Dashed: the noise formula fed with each k's own residual sigma on the planar voxels. The lab uses k = 20."
-box = np.all(np.abs(G[:, :2] - c[:2]) < 11, 1); Gr = G[box]; tr = cKDTree(Gr)
+box = np.all(np.abs(G[:, :2] - c[:2]) < 11, 1)
+Gr = G[box]
+tr = cKDTree(Gr)
 near = tr.query(P, workers=-1)[0] < 0.03
 Nref, evg = pca_normals(Gr, 50, P[near])
 planar = evg[:, 0] / evg.sum(1) < 0.01
-ang = lambda N: np.degrees(np.arccos(np.clip(np.abs(np.einsum("ij,ij->i", N, Nref)), 0, 1)))
+ang = lambda N: np.degrees(
+    np.arccos(np.clip(np.abs(np.einsum("ij,ij->i", N, Nref)), 0, 1))
+)
 ks, rows = (6, 10, 20, 40, 80, 160), []
 for k in ks:
-    Nk, ev = pca_normals(P, k, P[near]); a = ang(Nk)
-    s_res = np.median(np.sqrt(ev[planar, 0] / (k - 3)))                       # <1>
-    rows.append((k, np.median(a[planar]), np.median(a[~planar]), np.median(a), formula(k, s_res), s_res))
-    print(f"k = {k:3d}: planar {rows[-1][1]:5.2f}°, other {rows[-1][2]:5.2f}°, all {rows[-1][3]:5.2f}°, "
-          f"share above 10° {np.mean(a > 10):.2f};  residual sigma {s_res * 1000:4.1f} mm -> formula {rows[-1][4]:5.2f}°")
-print(f"{near.mean():.0%} of voxels have a survey point within 3 cm; {planar.mean():.0%} of those are planar")
+    Nk, ev = pca_normals(P, k, P[near])
+    a = ang(Nk)
+    s_res = np.median(np.sqrt(ev[planar, 0] / (k - 3)))  # <1>
+    rows.append((
+        k,
+        np.median(a[planar]),
+        np.median(a[~planar]),
+        np.median(a),
+        formula(k, s_res),
+        s_res,
+    ))
+    print(
+        f"k = {k:3d}: planar {rows[-1][1]:5.2f}°, other {rows[-1][2]:5.2f}°, all"
+        f" {rows[-1][3]:5.2f}°, share above 10° {np.mean(a > 10):.2f};  residual sigma"
+        f" {s_res * 1000:4.1f} mm -> formula {rows[-1][4]:5.2f}°"
+    )
+print(
+    f"{near.mean():.0%} of voxels have a survey point within 3 cm; {planar.mean():.0%}"
+    " of those are planar"
+)
 r = np.array(rows)
 fig, ax = plt.subplots(figsize=(7, 3.4))
-ax.plot(r[:, 0], r[:, 1], "-o", label="planar survey surface"); ax.plot(r[:, 0], r[:, 2], "-o", label="other")
+ax.plot(r[:, 0], r[:, 1], "-o", label="planar survey surface")
+ax.plot(r[:, 0], r[:, 2], "-o", label="other")
 ax.plot(r[:, 0], r[:, 4], "--", c="#4a4741", label="noise formula (planar)")
-ax.axvline(20, c="#4a4741", lw=0.8); ax.text(21, r[:, 2].max() * 0.9, "lab", fontsize=8)
-ax.set(xscale="log", yscale="log", xlabel="neighbours k", ylabel="median angle to survey normal (°)"); ax.legend()
-plt.tight_layout(); plt.show()
+ax.axvline(20, c="#4a4741", lw=0.8)
+ax.text(21, r[:, 2].max() * 0.9, "lab", fontsize=8)
+ax.set(
+    xscale="log",
+    yscale="log",
+    xlabel="neighbours k",
+    ylabel="median angle to survey normal (°)",
+)
+ax.legend()
+plt.tight_layout()
+plt.show()
 ```
 1. The residual sum over $k - 3$ degrees of freedom; this is the noise the fit sees, which includes any thickness of the voxel map and any curvature in the neighbourhood
 
 The prediction failed at $k$ = 20 and 40: the measurement is 24 % and 30 % above the formula, outside the 20 % named, and the synthetic plane accounts for only about 14 % of that at $k = 20$. It held at 160, where the formula, which has no term for the surface's shape, falls under the measurement by a factor of almost 3. The residual $\sigma$ grows with $k$ as well, from 14 to 20 mm, so the fit's idea of noise already contains some of the surface's shape at moderate $k$. That is one candidate for the miss at 20 and 40; the voxel map's own thickness, where different sweeps place the same wall slightly apart, is another, and neither was tested.
 
-The lab's $k = 20$ sits where the error still falls steeply with $k$. Its normals are 7.7° off the survey's in the median, and four voxels in ten are more than 10° off. The error has no single minimum: on planar surfaces it keeps falling to $k = 160$, while on the rest it is flat from 40 on, near 10°. Mitra and Nguyen (2003) analyse the neighbourhood size that balances noise against curvature; this square shows that one $k$ cannot serve both kinds of surface.
+The lab's $k = 20$ sits where the error still falls steeply with $k$. Its normals are 7.7° off the survey's in the median, and four voxels in ten are more than 10° off. The error has no single minimum: on planar surfaces it keeps falling to $k = 160$, while on the rest it is flat from 40 on, near 10°. @mitra2004normals analyse the neighbourhood size that balances noise against curvature; this square shows that one $k$ cannot serve both kinds of surface.
 
 ## Does the solver care about a better normal? {#ch16-eng-k}
 
@@ -170,42 +247,62 @@ Halving the normal error sounds like a large improvement. The prediction, writte
 
 ```{python}
 N60 = normals(P, O, 60)
-V60, F60, _ = poisson(P, N60); s60 = score(*M.trim(V60, F60, P))
-print(f"median angle to survey: k = 20 {np.median(ang(N20[near])):.2f}°, k = 60 {np.median(ang(N60[near])):.2f}°")
-print(f"trimmed Poisson: k = 20 precision {base[0]:.3f} recall {base[1]:.3f};  "
-      f"k = 60 precision {s60[0]:.3f} recall {s60[1]:.3f}")
+V60, F60, _ = poisson(P, N60)
+s60 = score(*M.trim(V60, F60, P))
+print(
+    f"median angle to survey: k = 20 {np.median(ang(N20[near])):.2f}°, k = 60"
+    f" {np.median(ang(N60[near])):.2f}°"
+)
+print(
+    f"trimmed Poisson: k = 20 precision {base[0]:.3f} recall {base[1]:.3f};  "
+    f"k = 60 precision {s60[0]:.3f} recall {s60[1]:.3f}"
+)
 ```
 
 The prediction held: precision rose by 0.007 and recall fell by 0.004. Halving the normal error moved the scores by less than a hundredth. The averaging named in the prediction is consistent with that but was not shown separately. For Poisson on this map the neighbourhood size is a second-order setting. The next section shows that the sign of the normal is a different matter, but only when it is wrong coherently.
 
 ## Orientation: sensor or spanning tree {#ch16-eng-orient}
 
-PCA gives a line, not a direction. The lab turns each normal towards the mean sensor position of its voxel. The classical alternative needs no sensor: build a graph of neighbouring points, weight each edge by how far the two normals are from parallel, and propagate one sign along a minimum spanning tree (Hoppe et al. 1992). Open3D implements it as `orient_normals_consistent_tangent_plane`. It leaves one global sign open, which is fixed here by agreeing with the majority of the sensor-oriented normals.
+PCA gives a line, not a direction. The lab turns each normal towards the mean sensor position of its voxel. The classical alternative needs no sensor: build a graph of neighbouring points, weight each edge by how far the two normals are from parallel, and propagate one sign along a minimum spanning tree [@hoppe1992surface, sec. 3.3]. Open3D implements it as `orient_normals_consistent_tangent_plane` [@open3d-docs]. It leaves one global sign open, which is fixed here by agreeing with the majority of the sensor-oriented normals.
 
 The sensor rule has its own failure: a voxel whose returns came from both sides of the surface, a thin railing or a hedge walked around, has a mean sensor position that need not be on either side. Each voxel's returns can say how often that happened:
 
 ```{python}
-side = np.einsum("ij,ij->i", N20[inv], Org - W) > 0                           # <1>
+side = np.einsum("ij,ij->i", N20[inv], Org - W) > 0  # <1>
 front = np.bincount(inv, side, len(P)) / n
 cosv = np.einsum("ij,ij->i", N20, (O - P) / np.linalg.norm(O - P, axis=1)[:, None])
-print(f"voxels with at least a quarter of their returns from behind: {np.mean(front <= 0.75):.2%}")
+print(
+    "voxels with at least a quarter of their returns from behind:"
+    f" {np.mean(front <= 0.75):.2%}"
+)
 print(f"voxels seen within 6° of grazing (cos < 0.1): {np.mean(cosv < 0.1):.2%}")
 
 t0 = time.perf_counter()
-pc = o3d.geometry.PointCloud(); pc.points = o3d.utility.Vector3dVector(P); pc.normals = o3d.utility.Vector3dVector(N20)
-pc.orient_normals_consistent_tangent_plane(20); Nm = np.asarray(pc.normals).copy(); t_mst = time.perf_counter() - t0
+pc = o3d.geometry.PointCloud()
+pc.points = o3d.utility.Vector3dVector(P)
+pc.normals = o3d.utility.Vector3dVector(N20)
+pc.orient_normals_consistent_tangent_plane(20)
+Nm = np.asarray(pc.normals).copy()
+t_mst = time.perf_counter() - t0
 agree = np.einsum("ij,ij->i", Nm, N20) > 0
 if agree.mean() < 0.5:
-    Nm, agree = -Nm, ~agree                                                   # the global sign the tree cannot know
-print(f"spanning tree: {t_mst:.0f} s; disagrees with the sensor rule on {1 - agree.mean():.2%} of voxels, "
-      f"of which {np.mean(front[~agree] <= 0.75):.1%} two-sided and {np.mean(cosv[~agree] < 0.1):.1%} grazing")
+    # the global sign the tree cannot know
+    Nm, agree = -Nm, ~agree
+print(
+    f"spanning tree: {t_mst:.0f} s; disagrees with the sensor rule on"
+    f" {1 - agree.mean():.2%} of voxels, of which {np.mean(front[~agree] <= 0.75):.1%}"
+    f" two-sided and {np.mean(cosv[~agree] < 0.1):.1%} grazing"
+)
 ```
 1. One sign per return: is the return's own sensor position in front of its voxel's normal?
 
 ```{python}
-Vm, Fm, _ = poisson(P, Nm); sm = score(*M.trim(Vm, Fm, P))
-print(f"trimmed Poisson: sensor rule precision {base[0]:.3f} recall {base[1]:.3f};  "
-      f"spanning tree precision {sm[0]:.3f} recall {sm[1]:.3f}")
+Vm, Fm, _ = poisson(P, Nm)
+sm = score(*M.trim(Vm, Fm, P))
+print(
+    f"trimmed Poisson: sensor rule precision {base[0]:.3f} recall {base[1]:.3f};  "
+    f"spanning tree precision {sm[0]:.3f} recall {sm[1]:.3f}"
+)
 ```
 
 On a handheld walk the sensor rule is close to free and almost always unambiguous: about one voxel in a hundred has a quarter of its returns from the other side. The spanning tree costs half a minute on half a million points, disagrees on about 4 % of voxels, and gives the same mesh quality to within 0.001. Its disagreements are concentrated where the sensor rule is weak: 8 % of them are two-sided voxels against 1 % of the square, and 26 % are seen near grazing against 3 %. Which rule is right at those voxels was not tested, and for the mesh it does not matter. With the sensor positions in hand there is no reason to pay for the tree. Without them (a merged cloud from an unknown scanner) it is the fallback.
@@ -214,7 +311,7 @@ On a handheld walk the sensor rule is close to free and almost always unambiguou
 
 Five mistakes a developer actually makes with normals, each one line:
 
-- the orientation point in the wrong frame: turning normals towards $(0,0,0)$, which is the sensor in the sensor's frame and an arbitrary point in the world frame. Open3D's `orient_normals_towards_camera_location` defaults to that point
+- the orientation point in the wrong frame: turning normals towards $(0,0,0)$, which is the sensor in the sensor's frame and an arbitrary point in the world frame. Open3D's `orient_normals_towards_camera_location` defaults to that point [@open3d-docs]
 - no orientation at all: passing PCA normals with whatever sign the eigen-solver returned
 - a share of normals flipped at random, as a buggy merge of two orientation passes would leave them
 - normals not of unit length, from averaging or from a transform with scale
@@ -223,24 +320,34 @@ Five mistakes a developer actually makes with normals, each one line:
 Three tests a repository could hold. The facing test asks that every normal points to its own sensor, which needs the sensor positions. The unit test asks that every normal has length 1. The sphere test is the lab's M1: a sphere of radius 1 m with 2 mm noise, trimmed Poisson within 5 mm on 99 % of its samples. Run every mistake through every test, and through the real square for the size of the damage:
 
 ```{python}
-rng = np.random.default_rng(0); u = rng.normal(size=(20000, 3)); u /= np.linalg.norm(u, axis=1)[:, None]
-ctr = np.array([5.0, -3.0, 1.0]); Ps = ctr + u * (1 + rng.normal(0, 0.002, (20000, 1))); Os = Ps + 2 * u
-ref = rng.normal(size=(10000, 3)); ref = ctr + ref / np.linalg.norm(ref, axis=1)[:, None]
+rng = np.random.default_rng(0)
+u = rng.normal(size=(20000, 3))
+u /= np.linalg.norm(u, axis=1)[:, None]
+ctr = np.array([5.0, -3.0, 1.0])
+Ps = ctr + u * (1 + rng.normal(0, 0.002, (20000, 1)))
+Os = Ps + 2 * u
+ref = rng.normal(size=(10000, 3))
+ref = ctr + ref / np.linalg.norm(ref, axis=1)[:, None]
 
 def sphere_test(N):
-    V, F, _ = poisson(Ps, N); V, F = M.trim(V, F, Ps)
+    V, F, _ = poisson(Ps, N)
+    V, F = M.trim(V, F, Ps)
     X = M.sample(V, F, np.random.default_rng(1), spacing=0.001)
     within = np.mean(np.abs(np.linalg.norm(X - ctr, axis=1) - 1) < 0.005)
     return within >= 0.99 and np.mean(cKDTree(X).query(ref)[0] < 0.005) >= 0.99, within
 
-def raw(P):                                                                   # PCA normals, sign as returned
-    pc = o3d.geometry.PointCloud(); pc.points = o3d.utility.Vector3dVector(P)
-    pc.estimate_normals(o3d.geometry.KDTreeSearchParamKNN(20)); return np.asarray(pc.normals).copy()
+# PCA normals, sign as returned
+def raw(P):
+    pc = o3d.geometry.PointCloud()
+    pc.points = o3d.utility.Vector3dVector(P)
+    pc.estimate_normals(o3d.geometry.KDTreeSearchParamKNN(20))
+    return np.asarray(pc.normals).copy()
 
 def mistake(name, P, O, N, rng):
     N = N.copy()
     if name == "origin in the wrong frame":
-        N = raw(P); N[np.einsum("ij,ij->i", N, -P) < 0] *= -1
+        N = raw(P)
+        N[np.einsum("ij,ij->i", N, -P) < 0] *= -1
     elif name == "no orientation":
         N = raw(P)
     elif name == "5 % flipped at random":
@@ -254,25 +361,37 @@ def mistake(name, P, O, N, rng):
 Ns = normals(Ps, Os)
 facing = lambda N, P, O: np.all(np.einsum("ij,ij->i", N, O - P) > 0)
 unit = lambda N: np.allclose(np.linalg.norm(N, axis=1), 1, atol=1e-6)
-for name in ("as in the lab", "origin in the wrong frame", "no orientation", "5 % flipped at random", "not unit length",
-             "every normal inward"):
-    Nsm = mistake(name, Ps, Os, Ns, np.random.default_rng(3)); Npm = mistake(name, P, O, N20, np.random.default_rng(3))
+for name in (
+    "as in the lab",
+    "origin in the wrong frame",
+    "no orientation",
+    "5 % flipped at random",
+    "not unit length",
+    "every normal inward",
+):
+    Nsm = mistake(name, Ps, Os, Ns, np.random.default_rng(3))
+    Npm = mistake(name, P, O, N20, np.random.default_rng(3))
     ok_s, within = sphere_test(Nsm)
-    Vq, Fq, _ = poisson(P, Npm); sq_ = score(*M.trim(Vq, Fq, P))
-    print(f"{name:26s} facing {'pass' if facing(Nsm, Ps, Os) else 'FAIL'}  unit {'pass' if unit(Nsm) else 'FAIL'}  "
-          f"sphere {'pass' if ok_s else 'FAIL'} ({within:.3f})  |  square: facing share "
-          f"{np.mean(np.einsum('ij,ij->i', Npm, O - P) > 0):.3f}, precision {sq_[0]:.3f}, recall {sq_[1]:.3f}")
+    Vq, Fq, _ = poisson(P, Npm)
+    sq_ = score(*M.trim(Vq, Fq, P))
+    print(
+        f"{name:26s} facing {'pass' if facing(Nsm, Ps, Os) else 'FAIL'}  unit"
+        f" {'pass' if unit(Nsm) else 'FAIL'}  sphere {'pass' if ok_s else 'FAIL'}"
+        f" ({within:.3f})  |  square: facing share"
+        f" {np.mean(np.einsum('ij,ij->i', Npm, O - P) > 0):.3f}, precision"
+        f" {sq_[0]:.3f}, recall {sq_[1]:.3f}"
+    )
 ```
 
-The sign errors do not cost in proportion to their number. Random flips of 5 % cost 0.001 of precision and pass the sphere test. The wrong-frame origin and the missing orientation flip 22 % and 14 % of the square's normals and cost 0.044 and 0.031; both fail the sphere test. A direction to a fixed point changes slowly across a surface, so the wrong-frame flips come in patches, but whether patches or the larger share is what costs the precision was not separated. Length is the opposite case: the unit test fails it, and the mesh does not change at all to three decimals, so this version of Open3D either normalises the normals or does not use their length as a weight. Which of the two was not tested; a library that did use it (PoissonRecon has an option to read length as confidence) would turn the same bug into a weighting of the data.
+The sign errors do not cost in proportion to their number. Random flips of 5 % cost 0.001 of precision and pass the sphere test. The wrong-frame origin and the missing orientation flip 22 % and 14 % of the square's normals and cost 0.044 and 0.031; both fail the sphere test. A direction to a fixed point changes slowly across a surface, so the wrong-frame flips come in patches, but whether patches or the larger share is what costs the precision was not separated. Length is the opposite case: the unit test fails it, and the mesh does not change at all to three decimals, so this version of Open3D either normalises the normals or does not use their length as a weight. Which of the two was not tested; a library that did use it (PoissonRecon has an option to read length as confidence [@kazhdan-poissonrecon]) would turn the same bug into a weighting of the data.
 
 So the facing test sees every sign mistake, including the harmless one, and the sphere test sees only two. The last row is the sphere's blind spot: with every normal inward Poisson returns the same sphere and the square scores within 0.001, as it should, since the complement of a solid has the same boundary. Nothing downstream is wrong yet, but any later step that reads the normals (shading, the side a ray enters from, free-space carving) inherits the inversion, and only the facing test, which knows where the sensor was, can tell.
 
-Two of the Poisson runs on this page print a warning from inside the solver, "bad average roots: 2". The lab met the same message and traced it in PoissonRecon's source ([the lab](the-lab.qmd)): it counts surface vertices whose interpolated position fell outside their octree edge and was clamped to the edge's end, so each such vertex moves by at most one finest cell. Two vertices in a mesh of this size change no score here; the message stays visible because a warning is a finding, and this one has a known cause.
+Two of the Poisson runs on this page print a warning from inside the solver, "bad average roots: 2". The lab met the same message and traced it in PoissonRecon's source [@kazhdan-poissonrecon] ([the lab](the-lab.qmd)): it counts surface vertices whose interpolated position fell outside their octree edge and was clamped to the edge's end, so each such vertex moves by at most one finest cell. Two vertices in a mesh of this size change no score here; the message stays visible because a warning is a finding, and this one has a known cause.
 
 ## What the screening weight does {#ch16-eng-screen}
 
-Poisson finds the indicator function $\chi$ whose gradient best matches the vector field $\vec V$ built from the normals. The screened version adds a term that asks $\chi$ to be zero, the level of the surface, at the points themselves (Kazhdan and Hoppe 2013):
+Poisson finds the indicator function $\chi$ whose gradient best matches the vector field $\vec V$ built from the normals. The screened version adds a term that asks $\chi$ to be zero, the level of the surface, at the points themselves [@kazhdan2013screened, eq. 3]:
 
 $$E(\chi) = \int \big\lVert \vec V(\mathbf x) - \nabla\chi(\mathbf x) \big\rVert^2 \,d\mathbf x \;+\; \alpha\, \frac{\mathrm{Area}}{\sum_p w_p} \sum_p w_p\, \chi(\mathbf p)^2 .$$
 
@@ -281,20 +400,26 @@ Setting the gradient of $E$ to zero gives one sparse linear system over the octr
 ```{python}
 for pw in (None, 0.0, 2.0, 10.0):
     kw = {} if pw is None else {"point_weight": pw}
-    Vq, Fq, _ = poisson(P, N20, **kw); Vt, Ft = M.trim(Vq, Fq, P); s_ = score(Vt, Ft)
+    Vq, Fq, _ = poisson(P, N20, **kw)
+    Vt, Ft = M.trim(Vq, Fq, P)
+    s_ = score(Vt, Ft)
     same = len(Fq) == len(F0) and np.array_equal(Vq, V0) and np.array_equal(Fq, F0)
-    print(f"point_weight {'default' if pw is None else pw:>7}: {len(Fq):9,} triangles, trimmed precision {s_[0]:.3f} "
-          f"recall {s_[1]:.3f}" + ("  (identical to the base run)" if same else ""))
+    print(
+        f"point_weight {'default' if pw is None else pw:>7}: {len(Fq):9,} triangles,"
+        f" trimmed precision {s_[0]:.3f} recall {s_[1]:.3f}"
+        + ("  (identical to the base run)" if same else "")
+    )
 ```
 
 The default is 2.0: that run is identical to the base run in every vertex. Screening adds surface. Without it the mesh has fewer triangles and lower recall, and at a weight of 10 it has more, more recall and less precision after the trim. Whether the extra triangles at a high weight follow the single-return voxels, a third of the full map (Section 16.5), was not tested. The default sits between, and nothing on this page says it should move.
 
 ## Depth, time and memory {#ch16-eng-depth}
 
-Depth sets the finest octree cell: the reconstruction cube is 1.1 times the square's extent, so depth 10 gives cells of about 3 cm, here as on the lab's 29 m tiles. The octree is adaptive, though, and it splits a cell only while it holds enough samples (`samples_per_node`, 1.5 by default). The prediction, written before the run: on 5 cm voxels the tree stops refining near the voxel spacing, so depth 11 gives within 10 % of depth 10's triangles, and time and memory grow by less than 8 times per step of depth. Each run is a fresh process, so its peak memory is its own:
+Depth sets the finest octree cell: the reconstruction cube is 1.1 times the square's extent, so depth 10 gives cells of about 3 cm, here as on the lab's 29 m tiles. The octree is adaptive, though, and it splits a cell only while it holds enough samples: `samples_per_node`, 1.5 by default [@kazhdan-poissonrecon]. The prediction, written before the run: on 5 cm voxels the tree stops refining near the voxel spacing, so depth 11 gives within 10 % of depth 10's triangles, and time and memory grow by less than 8 times per step of depth. Each run is a fresh process, so its peak memory is its own:
 
 ```{python}
 import subprocess, sys, io
+
 child = r'''
 import sys, io, time, hashlib, json, numpy as np, open3d as o3d
 hwm = lambda: int([l for l in open('/proc/self/status') if l.startswith('VmHWM')][0].split()[1]) / 1e6   # GB, this process only
@@ -307,19 +432,34 @@ print(json.dumps(dict(s=time.perf_counter() - t0, tris=len(F), gb=hwm(),
                       sha=hashlib.sha256(V.tobytes() + F.tobytes()).hexdigest()[:12],
                       vset=hashlib.sha256(V[np.lexsort(V.T)].tobytes()).hexdigest()[:12])))      # order-free
 '''
-buf = io.BytesIO(); np.savez(buf, P=P, N=N20); payload = buf.getvalue()
+buf = io.BytesIO()
+np.savez(buf, P=P, N=N20)
+payload = buf.getvalue()
+
 def run(depth, threads):
-    out = subprocess.run([sys.executable, "-c", child, str(depth), str(threads)], input=payload, capture_output=True, check=True)
-    return json.loads(out.stdout.decode().strip().splitlines()[-1])            # <1>
-ext = (P.max(0) - P.min(0)).max() * 1.1                     # the reconstruction cube's edge
+    out = subprocess.run(
+        [sys.executable, "-c", child, str(depth), str(threads)],
+        input=payload,
+        capture_output=True,
+        check=True,
+    )
+    return json.loads(out.stdout.decode().strip().splitlines()[-1])  # <1>
+
+# the reconstruction cube's edge
+ext = (P.max(0) - P.min(0)).max() * 1.1
 runs = {}
 for d in (8, 9, 10, 11):
     runs[d] = run(d, 1)
-    print(f"depth {d:2d} (cells {ext / 2**d * 100:4.1f} cm): {runs[d]['tris']:9,} triangles, "
-          f"{runs[d]['s']:5.1f} s, peak {runs[d]['gb']:.2f} GB")
+    print(
+        f"depth {d:2d} (cells {ext / 2**d * 100:4.1f} cm): {runs[d]['tris']:9,}"
+        f" triangles, {runs[d]['s']:5.1f} s, peak {runs[d]['gb']:.2f} GB"
+    )
 for d in (9, 10, 11):
-    print(f"depth {d - 1} -> {d}: time x{runs[d]['s'] / runs[d - 1]['s']:.1f}, memory x{runs[d]['gb'] / runs[d - 1]['gb']:.1f}, "
-          f"triangles x{runs[d]['tris'] / runs[d - 1]['tris']:.2f}")
+    print(
+        f"depth {d - 1} -> {d}: time x{runs[d]['s'] / runs[d - 1]['s']:.1f}, memory"
+        f" x{runs[d]['gb'] / runs[d - 1]['gb']:.1f}, triangles"
+        f" x{runs[d]['tris'] / runs[d - 1]['tris']:.2f}"
+    )
 ```
 1. The child prints one JSON line; Poisson's own progress messages go to the same stream before it, so only the last line is read. Peak memory is the kernel's high-water mark of the child's own resident memory (`VmHWM`). A first version used `ru_maxrss`, which gave the same value at every depth, the size of the parent the child was forked from
 
@@ -330,11 +470,19 @@ The lab runs Poisson on one thread. Here is why:
 ```{python}
 a, b = run(10, 1), run(10, 1)
 c8, d8 = run(10, 8), run(10, 8)
-print(f"one thread, twice: {a['sha']} {b['sha']} ({'identical' if a['sha'] == b['sha'] else 'DIFFERENT'})")
-print(f"eight threads, twice: {c8['sha']} {d8['sha']} ({'identical' if c8['sha'] == d8['sha'] else 'DIFFERENT'}), "
-      f"{a['s'] / c8['s']:.1f} times faster")
-print(f"triangles {c8['tris']:,} and {d8['tris']:,}; vertex sets sorted by coordinate: {c8['vset']} {d8['vset']}, "
-      f"one thread's {a['vset']}")
+print(
+    f"one thread, twice: {a['sha']} {b['sha']}"
+    f" ({'identical' if a['sha'] == b['sha'] else 'DIFFERENT'})"
+)
+print(
+    f"eight threads, twice: {c8['sha']} {d8['sha']}"
+    f" ({'identical' if c8['sha'] == d8['sha'] else 'DIFFERENT'}),"
+    f" {a['s'] / c8['s']:.1f} times faster"
+)
+print(
+    f"triangles {c8['tris']:,} and {d8['tris']:,}; vertex sets sorted by coordinate:"
+    f" {c8['vset']} {d8['vset']}, one thread's {a['vset']}"
+)
 ```
 
 One thread gives the same mesh twice, to the byte. Eight threads are about twice as fast and give a different mesh each time: sorted by coordinate, neither vertex set equals the other or the one-thread mesh, even when the triangle counts agree. Why the parallel solver is not deterministic was not tested; summing in an order that depends on thread timing would do it, but the solver's code was not read. The size of the differences was not measured either, and it does not need to be for the decision: any difference breaks the second requirement. A clean-clone rerun would no longer reproduce the records to the digit, and every exact comparison in the course would need a tolerance chosen after the fact. The lab pays the factor in time and parallelises over tiles instead, which costs nothing in reproducibility.
@@ -349,42 +497,88 @@ That guess did not survive exploration. A plate 2 m square, points on a jittered
 #| label: fig-ch16-eng-thin
 #| fig-cap: "A plate with exact outward normals on both faces, 5 mm noise, depth 10. Median outward displacement of each face's mesh samples against the plate's thickness divided by the point spacing. The 5, 2.5 and 1.25 cm spacings were exploratory; 3.5 cm was predicted first."
 def plate(t, sp, rng, sig=0.005, L=2.0):
-    g = np.arange(-L / 2, L / 2, sp); xy = np.array(np.meshgrid(g, g)).reshape(2, -1).T
-    face = lambda z: np.c_[xy + rng.uniform(-sp / 2, sp / 2, xy.shape), z + rng.normal(0, sig, len(xy))]
-    return np.r_[face(t / 2), face(-t / 2)], np.r_[np.tile([0, 0, 1.0], (len(xy), 1)), np.tile([0, 0, -1.0], (len(xy), 1))]
+    g = np.arange(-L / 2, L / 2, sp)
+    xy = np.array(np.meshgrid(g, g)).reshape(2, -1).T
+    face = lambda z: np.c_[
+        xy + rng.uniform(-sp / 2, sp / 2, xy.shape), z + rng.normal(0, sig, len(xy))
+    ]
+    return (
+        np.r_[face(t / 2), face(-t / 2)],
+        np.r_[np.tile([0, 0, 1.0], (len(xy), 1)), np.tile([0, 0, -1.0], (len(xy), 1))],
+    )
 
-g = np.linspace(-0.8, 0.8, 60); grid = np.array(np.meshgrid(g, g)).reshape(2, -1).T
+g = np.linspace(-0.8, 0.8, 60)
+grid = np.array(np.meshgrid(g, g)).reshape(2, -1).T
 res = {}
 for sp in (0.05, 0.025, 0.0125, 0.035):
     rng = np.random.default_rng(5)
-    for t in ((0.015, 0.03, 0.06, 0.12) if sp == 0.035 else (0.01, 0.02, 0.04, 0.08, 0.16)):
-        Pp, Np = plate(t, sp, rng); Vp, Fp, _ = poisson(Pp, Np)
-        X = M.sample(Vp, Fp, np.random.default_rng(1), spacing=0.005); X = X[np.all(np.abs(X[:, :2]) < 0.8, 1)]
-        off = (np.median(X[X[:, 2] > 0, 2]) - t / 2, -t / 2 - np.median(X[X[:, 2] <= 0, 2]))       # outward > 0
-        cov = [np.mean(cKDTree(X).query(np.c_[grid, np.full(len(grid), z)])[0] < 0.01) for z in (t / 2, -t / 2)]
+    for t in (
+        (0.015, 0.03, 0.06, 0.12) if sp == 0.035 else (0.01, 0.02, 0.04, 0.08, 0.16)
+    ):
+        Pp, Np = plate(t, sp, rng)
+        Vp, Fp, _ = poisson(Pp, Np)
+        X = M.sample(Vp, Fp, np.random.default_rng(1), spacing=0.005)
+        X = X[np.all(np.abs(X[:, :2]) < 0.8, 1)]
+        # outward > 0
+        off = (
+            np.median(X[X[:, 2] > 0, 2]) - t / 2,
+            -t / 2 - np.median(X[X[:, 2] <= 0, 2]),
+        )
+        cov = [
+            np.mean(cKDTree(X).query(np.c_[grid, np.full(len(grid), z)])[0] < 0.01)
+            for z in (t / 2, -t / 2)
+        ]
         res[sp, t] = (off, cov, len(Fp))
         if sp == 0.035:
-            print(f"spacing 3.5 cm, plate {t * 100:4.1f} cm: faces pushed out {off[0] * 1000:+.1f} / {off[1] * 1000:+.1f} mm, "
-                  f"coverage {cov[0]:.2f} / {cov[1]:.2f}, {len(Fp):,} triangles")
-for dep in (7, 8):                                                            # the same plates at shallower depths
-    rng = np.random.default_rng(5); line = []
+            print(
+                f"spacing 3.5 cm, plate {t * 100:4.1f} cm: faces pushed out"
+                f" {off[0] * 1000:+.1f} / {off[1] * 1000:+.1f} mm, coverage"
+                f" {cov[0]:.2f} / {cov[1]:.2f}, {len(Fp):,} triangles"
+            )
+# the same plates at shallower depths
+for dep in (7, 8):
+    rng = np.random.default_rng(5)
+    line = []
     for t in (0.01, 0.02, 0.04, 0.08, 0.16):
-        Pp, Np = plate(t, 0.05, rng); Vp, Fp, _ = poisson(Pp, Np, depth=dep)
-        X = M.sample(Vp, Fp, np.random.default_rng(1), spacing=0.005); X = X[np.all(np.abs(X[:, :2]) < 0.8, 1)]
-        off = np.mean((np.median(X[X[:, 2] > 0, 2]) - t / 2, -t / 2 - np.median(X[X[:, 2] <= 0, 2])))
+        Pp, Np = plate(t, 0.05, rng)
+        Vp, Fp, _ = poisson(Pp, Np, depth=dep)
+        X = M.sample(Vp, Fp, np.random.default_rng(1), spacing=0.005)
+        X = X[np.all(np.abs(X[:, :2]) < 0.8, 1)]
+        off = np.mean((
+            np.median(X[X[:, 2] > 0, 2]) - t / 2,
+            -t / 2 - np.median(X[X[:, 2] <= 0, 2]),
+        ))
         line.append(f"{t * 100:g} cm -> {off * 1000:+.1f} mm")
-    print(f"spacing  5.00 cm, depth {dep} (cells {2.2 / 2**dep * 100:.1f} cm): " + ", ".join(line))
+    print(
+        f"spacing  5.00 cm, depth {dep} (cells {2.2 / 2**dep * 100:.1f} cm): "
+        + ", ".join(line)
+    )
 for sp in (0.05, 0.025, 0.0125):
-    print(f"spacing {sp * 100:5.2f} cm, depth 10: " + ", ".join(f"{t * 100:g} cm -> {np.mean(res[sp, t][0]) * 1000:+.1f} mm"
-                                                   for t in (0.01, 0.02, 0.04, 0.08, 0.16)))
+    print(
+        f"spacing {sp * 100:5.2f} cm, depth 10: "
+        + ", ".join(
+            f"{t * 100:g} cm -> {np.mean(res[sp, t][0]) * 1000:+.1f} mm"
+            for t in (0.01, 0.02, 0.04, 0.08, 0.16)
+        )
+    )
 fig, ax = plt.subplots(figsize=(7, 3.4))
 ax.axhspan(-3, 3, color="#e4e0d8", zorder=0)
 for sp, st in ((0.05, "-o"), (0.025, "-o"), (0.0125, "-o"), (0.035, "--s")):
     ts_ = sorted(t for s_, t in res if s_ == sp)
-    ax.plot([t / sp for t in ts_], [np.mean(res[sp, t][0]) * 1000 for t in ts_], st,
-            label=f"{sp * 100:g} cm spacing" + (" (predicted)" if sp == 0.035 else ""))
-ax.set(xscale="log", xlabel="plate thickness / point spacing", ylabel="outward displacement of a face (mm)"); ax.legend()
-plt.tight_layout(); plt.show()
+    ax.plot(
+        [t / sp for t in ts_],
+        [np.mean(res[sp, t][0]) * 1000 for t in ts_],
+        st,
+        label=f"{sp * 100:g} cm spacing" + (" (predicted)" if sp == 0.035 else ""),
+    )
+ax.set(
+    xscale="log",
+    xlabel="plate thickness / point spacing",
+    ylabel="outward displacement of a face (mm)",
+)
+ax.legend()
+plt.tight_layout()
+plt.show()
 ```
 
 Half of the prediction held. At 6 and 12 cm both faces are within 3 mm and fully covered. At 1.5 cm both are pushed out by more than 4 mm, as predicted. At 3 cm they are pushed out by 2.0 and 2.4 mm, under the 3 mm the prediction named, so that half failed at that thickness. The triangle counts show something the prediction did not consider: plates of 3 cm and less produced three and a half to four times as many triangles as the thick ones, so the octree refined further when the two faces were close. Whether that refinement is what kept the 3 cm faces closer than predicted was not tested.
@@ -395,21 +589,32 @@ The exploratory runs carry the lesson that matters for the lab. At 5 cm spacing 
 
 The trim decides most of what the mesh scores, and the hands-on page's exercise chose among distances by reading the survey, which a method may not do. The data hold an alternative: split the sweeps. Mesh the voxels of the even sweeps, and score each trim against the voxels of the odd sweeps, which the mesh never saw. The held-out sweeps are not ground truth; they carry the same sensor noise and the same stray returns. They only need to rank the trims in the same order as the survey does. The prediction, written before the run: the trim distance that maximises the F-score (the harmonic mean of precision and recall) against the held-out sweeps is the survey's best or one step from it on the list 2.5, 5, 10, 20, 40 cm.
 
-Open3D also returns a density per vertex, which its documentation describes as how many input points support the vertex, and its tutorial trims by dropping the vertices below the 0.01 quantile of it. Both families are scored the same way.
+Open3D also returns a density per vertex, which its documentation describes as how many input points support the vertex, and its tutorial trims by dropping the vertices below the 0.01 quantile of it [@open3d-docs]. Both families are scored the same way.
 
 ```{python}
 #| label: fig-ch16-eng-trim
 #| fig-cap: "F-score of the even-sweep Poisson mesh under each trim, against the survey and against the held-out odd sweeps. Left: trimmed by distance to the nearest input voxel. Right: trimmed by Open3D's density at a quantile."
 even = Sid % 2 == 0
-Pe, Oe, _, _ = voxels(W[even], Org[even]); Qh, _, _, _ = voxels(W[~even], Org[~even])
-Qs = Qh[np.all(np.abs(Qh[:, :2] - c[:2]) < 10, 1)]; tq = cKDTree(Qh)
-Ve, Fe, De = poisson(Pe, normals(Pe, Oe)); dist_v = cKDTree(Pe).query(Ve, workers=-1)[0]
-print(f"even sweeps: {len(Pe):,} voxels, {len(Fe):,} triangles; odd sweeps: {len(Qh):,} voxels")
+Pe, Oe, _, _ = voxels(W[even], Org[even])
+Qh, _, _, _ = voxels(W[~even], Org[~even])
+Qs = Qh[np.all(np.abs(Qh[:, :2] - c[:2]) < 10, 1)]
+tq = cKDTree(Qh)
+Ve, Fe, De = poisson(Pe, normals(Pe, Oe))
+dist_v = cKDTree(Pe).query(Ve, workers=-1)[0]
+print(
+    f"even sweeps: {len(Pe):,} voxels, {len(Fe):,} triangles; odd sweeps: {len(Qh):,}"
+    " voxels"
+)
 
 def f_scores(Ft):
-    X = M.sample(Ve, Ft, np.random.default_rng(16)); tx = cKDTree(X)
-    ps, rs = np.mean(tg.query(X, workers=-1)[0] < 0.05), np.mean(tx.query(Gs, workers=-1)[0] < 0.05)
-    ph, rh = np.mean(tq.query(X, workers=-1)[0] < 0.05), np.mean(tx.query(Qs, workers=-1)[0] < 0.05)
+    X = M.sample(Ve, Ft, np.random.default_rng(16))
+    tx = cKDTree(X)
+    ps, rs = np.mean(tg.query(X, workers=-1)[0] < 0.05), np.mean(
+        tx.query(Gs, workers=-1)[0] < 0.05
+    )
+    ph, rh = np.mean(tq.query(X, workers=-1)[0] < 0.05), np.mean(
+        tx.query(Qs, workers=-1)[0] < 0.05
+    )
     return 2 * ps * rs / (ps + rs), 2 * ph * rh / (ph + rh), ps, rs
 
 dists, quants = (0.025, 0.05, 0.10, 0.20, 0.40), (0.01, 0.05, 0.10, 0.20, 0.30)
@@ -417,15 +622,32 @@ fd = [f_scores(Fe[(dist_v[Fe] <= d_).all(1)]) for d_ in dists]
 fq = [f_scores(Fe[(De[Fe] >= np.quantile(De, q)).all(1)]) for q in quants]
 for name, keys, rows_ in (("distance", dists, fd), ("density quantile", quants, fq)):
     for k_, (fs, fh, ps, rs) in zip(keys, rows_):
-        print(f"{name} {k_:5}: survey F {fs:.3f} (precision {ps:.3f}, recall {rs:.3f}), held-out F {fh:.3f}")
-    i_s, i_h = int(np.argmax([r_[0] for r_ in rows_])), int(np.argmax([r_[1] for r_ in rows_]))
-    print(f"  {name}: survey's best {keys[i_s]}, held-out's best {keys[i_h]}, {abs(i_s - i_h)} step(s) apart")
+        print(
+            f"{name} {k_:5}: survey F {fs:.3f} (precision {ps:.3f}, recall {rs:.3f}),"
+            f" held-out F {fh:.3f}"
+        )
+    i_s, i_h = int(np.argmax([r_[0] for r_ in rows_])), int(
+        np.argmax([r_[1] for r_ in rows_])
+    )
+    print(
+        f"  {name}: survey's best {keys[i_s]}, held-out's best {keys[i_h]},"
+        f" {abs(i_s - i_h)} step(s) apart"
+    )
 fig, axs = plt.subplots(1, 2, figsize=(8, 3.2), sharey=True)
-for ax, keys, rows_, lab_ in ((axs[0], [d_ * 100 for d_ in dists], fd, "trim distance (cm)"), (axs[1], quants, fq, "density quantile")):
+for ax, keys, rows_, lab_ in (
+    (axs[0], [d_ * 100 for d_ in dists], fd, "trim distance (cm)"),
+    (axs[1], quants, fq, "density quantile"),
+):
     ax.plot(keys, [r_[0] for r_ in rows_], "-o", label="against the survey")
     ax.plot(keys, [r_[1] for r_ in rows_], "-o", label="against held-out sweeps")
-    ax.set(xscale="log", xlabel=lab_, xticks=keys, xticklabels=[f"{k_:g}" for k_ in keys]); ax.minorticks_off()
-axs[0].set_ylabel("F-score at 5 cm"); axs[0].legend(); plt.tight_layout(); plt.show()
+    ax.set(
+        xscale="log", xlabel=lab_, xticks=keys, xticklabels=[f"{k_:g}" for k_ in keys]
+    )
+    ax.minorticks_off()
+axs[0].set_ylabel("F-score at 5 cm")
+axs[0].legend()
+plt.tight_layout()
+plt.show()
 ```
 
 For the distance trim the prediction held: the held-out sweeps pick 5 cm, the survey picks 10 cm, one step apart, and the survey's F-scores at the two differ by 0.002. For the density trim both pick the same quantile. The held-out F-scores are higher than the survey's throughout. Odd sweeps are taken a tenth of a second after even ones and carry the same kind of stray returns, which would make them an easier reference, though that was not tested; the rule needs only the ranking, and the ranking agreed. At its best the distance trim beats the density trim against the survey. The distance trim measures directly what the precision score penalises, a surface far from any point, while density measures support; why support ranks triangles less well here was not tested.
@@ -438,18 +660,31 @@ Every normal above came from voxels built with the reference trajectory. Perturb
 
 ```{python}
 from scipy.spatial.transform import Rotation
+
 for sig in (0.0, 0.02, 0.05):
-    rng = np.random.default_rng(31); W2, O2 = W.copy(), Org.copy()
+    rng = np.random.default_rng(31)
+    W2, O2 = W.copy(), Org.copy()
     for s_ in (np.unique(Sid) if sig else []):
-        sel = Sid == s_; ctr_ = Org[sel].mean(0)
-        R = Rotation.from_rotvec(rng.normal(0, np.deg2rad(10 * sig), 3)).as_matrix(); tv = rng.normal(0, sig, 3)
-        W2[sel] = (W[sel] - ctr_) @ R.T + ctr_ + tv; O2[sel] = (Org[sel] - ctr_) @ R.T + ctr_ + tv
-    P2, O2v, _, _ = voxels(W2, O2); N2 = normals(P2, O2v)
-    near2 = tr.query(P2, workers=-1)[0] < 0.03; Nr2, _ = pca_normals(Gr, 50, P2[near2])
-    a2 = np.degrees(np.arccos(np.clip(np.abs(np.einsum("ij,ij->i", N2[near2], Nr2)), 0, 1)))
-    V2, F2, _ = poisson(P2, N2); s2 = score(*M.trim(V2, F2, P2))
-    print(f"pose error {sig * 100:.0f} cm, {10 * sig:.1f}°: {len(P2):9,} voxels ({near2.mean():.0%} within 3 cm of the survey), "
-          f"median normal error {np.median(a2):5.1f}°, trimmed precision {s2[0]:.3f}, recall {s2[1]:.3f}")
+        sel = Sid == s_
+        ctr_ = Org[sel].mean(0)
+        R = Rotation.from_rotvec(rng.normal(0, np.deg2rad(10 * sig), 3)).as_matrix()
+        tv = rng.normal(0, sig, 3)
+        W2[sel] = (W[sel] - ctr_) @ R.T + ctr_ + tv
+        O2[sel] = (Org[sel] - ctr_) @ R.T + ctr_ + tv
+    P2, O2v, _, _ = voxels(W2, O2)
+    N2 = normals(P2, O2v)
+    near2 = tr.query(P2, workers=-1)[0] < 0.03
+    Nr2, _ = pca_normals(Gr, 50, P2[near2])
+    a2 = np.degrees(
+        np.arccos(np.clip(np.abs(np.einsum("ij,ij->i", N2[near2], Nr2)), 0, 1))
+    )
+    V2, F2, _ = poisson(P2, N2)
+    s2 = score(*M.trim(V2, F2, P2))
+    print(
+        f"pose error {sig * 100:.0f} cm, {10 * sig:.1f}°: {len(P2):9,} voxels"
+        f" ({near2.mean():.0%} within 3 cm of the survey), median normal error"
+        f" {np.median(a2):5.1f}°, trimmed precision {s2[0]:.3f}, recall {s2[1]:.3f}"
+    )
 ```
 
 The prediction failed at 2 cm, and badly. The median normal error roughly triples, precision falls by about 0.06, twice the bound, and the voxel count grows by almost half, while the share of voxels within 3 cm of the survey falls from 65 % to 42 %. The 5 cm half held, by a wide margin. Chapter 18's engineering page measured its TSDF losing 0.014 of precision under the same perturbation, on a different square with a different scorer, so the two are not a paired comparison. The likely difference is that fusion averages each voxel's evidence along the ray while the voxel map keeps every displaced copy of a surface as separate points for the PCA and the solver to fit, but this page did not test that.
@@ -462,10 +697,13 @@ The checks of this page, as tests a repository would keep. Each has an answer th
 
 ```{python}
 def test_plane_normal_matches_formula():
-    rng = np.random.default_rng(2); xy = rng.uniform(0, 10, (40000, 2)); X = np.c_[xy, rng.normal(0, 0.01, len(xy))]
+    rng = np.random.default_rng(2)
+    xy = rng.uniform(0, 10, (40000, 2))
+    X = np.c_[xy, rng.normal(0, 0.01, len(xy))]
     Nk, _ = pca_normals(X, 60, X[np.all((xy > 1) & (xy < 9), 1)])
     med = np.median(np.degrees(np.arccos(np.abs(Nk[:, 2]))))
-    assert abs(med / formula(60, 0.01) - 1) < 0.1                            # hand formula, 10 %
+    # hand formula, 10 %
+    assert abs(med / formula(60, 0.01) - 1) < 0.1
 
 def test_normals_face_their_sensor():
     assert facing(N20, P, O) and unit(N20)
@@ -473,18 +711,31 @@ def test_normals_face_their_sensor():
 def test_sphere_known_answer():
     assert sphere_test(Ns)[0]
 
-def test_poisson_default_weight_is_pinned():                                 # catches a library upgrade
-    pc = o3d.geometry.PointCloud(); pc.points = o3d.utility.Vector3dVector(Ps); pc.normals = o3d.utility.Vector3dVector(Ns)
-    a = o3d.geometry.TriangleMesh.create_from_point_cloud_poisson(pc, depth=7, n_threads=1)[0]
-    b = o3d.geometry.TriangleMesh.create_from_point_cloud_poisson(pc, depth=7, n_threads=1, point_weight=2.0)[0]
+# catches a library upgrade
+def test_poisson_default_weight_is_pinned():
+    pc = o3d.geometry.PointCloud()
+    pc.points = o3d.utility.Vector3dVector(Ps)
+    pc.normals = o3d.utility.Vector3dVector(Ns)
+    a = o3d.geometry.TriangleMesh.create_from_point_cloud_poisson(
+        pc, depth=7, n_threads=1
+    )[0]
+    b = o3d.geometry.TriangleMesh.create_from_point_cloud_poisson(
+        pc, depth=7, n_threads=1, point_weight=2.0
+    )[0]
     assert np.array_equal(np.asarray(a.vertices), np.asarray(b.vertices))
 
 def test_single_thread_is_reproducible():
     assert run(8, 1)["sha"] == run(8, 1)["sha"]
 
-for test in (test_plane_normal_matches_formula, test_normals_face_their_sensor, test_sphere_known_answer,
-             test_poisson_default_weight_is_pinned, test_single_thread_is_reproducible):
-    test(); print("passed:", test.__name__)
+for test in (
+    test_plane_normal_matches_formula,
+    test_normals_face_their_sensor,
+    test_sphere_known_answer,
+    test_poisson_default_weight_is_pinned,
+    test_single_thread_is_reproducible,
+):
+    test()
+    print("passed:", test.__name__)
 ```
 
 Two of them guard against things outside the code. The default-weight test fails if an Open3D upgrade changes the default, which would change every mesh in the course without a line of its code changing. The reproducibility test fails if someone switches to all threads for speed. None of them catches the pose failure or the thin-plate limit. The first is upstream, the second is the method itself, and both belong in the documentation with the experiment that measured them.
@@ -495,14 +746,16 @@ The orientation section counted voxels whose returns came from both sides of the
 
 ```python
 def two_sided(N, W, Org, inv, n, lo=0.25, hi=0.75):
-    s = ...                                     # gap 1: True where a return's sensor is in front of its voxel's normal
-    front = ...                                 # gap 2: per-voxel share of such returns
+    # gap 1: True where a return's sensor is in front of its voxel's normal
+    s = ...
+    front = ...  # gap 2: per-voxel share of such returns
     return front, (front > lo) & (front < hi)
 
 front, flag = two_sided(N20, W, Org, inv, n)
 keep = ~flag
 Vk, Fk, _ = poisson(P[keep], N20[keep])
-print(...)                                      # gap 3: share flagged, and trimmed precision and recall against the base
+# gap 3: share flagged, and trimmed precision and recall against the base
+print(...)
 ```
 
 ::: {.callout-note collapse="true"}
@@ -516,18 +769,19 @@ def two_sided(N, W, Org, inv, n, lo=0.25, hi=0.75):
 
 front, flag = two_sided(N20, W, Org, inv, n)
 keep = ~flag
-Vk, Fk, _ = poisson(P[keep], N20[keep]); sk = score(*M.trim(Vk, Fk, P[keep]))
-print(f"flagged: {flag.sum():,} voxels, {flag.mean():.2%}; of them single-return: {np.mean(n[flag] == 1):.0%}")
-print(f"trimmed Poisson: all voxels precision {base[0]:.3f} recall {base[1]:.3f}; "
-      f"without flagged precision {sk[0]:.3f} recall {sk[1]:.3f}")
+Vk, Fk, _ = poisson(P[keep], N20[keep])
+sk = score(*M.trim(Vk, Fk, P[keep]))
+print(
+    f"flagged: {flag.sum():,} voxels, {flag.mean():.2%}; of them single-return:"
+    f" {np.mean(n[flag] == 1):.0%}"
+)
+print(
+    f"trimmed Poisson: all voxels precision {base[0]:.3f} recall {base[1]:.3f}; "
+    f"without flagged precision {sk[0]:.3f} recall {sk[1]:.3f}"
+)
 ```
 
 About one voxel in a hundred is flagged, none of them single-return voxels by construction (a single return is always on one side), and dropping them leaves the mesh's precision and recall within the third decimal. On a walk like this one the sensor rule's ambiguity is too rare to matter for the score. The flag is still worth keeping as a diagnostic: the voxels it marks are where a thin structure was seen from both sides, which the thin-plate section showed Poisson cannot represent at this spacing anyway.
 
 :::
 
-## References for this page
-
-- Hoppe, H., DeRose, T., Duchamp, T., McDonald, J. and Stuetzle, W. (1992). Surface reconstruction from unorganized points. *Proceedings of the 19th Annual Conference on Computer Graphics and Interactive Techniques (SIGGRAPH '92)*, 71–78. doi:10.1145/133994.134011
-- Mitra, N. J. and Nguyen, A. (2003). Estimating surface normals in noisy point cloud data. *Proceedings of the Nineteenth Annual Symposium on Computational Geometry*, 322–328. doi:10.1145/777792.777840
-- Kazhdan, M. and Hoppe, H. (2013). Screened Poisson surface reconstruction. *ACM Transactions on Graphics* 32(3), 1–13. doi:10.1145/2487228.2487237

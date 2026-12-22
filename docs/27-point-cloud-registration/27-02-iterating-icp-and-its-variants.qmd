@@ -8,7 +8,7 @@ subtitle: "Chapter 27 · Point-cloud registration"
 exec(open("../_setup.py").read())
 ```
 
-Section 27.1 solved the easy half: given partners, find the motion. The other half is easy too: given the motion, a point's partner is the nearest point of the other cloud. Neither is known. Iterative closest point (Besl and McKay 1992) guesses one, solves for the other, and repeats. This section builds that loop, watches it crawl on real data, finds out why, and repairs it.
+Section 27.1 solved the easy half: given partners, find the motion. The other half is easy too: given the motion, a point's partner is the nearest point of the other cloud. Neither is known. Iterative closest point [@besl1992method] guesses one, solves for the other, and repeats. This section builds that loop, watches it crawl on real data, finds out why, and repairs it.
 
 Start Python in the repository root, in the environment from [Setup](../setup/index.qmd), with these three lines. Every cell below assumes them.
 
@@ -21,23 +21,30 @@ from pathlib import Path
 ```{python}
 from scipy.spatial import cKDTree
 from recon3d import spires as SP
-from recon3d.register import kabsch, transform, difference                      # <1>
+from recon3d.register import kabsch, transform, difference  # <1>
 
 ts, T_ref = SP.tum(SP.seq_dir("kb04") / "processed/trajectory/gt-tum.txt")
-sweeps = SP.Sweeps("kb04"); i = len(sweeps) // 2
+sweeps = SP.Sweeps("kb04")
+i = len(sweeps) // 2
 
-def thin(P, cell=0.2):                                                           # <2>
+def thin(P, cell=0.2):  # <2>
     key = np.floor(P / cell).astype(np.int64)
     _, inverse, count = np.unique(key, axis=0, return_inverse=True, return_counts=True)
-    total = np.zeros((len(count), 3)); np.add.at(total, inverse.ravel(), P)
+    total = np.zeros((len(count), 3))
+    np.add.at(total, inverse.ravel(), P)
     return total / count[:, None]
 
 raw_s, G_s = SP.sweep_in_lidar_frame(sweeps, i, ts, T_ref)
 raw_t, G_t = SP.sweep_in_lidar_frame(sweeps, i + 10, ts, T_ref)
 T_true = np.linalg.inv(G_t) @ G_s
 source, target = thin(raw_s), thin(raw_t)
-print(f"source {len(raw_s):,} -> {len(source):,} points, target {len(raw_t):,} -> {len(target):,}")
-print("start, the identity, is off by %.2f m and %.2f deg" % difference(T_true, np.eye(4)))
+print(
+    f"source {len(raw_s):,} -> {len(source):,} points, target {len(raw_t):,} ->"
+    f" {len(target):,}"
+)
+print(
+    "start, the identity, is off by %.2f m and %.2f deg" % difference(T_true, np.eye(4))
+)
 ```
 1. `kabsch` is the function of Section 27.1. `transform(T, P)` is `P @ R.T + t`: with points as rows, $R\mathbf p$ becomes a product from the right with $R^\top$. `difference(A, B)` gives the length and the angle of $A^{-1}B$, in metres and degrees
 2. One point per occupied 20 cm cell, the mean of the points in it ([Chapter 5](../05-geometry-of-3d-data/index.qmd)). A raw sweep has most of its points within 10 m of the sensor. Without thinning they would outvote everything further away
@@ -46,7 +53,7 @@ The starting guess is the identity, which claims that the sensor did not move in
 
 ## Build the first version {#ch27-matching}
 
-Given partners, `kabsch` finds the motion. Given a motion, the nearest target point is a fair guess for a partner. Alternate the two. The limit of 1 m on a partner's distance is a decision with consequences: the sweeps do not see exactly the same surfaces, so some points have no partner, and forcing one on them pulls the pose towards nothing. A limit that is too small shuts out the true partners while the pose is still poor. The two sweeps are from the Oxford Spires dataset (Tao et al. 2025), thinned here and shared under its licence, CC BY-NC-SA 4.0.
+Given partners, `kabsch` finds the motion. Given a motion, the nearest target point is a fair guess for a partner. Alternate the two. The limit of 1 m on a partner's distance is a decision with consequences: the sweeps do not see exactly the same surfaces, so some points have no partner, and forcing one on them pulls the pose towards nothing. A limit that is too small shuts out the true partners while the pose is still poor. The two sweeps are from the Oxford Spires dataset [@tao2025oxford], thinned here and shared under its licence, CC BY-NC-SA 4.0.
 
 {{< include _walk-matching.html >}}
 
@@ -59,14 +66,17 @@ Given partners, `kabsch` finds the motion. Given a motion, the nearest target po
 The version for study keeps the pose, the residual and the matched share of every round. A loop that returns only its last answer cannot be debugged.
 
 ```{python}
-def icp_point_to_point(source, target, T, max_distance=1.0, iterations=60, tolerance=1e-6):
+def icp_point_to_point(
+    source, target, T, max_distance=1.0, iterations=60, tolerance=1e-6
+):
     tree, history = cKDTree(target), []
     for _ in range(iterations):
-        S = transform(T, source)                                               # <1>
-        d, j = tree.query(S, distance_upper_bound=max_distance); ok = np.isfinite(d)
-        history.append((T, np.sqrt(np.mean(d[ok] ** 2)), ok.mean()))           # <2>
-        step = kabsch(S[ok], target[j[ok]])                                    # <3>
-        T = step @ T                                                           # <4>
+        S = transform(T, source)  # <1>
+        d, j = tree.query(S, distance_upper_bound=max_distance)
+        ok = np.isfinite(d)
+        history.append((T, np.sqrt(np.mean(d[ok] ** 2)), ok.mean()))  # <2>
+        step = kabsch(S[ok], target[j[ok]])  # <3>
+        T = step @ T  # <4>
         if np.abs(step - np.eye(4)).max() < tolerance:
             break
     return T, history
@@ -93,10 +103,12 @@ Look at one wall. The partner of a source point is a target point on a neighbour
 tree = cKDTree(target)
 
 def normals(Q, k=20):
-    _, idx = cKDTree(Q).query(Q, k)                                   # (m, k): the neighbours of every point
-    X = Q[idx] - Q[idx].mean(axis=1, keepdims=True)                   # (m, k, 3), each neighbourhood centred
-    C = np.einsum("nki,nkj->nij", X, X)                               # <1>
-    return np.linalg.eigh(C)[1][:, :, 0]                              # <2>
+    # (m, k): the neighbours of every point
+    _, idx = cKDTree(Q).query(Q, k)
+    # (m, k, 3), each neighbourhood centred
+    X = Q[idx] - Q[idx].mean(axis=1, keepdims=True)
+    C = np.einsum("nki,nkj->nij", X, X)  # <1>
+    return np.linalg.eigh(C)[1][:, :, 0]  # <2>
 
 N = normals(target)
 ```
@@ -104,18 +116,24 @@ N = normals(target)
 2. `eigh` returns the eigenvalues from small to large and the eigenvectors in columns. Column 0 is the thinnest direction. Its sign is arbitrary
 
 ```{python}
-S = transform(T_true, source); d, j = tree.query(S, distance_upper_bound=1.0); ok = np.isfinite(d)
-gap = S[ok] - target[j[ok]]                                           # (n, 3), at the reference pose
+S = transform(T_true, source)
+d, j = tree.query(S, distance_upper_bound=1.0)
+ok = np.isfinite(d)
+# (n, 3), at the reference pose
+gap = S[ok] - target[j[ok]]
 across = np.abs(np.sum(gap * N[j[ok]], axis=1))
-along = np.sqrt(np.maximum((gap ** 2).sum(1) - across ** 2, 0))
-print(f"median gap to the partner: {np.median(across) * 100:.1f} cm across the surface, {np.median(along) * 100:.1f} cm along it")
+along = np.sqrt(np.maximum((gap**2).sum(1) - across**2, 0))
+print(
+    f"median gap to the partner: {np.median(across) * 100:.1f} cm across the surface,"
+    f" {np.median(along) * 100:.1f} cm along it"
+)
 ```
 
 With the pose correct, a source point still lies 20 cm from its partner along the surface and 2 cm across it. Nine tenths of the distance that point-to-point ICP is minimising is the spacing of the samples. That part cannot become zero. It also holds the pose back: every point is tied to the particular sample it was paired with, so a step along a wall raises the cost at all of them until enough partners change. This is the crawl in the table.
 
 ## Point to plane {#ch27-p2l}
 
-So measure only across: replace the residual vector by its component along the partner's normal (Chen and Medioni 1992),
+So measure only across: replace the residual vector by its component along the partner's normal [@chen1992object],
 
 $$
 r_i = (\mathbf s_i - \mathbf q_i)\cdot\mathbf n_i \quad\text{(metres, one number per point)}.
@@ -130,7 +148,7 @@ r_i(\boldsymbol\omega, \mathbf v) \approx r_i + (\boldsymbol\omega\times\mathbf 
 = r_i + \underbrace{\begin{bmatrix} (\mathbf s_i\times\mathbf n_i)^\top & \mathbf n_i^\top \end{bmatrix}}_{\mathbf a_i^\top,\;1\times 6} \begin{bmatrix}\boldsymbol\omega\\ \mathbf v\end{bmatrix}.
 $$ {#eq-ch27-row}
 
-The second step uses $(\boldsymbol\omega\times\mathbf s)\cdot\mathbf n = \boldsymbol\omega\cdot(\mathbf s\times\mathbf n)$: the volume of a box does not depend on which face is called its base. The row says something physical. A point constrains translation only along its normal, and rotation only as far as it has a lever arm $\mathbf s\times\mathbf n$. A point on the ground says nothing about moving sideways.
+The second step uses $(\boldsymbol\omega\times\mathbf s)\cdot\mathbf n = \boldsymbol\omega\cdot(\mathbf s\times\mathbf n)$: the volume of a box does not depend on which face is called its base. @low2004linear derives the same row from small angles (eq. 10). It says something physical. A point constrains translation only along its normal, and rotation only as far as it has a lever arm $\mathbf s\times\mathbf n$. A point on the ground says nothing about moving sideways.
 
 Stack the rows into $A$, shape $(n, 6)$, and the residuals into $\mathbf r$, shape $(n,)$. The step $\mathbf x = (\boldsymbol\omega, \mathbf v)$ that minimises $\lVert A\mathbf x + \mathbf r\rVert^2$ solves
 
@@ -148,10 +166,12 @@ The two functions the bench leaves in your file, written compactly:
 from scipy.spatial.transform import Rotation
 
 def plane_system(S, Q, N):
-    return np.einsum("ij,ij->i", S - Q, N), np.hstack([np.cross(S, N), N])       # <1>
+    return np.einsum("ij,ij->i", S - Q, N), np.hstack([np.cross(S, N), N])  # <1>
 
 def exp(x):
-    T = np.eye(4); T[:3, :3] = Rotation.from_rotvec(x[:3]).as_matrix(); T[:3, 3] = x[3:]      # <2>
+    T = np.eye(4)
+    T[:3, :3] = Rotation.from_rotvec(x[:3]).as_matrix()
+    T[:3, 3] = x[3:]  # <2>
     return T
 ```
 1. `"ij,ij->i"` is the row-wise dot product of the bench's second step. `(S - Q) @ N.T` would build a table of all pairs, 13,000 squared entries, and throw away all but its diagonal
@@ -160,14 +180,17 @@ def exp(x):
 The loop is the one from before with a different step inside:
 
 ```{python}
-def icp_point_to_plane(source, target, T, max_distance=1.0, iterations=60, tolerance=1e-6):
-    tree, N, history = cKDTree(target), normals(target), []             # <1>
+def icp_point_to_plane(
+    source, target, T, max_distance=1.0, iterations=60, tolerance=1e-6
+):
+    tree, N, history = cKDTree(target), normals(target), []  # <1>
     for _ in range(iterations):
         S = transform(T, source)
-        d, j = tree.query(S, distance_upper_bound=max_distance); ok = np.isfinite(d)
+        d, j = tree.query(S, distance_upper_bound=max_distance)
+        ok = np.isfinite(d)
         r, A = plane_system(S[ok], target[j[ok]], N[j[ok]])
-        history.append((T, np.sqrt(np.mean(r ** 2)), ok.mean()))
-        x = np.linalg.solve(A.T @ A, -A.T @ r)                          # <2>
+        history.append((T, np.sqrt(np.mean(r**2)), ok.mean()))
+        x = np.linalg.solve(A.T @ A, -A.T @ r)  # <2>
         T = exp(x) @ T
         if np.linalg.norm(x[:3]) + np.linalg.norm(x[3:]) < tolerance:
             break
@@ -183,20 +206,36 @@ for k in sorted({0, 1, 2, 5, 10, 20, len(hist_pl) - 1}):
 1. The tree and the normals belong to the target. Computing them inside the loop would give the same answer many times more slowly
 2. `solve`, not `inv`: it is faster and loses fewer digits
 
-Five iterations where the other cost needed forty, and it ends 0.8 cm and 0.10° from the reference instead of 10 cm and 0.8°. The reference itself is only good to one or two centimetres, so from here on it can no longer tell which of two such answers is better. The residual fell to 7.2 cm. It is not comparable with the 33 cm above, because it measures something else: distance to a plane, not to a point.
+Five iterations where the other cost needed forty, and it ends 0.8 cm and 0.10° from the reference instead of 10 cm and 0.8°. The reference itself is only good to one or two centimetres [@tao2025oxford, p. 847], so from here on it can no longer tell which of two such answers is better. The residual fell to 7.2 cm. It is not comparable with the 33 cm above, because it measures something else: distance to a plane, not to a point.
 
 ```{python}
 #| echo: false
 #| output: asis
 import json
 from IPython.display import HTML, display
+
 sl = lambda P: P[(P[:, 2] > 1.5) & (P[:, 2] < 6) & (np.abs(P[:, :2]).max(1) < 42)]
 pick = lambda P, n: P[np.random.default_rng(0).permutation(len(P))[:n]]
-data = dict(half=42, target=pick(sl(target), 1800)[:, :2].round(2).tolist(), source=pick(sl(source), 1500).round(2).tolist(), runs={})
+data = dict(
+    half=42,
+    target=pick(sl(target), 1800)[:, :2].round(2).tolist(),
+    source=pick(sl(source), 1500).round(2).tolist(),
+    runs={},
+)
 for name, h_ in (("point to point", hist_pp), ("point to plane", hist_pl)):
-    data["runs"][name] = dict(T=[t[:2].ravel().round(4).tolist() for t, _, _ in h_], rms=[round(float(x), 4) for _, x, _ in h_],
-                              overlap=[round(float(x), 3) for _, _, x in h_], err=[round(difference(T_true, t)[0], 4) for t, _, _ in h_])
-display(HTML('<div class="viz-icp"><script type="application/json">' + json.dumps(data, separators=(",", ":")) + "</script></div>"))
+    data["runs"][name] = dict(
+        T=[t[:2].ravel().round(4).tolist() for t, _, _ in h_],
+        rms=[round(float(x), 4) for _, x, _ in h_],
+        overlap=[round(float(x), 3) for _, _, x in h_],
+        err=[round(difference(T_true, t)[0], 4) for t, _, _ in h_],
+    )
+display(
+    HTML(
+        '<div class="viz-icp"><script type="application/json">'
+        + json.dumps(data, separators=(",", ":"))
+        + "</script></div>"
+    )
+)
 ```
 
 Move the slider through both runs. The same two sweeps, the same partners rule, the same start; only the cost differs. The figure below shows the error of both without the slider.
@@ -209,15 +248,24 @@ Move the slider through both runs. The same two sweeps, the same partners rule, 
 #| label: fig-ch27-convergence
 #| fig-cap: "Distance of the pose from the reference at each iteration, both runs started from the identity. Logarithmic vertical axis."
 #| fig-alt: "Two falling curves. Point to plane drops faster and levels off after fewer iterations than point to point."
-for h_, c, name in ((hist_pp, "#8a8780", "point to point"), (hist_pl, "#d9541e", "point to plane")):
-    plt.plot([difference(T_true, t)[0] for t, _, _ in h_], "o-", ms=3, color=c, label=name)
-plt.yscale("log"); plt.xlabel("iteration"); plt.ylabel("distance from the reference (m)"); plt.legend(); plt.show()
+for h_, c, name in (
+    (hist_pp, "#8a8780", "point to point"),
+    (hist_pl, "#d9541e", "point to plane"),
+):
+    plt.plot(
+        [difference(T_true, t)[0] for t, _, _ in h_], "o-", ms=3, color=c, label=name
+    )
+plt.yscale("log")
+plt.xlabel("iteration")
+plt.ylabel("distance from the reference (m)")
+plt.legend()
+plt.show()
 ```
 
 ## What you now have, and what it hides {#ch27-hides}
 
-Forty lines, and they agree with a published implementation (the [build page](00-hands-on.qmd) checks them against Open3D). Notice what the function returned: a pose. It said nothing about whether the pose is right. Three things it knows and kept to itself decide that question, and Section 27.3 is about them.
+Forty lines, and they agree with a published implementation, Open3D [@zhou2018open3d]. The [build page](00-hands-on.qmd) makes the comparison. Notice what the function returned: a pose. It said nothing about whether the pose is right. Three things it knows and kept to itself decide that question, and Section 27.3 is about them.
 
 Before you go on, save your work. In `recon3d/register.py` belong `kabsch`, `transform`, `difference`, `normals`, `plane_system` and `exp`; in `recon3d/cloud.py` belongs `thin`. The repository holds the course's versions of both files, so if you started from a clone, compare yours with them.
 
-Rusinkiewicz and Levoy (2001) divide every ICP into six choices: which points to use, how to pair them, how to weight pairs, which to reject, what to minimise and how. You have made each of them: one point per 20 cm cell, nearest neighbour, equal weights, 1 m, distance to the plane, Gauss–Newton. When someone's ICP behaves differently from yours, that list is where to look. Pomerleau et al. (2015) compare many of the alternatives on robot data.
+@rusinkiewicz2001efficient divide every ICP into six choices: which points to use, how to pair them, how to weight pairs, which to reject, what to minimise and how. You have made each of them: one point per 20 cm cell, nearest neighbour, equal weights, 1 m, distance to the plane, Gauss–Newton. When someone's ICP behaves differently from yours, that list is where to look. @pomerleau2015review sort the alternatives published for mobile robots into a similar scheme and work through several robots and tasks with it.

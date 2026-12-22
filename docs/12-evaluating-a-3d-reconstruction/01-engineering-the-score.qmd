@@ -8,7 +8,7 @@ subtitle: "Chapter 12 · Evaluating a 3D reconstruction"
 exec(open("../_setup.py").read())
 ```
 
-The hands-on page computed precision and recall and showed that they agree with the dataset's own code. Agreement says the arithmetic is right. It does not say that two maps scored by that arithmetic are being compared on the same terms. Every later chapter of this course puts a method's map next to another one and reads the difference, so the score has to answer one question only: how close is the geometry to the survey. This page measures four things that also move the number: how dense the map is, whether it was aligned before scoring, how the coordinates were stored, and which part of the scene the user cares about. It also measures what the computation costs, because later chapters score many maps.
+The hands-on page computed precision and recall and showed that they agree with the dataset's own code [@spires-tools]. Agreement says the arithmetic is right. It does not say that two maps scored by that arithmetic are being compared on the same terms. Every later chapter of this course puts a method's map next to another one and reads the difference, so the score has to answer one question only: how close is the geometry to the survey. This page measures four things that also move the number: how dense the map is, whether it was aligned before scoring, how the coordinates were stored, and which part of the scene the user cares about. It also measures what the computation costs, because later chapters score many maps.
 
 The map here is built like the lab's, from every 20th sweep of Keble College 04 instead of every 10th, de-skewed with the reference trajectory and passed through the official preprocessing (crop to the survey's box, 1 cm voxels):
 
@@ -35,31 +35,48 @@ from recon3d.pcd import read_pcd, xyz
 path = SP.tls_path("kb04")
 G = xyz(read_pcd(path))
 n_bytes = path.stat().st_size
-print(f"survey: {len(G):,} points, file {n_bytes:,} B = {n_bytes - 24 * len(G)} B of header "
-      f"+ {len(G):,} x 24 B (intensity, rgb, x, y, z as float32, 4 padding bytes)")
+print(
+    f"survey: {len(G):,} points, file {n_bytes:,} B = {n_bytes - 24 * len(G)} B of"
+    f" header + {len(G):,} x 24 B (intensity, rgb, x, y, z as float32, 4 padding bytes)"
+)
 
 ts, T = SP.tum(SP.seq_dir("kb04") / "processed/trajectory/gt-tum.txt")
 sw = SP.Sweeps("kb04")
-cov = np.nonzero(np.isfinite(SP.interp(ts, T, sw.t)[:, 0, 0]) & np.isfinite(SP.interp(ts, T, sw.t + 0.1)[:, 0, 0]))[0]
+cov = np.nonzero(
+    np.isfinite(SP.interp(ts, T, sw.t)[:, 0, 0])
+    & np.isfinite(SP.interp(ts, T, sw.t + 0.1)[:, 0, 0])
+)[0]
 
-def build(chunk, Tv):                                         # <1>
+def build(chunk, Tv):  # <1>
     s = SP.Sweeps("kb04")
-    return np.concatenate([SP.deskew(s[i][~SP.dual_duplicate_mask(s[i])], ts, Tv)["p"] for i in chunk])
+    return np.concatenate(
+        [SP.deskew(s[i][~SP.dual_duplicate_mask(s[i])], ts, Tv)["p"] for i in chunk]
+    )
 
 def make_map(idx, Tv):
     with Pool(12) as pool:
         return np.concatenate(pool.map(partial(build, Tv=Tv), np.array_split(idx, 48)))
 
 box = o3d.geometry.AxisAlignedBoundingBox(G.min(0), G.max(0))
-def official(M):                                              # <2>
-    return np.asarray(o3d.geometry.PointCloud(o3d.utility.Vector3dVector(M)).crop(box).voxel_down_sample(0.01).points)
+
+def official(M):  # <2>
+    return np.asarray(
+        o3d.geometry.PointCloud(o3d.utility.Vector3dVector(M))
+        .crop(box)
+        .voxel_down_sample(0.01)
+        .points
+    )
 
 idx20 = cov[::20]
-M0 = make_map(idx20, T); X = official(M0)
-print(f"map: {len(idx20)} of the {len(cov):,} sweeps with reference poses, {len(M0):,} returns, {len(X):,} points after crop and 1 cm voxels")
+M0 = make_map(idx20, T)
+X = official(M0)
+print(
+    f"map: {len(idx20)} of the {len(cov):,} sweeps with reference poses, {len(M0):,}"
+    f" returns, {len(X):,} points after crop and 1 cm voxels"
+)
 ```
 1. One worker de-skews a list of sweeps with whatever trajectory it is given. The alignment section passes deliberately wrong ones
-2. The dataset benchmark's preprocessing, as in the lab: crop to the survey's axis-aligned box, then Open3D's voxel filter at 1 cm
+2. The dataset benchmark's preprocessing, as in the lab: crop to the survey's axis-aligned box, then the voxel filter of Open3D [@zhou2018open3d] at 1 cm
 
 The byte count is the first check of the page: 212 bytes of header and exactly 24 bytes per point, so the reader read every field of every point.
 
@@ -73,25 +90,44 @@ def rss_gb():
         return int(next(l for l in fh if l.startswith("VmRSS")).split()[1]) / 1e6
 
 rng = np.random.default_rng(0)
-t0 = time.perf_counter(); before = rss_gb(); tg = cKDTree(G)
-t_build = time.perf_counter() - t0; tree_gb = rss_gb() - before
-spacing = tg.query(G[rng.choice(len(G), 200_000, replace=False)], k=2, workers=-1)[0][:, 1]
-print(f"survey spacing to the nearest other survey point: median {np.median(spacing) * 100:.2f} cm, "
-      f"10th-90th percentile {np.percentile(spacing, 10) * 100:.2f}-{np.percentile(spacing, 90) * 100:.2f} cm")
+t0 = time.perf_counter()
+before = rss_gb()
+tg = cKDTree(G)
+t_build = time.perf_counter() - t0
+tree_gb = rss_gb() - before
+spacing = tg.query(G[rng.choice(len(G), 200_000, replace=False)], k=2, workers=-1)[0][
+    :, 1
+]
+print(
+    "survey spacing to the nearest other survey point: median"
+    f" {np.median(spacing) * 100:.2f} cm, 10th-90th percentile"
+    f" {np.percentile(spacing, 10) * 100:.2f}-{np.percentile(spacing, 90) * 100:.2f} cm"
+)
 print(f"k-d tree on the survey: {t_build:.0f} s to build, {tree_gb:.1f} GB of memory")
 
 path_pts = SP.interp(ts, T, np.arange(ts[0], ts[-1], 0.5))[:, :3, 3]
 near = cKDTree(path_pts).query(G, distance_upper_bound=15, workers=-1)[0] < 15
-Gn = G[near]                                                  # the recall reference of Section 12.4
+# the recall reference of Section 12.4
+Gn = G[near]
 tx = cKDTree(X)
 timing = {}
-for name, tree, q in (("map -> survey (precision)", tg, X), ("survey -> map (recall)", tx, Gn)):
-    t0 = time.perf_counter(); d_full = tree.query(q, workers=-1)[0]; t_full = time.perf_counter() - t0
-    t0 = time.perf_counter(); d_cut = tree.query(q, workers=-1, distance_upper_bound=0.2)[0]; t_cut = time.perf_counter() - t0  # <1>
+for name, tree, q in (
+    ("map -> survey (precision)", tg, X),
+    ("survey -> map (recall)", tx, Gn),
+):
+    t0 = time.perf_counter()
+    d_full = tree.query(q, workers=-1)[0]
+    t_full = time.perf_counter() - t0
+    t0 = time.perf_counter()
+    d_cut = tree.query(q, workers=-1, distance_upper_bound=0.2)[0]
+    t_cut = time.perf_counter() - t0  # <1>
     same = all(np.array_equal(d_full < t, d_cut < t) for t in (0.03, 0.05, 0.1, 0.2))
     timing[name] = (t_full, t_cut)
-    print(f"{name:27s} {len(q):>11,} queries: unbounded {t_full:5.1f} s, bounded at 20 cm {t_cut:5.1f} s "
-          f"({t_full / t_cut:.1f}x faster), same shares at every threshold: {same}")
+    print(
+        f"{name:27s} {len(q):>11,} queries: unbounded {t_full:5.1f} s, bounded at 20 cm"
+        f" {t_cut:5.1f} s ({t_full / t_cut:.1f}x faster), same shares at every"
+        f" threshold: {same}"
+    )
 d_acc = tg.query(X, workers=-1, distance_upper_bound=0.2)[0]
 del d_full, d_cut
 ```
@@ -104,24 +140,48 @@ The bound pays off on one side only: the recall query runs about seven times fas
 Building the tree on the survey takes tens of seconds and adds under a gigabyte to the survey's own 1.6 GB array; it is done once per page and reused. Scoring every sweep of the walk instead of every 20th would mean about twenty times this map's queries. That is still minutes, not hours, so nothing here forces approximation. Subsampling is tempting anyway when hundreds of maps are scored, and it is safe on one side only. The prediction, printed before the measurement:
 
 ```{python}
-print("prediction: subsampling the points that are QUERIED leaves the share unbiased, with the binomial sd "
-      "sqrt(p(1-p)/n); subsampling the points the TREE is built on lowers precision, because the nearest "
-      "neighbour gets further away")
-p_full, r_full = (d_acc < 0.05).mean(), (tx.query(Gn, workers=-1, distance_upper_bound=0.05)[0] < 0.05).mean()
+print(
+    "prediction: subsampling the points that are QUERIED leaves the share unbiased,"
+    " with the binomial sd sqrt(p(1-p)/n); subsampling the points the TREE is built on"
+    " lowers precision, because the nearest neighbour gets further away"
+)
+p_full, r_full = (d_acc < 0.05).mean(), (
+    tx.query(Gn, workers=-1, distance_upper_bound=0.05)[0] < 0.05
+).mean()
 for n in (10_000, 100_000, 1_000_000):
-    ps = [(tg.query(X[rng.choice(len(X), n, replace=False)], workers=-1, distance_upper_bound=0.05)[0] < 0.05).mean()
-          for _ in range(5)]
-    print(f"map sampled to {n:>9,} queries, 5 draws: precision at 5 cm {np.mean(ps):.4f}, spread (sd) {np.std(ps, ddof=1):.4f}, "
-          f"binomial sd {np.sqrt(p_full * (1 - p_full) / n):.4f}; all {len(X):,} points give {p_full:.4f}")
-gq = Gn[rng.choice(len(Gn), 1_000_000, replace=False)]        # used for recall from here on
+    ps = [
+        (
+            tg.query(
+                X[rng.choice(len(X), n, replace=False)],
+                workers=-1,
+                distance_upper_bound=0.05,
+            )[0]
+            < 0.05
+        ).mean()
+        for _ in range(5)
+    ]
+    print(
+        f"map sampled to {n:>9,} queries, 5 draws: precision at 5 cm {np.mean(ps):.4f},"
+        f" spread (sd) {np.std(ps, ddof=1):.4f}, binomial sd"
+        f" {np.sqrt(p_full * (1 - p_full) / n):.4f}; all {len(X):,} points give"
+        f" {p_full:.4f}"
+    )
+# used for recall from here on
+gq = Gn[rng.choice(len(Gn), 1_000_000, replace=False)]
 r_s = (tx.query(gq, workers=-1, distance_upper_bound=0.05)[0] < 0.05).mean()
-print(f"recall at 5 cm from 1,000,000 survey points {r_s:.4f}, from all {len(Gn):,}: {r_full:.4f}, "
-      f"binomial sd {np.sqrt(r_full * (1 - r_full) / 1e6):.4f}")
-del Gn                                                        # 1.4 GB the rest of the page does not need
+print(
+    f"recall at 5 cm from 1,000,000 survey points {r_s:.4f}, from all {len(Gn):,}:"
+    f" {r_full:.4f}, binomial sd {np.sqrt(r_full * (1 - r_full) / 1e6):.4f}"
+)
+# 1.4 GB the rest of the page does not need
+del Gn
 for f in (0.5, 0.1):
     Gf = G[rng.random(len(G)) < f]
     pf = (cKDTree(Gf).query(X, workers=-1, distance_upper_bound=0.05)[0] < 0.05).mean()
-    print(f"survey thinned to {f:.0%} for the tree: precision at 5 cm {pf:.4f} instead of {p_full:.4f}")
+    print(
+        f"survey thinned to {f:.0%} for the tree: precision at 5 cm {pf:.4f} instead of"
+        f" {p_full:.4f}"
+    )
 del Gf
 ```
 
@@ -135,20 +195,27 @@ A nearest-point distance depends on how densely both sets are sampled, even when
 
 $$R(\tau) = 1 - e^{-\lambda \pi \tau^2}, \qquad \mathbb E[d] = \frac{1}{2\sqrt{\lambda}} .$$
 
-These are the Poisson process's empty-disc probability and its mean nearest-neighbour distance, and they come from a hand calculation, not from the code under test. Check the scorer against them on a synthetic plane, with a reference of the survey's density:
+These are the Poisson process's empty-disc probability and its mean nearest-neighbour distance: the number of points in the disc is a Poisson variable of mean $\lambda\pi\tau^2$, and the mean distance is the integral of the chance that a disc is empty, $\int_0^\infty e^{-\lambda\pi\tau^2}\,d\tau$. They come from a hand calculation, not from the code under test. Check the scorer against them on a synthetic plane, with a reference of the survey's density:
 
 ```{python}
 rs = np.random.default_rng(3)
+
 def poisson_plane(lam, L=4.0):
-    n = rs.poisson(lam * L * L); return np.c_[rs.uniform(-L / 2, L / 2, (n, 2)), np.zeros(n)]
-inner = lambda P: P[np.all(np.abs(P[:, :2]) < 1.0, 1)]         # <1>
+    n = rs.poisson(lam * L * L)
+    return np.c_[rs.uniform(-L / 2, L / 2, (n, 2)), np.zeros(n)]
+
+inner = lambda P: P[np.all(np.abs(P[:, :2]) < 1.0, 1)]  # <1>
 ref = poisson_plane(1 / np.median(spacing) ** 2)
 for lam in (100, 400, 2500):
     Mp = poisson_plane(lam)
-    d_r = cKDTree(Mp).query(inner(ref))[0]; d_p = cKDTree(ref).query(inner(Mp))[0]
-    pred = 1 - np.exp(-lam * np.pi * 0.05 ** 2)
-    print(f"perfect map, {lam:5d} points/m2: precision at 5 cm {(d_p < 0.05).mean():.4f}; recall at 5 cm "
-          f"{(d_r < 0.05).mean():.4f}, formula {pred:.4f}; completeness {d_r.mean() * 100:.2f} cm, formula {50 / np.sqrt(lam):.2f} cm")
+    d_r = cKDTree(Mp).query(inner(ref))[0]
+    d_p = cKDTree(ref).query(inner(Mp))[0]
+    pred = 1 - np.exp(-lam * np.pi * 0.05**2)
+    print(
+        f"perfect map, {lam:5d} points/m2: precision at 5 cm {(d_p < 0.05).mean():.4f};"
+        f" recall at 5 cm {(d_r < 0.05).mean():.4f}, formula {pred:.4f}; completeness"
+        f" {d_r.mean() * 100:.2f} cm, formula {50 / np.sqrt(lam):.2f} cm"
+    )
 ```
 1. Only the middle 2 x 2 m of the 4 x 4 m plane is scored, so no point is near the edge, where the formula does not hold
 
@@ -160,22 +227,39 @@ On the real map the density effect can be predicted exactly without any model of
 #| label: fig-ch12-eng-thin
 #| fig-cap: "The map thinned at random to a share f of its points. Precision at 5 cm (orange) does not move; recall at 5 cm (blue) falls along the curve predicted from the unthinned map's neighbour counts (dashed)."
 k = tx.query_ball_point(gq, 0.05, return_length=True, workers=-1)
-print(f"map points within 5 cm of a survey point: median {np.median(k):.0f}, "
-      f"90th percentile {np.percentile(k, 90):.0f}, none for {np.mean(k == 0):.1%}")
-fs = (1.0, 0.5, 0.2, 0.1, 0.05, 0.02); thin = []
+print(
+    f"map points within 5 cm of a survey point: median {np.median(k):.0f}, "
+    f"90th percentile {np.percentile(k, 90):.0f}, none for {np.mean(k == 0):.1%}"
+)
+fs = (1.0, 0.5, 0.2, 0.1, 0.05, 0.02)
+thin = []
 for f in fs:
     keep = rng.random(len(X)) < f if f < 1 else np.ones(len(X), bool)
     p = (tg.query(X[keep], workers=-1, distance_upper_bound=0.05)[0] < 0.05).mean()
-    r = (cKDTree(X[keep]).query(gq, workers=-1, distance_upper_bound=0.05)[0] < 0.05).mean()
+    r = (
+        cKDTree(X[keep]).query(gq, workers=-1, distance_upper_bound=0.05)[0] < 0.05
+    ).mean()
     thin.append((p, r, np.mean(1 - (1 - f) ** k)))
-    print(f"f = {f:4.2f}: {keep.sum():>10,} points, precision {p:.4f}, recall {r:.4f}, predicted recall {thin[-1][2]:.4f}")
+    print(
+        f"f = {f:4.2f}: {keep.sum():>10,} points, precision {p:.4f}, recall {r:.4f},"
+        f" predicted recall {thin[-1][2]:.4f}"
+    )
 thin = np.array(thin)
 fig, ax = plt.subplots(figsize=(7, 3.2))
 ax.plot(fs, thin[:, 0], "o-", c="#f47230", label="precision at 5 cm")
 ax.plot(fs, thin[:, 1], "o-", c="#257de0", label="recall at 5 cm, measured")
 ax.plot(fs, thin[:, 2], "--", c="#4a4741", label="recall, predicted")
-ax.set(xscale="log", xlabel="share of the map's points kept, f", ylabel="share", ylim=(0, 1))
-ax.set_xticks(fs, [f"{f:g}" for f in fs]); ax.minorticks_off(); ax.legend(); fig.tight_layout(); plt.show()
+ax.set(
+    xscale="log",
+    xlabel="share of the map's points kept, f",
+    ylabel="share",
+    ylim=(0, 1),
+)
+ax.set_xticks(fs, [f"{f:g}" for f in fs])
+ax.minorticks_off()
+ax.legend()
+fig.tight_layout()
+plt.show()
 ```
 
 The median survey point near the path has only two map points within 5 cm, so this map is sparse at the scale of the threshold, and the prediction follows the measurement to the third decimal at every $f$. Precision stays flat, because thinning at random removes good and bad points in proportion.
@@ -188,8 +272,14 @@ X40 = official(make_map(idx40, T))
 for name, Y in (("every 20th sweep", X), ("every 40th sweep", X40)):
     p = (tg.query(Y, workers=-1, distance_upper_bound=0.05)[0] < 0.05).mean()
     r = (cKDTree(Y).query(gq, workers=-1, distance_upper_bound=0.05)[0] < 0.05).mean()
-    print(f"{name}: {len(Y):>10,} points, precision at 5 cm {p:.4f}, recall at 5 cm {r:.4f}")
-print(f"random thinning of the 20th-sweep map to half predicts recall {np.mean(1 - 0.5 ** k):.4f}")
+    print(
+        f"{name}: {len(Y):>10,} points, precision at 5 cm {p:.4f}, recall at 5 cm"
+        f" {r:.4f}"
+    )
+print(
+    "random thinning of the 20th-sweep map to half predicts recall"
+    f" {np.mean(1 - 0.5 ** k):.4f}"
+)
 ```
 
 Precision differs by 0.0002. Recall differs by 0.13, which is two hundred times what a 1 cm shift of the whole map costs in precision (the lab's table, 0.0006). Halving the sweeps behaves almost like halving the points at random. A results table that puts a sparse map next to a dense one and reads recall as quality is reading density.
@@ -197,16 +287,27 @@ Precision differs by 0.0002. Recall differs by 0.13, which is two hundred times 
 Precision has its own version of this. It is a share of points, so every part of the scene counts in proportion to how many points the map put there. Keep one existing point per 5 cm voxel, chosen at random, so that every part of the surface counts by its area instead:
 
 ```{python}
-perm = rng.permutation(len(X))                                # <1>
-_, first, inv, per_voxel = np.unique(np.floor(X[perm] / 0.05).astype(np.int64), axis=0,
-                                     return_index=True, return_inverse=True, return_counts=True)
+perm = rng.permutation(len(X))  # <1>
+_, first, inv, per_voxel = np.unique(
+    np.floor(X[perm] / 0.05).astype(np.int64),
+    axis=0,
+    return_index=True,
+    return_inverse=True,
+    return_counts=True,
+)
 p_area = (d_acc[perm[first]] < 0.05).mean()
-print(f"precision at 5 cm per point {p_full:.4f}, one point per 5 cm voxel {p_area:.4f} ({len(first):,} voxels)")
-occ = np.empty(len(X), np.int64); occ[perm] = per_voxel[inv.ravel()]
+print(
+    f"precision at 5 cm per point {p_full:.4f}, one point per 5 cm voxel {p_area:.4f}"
+    f" ({len(first):,} voxels)"
+)
+occ = np.empty(len(X), np.int64)
+occ[perm] = per_voxel[inv.ravel()]
 for lo_, hi_ in ((1, 1), (2, 4), (5, 20), (21, 10**9)):
     m = (occ >= lo_) & (occ <= hi_)
-    print(f"points in voxels holding {lo_}-{hi_ if hi_ < 10**9 else 'more'} map points: {m.mean():5.1%} of the map, "
-          f"precision {(d_acc[m] < 0.05).mean():.4f}")
+    print(
+        f"points in voxels holding {lo_}-{hi_ if hi_ < 10**9 else 'more'} map points:"
+        f" {m.mean():5.1%} of the map, precision {(d_acc[m] < 0.05).mean():.4f}"
+    )
 ```
 1. `np.unique` keeps the first occurrence of each voxel; shuffling the points first makes that occurrence a random one of the voxel's points
 
@@ -214,57 +315,88 @@ Per area, precision is 0.06 lower. The breakdown shows where the difference come
 
 ## Alignment before scoring: what it absorbs {#ch12-eng-align}
 
-Benchmarks for camera-based reconstruction align the reconstruction to the reference before scoring, because a camera method's frame is arbitrary. Tanks and Temples registers each submission to its laser scan before computing precision and recall (Knapitsch et al. 2017). The Spires benchmark aligns COLMAP's trajectory to the LiDAR SLAM trajectory with a similarity transform, scale included (`compute_colmap_sim3` in `scripts/reconstruction_benchmark/main.py`, commit `b456e1e`), and it moves the LiDAR clouds into the survey's frame with a fixed transform read from a file (`T_gt_lidar.txt`), not fitted at scoring time. None of these states what the alignment takes away from the error. It can be measured here, because a map built with a wrong trajectory has the same returns in the same order as the map built with the right one, so each point's true error is known exactly.
+A camera method's frame and scale are arbitrary, so its reconstruction has to be aligned to the reference before scoring. Tanks and Temples registers each reconstruction to its laser scan with a similarity transform before computing precision and recall [@knapitsch2017tanks, sec. 6]. The Spires benchmark aligns the trajectory of COLMAP [@schonberger2016structure] to the LiDAR SLAM trajectory with a similarity transform, scale included (`compute_colmap_sim3` in `scripts/reconstruction_benchmark/main.py`, commit `b456e1e`) [@spires-tools], and it moves the LiDAR clouds into the survey's frame with a fixed transform read from a file (`T_gt_lidar.txt`), not fitted at scoring time. None of these states what the alignment takes away from the error. It can be measured here, because a map built with a wrong trajectory has the same returns in the same order as the map built with the right one, so each point's true error is known exactly.
 
 Two wrong trajectories, each applied to the reference poses before de-skewing:
 
 - offset: the whole trajectory turned by 1° about the vertical through the walk's centre and moved by (20, 10, 5) cm. One rigid error, as an unknown starting pose would cause
 - drift: the error grows linearly over the walk, from nothing at the start to 1° of heading about the start position and 30 cm along $x$ at the end, as odometry without loop closure accumulates it
 
-Three alignments: a rigid fit of the map's trajectory to the reference trajectory (Umeyama 1991, as evo does), the same with scale (as the Spires benchmark does for COLMAP), and point-to-plane ICP of the map to the survey, coarse to fine. The survey enters only the scoring step here; nothing from the alignment goes back into a method. The predictions were written before the first run:
+Three alignments: a rigid fit of the map's trajectory to the reference trajectory by the method of @umeyama1991least, the one the evo package uses [@grupp2017evo], the same with scale (as the Spires benchmark does for COLMAP), and point-to-plane ICP [@chen1992object] of the map to the survey, coarse to fine. The survey enters only the scoring step here; nothing from the alignment goes back into a method. The predictions were written before the first run:
 
 ```{python}
-print("""predictions:
+print(
+    """predictions:
  a) correct map: ICP moves it by less than 1 cm and 0.05 deg, and changes precision at 5 cm by less than 0.005
  b) offset: unaligned precision at 5 cm below 0.5; after any alignment within 0.005 of the correct map's
  c) drift: alignment recovers less than half of the precision at 5 cm lost to the drift
- d) drift: the similarity fit finds a scale within 0.1 % of 1 and recovers at most 0.01 more precision than the rigid fit""")
+ d) drift: the similarity fit finds a scale within 0.1 % of 1 and recovers at most 0.01 more precision than the rigid fit"""
+)
 
 def rigid(R, t, s=1.0):
-    E = np.eye(4); E[:3, :3] = s * R; E[:3, 3] = t; return E
+    E = np.eye(4)
+    E[:3, :3] = s * R
+    E[:3, 3] = t
+    return E
+
 Rz = lambda deg: Rotation.from_euler("z", deg, degrees=True).as_matrix()
 centre, start = T[:, :3, 3].mean(0), T[0, :3, 3]
 E_off = rigid(Rz(1.0), centre - Rz(1.0) @ centre + [0.2, 0.1, 0.05])
 frac = (ts - ts[0]) / (ts[-1] - ts[0])
-E_drift = np.stack([rigid(Rz(1.0 * f), start - Rz(1.0 * f) @ start + [0.3 * f, 0, 0]) for f in frac])
+E_drift = np.stack(
+    [rigid(Rz(1.0 * f), start - Rz(1.0 * f) @ start + [0.3 * f, 0, 0]) for f in frac]
+)
 
-def umeyama(src, dst, scale=False):                            # <1>
-    ms, md = src.mean(0), dst.mean(0); H = (src - ms).T @ (dst - md) / len(src)
-    U, S_, Vt = np.linalg.svd(H); D = np.diag([1, 1, np.sign(np.linalg.det(Vt.T @ U.T))])
+def umeyama(src, dst, scale=False):  # <1>
+    ms, md = src.mean(0), dst.mean(0)
+    H = (src - ms).T @ (dst - md) / len(src)
+    U, S_, Vt = np.linalg.svd(H)
+    D = np.diag([1, 1, np.sign(np.linalg.det(Vt.T @ U.T))])
     R = Vt.T @ D @ U.T
     s = np.trace(np.diag(S_) @ D) / ((src - ms) ** 2).sum(1).mean() if scale else 1.0
     return rigid(R, md - s * R @ ms, s)
 
 lo, hi = M0.min(0) - 2, M0.max(0) + 2
-target = o3d.geometry.PointCloud(o3d.utility.Vector3dVector(G[np.all((G >= lo) & (G <= hi), 1)])).voxel_down_sample(0.1)
+target = o3d.geometry.PointCloud(
+    o3d.utility.Vector3dVector(G[np.all((G >= lo) & (G <= hi), 1)])
+).voxel_down_sample(0.1)
 target.estimate_normals(o3d.geometry.KDTreeSearchParamHybrid(radius=0.3, max_nn=30))
+
 def icp(M):
-    src = o3d.geometry.PointCloud(o3d.utility.Vector3dVector(M)).voxel_down_sample(0.1); A = np.eye(4)
-    for radius in (1.0, 0.3, 0.1):                             # <2>
-        A = o3d.pipelines.registration.registration_icp(src, target, radius, A,
+    src = o3d.geometry.PointCloud(o3d.utility.Vector3dVector(M)).voxel_down_sample(0.1)
+    A = np.eye(4)
+    for radius in (1.0, 0.3, 0.1):  # <2>
+        A = o3d.pipelines.registration.registration_icp(
+            src,
+            target,
+            radius,
+            A,
             o3d.pipelines.registration.TransformationEstimationPointToPlane(),
-            o3d.pipelines.registration.ICPConvergenceCriteria(max_iteration=50)).transformation
+            o3d.pipelines.registration.ICPConvergenceCriteria(max_iteration=50),
+        ).transformation
     return A
 
-ok = np.isfinite(T[:, 0, 0]); rows = {}
-def score_variant(Tv):                                         # <3>
+ok = np.isfinite(T[:, 0, 0])
+rows = {}
+
+def score_variant(Tv):  # <3>
     out = {}
-    for how, A in (("none", np.eye(4)), ("trajectory, rigid", umeyama(Tv[ok, :3, 3], T[ok, :3, 3])),
-                   ("trajectory, with scale", umeyama(Tv[ok, :3, 3], T[ok, :3, 3], scale=True)), ("ICP to survey", icp(M))):
+    for how, A in (
+        ("none", np.eye(4)),
+        ("trajectory, rigid", umeyama(Tv[ok, :3, 3], T[ok, :3, 3])),
+        ("trajectory, with scale", umeyama(Tv[ok, :3, 3], T[ok, :3, 3], scale=True)),
+        ("ICP to survey", icp(M)),
+    ):
         Ma = M @ A[:3, :3].T + A[:3, 3]
-        e = np.linalg.norm(Ma - M0, axis=1)                    # <4>
+        e = np.linalg.norm(Ma - M0, axis=1)  # <4>
         d = tg.query(official(Ma), workers=-1, distance_upper_bound=0.2)[0]
-        out[how] = ((d < 0.05).mean(), (d < 0.1).mean(), np.sqrt(np.mean(e ** 2)), np.linalg.norm(A[:3, 3]), np.cbrt(np.linalg.det(A[:3, :3])))
+        out[how] = (
+            (d < 0.05).mean(),
+            (d < 0.1).mean(),
+            np.sqrt(np.mean(e**2)),
+            np.linalg.norm(A[:3, 3]),
+            np.cbrt(np.linalg.det(A[:3, :3])),
+        )
     return out
 
 for name, Tv in (("correct", T), ("offset", E_off @ T), ("drift", E_drift @ T)):
@@ -275,8 +407,11 @@ for name, Tv in (("correct", T), ("offset", E_off @ T), ("drift", E_drift @ T)):
         res = pool.apply(score_variant, (Tv,))
     for how, r in res.items():
         rows[name, how] = r
-        print(f"{name:8s} {how:23s} moved {r[3] * 100:6.2f} cm, scale {r[4]:.5f} | "
-              f"true error rms {r[2] * 100:6.2f} cm | precision at 5 cm {r[0]:.4f}, at 10 cm {r[1]:.4f}")
+        print(
+            f"{name:8s} {how:23s} moved {r[3] * 100:6.2f} cm, scale {r[4]:.5f} | true"
+            f" error rms {r[2] * 100:6.2f} cm | precision at 5 cm {r[0]:.4f}, at 10 cm"
+            f" {r[1]:.4f}"
+        )
 ```
 1. The closed-form least-squares rigid (or similarity) transform between two point sets; the determinant check keeps it from returning a reflection
 2. Correspondences within 1 m first, then 30 cm, then 10 cm, so a large initial error is not met with a radius that finds no pairs
@@ -288,10 +423,22 @@ for name, Tv in (("correct", T), ("offset", E_off @ T), ("drift", E_drift @ T)):
 #| fig-cap: "Precision at 5 cm of the map built with the correct trajectory, a rigidly offset one and a drifting one, without alignment and after each of three alignments. The grey line is the correct map without alignment."
 hows = ("none", "trajectory, rigid", "trajectory, with scale", "ICP to survey")
 fig, ax = plt.subplots(figsize=(7, 3.4))
-for j, (name, col) in enumerate((("correct", "#4a4741"), ("offset", "#257de0"), ("drift", "#f47230"))):
-    ax.bar(np.arange(4) + (j - 1) * 0.26, [rows[name, h][0] for h in hows], 0.24, color=col, label=name)
+for j, (name, col) in enumerate(
+    (("correct", "#4a4741"), ("offset", "#257de0"), ("drift", "#f47230"))
+):
+    ax.bar(
+        np.arange(4) + (j - 1) * 0.26,
+        [rows[name, h][0] for h in hows],
+        0.24,
+        color=col,
+        label=name,
+    )
 ax.axhline(rows["correct", "none"][0], c="#9a958c", lw=0.8)
-ax.set_xticks(range(4), hows); ax.set(ylabel="precision at 5 cm", ylim=(0, 1)); ax.legend(loc="lower right"); fig.tight_layout(); plt.show()
+ax.set_xticks(range(4), hows)
+ax.set(ylabel="precision at 5 cm", ylim=(0, 1))
+ax.legend(loc="lower right")
+fig.tight_layout()
+plt.show()
 ```
 
 Prediction a held, narrowly. ICP moved the correct map by about 6 mm and raised its precision at 5 cm by 0.004, just inside the 0.005 allowed. That gain has no counterpart in the map's true error, which was zero before alignment and is about 6 mm after it. ICP minimises the distance to the survey, which is the quantity being scored, so it improves the score whether or not it improves the map. Whether the 6 mm is a real offset between the reference trajectory and the survey or a bias of ICP on this scene was not tested.
@@ -313,22 +460,38 @@ The ground height comes from the map itself: the 5th percentile of the map's hei
 ```{python}
 cell = np.floor(X[:, :2]).astype(np.int64) @ np.array([100_000, 1])
 u, inv_c, cnt = np.unique(cell, return_inverse=True, return_counts=True)
-order = np.lexsort((X[:, 2], inv_c)); first_c = np.r_[0, np.cumsum(cnt)[:-1]]
+order = np.lexsort((X[:, 2], inv_c))
+first_c = np.r_[0, np.cumsum(cnt)[:-1]]
 ground = X[order[first_c + (cnt * 0.05).astype(int)], 2]
+
 def height(P):
     c = np.floor(P[:, :2]).astype(np.int64) @ np.array([100_000, 1])
-    j = np.clip(np.searchsorted(u, c), 0, len(u) - 1); ok = (u[j] == c) & (cnt[j] >= 50)
-    h = np.full(len(P), -1.0); h[ok] = P[ok, 2] - ground[j[ok]]; return h, ok
-h_m, ok_m = height(X); h_g, ok_g = height(gq)
-band_m = ok_m & (h_m > 0.2) & (h_m < 1.8); band_g = ok_g & (h_g > 0.2) & (h_g < 1.8)
+    j = np.clip(np.searchsorted(u, c), 0, len(u) - 1)
+    ok = (u[j] == c) & (cnt[j] >= 50)
+    h = np.full(len(P), -1.0)
+    h[ok] = P[ok, 2] - ground[j[ok]]
+    return h, ok
+
+h_m, ok_m = height(X)
+h_g, ok_g = height(gq)
+band_m = ok_m & (h_m > 0.2) & (h_m < 1.8)
+band_g = ok_g & (h_g > 0.2) & (h_g < 1.8)
 d_rec = tx.query(gq, workers=-1, distance_upper_bound=0.2)[0]
-print(f"in the band: {band_m.mean():.1%} of the map's points, {band_g.mean():.1%} of the survey sample")
+print(
+    f"in the band: {band_m.mean():.1%} of the map's points, {band_g.mean():.1%} of the"
+    " survey sample"
+)
 for t in (0.05, 0.1):
-    print(f"tau {t * 100:2.0f} cm: precision whole map {(d_acc < t).mean():.4f}, band {(d_acc[band_m] < t).mean():.4f} | "
-          f"recall whole sample {(d_rec < t).mean():.4f}, band {(d_rec[band_g] < t).mean():.4f}")
+    print(
+        f"tau {t * 100:2.0f} cm: precision whole map {(d_acc < t).mean():.4f}, band"
+        f" {(d_acc[band_m] < t).mean():.4f} | recall whole sample"
+        f" {(d_rec < t).mean():.4f}, band {(d_rec[band_g] < t).mean():.4f}"
+    )
 far = tg.query(X[band_m & (d_acc >= 0.1)], workers=-1, distance_upper_bound=1.0)[0]
-print(f"band points 10 cm or more from the survey: {(band_m & (d_acc >= 0.1)).sum():,}; "
-      f"of these, {np.mean(far >= 1.0):.1%} have no survey point within 1 m")
+print(
+    f"band points 10 cm or more from the survey: {(band_m & (d_acc >= 0.1)).sum():,}; "
+    f"of these, {np.mean(far >= 1.0):.1%} have no survey point within 1 m"
+)
 ```
 
 At the use's threshold, recall in the band is 0.95: about one survey point in twenty that the robot could hit has no map point within 10 cm, from a map of every 20th sweep. The band does better than the whole sample (0.89), and its precision is lower than the whole map's (0.92 against 0.94), so the generic score is wrong about this use in both directions. That is the number to put against the requirement, and it says more about this map's fitness for that robot than the generic recall at 5 cm does. The requirement itself, which share of missed wall is acceptable, comes from the safety case and not from this page.
@@ -340,38 +503,76 @@ The failures need a cause before anyone acts on them. Of the band's 129,299 poin
 Four mistakes that each change one line, and each run against the real map or a known answer:
 
 ```{python}
-# 1. precision and recall swapped: the arguments of the distance function in the wrong order
+# 1. precision and recall swapped: the arguments of the distance function in the wrong
+# order
 s_ok = metrics.scores(d_acc, d_rec)
 s_bad = metrics.scores(d_rec, d_acc)
-print(f"1. correct:  precision {s_ok['at']['0.05']['precision']:.4f}, recall {s_ok['at']['0.05']['recall']:.4f}")
-print(f"   swapped:  precision {s_bad['at']['0.05']['precision']:.4f}, recall {s_bad['at']['0.05']['recall']:.4f}")
-g = np.arange(0, 1, 0.01); plane = np.array(np.meshgrid(g, g, [0.0])).reshape(3, -1).T
-g12 = np.arange(0, 1, 0.012); plane12 = np.array(np.meshgrid(g12, g12, [0.0])).reshape(3, -1).T   # <1>
+print(
+    f"1. correct:  precision {s_ok['at']['0.05']['precision']:.4f}, recall"
+    f" {s_ok['at']['0.05']['recall']:.4f}"
+)
+print(
+    f"   swapped:  precision {s_bad['at']['0.05']['precision']:.4f}, recall"
+    f" {s_bad['at']['0.05']['recall']:.4f}"
+)
+g = np.arange(0, 1, 0.01)
+plane = np.array(np.meshgrid(g, g, [0.0])).reshape(3, -1).T
+g12 = np.arange(0, 1, 0.012)
+plane12 = np.array(np.meshgrid(g12, g12, [0.0])).reshape(3, -1).T  # <1>
 half = plane12[plane12[:, 0] < 0.5]
-s_half = metrics.scores(metrics.distances(half, plane12), metrics.distances(plane12, half))
-print(f"   identical clouds give 1 and 1 either way; a map that is half of the reference gives "
-      f"precision {s_half['at']['0.03']['precision']:.3f}, recall {s_half['at']['0.03']['recall']:.3f}: only that test sees the swap")
+s_half = metrics.scores(
+    metrics.distances(half, plane12), metrics.distances(plane12, half)
+)
+print(
+    "   identical clouds give 1 and 1 either way; a map that is half of the reference"
+    f" gives precision {s_half['at']['0.03']['precision']:.3f}, recall"
+    f" {s_half['at']['0.03']['recall']:.3f}: only that test sees the swap"
+)
 
-# 2. a 'shifted copy' test on a regular grid, shifted along the grid by a multiple of its spacing
+# 2. a 'shifted copy' test on a regular grid, shifted along the grid by a multiple of
+# its spacing
 d_grid = metrics.distances(plane + [0.05, 0, 0], plane)
-print(f"2. 1 cm grid shifted 5 cm along itself: median distance {np.median(d_grid) * 100:.2f} cm, expected by the test writer 5 cm")
+print(
+    "2. 1 cm grid shifted 5 cm along itself: median distance"
+    f" {np.median(d_grid) * 100:.2f} cm, expected by the test writer 5 cm"
+)
 
 # 3. a test that puts the known distance exactly on the threshold
 for z0 in (-4.2, 0.3, 17.0):
     d_z = metrics.distances(plane + [0, 0, z0 + 0.05], plane + [0, 0, z0])
-    print(f"3. shift of exactly 5 cm at height {z0:5.1f} m: share counted as < 5 cm {(d_z < 0.05).mean():.2f} "
-          f"(distances {d_z.min():.17f} to {d_z.max():.17f})")
+    print(
+        f"3. shift of exactly 5 cm at height {z0:5.1f} m: share counted as < 5 cm"
+        f" {(d_z < 0.05).mean():.2f} (distances {d_z.min():.17f} to {d_z.max():.17f})"
+    )
 
 # 4. coordinates in a projected national grid, stored as float32
-utm = np.array([620_000.0, 5_734_000.0, 60.0])                  # roughly where Oxford lies in UTM zone 30N
-xs = X[rng.choice(len(X), 300_000, replace=False)]; Gc = G[np.all((G >= xs.min(0) - 1) & (G <= xs.max(0) + 1), 1)]
-for name, a, b in (("local frame, float64", xs, Gc), ("national grid, float64", xs + utm, Gc + utm),
-                   ("national grid, float32", (xs + utm).astype(np.float32), (Gc + utm).astype(np.float32))):
+# roughly where Oxford lies in UTM zone 30N
+utm = np.array([620_000.0, 5_734_000.0, 60.0])
+xs = X[rng.choice(len(X), 300_000, replace=False)]
+Gc = G[np.all((G >= xs.min(0) - 1) & (G <= xs.max(0) + 1), 1)]
+for name, a, b in (
+    ("local frame, float64", xs, Gc),
+    ("national grid, float64", xs + utm, Gc + utm),
+    (
+        "national grid, float32",
+        (xs + utm).astype(np.float32),
+        (Gc + utm).astype(np.float32),
+    ),
+):
     d = cKDTree(b).query(a, workers=-1)[0]
-    print(f"4. {name:23s}: precision at 3 cm {(d < 0.03).mean():.4f}, at 5 cm {(d < 0.05).mean():.4f}, accuracy {d.mean() * 100:.2f} cm")
+    print(
+        f"4. {name:23s}: precision at 3 cm {(d < 0.03).mean():.4f}, at 5 cm"
+        f" {(d < 0.05).mean():.4f}, accuracy {d.mean() * 100:.2f} cm"
+    )
 big = np.abs(G).max()
-print(f"   survey's largest |coordinate| {big:.1f} m, float32 spacing there {np.spacing(np.float32(big)) * 1e6:.1f} um")
-print(f"   float32 spacing at x = 620 km: {np.spacing(np.float32(620_000.0)) * 100:.2f} cm, at y = 5,734 km: {np.spacing(np.float32(5_734_000.0)) * 100:.0f} cm")
+print(
+    f"   survey's largest |coordinate| {big:.1f} m, float32 spacing there"
+    f" {np.spacing(np.float32(big)) * 1e6:.1f} um"
+)
+print(
+    f"   float32 spacing at x = 620 km: {np.spacing(np.float32(620_000.0)) * 100:.2f}"
+    f" cm, at y = 5,734 km: {np.spacing(np.float32(5_734_000.0)) * 100:.0f} cm"
+)
 ```
 1. A 1.2 cm grid, so that the distances in the half-map test (multiples of 1.2 cm) stay clear of the 3 and 5 cm thresholds; mistake 3 shows why that matters
 
@@ -390,27 +591,41 @@ The checks of this page as tests a repository would keep, each with an answer th
 ```{python}
 def test_identical_clouds():
     s = metrics.scores(metrics.distances(plane, plane), metrics.distances(plane, plane))
-    assert s["accuracy"] == 0 and all(v["precision"] == 1 and v["recall"] == 1 for v in s["at"].values())
+    assert s["accuracy"] == 0 and all(
+        v["precision"] == 1 and v["recall"] == 1 for v in s["at"].values()
+    )
 
 def test_normal_shift_known_distance():
-    d = metrics.distances(plane + [0, 0, 0.04], plane)          # 4 cm, clear of the 3 and 5 cm thresholds
+    # 4 cm, clear of the 3 and 5 cm thresholds
+    d = metrics.distances(plane + [0, 0, 0.04], plane)
     s = metrics.scores(d, d)
-    assert np.abs(d - 0.04).max() < 1e-12 and s["at"]["0.03"]["precision"] == 0 and s["at"]["0.05"]["precision"] == 1
+    assert (
+        np.abs(d - 0.04).max() < 1e-12
+        and s["at"]["0.03"]["precision"] == 0
+        and s["at"]["0.05"]["precision"] == 1
+    )
 
 def test_half_map_by_counting():
-    d_r = metrics.distances(plane12, half); s = metrics.scores(metrics.distances(half, plane12), d_r)
-    expected = np.mean(plane12[:, 0] < half[:, 0].max() + 0.03)  # columns 1.2 and 2.4 cm past the map's last one count
+    d_r = metrics.distances(plane12, half)
+    s = metrics.scores(metrics.distances(half, plane12), d_r)
+    # columns 1.2 and 2.4 cm past the map's last one count
+    expected = np.mean(plane12[:, 0] < half[:, 0].max() + 0.03)
     assert s["at"]["0.03"]["precision"] == 1 and s["at"]["0.03"]["recall"] == expected
 
 def test_poisson_recall():
-    r = np.random.default_rng(11); lam, tau = 400, 0.05
+    r = np.random.default_rng(11)
+    lam, tau = 400, 0.05
     ref_ = np.c_[r.uniform(-1, 1, (40_000, 2)), np.zeros(40_000)]
-    n = r.poisson(lam * 16); mp = np.c_[r.uniform(-2, 2, (n, 2)), np.zeros(n)]
-    rec = (metrics.distances(ref_, mp) < tau).mean(); p = 1 - np.exp(-lam * np.pi * tau ** 2)
+    n = r.poisson(lam * 16)
+    mp = np.c_[r.uniform(-2, 2, (n, 2)), np.zeros(n)]
+    rec = (metrics.distances(ref_, mp) < tau).mean()
+    p = 1 - np.exp(-lam * np.pi * tau**2)
     assert abs(rec - p) < 4 * np.sqrt(p * (1 - p) / len(ref_))
 
 def test_bounded_query_same_shares():
-    q = X[:200_000]; a = tg.query(q, workers=-1)[0]; b = tg.query(q, workers=-1, distance_upper_bound=0.2)[0]
+    q = X[:200_000]
+    a = tg.query(q, workers=-1)[0]
+    b = tg.query(q, workers=-1, distance_upper_bound=0.2)[0]
     assert all(np.array_equal(a < t, b < t) for t in (0.03, 0.05, 0.1, 0.2))
 
 def test_umeyama_recovers_rigid():
@@ -424,9 +639,17 @@ def test_nan_refused():
         return
     raise AssertionError("a NaN point was scored")
 
-for test in (test_identical_clouds, test_normal_shift_known_distance, test_half_map_by_counting, test_poisson_recall,
-             test_bounded_query_same_shares, test_umeyama_recovers_rigid, test_nan_refused):
-    test(); print("passed:", test.__name__)
+for test in (
+    test_identical_clouds,
+    test_normal_shift_known_distance,
+    test_half_map_by_counting,
+    test_poisson_recall,
+    test_bounded_query_same_shares,
+    test_umeyama_recovers_rigid,
+    test_nan_refused,
+):
+    test()
+    print("passed:", test.__name__)
 ```
 
 The last one checks the library rather than the course's code: SciPy refuses to query a NaN point, so a map with a failed de-skew cannot be scored by accident as "far from everything". None of these tests sees the density or alignment effects, because they are not bugs. They are properties of the definition, and they belong in the description of every comparison: the maps' densities, and whether and how they were aligned.
@@ -438,12 +661,15 @@ The 20th-sweep and 40th-sweep maps differ in recall by 0.13 at 5 cm with the sam
 ```python
 def recall_gaps(A, B, gq, taus=(0.03, 0.05, 0.1, 0.2), seed=0):
     r = np.random.default_rng(seed)
-    A_matched = ...                                        # gap 1: A thinned at random to len(B) points
+    # gap 1: A thinned at random to len(B) points
+    A_matched = ...
     dA = cKDTree(A).query(gq, workers=-1, distance_upper_bound=max(taus))[0]
-    dAm = ...                                              # gap 2: the same for A_matched
+    # gap 2: the same for A_matched
+    dAm = ...
     dB = cKDTree(B).query(gq, workers=-1, distance_upper_bound=max(taus))[0]
     for t in taus:
-        print(...)                                         # gap 3: recall gap A - B, and A_matched - B
+        # gap 3: recall gap A - B, and A_matched - B
+        print(...)
 ```
 
 ::: {.callout-note collapse="true"}
@@ -457,8 +683,12 @@ def recall_gaps(A, B, gq, taus=(0.03, 0.05, 0.1, 0.2), seed=0):
     dAm = cKDTree(A_matched).query(gq, workers=-1, distance_upper_bound=max(taus))[0]
     dB = cKDTree(B).query(gq, workers=-1, distance_upper_bound=max(taus))[0]
     for t in taus:
-        print(f"tau {t * 100:2.0f} cm: recall {(dA < t).mean():.4f} vs {(dB < t).mean():.4f}, gap {(dA < t).mean() - (dB < t).mean():+.4f}; "
-              f"after matching counts {(dAm < t).mean():.4f}, gap {(dAm < t).mean() - (dB < t).mean():+.4f}")
+        print(
+            f"tau {t * 100:2.0f} cm: recall {(dA < t).mean():.4f} vs"
+            f" {(dB < t).mean():.4f}, gap {(dA < t).mean() - (dB < t).mean():+.4f};"
+            f" after matching counts {(dAm < t).mean():.4f}, gap"
+            f" {(dAm < t).mean() - (dB < t).mean():+.4f}"
+        )
 
 recall_gaps(X, X40, gq)
 ```
@@ -469,7 +699,3 @@ The control is cheap and belongs next to any recall comparison of two methods wh
 
 :::
 
-## References for this page
-
-- Knapitsch, A., Park, J., Zhou, Q.-Y. and Koltun, V. (2017). Tanks and Temples: benchmarking large-scale scene reconstruction. *ACM Transactions on Graphics* 36(4), 1–13. doi:10.1145/3072959.3073599
-- Umeyama, S. (1991). Least-squares estimation of transformation parameters between two point patterns. *IEEE Transactions on Pattern Analysis and Machine Intelligence* 13(4), 376–380. doi:10.1109/34.88573

@@ -32,37 +32,47 @@ from pathlib import Path
 
 ## Step 1. Write the score and check it first {#ch28-step-o1}
 
-A drift number is only as good as the code that computes it, so the score comes first. The absolute trajectory error (ATE) interpolates the reference at the estimate's times, moves the estimated positions onto the reference positions with the one rigid motion that fits best, and takes the root mean square of the distances that remain:
+A drift number is only as good as the code that computes it, so the score comes first. The absolute trajectory error [ATE, @sturm2012benchmark, sec. VII.B] interpolates the reference at the estimate's times, moves the estimated positions onto the reference positions with the one rigid motion that fits best, and takes the root mean square of the distances that remain:
 
-$$\text{ATE} = \sqrt{\frac1N\sum_i \lVert \mathbf g_i - (R\,\mathbf x_i + \mathbf t)\rVert^2}, \qquad (R, \mathbf t) = \arg\min \sum_i \lVert \mathbf g_i - (R\,\mathbf x_i + \mathbf t)\rVert^2 .$$
+$$
+\begin{aligned}
+\text{ATE} &= \sqrt{\frac1N\sum_i \lVert \mathbf g_i - (R\,\mathbf x_i + \mathbf t)\rVert^2}, \\
+(R, \mathbf t) &= \arg\min \sum_i \lVert \mathbf g_i - (R\,\mathbf x_i + \mathbf t)\rVert^2 .
+\end{aligned}
+$$
 
-The alignment is Chapter 27's closed form, here with the arguments in the order "reference, estimate": `umeyama(a, b)` returns the motion that takes `b` onto `a`.
+The alignment is Chapter 27's closed form [@umeyama1991least], here with the arguments in the order "reference, estimate": `umeyama(a, b)` returns the motion that takes `b` onto `a`.
 
 ```{python}
 from recon3d import spires as SP
 
 def umeyama(a, b):
     ma, mb = a.mean(0), b.mean(0)
-    U, _, Vt = np.linalg.svd((a - ma).T @ (b - mb) / len(a))                   # <1>
-    D = np.diag([1, 1, np.sign(np.linalg.det(U @ Vt))])                          # <2>
+    U, _, Vt = np.linalg.svd((a - ma).T @ (b - mb) / len(a))  # <1>
+    D = np.diag([1, 1, np.sign(np.linalg.det(U @ Vt))])  # <2>
     R = U @ D @ Vt
     return R, ma - R @ mb
 
 def ate(te, Te, ref):
-    G = SP.interp(ref[0], ref[1], te); ok = np.isfinite(G[:, 0, 0])             # <3>
+    G = SP.interp(ref[0], ref[1], te)
+    ok = np.isfinite(G[:, 0, 0])  # <3>
     R, t = umeyama(G[ok, :3, 3], Te[ok, :3, 3])
     e = G[ok, :3, 3] - (Te[ok, :3, 3] @ R.T + t)
-    return float(np.sqrt((e ** 2).sum(1).mean()))
+    return float(np.sqrt((e**2).sum(1).mean()))
 
-a0 = np.array([[0, 0, 0], [1, 0, 0], [0, 2, 0.]]); b0 = a0 @ np.array([[0, -1, 0], [1, 0, 0], [0, 0, 1.]]).T + 5
+a0 = np.array([[0, 0, 0], [1, 0, 0], [0, 2, 0.0]])
+b0 = a0 @ np.array([[0, -1, 0], [1, 0, 0], [0, 0, 1.0]]).T + 5
 R0, t0_ = umeyama(a0, b0)
-print("a triangle turned by 90 deg and shifted by 5: residual after alignment", np.abs(b0 @ R0.T + t0_ - a0).max())
+print(
+    "a triangle turned by 90 deg and shifted by 5: residual after alignment",
+    np.abs(b0 @ R0.T + t0_ - a0).max(),
+)
 ```
 1. The cross-covariance of the centred points, $H = \frac1N\sum (\mathbf a_i - \bar{\mathbf a})(\mathbf b_i - \bar{\mathbf b})^\top = U\Sigma V^\top$; the best rotation taking $\mathbf b$ to $\mathbf a$ is $UV^\top$
 2. The sign correction that keeps $R$ a rotation and not a reflection, as in Chapter 27
 3. Outside the span of the reference the interpolation returns NaN; those poses are left out rather than scored against nothing
 
-Spires publishes the ATE of its own VILENS-SLAM trajectory on this sequence: 0.16 m (Tao et al. 2025, Table 3). Your score must reproduce it before it scores anything of yours. This is check O1:
+Spires publishes the ATE of its own VILENS-SLAM trajectory on this sequence: 0.16 m [@tao2025oxford, Table 3]. Your score must reproduce it before it scores anything of yours. This is check O1:
 
 ```{python}
 from labs.ch28 import odom as O
@@ -70,7 +80,11 @@ from labs.ch28 import odom as O
 ref = SP.tum(SP.seq_dir("kb04") / "processed/trajectory/gt-tum.txt")
 tv, V = SP.tum(SP.seq_dir("kb04") / "processed/trajectory/vilens-slam-tum.txt")
 r = O.score(tv, V, ref)
-print(f"VILENS-SLAM: ATE {ate(tv, V, ref):.3f} m over {r['poses']} poses and {r['path_m']:.0f} m of path (published: 0.16 m; the lab's score {r['ate_m']:.3f} m)")
+print(
+    f"VILENS-SLAM: ATE {ate(tv, V, ref):.3f} m over {r['poses']} poses and"
+    f" {r['path_m']:.0f} m of path (published: 0.16 m; the lab's score"
+    f" {r['ate_m']:.3f} m)"
+)
 ```
 
 ## Step 2. Write the scan-to-map registration {#ch28-step-one}
@@ -82,24 +96,34 @@ A sweep is read by Chapter 11's reader (`sw[i]`, a structured array), the double
 ```{python}
 from scipy.spatial import cKDTree
 from scipy.spatial.transform import Rotation
+
 sw = SP.Sweeps("kb04")
 
 def sweep_points(a_):
     a_ = a_[~SP.dual_duplicate_mask(a_)]
-    p_ = np.stack([a_["x"], a_["y"], a_["z"]], 1).astype(np.float64)                  # <1>
+    p_ = np.stack([a_["x"], a_["y"], a_["z"]], 1).astype(np.float64)  # <1>
     t_ = a_["timestamp"].astype(np.float64)
-    r_ = np.linalg.norm(p_, axis=1); k_ = np.isfinite(r_) & (r_ >= 1) & (r_ <= 60)   # <2>
+    r_ = np.linalg.norm(p_, axis=1)
+    k_ = np.isfinite(r_) & (r_ >= 1) & (r_ <= 60)  # <2>
     return p_[k_], t_[k_]
 
 def voxel_down(p_, v):
     k_ = np.floor(p_ / v).astype(np.int64)
-    _, i_ = np.unique(k_, axis=0, return_index=True)                                  # <3>
-    return p_[np.sort(i_)]                                                            # <4>
+    _, i_ = np.unique(k_, axis=0, return_index=True)  # <3>
+    return p_[np.sort(i_)]  # <4>
 
-print("voxel_down of (0.1, 0.2, 0.6) m on 0.5 m voxels keeps:", voxel_down(np.array([[0.1, 0, 0], [0.2, 0, 0], [0.6, 0, 0]]), 0.5)[:, 0], "(by hand: 0.1, 0.6)")
-p, tau = sweep_points(sw[3000]); p_l, tau_l = O.sweep_points(sw[3000])
-print(f"sweep 3000: {len(p):,} points over {tau.max() - tau.min():.3f} s; yours vs the lab's: {np.abs(p - p_l).max():.1e} m, "
-      f"{np.abs(tau - tau_l).max():.1e} s; thinned to 0.5 m: {len(voxel_down(p, 0.5)):,} (lab {len(O.voxel_down(p, 0.5)):,})")
+print(
+    "voxel_down of (0.1, 0.2, 0.6) m on 0.5 m voxels keeps:",
+    voxel_down(np.array([[0.1, 0, 0], [0.2, 0, 0], [0.6, 0, 0]]), 0.5)[:, 0],
+    "(by hand: 0.1, 0.6)",
+)
+p, tau = sweep_points(sw[3000])
+p_l, tau_l = O.sweep_points(sw[3000])
+print(
+    f"sweep 3000: {len(p):,} points over {tau.max() - tau.min():.3f} s; yours vs the"
+    f" lab's: {np.abs(p - p_l).max():.1e} m, {np.abs(tau - tau_l).max():.1e} s; thinned"
+    f" to 0.5 m: {len(voxel_down(p, 0.5)):,} (lab {len(O.voxel_down(p, 0.5)):,})"
+)
 ```
 1. The coordinates are stored as float32; the arithmetic of registration is done in float64
 2. NaN ranges (no return) fail `isfinite` and are dropped with the near and far ones
@@ -110,13 +134,19 @@ A pose increment is six numbers, a rotation vector and a translation. `exp6` mak
 
 ```{python}
 def exp6(x):
-    T = np.eye(4); T[:3, :3] = Rotation.from_rotvec(x[:3]).as_matrix(); T[:3, 3] = x[3:]; return T
+    T = np.eye(4)
+    T[:3, :3] = Rotation.from_rotvec(x[:3]).as_matrix()
+    T[:3, 3] = x[3:]
+    return T
 
 def log6(T):
     return np.r_[Rotation.from_matrix(T[:3, :3]).as_rotvec(), T[:3, 3]]
 
 x6 = np.array([0.1, -0.2, 0.3, 1.0, 2.0, 3.0])
-print(f"log6(exp6(x)) - x: {np.abs(log6(exp6(x6)) - x6).max():.1e}; vs the lab's exp6: {np.abs(exp6(x6) - O.exp6(x6)).max():.1e}")
+print(
+    f"log6(exp6(x)) - x: {np.abs(log6(exp6(x6)) - x6).max():.1e}; vs the lab's exp6:"
+    f" {np.abs(exp6(x6) - O.exp6(x6)).max():.1e}"
+)
 ```
 
 The map holds the points of past sweeps in the world frame. Two rules keep it small and even: at most 20 points per 1 m voxel (a wall seen by 100 sweeps would otherwise hold 100 copies of itself, and the nearest-neighbour search would get slower with every sweep), and only points within 80 m of the sensor (what lies further cannot match a sweep cut at 60 m). Each voxel gets one 64-bit key, 21 bits per axis:
@@ -125,24 +155,31 @@ The map holds the points of past sweeps in the world frame. Two rules keep it sm
 VOX_M, MAXPTS, RMAX_MAP = 1.0, 20, 80.0
 
 def vhash(p_):
-    k_ = np.floor(p_ / VOX_M).astype(np.int64) + (1 << 20)                            # <1>
-    return (k_[:, 0] << 42) | (k_[:, 1] << 21) | k_[:, 2]                             # <2>
+    k_ = np.floor(p_ / VOX_M).astype(np.int64) + (1 << 20)  # <1>
+    return (k_[:, 0] << 42) | (k_[:, 1] << 21) | k_[:, 2]  # <2>
 
 class Map:
     def __init__(self):
-        self.pts = np.zeros((0, 3)); self.key = np.zeros(0, np.int64); self.count = {}; self.tree = None
+        self.pts = np.zeros((0, 3))
+        self.key = np.zeros(0, np.int64)
+        self.count = {}
+        self.tree = None
 
     def add(self, pw, centre):
-        keep = np.zeros(len(pw), bool); c = self.count
-        for n, k_ in enumerate(vhash(pw).tolist()):                                    # <3>
+        keep = np.zeros(len(pw), bool)
+        c = self.count
+        for n, k_ in enumerate(vhash(pw).tolist()):  # <3>
             if c.get(k_, 0) < MAXPTS:
-                c[k_] = c.get(k_, 0) + 1; keep[n] = True
-        self.pts = np.vstack([self.pts, pw[keep]]); self.key = np.r_[self.key, vhash(pw[keep])]
+                c[k_] = c.get(k_, 0) + 1
+                keep[n] = True
+        self.pts = np.vstack([self.pts, pw[keep]])
+        self.key = np.r_[self.key, vhash(pw[keep])]
         near = np.linalg.norm(self.pts - centre, axis=1) <= RMAX_MAP
-        if not near.all():                                                             # <4>
+        if not near.all():  # <4>
             self.pts, self.key = self.pts[near], self.key[near]
-            u, n_ = np.unique(self.key, return_counts=True); self.count = dict(zip(u.tolist(), n_.tolist()))
-        self.tree = cKDTree(self.pts)                                                  # <5>
+            u, n_ = np.unique(self.key, return_counts=True)
+            self.count = dict(zip(u.tolist(), n_.tolist()))
+        self.tree = cKDTree(self.pts)  # <5>
 ```
 1. Shifting by $2^{20}$ makes every voxel index non-negative for coordinates within ±1,000 km, so it fits in 21 bits without a sign
 2. Three 21-bit fields packed into one integer: a dictionary keyed by one integer is much faster than one keyed by a tuple of three
@@ -153,15 +190,21 @@ class Map:
 A known answer: 25 points into one voxel keep 20, and a point 100 m from the sensor does not stay. Then the map of 20 real sweeps against the lab's `O.Map`:
 
 ```{python}
-Mt = Map(); Mt.add(np.c_[np.linspace(0.1, 0.9, 25), np.full(25, 0.5), np.full(25, 0.5)], np.zeros(3))
+Mt = Map()
+Mt.add(
+    np.c_[np.linspace(0.1, 0.9, 25), np.full(25, 0.5), np.full(25, 0.5)], np.zeros(3)
+)
 Mt.add(np.array([[100.0, 0, 0]]), np.zeros(3))
-print(f"25 points in one voxel, then one at 100 m: {len(Mt.pts)} points kept (by hand: 20)")
+print(
+    f"25 points in one voxel, then one at 100 m: {len(Mt.pts)} points kept (by"
+    " hand: 20)"
+)
 ```
 
 The registration itself is point-to-plane Gauss-Newton as in Chapter 27, with three changes for real data.
 
 1. The plane of a sweep point comes from its 8 nearest map points: their mean $\boldsymbol\mu$ and the eigenvector $\mathbf n$ of the smallest eigenvalue of their scatter. Only flat neighbourhoods are used, those whose smallest eigenvalue is below a tenth of the middle one
-2. Each residual $r = (\mathbf q - \boldsymbol\mu)\cdot\mathbf n$ gets a Huber weight, 1 up to 10 cm and $0.1/|r|$ beyond, so that a few wrong matches cannot pull the step
+2. Each residual $r = (\mathbf q - \boldsymbol\mu)\cdot\mathbf n$ gets a Huber weight [@huber1964robust], 1 up to 10 cm and $0.1/|r|$ beyond, so that a few wrong matches cannot pull the step
 3. After 10 iterations the matches are held fixed, so that the last iterations refine one problem instead of switching between two
 
 ```{python}
@@ -169,9 +212,12 @@ KNN, MAXD, HUBER, ITERS, HOLD = 8, 1.0, 0.1, 30, 10
 
 def local_planes(q, M):
     d, j = M.tree.query(q, k=KNN, distance_upper_bound=MAXD)
-    ok = np.isfinite(d).all(1)                                                   # <1>
-    nb = M.pts[j[ok]]; mu = nb.mean(1)
-    lam, vec = np.linalg.eigh(np.einsum("nki,nkj->nij", nb - mu[:, None], nb - mu[:, None]))
+    ok = np.isfinite(d).all(1)  # <1>
+    nb = M.pts[j[ok]]
+    mu = nb.mean(1)
+    lam, vec = np.linalg.eigh(
+        np.einsum("nki,nkj->nij", nb - mu[:, None], nb - mu[:, None])
+    )
     flat = lam[:, 0] < 0.1 * lam[:, 1]
     return np.nonzero(ok)[0][flat], vec[:, :, 0][flat], mu[flat], ok.sum()
 ```
@@ -179,21 +225,25 @@ def local_planes(q, M):
 
 ```{python}
 def register(src, M, X0):
-    X = X0.copy(); held = None
+    X = X0.copy()
+    held = None
     for it in range(ITERS):
         q = src @ X[:3, :3].T + X[:3, 3]
         if held is None:
             sel, n, mu, n_ok = local_planes(q, M)
-            if n_ok < 50:                                                        # <1>
+            if n_ok < 50:  # <1>
                 break
             if it + 1 >= HOLD:
                 held = (sel, n, mu)
         else:
             sel, n, mu = held
         qo = q[sel]
-        r = np.einsum("ni,ni->n", qo - mu, n); A = np.hstack([np.cross(qo, n), n])
-        w = np.where(np.abs(r) <= HUBER, 1.0, HUBER / np.abs(r))                  # <2>
-        dx = -np.linalg.solve(A.T @ (A * w[:, None]) + 1e-9 * np.eye(6), A.T @ (w * r))   # <3>
+        r = np.einsum("ni,ni->n", qo - mu, n)
+        A = np.hstack([np.cross(qo, n), n])
+        w = np.where(np.abs(r) <= HUBER, 1.0, HUBER / np.abs(r))  # <2>
+        dx = -np.linalg.solve(
+            A.T @ (A * w[:, None]) + 1e-9 * np.eye(6), A.T @ (w * r)
+        )  # <3>
         X = exp6(dx) @ X
         if np.linalg.norm(dx) < 1e-4:
             break
@@ -206,25 +256,42 @@ def register(src, M, X0):
 Build a local map from 20 sweeps placed with the reference (this step only, to have a map to register to), then register the next sweep to it from a prediction that is 30 cm and 2° off, with your function and with the lab's:
 
 ```{python}
-from labs.ch27 import register as RG                    # RG.err: position and angle between two poses (Chapter 27's err)
+# RG.err: position and angle between two poses (Chapter 27's err)
+from labs.ch27 import register as RG
 
 VOX_S = 0.5
 ok = np.nonzero(np.isfinite(SP.interp(ref[0], ref[1], sw.t)[:, 0, 0]))[0]
 i0 = ok[0] + 1000
-M = Map(); M_lab = O.Map(); G = {}
+M = Map()
+M_lab = O.Map()
+G = {}
 for i in range(i0 - 20, i0 + 1):
-    p, tau = sweep_points(sw[i]); t0 = float(np.median(tau))
+    p, tau = sweep_points(sw[i])
+    t0 = float(np.median(tau))
     G[i] = SP.interp(ref[0], ref[1], [t0])[0] @ SP.T_BASE_LIDAR
     if i < i0:
-        q = voxel_down(p, VOX_S); M.add(q @ G[i][:3, :3].T + G[i][:3, 3], G[i][:3, 3]); M_lab.add(q @ G[i][:3, :3].T + G[i][:3, 3], G[i][:3, 3])
-print(f"local map: {len(M.pts):,} points from 20 sweeps (the lab's Map: {len(M_lab.pts):,}, same points: {np.array_equal(M.pts, M_lab.pts)})")
-X0 = G[i0].copy(); X0[:3, 3] += [0.3, 0, 0]; X0[:3, :3] = Rotation.from_euler("z", 2, degrees=True).as_matrix() @ X0[:3, :3]
+        q = voxel_down(p, VOX_S)
+        M.add(q @ G[i][:3, :3].T + G[i][:3, 3], G[i][:3, 3])
+        M_lab.add(q @ G[i][:3, :3].T + G[i][:3, 3], G[i][:3, 3])
+print(
+    f"local map: {len(M.pts):,} points from 20 sweeps (the lab's Map:"
+    f" {len(M_lab.pts):,}, same points: {np.array_equal(M.pts, M_lab.pts)})"
+)
+X0 = G[i0].copy()
+X0[:3, 3] += [0.3, 0, 0]
+X0[:3, :3] = Rotation.from_euler("z", 2, degrees=True).as_matrix() @ X0[:3, :3]
 src = voxel_down(p, VOX_S)
 X, its = register(src, M, X0)
 X_lab, its_lab = O.register(src, M, X0)
 print("start  %.3f m %.2f deg off the reference" % RG.err(G[i0], X0))
-print("result %.3f m %.2f deg off the reference, after %d iterations" % (*RG.err(G[i0], X), its))
-print(f"the lab's register: {its_lab} iterations; largest difference from yours {np.abs(X - X_lab).max():.1e}")
+print(
+    "result %.3f m %.2f deg off the reference, after %d iterations"
+    % (*RG.err(G[i0], X), its)
+)
+print(
+    f"the lab's register: {its_lab} iterations; largest difference from yours"
+    f" {np.abs(X - X_lab).max():.1e}"
+)
 ```
 
 Your registration and the lab's take the same 11 iterations to the same matrix, bit for bit. The result lands 5.6 cm and 0.13° from the reference pose, from a start 30 cm and 2° away. Chapter 27 showed that point-to-plane registration converges from much further than that; odometry needs it only for the motion of one sweep, about 12 cm at walking speed.
@@ -238,7 +305,7 @@ def deskew(p, tau, t0, xi):
     if xi is None:
         return p
     dt = tau - t0
-    R = Rotation.from_rotvec(np.outer(dt, xi[:3])).as_matrix()               # <1>
+    R = Rotation.from_rotvec(np.outer(dt, xi[:3])).as_matrix()  # <1>
     return np.einsum("nij,nj->ni", R, p) + np.outer(dt, xi[3:])
 ```
 1. One rotation per point: `np.outer(dt, xi[:3])` is an (n, 3) array of rotation vectors.
@@ -247,7 +314,9 @@ The loop: de-skew the sweep with the twist of the previous interval (variant `cv
 
 ```{python}
 def odometry(variant, idx):
-    M = Map(); Xs, ts = [], []; xi = None
+    M = Map()
+    Xs, ts = [], []
+    xi = None
     for i in idx:
         p, tau = sweep_points(sw[i])
         if len(p) < 1000:
@@ -255,14 +324,18 @@ def odometry(variant, idx):
         t0 = float(np.median(tau))
         src = voxel_down(deskew(p, tau, t0, xi if variant == "cv" else None), VOX_S)
         if not Xs:
-            X = np.eye(4)                                                       # <1>
+            X = np.eye(4)  # <1>
         else:
-            X0 = Xs[-1] @ (exp6(xi * (t0 - ts[-1])) if xi is not None else np.eye(4))       # <2>
+            X0 = Xs[-1] @ (
+                exp6(xi * (t0 - ts[-1])) if xi is not None else np.eye(4)
+            )  # <2>
             X, _ = register(src, M, X0)
-            xi = log6(np.linalg.inv(Xs[-1]) @ X) / (t0 - ts[-1])                # <3>
+            xi = log6(np.linalg.inv(Xs[-1]) @ X) / (t0 - ts[-1])  # <3>
             if variant == "cv":
-                src = voxel_down(deskew(p, tau, t0, xi), VOX_S)                 # <4>
-        M.add(src @ X[:3, :3].T + X[:3, 3], X[:3, 3]); Xs.append(X); ts.append(t0)
+                src = voxel_down(deskew(p, tau, t0, xi), VOX_S)  # <4>
+        M.add(src @ X[:3, :3].T + X[:3, 3], X[:3, 3])
+        Xs.append(X)
+        ts.append(t0)
     return np.array(ts), np.array(Xs)
 ```
 1. The first sweep defines the world frame.
@@ -281,42 +354,63 @@ Run 300 sweeps, 30 s, with each variant, and check the `cv` run against the lab'
 ```{python}
 #| label: fig-ch28-hands-run
 #| fig-cap: "Thirty seconds of LiDAR odometry from top, after one rigid alignment to the reference: without de-skewing and with constant-velocity de-skewing."
-to_base = lambda X: X @ np.linalg.inv(SP.T_BASE_LIDAR)                     # LiDAR poses to base poses, as the reference gives them
-idx = list(range(i0, i0 + 300)); runs = {}
+# LiDAR poses to base poses, as the reference gives them
+to_base = lambda X: X @ np.linalg.inv(SP.T_BASE_LIDAR)
+idx = list(range(i0, i0 + 300))
+runs = {}
 for v in ("none", "cv"):
     ts, Xs = odometry(v, idx)
-    runs[v] = (ts, Xs); Gq = SP.interp(ref[0], ref[1], ts)[:, :3, 3]
-    print(f"{v:5s} {len(ts)} poses, {np.linalg.norm(np.diff(Gq, axis=0), axis=1).sum():.1f} m of path, ATE {ate(ts, to_base(Xs), ref):.3f} m")
+    runs[v] = (ts, Xs)
+    Gq = SP.interp(ref[0], ref[1], ts)[:, :3, 3]
+    print(
+        f"{v:5s} {len(ts)} poses,"
+        f" {np.linalg.norm(np.diff(Gq, axis=0), axis=1).sum():.1f} m of path, ATE"
+        f" {ate(ts, to_base(Xs), ref):.3f} m"
+    )
 ts_lab, Xs_lab = O.run("cv", idx, sw, log=lambda *a, **k: None)
 dpos = np.linalg.norm(runs["cv"][1][:, :3, 3] - Xs_lab[:, :3, 3], axis=1)
-print(f"your cv run and the lab's: {len(ts_lab)} poses each, same times {np.array_equal(runs['cv'][0], ts_lab)}, "
-      f"largest position difference {dpos.max():.1e} m")
+print(
+    f"your cv run and the lab's: {len(ts_lab)} poses each, same times"
+    f" {np.array_equal(runs['cv'][0], ts_lab)}, largest position difference"
+    f" {dpos.max():.1e} m"
+)
 Gp = SP.interp(ref[0], ref[1], runs["cv"][0])[:, :3, 3]
 plt.plot(Gp[:, 0], Gp[:, 1], color="0.6", lw=4, label="reference")
 for v, (ts, Xs) in runs.items():
-    Tb = to_base(Xs); R, t = umeyama(Gp, Tb[:, :3, 3]); q = Tb[:, :3, 3] @ R.T + t
+    Tb = to_base(Xs)
+    R, t = umeyama(Gp, Tb[:, :3, 3])
+    q = Tb[:, :3, 3] @ R.T + t
     plt.plot(q[:, 0], q[:, 1], lw=1.5, label=v)
-plt.axis("equal"); plt.xlabel("x (m)"); plt.ylabel("y (m)"); plt.legend(); plt.show()
+plt.axis("equal")
+plt.xlabel("x (m)")
+plt.ylabel("y (m)")
+plt.legend()
+plt.show()
 ```
 
 Your `cv` run and the lab's give the same 300 poses, to the last bit. Over these 30 s and 37.1 m, de-skewing does not help: the run without it is closer to the reference (0.077 m against 0.100 m). The course predicted the opposite, and the full walk below repeats the surprise.
 
 ## Step 4. Your turn: drift over 100 m {#ch28-step-ate}
 
-The ATE has a weakness: the alignment removes one rigid motion, so a trajectory that is right in shape but placed or turned wrongly as a whole scores as perfect, and the ATE says nothing about when an error happened. The lab therefore also reports drift: cut the reference path into segments of 100 m of travel, starting every 10 m, compare the estimate's relative pose over each segment with the reference's, $E = (G_a^{-1}G_b)^{-1}(X_a^{-1}X_b)$, and report the mean of $\lVert\mathbf t(E)\rVert / 100$ m in percent. No alignment enters: a relative pose does not depend on where the trajectory starts.
+The ATE has a weakness: the alignment removes one rigid motion, so a trajectory that is right in shape but placed or turned wrongly as a whole scores as perfect, and the ATE says nothing about when an error happened. The lab therefore also reports drift, in the manner of the KITTI benchmark [@geiger2012we, sec. 2.5]: cut the reference path into segments of 100 m of travel, starting every 10 m, compare the estimate's relative pose over each segment with the reference's, $E = (G_a^{-1}G_b)^{-1}(X_a^{-1}X_b)$, and report the mean of $\lVert\mathbf t(E)\rVert / 100$ m in percent. No alignment enters: a relative pose does not depend on where the trajectory starts.
 
 Predict first: your 30 s cv run of Step 3 covers less than 100 m. How many segments will it have?
 
 ```python
 def drift(te, Te, ref, L=100.0):
-    G = SP.interp(ref[0], ref[1], te); ok = np.isfinite(G[:, 0, 0]); G, Te = G[ok], Te[ok]
-    s_ = np.r_[0, np.cumsum(np.linalg.norm(np.diff(G[:, :3, 3], axis=0), axis=1))]   # distance along the reference path
+    G = SP.interp(ref[0], ref[1], te)
+    ok = np.isfinite(G[:, 0, 0])
+    G, Te = G[ok], Te[ok]
+    # distance along the reference path
+    s_ = np.r_[0, np.cumsum(np.linalg.norm(np.diff(G[:, :3, 3], axis=0), axis=1))]
     rows = []
     for a_ in np.searchsorted(s_, np.arange(0, s_[-1] - L, 10.0)):
-        b_ = ...                                       # gap 1: the first pose at least L further along the path
+        # gap 1: the first pose at least L further along the path
+        b_ = ...
         if b_ >= len(s_):
             break
-        E = ...                                        # gap 2: the relative-pose error over the segment
+        # gap 2: the relative-pose error over the segment
+        E = ...
         rows.append(100 * np.linalg.norm(E[:3, 3]) / L)
     return len(rows), float(np.mean(rows)) if rows else None
 
@@ -328,19 +422,27 @@ print(drift(tv, V, ref), O.score(tv, V, ref)["drift"]["100"]["mean_t_pct"])
 
 ```{python}
 def drift(te, Te, ref, L=100.0):
-    G = SP.interp(ref[0], ref[1], te); ok = np.isfinite(G[:, 0, 0]); G, Te = G[ok], Te[ok]
+    G = SP.interp(ref[0], ref[1], te)
+    ok = np.isfinite(G[:, 0, 0])
+    G, Te = G[ok], Te[ok]
     s_ = np.r_[0, np.cumsum(np.linalg.norm(np.diff(G[:, :3, 3], axis=0), axis=1))]
     rows = []
     for a_ in np.searchsorted(s_, np.arange(0, s_[-1] - L, 10.0)):
         b_ = np.searchsorted(s_, s_[a_] + L)
         if b_ >= len(s_):
             break
-        E = np.linalg.inv(np.linalg.inv(G[a_]) @ G[b_]) @ (np.linalg.inv(Te[a_]) @ Te[b_])
+        E = np.linalg.inv(np.linalg.inv(G[a_]) @ G[b_]) @ (
+            np.linalg.inv(Te[a_]) @ Te[b_]
+        )
         rows.append(100 * np.linalg.norm(E[:3, 3]) / L)
     return len(rows), float(np.mean(rows)) if rows else None
 
-n_v, d_v = drift(tv, V, ref); lab_v = O.score(tv, V, ref)["drift"]["100"]
-print(f"VILENS-SLAM: {n_v} segments, mean drift {d_v:.3f} % (the lab's score: {lab_v['n']} segments, {lab_v['mean_t_pct']:.3f} %)")
+n_v, d_v = drift(tv, V, ref)
+lab_v = O.score(tv, V, ref)["drift"]["100"]
+print(
+    f"VILENS-SLAM: {n_v} segments, mean drift {d_v:.3f} % (the lab's score:"
+    f" {lab_v['n']} segments, {lab_v['mean_t_pct']:.3f} %)"
+)
 print(f"your 30 s cv run: {drift(runs['cv'][0], to_base(runs['cv'][1]), ref)}")
 ```
 
@@ -355,13 +457,23 @@ The lab ran the same code on all 6,827 sweeps, one variant per run, and saved ea
 ```{python}
 import json
 from pathlib import Path
+
 R28 = Path("results/ch28")
-print(f"{'variant':10s} {'poses':>6s} {'ATE (m)':>8s} {'lab':>7s} {'drift per 100 m (%)':>20s} {'lab':>6s}")
+print(
+    f"{'variant':10s} {'poses':>6s} {'ATE (m)':>8s} {'lab':>7s}"
+    f" {'drift per 100 m (%)':>20s} {'lab':>6s}"
+)
 for v in ("none", "cv", "cvi", "oracle", "kiss"):
     te, Te = SP.tum(R28 / "full" / f"{v}-tum.txt")
-    rec = json.loads((R28 / "full" / ("kiss.json" if v == "kiss" else f"odom_{v}.json")).read_text())
+    rec = json.loads(
+        (R28 / "full" / ("kiss.json" if v == "kiss" else f"odom_{v}.json")).read_text()
+    )
     sc = rec["score"] if v == "kiss" else rec[v]["score"]
-    print(f"{'KISS-ICP' if v == 'kiss' else v:10s} {len(te):6,} {ate(te, Te, ref):8.2f} {sc['ate_m']:7.2f} {drift(te, Te, ref)[1]:20.1f} {sc['drift']['100']['mean_t_pct']:6.1f}")
+    print(
+        f"{'KISS-ICP' if v == 'kiss' else v:10s} {len(te):6,} {ate(te, Te, ref):8.2f}"
+        f" {sc['ate_m']:7.2f} {drift(te, Te, ref)[1]:20.1f}"
+        f" {sc['drift']['100']['mean_t_pct']:6.1f}"
+    )
 ```
 
 Every variant ends metres off, even the oracle, which de-skews with the reference itself. The position error along the walk shows when it happens. Chapter 29's LiDAR–inertial trajectory is drawn for comparison:
@@ -369,13 +481,24 @@ Every variant ends metres off, even the oracle, which de-skews with the referenc
 ```{python}
 #| label: fig-ch28-hands-error-time
 #| fig-cap: "Position error along the walk after one rigid alignment of each whole trajectory to the reference."
-for name, f in (("cv", R28 / "full" / "cv-tum.txt"), ("oracle", R28 / "full" / "oracle-tum.txt"), ("KISS-ICP", R28 / "full" / "kiss-tum.txt"),
-                ("LiDAR + IMU (Chapter 29)", Path("results/ch29/full/lio-tum.txt"))):
-    te, Te = SP.tum(f); Gq = SP.interp(ref[0], ref[1], te)[:, :3, 3]; ok_ = np.isfinite(Gq[:, 0])
-    R, t = umeyama(Gq[ok_], Te[ok_, :3, 3]); e = np.linalg.norm(Gq[ok_] - (Te[ok_, :3, 3] @ R.T + t), axis=1)
+for name, f in (
+    ("cv", R28 / "full" / "cv-tum.txt"),
+    ("oracle", R28 / "full" / "oracle-tum.txt"),
+    ("KISS-ICP", R28 / "full" / "kiss-tum.txt"),
+    ("LiDAR + IMU (Chapter 29)", Path("results/ch29/full/lio-tum.txt")),
+):
+    te, Te = SP.tum(f)
+    Gq = SP.interp(ref[0], ref[1], te)[:, :3, 3]
+    ok_ = np.isfinite(Gq[:, 0])
+    R, t = umeyama(Gq[ok_], Te[ok_, :3, 3])
+    e = np.linalg.norm(Gq[ok_] - (Te[ok_, :3, 3] @ R.T + t), axis=1)
     plt.plot(te[ok_] - ref[0][0], e, lw=1.2, label=name)
     print(f"{name:26s} median error {np.median(e):6.2f} m, worst {e.max():6.2f} m")
-plt.yscale("log"); plt.xlabel("time since the start of the reference (s)"); plt.ylabel("position error (m)"); plt.legend(fontsize=8); plt.show()
+plt.yscale("log")
+plt.xlabel("time since the start of the reference (s)")
+plt.ylabel("position error (m)")
+plt.legend(fontsize=8)
+plt.show()
 ```
 
 Your score reproduces every recorded ATE and drift to the printed digits. The LiDAR-only trajectories have median errors of 7.61 to 25.90 m along the walk; Chapter 29's LiDAR–inertial one 0.11 m.
@@ -388,23 +511,34 @@ $$\Delta R = \prod_k \operatorname{Exp}(\tilde{\boldsymbol\omega}_k\,\Delta t_k)
 
 ```{python}
 x_imu = np.loadtxt(SP.seq_dir("kb04") / "raw/imu.csv", delimiter=",", skiprows=1)
-tg, wg = x_imu[:, 0] + 1e-9 * x_imu[:, 1], x_imu[:, 5:8]                       # time, angular rate (Chapter 29 reads this file in full)
+# time, angular rate (Chapter 29 reads this file in full)
+tg, wg = x_imu[:, 0] + 1e-9 * x_imu[:, 1], x_imu[:, 5:8]
 
 def gyro_angle(a_, b_):
-    k_ = (tg >= a_) & (tg < b_); R = Rotation.identity()
-    for wi, dt in zip(wg[k_], np.diff(np.r_[tg[k_], b_])):                      # <1>
+    k_ = (tg >= a_) & (tg < b_)
+    R = Rotation.identity()
+    for wi, dt in zip(wg[k_], np.diff(np.r_[tg[k_], b_])):  # <1>
         R = R * Rotation.from_rotvec(wi * dt)
     return np.degrees(R.magnitude())
 
-ang = lambda A_, B_: np.degrees(Rotation.from_matrix((np.linalg.inv(A_) @ B_)[:3, :3]).magnitude())
-tc, Ec = SP.tum(R28 / "full" / "cv-tum.txt"); Gc = SP.interp(ref[0], ref[1], tc)
-for lo in (100.0, 400.0):                                                       # 300 intervals before, 300 after 240 s
-    i_ = np.searchsorted(tc - tc[0], lo); rows = []
+ang = lambda A_, B_: np.degrees(
+    Rotation.from_matrix((np.linalg.inv(A_) @ B_)[:3, :3]).magnitude()
+)
+tc, Ec = SP.tum(R28 / "full" / "cv-tum.txt")
+Gc = SP.interp(ref[0], ref[1], tc)
+# 300 intervals before, 300 after 240 s
+for lo in (100.0, 400.0):
+    i_ = np.searchsorted(tc - tc[0], lo)
+    rows = []
     for i in range(i_, i_ + 300):
-        if np.isfinite(Gc[i:i + 2, 0, 0]).all():
-            g_ = gyro_angle(tc[i], tc[i + 1]); rows.append((ang(Gc[i], Gc[i + 1]) - g_, ang(Ec[i], Ec[i + 1]) - g_))
+        if np.isfinite(Gc[i : i + 2, 0, 0]).all():
+            g_ = gyro_angle(tc[i], tc[i + 1])
+            rows.append((ang(Gc[i], Gc[i + 1]) - g_, ang(Ec[i], Ec[i + 1]) - g_))
     d = np.abs(np.array(rows))
-    print(f"{lo:.0f}-{lo + 30:.0f} s ({len(d)} intervals): reference vs gyro median {np.median(d[:, 0]):.3f} deg, cv vs gyro median {np.median(d[:, 1]):.3f} deg")
+    print(
+        f"{lo:.0f}-{lo + 30:.0f} s ({len(d)} intervals): reference vs gyro median"
+        f" {np.median(d[:, 0]):.3f} deg, cv vs gyro median {np.median(d[:, 1]):.3f} deg"
+    )
 ```
 1. Each step lasts from one sample to the next, and the last one to the end of the interval
 
@@ -413,8 +547,13 @@ The lab's `diag_gyro.py` did the same over every interval of the walk:
 ```{python}
 g = json.loads((R28 / "diag_gyro.json").read_text())
 for w_, r_ in g.items():
-    print(f"{w_:>9s} ({r_['n']:,} sweeps): reference vs gyro median {r_['ref_minus_gyro_median']:.3f} deg (90th pct {r_['ref_minus_gyro_p90']:.3f}),"
-          f"  cv vs gyro median {r_['cv_minus_gyro_median']:.3f} deg (90th pct {r_['cv_minus_gyro_p90']:.3f})")
+    print(
+        f"{w_:>9s} ({r_['n']:,} sweeps): reference vs gyro median"
+        f" {r_['ref_minus_gyro_median']:.3f} deg (90th pct"
+        f" {r_['ref_minus_gyro_p90']:.3f}),  cv vs gyro median"
+        f" {r_['cv_minus_gyro_median']:.3f} deg (90th pct"
+        f" {r_['cv_minus_gyro_p90']:.3f})"
+    )
 ```
 
 On your two 30 s slices the reference agrees with the gyroscope to a median of 0.068° and 0.083° per interval, and the odometry to 0.166° before 240 s and 0.602° after. The lab's run over every interval gives the same picture: the reference within 0.060° and 0.064°, the odometry 0.185° before 240 s and 0.591° after, three times worse. The error is the odometry's. The [engineering page](01-diagnosing-the-jumps.qmd) tests where it comes from.

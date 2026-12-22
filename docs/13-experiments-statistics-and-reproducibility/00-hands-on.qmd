@@ -44,7 +44,9 @@ G = xyz(read_pcd(SP.tls_path("kb04")))
 box = o3d.geometry.AxisAlignedBoundingBox(G.min(0), G.max(0))
 
 def build(idx):
-    M = np.concatenate([SP.deskew(sw[i][~SP.dual_duplicate_mask(sw[i])], ts, T)["p"] for i in idx])
+    M = np.concatenate(
+        [SP.deskew(sw[i][~SP.dual_duplicate_mask(sw[i])], ts, T)["p"] for i in idx]
+    )
     pc = o3d.geometry.PointCloud(o3d.utility.Vector3dVector(M))
     return np.asarray(pc.crop(box).voxel_down_sample(voxel_size=0.01).points)
 
@@ -67,15 +69,17 @@ If every point were an independent coin flip, the standard error of a share $p$ 
 se_iid = np.sqrt(pA * (1 - pA) / len(A))
 se_iid_diff = np.hypot(se_iid, np.sqrt(pB * (1 - pB) / len(B)))
 print(f"SE of A (points independent): {se_iid:.5f}")
-print(f"SE of A - B (points independent): {se_iid_diff:.5f}; "
-      f"the observed difference is {abs(pA - pB) / se_iid_diff:.1f} of these")
+print(
+    f"SE of A - B (points independent): {se_iid_diff:.5f}; "
+    f"the observed difference is {abs(pA - pB) / se_iid_diff:.1f} of these"
+)
 ```
 
 Points are not independent. Neighbouring points on one wall share its survey distance, its pose error and its surface; a badly surveyed corner fails as a block. The real unit of independent evidence is closer to a patch of the scene than a point.
 
 ## Step 3. Write the block bootstrap {#ch13-step-boot}
 
-Cut the ground plane into 10 m squares and treat each square, not each point, as one draw. A bootstrap resample draws as many squares as there are, with replacement; a square drawn twice counts twice. Precision of the resample is a ratio of sums over the drawn squares:
+Cut the ground plane into 10 m squares and treat each square, not each point, as one draw. A bootstrap resample [@efron1979bootstrap] draws as many squares as there are, with replacement; a square drawn twice counts twice. Drawing blocks instead of single points is the idea of @kunsch1989jackknife, who did it for time series. Precision of the resample is a ratio of sums over the drawn squares:
 
 $$p^* = \frac{\sum_b w_b\, h_b}{\sum_b w_b\, n_b},$$
 
@@ -85,13 +89,23 @@ with $w_b$ the number of times square $b$ was drawn, $h_b$ its hits and $n_b$ it
 origin = G[:, :2].min(0)
 
 def block_key(p, side=10.0):
-    k = np.floor((p[:, :2] - origin) / side).astype(np.int64)   # <1>
-    return k[:, 0] * 100_000 + k[:, 1]                          # <2>
+    k = np.floor((p[:, :2] - origin) / side).astype(np.int64)  # <1>
+    return k[:, 0] * 100_000 + k[:, 1]  # <2>
 
-tiny = np.c_[origin + np.array([[0.5, 0.5], [9.9, 9.9], [10.0, 0.5], [25.0, 31.0], [-0.1, 0.5]]), np.zeros(5)]
-print("tiny keys:", block_key(tiny).tolist(), "(hand answer: 0, 0, 100000, 200003, -100000)")
+tiny = np.c_[
+    origin + np.array([[0.5, 0.5], [9.9, 9.9], [10.0, 0.5], [25.0, 31.0], [-0.1, 0.5]]),
+    np.zeros(5),
+]
+print(
+    "tiny keys:",
+    block_key(tiny).tolist(),
+    "(hand answer: 0, 0, 100000, 200003, -100000)",
+)
 kA, kB = block_key(A), block_key(B)
-print(f"squares holding points of A: {np.unique(kA).size}, of B: {np.unique(kB).size}, of either: {np.unique(np.r_[kA, kB]).size}")
+print(
+    f"squares holding points of A: {np.unique(kA).size}, of B: {np.unique(kB).size}, of"
+    f" either: {np.unique(np.r_[kA, kB]).size}"
+)
 ```
 1. Column and row of the square, counted from the survey's corner, so both maps share one grid
 2. One integer per square. The factor only has to exceed the number of rows; 100,000 squares of 10 m is 1,000 km
@@ -107,11 +121,13 @@ def p_star_loop(keys, hits, w, squares):
     num = den = 0.0
     for b, wb in zip(squares, w):
         in_b = keys == b
-        num += wb * hits[in_b].sum(); den += wb * in_b.sum()
+        num += wb * hits[in_b].sum()
+        den += wb * in_b.sum()
     return num / den
 
-k3 = np.array([7, 7, 3, 3, 3, 3, 9, 9, 9, 9]); h3 = np.array([1, 0, 1, 1, 0, 0, 1, 1, 1, 0], bool)
-sq3 = np.array([7, 3, 9])                                   # square 0, 1, 2 of the text
+k3 = np.array([7, 7, 3, 3, 3, 3, 9, 9, 9, 9])
+h3 = np.array([1, 0, 1, 1, 0, 0, 1, 1, 1, 0], bool)
+sq3 = np.array([7, 3, 9])  # square 0, 1, 2 of the text
 print(f"p* = {p_star_loop(k3, h3, [2, 0, 1], sq3)} (hand answer {5 / 8})")
 ```
 
@@ -119,14 +135,14 @@ The real version draws all 2,000 weight vectors at once and replaces the loop ov
 
 ```{python}
 def paired_boot(keys, hits, n_boot, rng):
-    u = np.unique(np.concatenate(keys))                           # <1>
-    W = rng.multinomial(len(u), np.full(len(u), 1 / len(u)), size=n_boot)   # <2>
+    u = np.unique(np.concatenate(keys))  # <1>
+    W = rng.multinomial(len(u), np.full(len(u), 1 / len(u)), size=n_boot)  # <2>
     out = []
     for k, h in zip(keys, hits):
         i = np.searchsorted(u, k)
-        hb = np.bincount(i, h.astype(float), len(u))              # <3>
+        hb = np.bincount(i, h.astype(float), len(u))  # <3>
         nb = np.bincount(i, None, len(u))
-        out.append(W @ hb / (W @ nb))                             # <4>
+        out.append(W @ hb / (W @ nb))  # <4>
     return out
 ```
 1. The squares of both maps together: a square that only one map reaches still gets drawn, and the other map simply has no points there
@@ -139,7 +155,9 @@ Check it on the three squares against the loop. One draw of `paired_boot` with a
 ```{python}
 pb = paired_boot([k3], [h3], 5, np.random.default_rng(1))[0]
 u3 = np.unique(k3)
-W3 = np.random.default_rng(1).multinomial(len(u3), np.full(len(u3), 1 / len(u3)), size=5)
+W3 = np.random.default_rng(1).multinomial(
+    len(u3), np.full(len(u3), 1 / len(u3)), size=5
+)
 pl = np.array([p_star_loop(k3, h3, w, u3) for w in W3])
 print("weights of the 5 draws:", W3.tolist())
 print(f"vectorised vs loop: largest difference {np.abs(pb - pl).max():.1e}")
@@ -151,9 +169,20 @@ Run it, and check it against the lab's `boot` with the same random seed. The two
 from labs.ch13.floor import blocks, boot
 
 bA, bB = paired_boot([kA, kB], [hit_A, hit_B], 2000, np.random.default_rng(0))
-lA, lB = boot([blocks(A, 10.0, origin), blocks(B, 10.0, origin)], [hit_A, hit_B], 2000, np.random.default_rng(0))
-print(f"your bootstrap and the lab's agree on {(bA == lA).sum() + (bB == lB).sum()} of {2 * len(bA)} resampled values")
-print(f"SE of A, block bootstrap: {bA.std():.5f} ({bA.std() / se_iid:.0f} times the textbook value)")
+lA, lB = boot(
+    [blocks(A, 10.0, origin), blocks(B, 10.0, origin)],
+    [hit_A, hit_B],
+    2000,
+    np.random.default_rng(0),
+)
+print(
+    f"your bootstrap and the lab's agree on {(bA == lA).sum() + (bB == lB).sum()} of"
+    f" {2 * len(bA)} resampled values"
+)
+print(
+    f"SE of A, block bootstrap: {bA.std():.5f} ({bA.std() / se_iid:.0f} times the"
+    " textbook value)"
+)
 se_unpaired = np.hypot(bA.std(), bB.std())
 se_paired = (bA - bB).std()
 print(f"SE of A - B unpaired: {se_unpaired:.5f}; paired: {se_paired:.5f}")
@@ -169,18 +198,23 @@ plt.hist(bA - pA, bins=60, alpha=0.6, density=True, label="A alone")
 plt.hist((bA - bB) - (pA - pB), bins=60, alpha=0.8, density=True, label="A - B, paired")
 for s in (-1.96 * se_iid, 1.96 * se_iid):
     plt.axvline(s, ls="--", c="k", lw=0.8)
-plt.xlabel("deviation from the observed value"); plt.ylabel("density"); plt.legend(); plt.show()
+plt.xlabel("deviation from the observed value")
+plt.ylabel("density")
+plt.legend()
+plt.show()
 ```
 
 Pairing shrinks the standard error ninefold, from 0.0126 to 0.0014, because a 10 m square that is hard for map A is hard for map B too. Read the last line, though: the observed difference is 5.0 paired standard errors. The test says these two maps differ by more than block resampling explains. It does not say why. One hypothesis: 50 sweeps taken 1 s apart stand at different places and see partly different surfaces, so A and B are not two samples of the same map. If so, the gap should shrink as more sweeps are added. The lab's full run, with about 340 sweeps per map, found a difference of 1.1 paired standard errors.
 
 ## Step 4. The smallest difference you could detect {#ch13-step-mde}
 
-A paired comparison at a 5 % two-sided level with 80 % power detects, on average, a true difference of $(1.96 + 0.84)$ standard errors of the difference. That is the minimum detectable effect:
+A paired comparison at a 5 % two-sided level with 80 % power detects a true difference of $(1.96 + 0.84)$ standard errors in four experiments out of five. That is the minimum detectable effect [@bloom2006core]:
 
 ```{python}
 mde = (1.96 + 0.84) * se_paired
-print(f"MDE of a paired comparison on these 50+50 sweeps: {mde:.4f} in precision at 5 cm")
+print(
+    f"MDE of a paired comparison on these 50+50 sweeps: {mde:.4f} in precision at 5 cm"
+)
 ```
 
 ::: {.callout-tip appearance="simple"}
@@ -197,10 +231,13 @@ The 10 m square is a choice. If neighbouring points fail together over larger di
 
 ```python
 for side in (5.0, 10.0, 20.0):
-    kA_s, kB_s = ..., ...                         # gap 1: the keys of both maps for this side
-    bA_s, bB_s = paired_boot(..., ..., 2000, np.random.default_rng(0))   # gap 2
-    print(f"{side:4.0f} m: {np.unique(np.r_[kA_s, kB_s]).size:4d} squares, SE of A {bA_s.std():.5f}, "
-          f"paired SE of A - B {(bA_s - bB_s).std():.5f}")
+    # gap 1: the keys of both maps for this side
+    kA_s, kB_s = ..., ...
+    bA_s, bB_s = paired_boot(..., ..., 2000, np.random.default_rng(0))  # gap 2
+    print(
+        f"{side:4.0f} m: {np.unique(np.r_[kA_s, kB_s]).size:4d} squares, SE of A"
+        f" {bA_s.std():.5f}, paired SE of A - B {(bA_s - bB_s).std():.5f}"
+    )
 ```
 
 ::: {.callout-note collapse="true"}
@@ -209,9 +246,13 @@ for side in (5.0, 10.0, 20.0):
 ```{python}
 for side in (5.0, 10.0, 20.0):
     kA_s, kB_s = block_key(A, side), block_key(B, side)
-    bA_s, bB_s = paired_boot([kA_s, kB_s], [hit_A, hit_B], 2000, np.random.default_rng(0))
-    print(f"{side:4.0f} m: {np.unique(np.r_[kA_s, kB_s]).size:4d} squares, SE of A {bA_s.std():.5f}, "
-          f"paired SE of A - B {(bA_s - bB_s).std():.5f}")
+    bA_s, bB_s = paired_boot(
+        [kA_s, kB_s], [hit_A, hit_B], 2000, np.random.default_rng(0)
+    )
+    print(
+        f"{side:4.0f} m: {np.unique(np.r_[kA_s, kB_s]).size:4d} squares, SE of A"
+        f" {bA_s.std():.5f}, paired SE of A - B {(bA_s - bB_s).std():.5f}"
+    )
 ```
 
 The standard error of A alone grows with the square: 0.00585 with 5 m squares, 0.00920 with 10 m and 0.01323 with 20 m. It has not levelled off at 20 m, so on this map whatever makes points fail together reaches beyond 10 m, and a single map's uncertainty from 10 m blocks is an underestimate by an amount this page cannot bound. The paired standard error of A − B moves much less, from 0.00133 to 0.00157: what the two maps share cancels at every block size. That is a second reason the course compares methods paired. The 20 m column rests on 36 squares, few for a bootstrap; how much that limits it was not tested here.
@@ -225,12 +266,23 @@ The lab builds A from every 20th covered sweep of the walk and B from the sweeps
 ```{python}
 import json
 from pathlib import Path
+
 r = json.loads(Path("results/ch13/floor/full/floor.json").read_text())
-print(f"A: {r['points_A']:,} points, B: {r['points_B']:,}; difference A - B: precision {r['diff']['precision']:+.4f}, recall {r['diff']['recall']:+.4f}")
+print(
+    f"A: {r['points_A']:,} points, B: {r['points_B']:,}; difference A - B: precision"
+    f" {r['diff']['precision']:+.4f}, recall {r['diff']['recall']:+.4f}"
+)
 for side, b in r["by_block"].items():
-    print(f"{side:>2} m: {b['blocks']:3d} blocks, SE of A {b['se_precision_A']:.4f}, paired SE {b['se_precision_diff']:.4f}, "
-          f"MDE precision {b['mde_precision']:.4f}, recall {b['mde_recall']:.4f}")
-n1 = r["N1"]; print(f"N1 {n1['PASS']}: |A - B| is {n1['z_precision']:.1f} paired SE for precision, {n1['z_recall']:.1f} for recall")
+    print(
+        f"{side:>2} m: {b['blocks']:3d} blocks, SE of A {b['se_precision_A']:.4f},"
+        f" paired SE {b['se_precision_diff']:.4f}, MDE precision"
+        f" {b['mde_precision']:.4f}, recall {b['mde_recall']:.4f}"
+    )
+n1 = r["N1"]
+print(
+    f"N1 {n1['PASS']}: |A - B| is {n1['z_precision']:.1f} paired SE for precision,"
+    f" {n1['z_recall']:.1f} for recall"
+)
 ```
 
 With about 340 sweeps per map, the observed difference is 1.1 paired standard errors for precision and 0.8 for recall, and check N1 passed: the two equal maps differ as chance predicts. With 10 m blocks the paired standard error of precision is 0.0006 against 0.0149 for map A alone, and the MDE is 0.0017 for precision and 0.0016 for recall. The pattern of Step 5 repeats on the whole walk: the single-map standard error grows from 5 to 20 m blocks, the paired one hardly moves.

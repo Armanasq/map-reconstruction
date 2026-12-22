@@ -79,12 +79,12 @@
     function ask(s, i) {
       if (!s.ask) return null; var q = s.ask, out = h("p", { class: "b-why", role: "status" });
       var f = h("fieldset", { class: "b-ask" }, [h("legend", {}, "Predict first: " + q[0])].concat(q[1].map(function (o, j) { return h("button", { type: "button", "aria-pressed": "false", onclick: function (e) { me.asked[i] = j; save(); tell(); } }, o); }), out));
-      function tell() { if (me.asked[i] == null) return; f.querySelectorAll("button").forEach(function (b, j) { b.setAttribute("aria-pressed", j === me.asked[i]); }); out.textContent = (me.asked[i] === q[2] ? "Yes. " : "Not this time. ") + q[3]; }
+      function tell() { if (me.asked[i] == null) return; f.querySelectorAll("button").forEach(function (b, j) { b.setAttribute("aria-pressed", j === me.asked[i]); b.className = j !== me.asked[i] ? "" : j === q[2] ? "right" : "wrong"; }); out.textContent = (me.asked[i] === q[2] ? "Yes. " : "Not this time. ") + q[3]; }
       tell(); return f;
     }
     function show(focus) {
       var i = me.at, s = S[i], ed = h("textarea", { class: "b-code", spellcheck: "false", autocapitalize: "off", autocomplete: "off", "aria-label": "Your code for step " + (i + 1) });
-      var fit = function () { ed.style.height = "auto"; ed.style.height = ed.scrollHeight + 2 + "px"; };
+      var fit = function () { ed.style.height = "auto"; ed.style.height = ed.scrollHeight + ed.offsetHeight - ed.clientHeight + "px"; }; addEventListener("resize", fit);
       ed.value = me.code[i] == null ? s.start : me.code[i]; ed.addEventListener("input", function () { me.code[i] = ed.value; save(); fit(); });
       ed.addEventListener("keydown", function (e) {
         if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); run(); }

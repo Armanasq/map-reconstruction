@@ -27,28 +27,36 @@ The odometry's own parts are the ones you wrote on [the hands-on page](00-hands-
 ```{python}
 from scipy.spatial.transform import Rotation
 from recon3d import spires as SP
-from labs.ch28 import odom as O        # register, deskew, Map, sweep_points, voxel_down: written on the hands-on page
+
+# register, deskew, Map, sweep_points, voxel_down: written on the hands-on page
+from labs.ch28 import odom as O
 
 ts_ref, T_ref = SP.tum(SP.seq_dir("kb04") / "processed/trajectory/gt-tum.txt")
 sw = SP.Sweeps("kb04")
 T0 = sw.t[0]
 
-def ref_pose(t):                                                              # <1>
+def ref_pose(t):  # <1>
     return SP.interp(ts_ref, T_ref, np.atleast_1d(t)) @ SP.T_BASE_LIDAR
 
-def rot_err(X, G):                                                            # <2>
+def rot_err(X, G):  # <2>
     E = np.linalg.inv(G) @ X
-    return float(np.degrees(np.linalg.norm(Rotation.from_matrix(E[:3, :3]).as_rotvec())))
+    return float(
+        np.degrees(np.linalg.norm(Rotation.from_matrix(E[:3, :3]).as_rotvec()))
+    )
 
 def pos_err(X, G):
     return float(np.linalg.norm(X[:3, 3] - G[:3, 3]))
 
-def load(i):                                                                  # <3>
+def load(i):  # <3>
     p, tau = O.sweep_points(sw[i])
     return (p, tau, float(np.median(tau))) if len(p) >= 1000 else None
 
-X = ref_pose(T0 + 100.0)[0]; Y = X @ O.exp6(np.r_[0, 0, np.radians(1.0), 0.03, 0, 0])
-print(f"known answer: a pose turned 1 deg and moved 3 cm reads {rot_err(Y, X):.6f} deg and {pos_err(Y, X) * 100:.4f} cm")
+X = ref_pose(T0 + 100.0)[0]
+Y = X @ O.exp6(np.r_[0, 0, np.radians(1.0), 0.03, 0, 0])
+print(
+    f"known answer: a pose turned 1 deg and moved 3 cm reads {rot_err(Y, X):.6f} deg"
+    f" and {pos_err(Y, X) * 100:.4f} cm"
+)
 ```
 1. The reference pose of the LiDAR at any time: the trajectory gives the base frame, `T_BASE_LIDAR` moves it to the sensor (identity for this rig, kept so the code stays right for another).
 2. The angle of the rotation that takes the reference to the estimate. Comparing the two matrices entry by entry would mix rotation and frame conventions; the angle of $G^{-1}X$ does not.
@@ -76,14 +84,17 @@ The first piece builds a map from the reference alone. Every test starts from on
 
 ```{python}
 def reference_map(i_from, i_to):
-    """A map built from sweeps i_from..i_to-1, each de-skewed and placed with the reference."""
-    M = O.Map(); last = None
+    """A map built from sweeps i_from..i_to-1, each de-skewed and placed with the
+    reference."""
+    M = O.Map()
+    last = None
     for i in range(i_from, i_to):
         s = load(i)
         if s is None:
             continue
-        p, tau, t0 = s; G0 = ref_pose(t0)[0]
-        rel = np.linalg.inv(G0) @ ref_pose(tau)                                   # <1>
+        p, tau, t0 = s
+        G0 = ref_pose(t0)[0]
+        rel = np.linalg.inv(G0) @ ref_pose(tau)  # <1>
         q = np.einsum("nij,nj->ni", rel[:, :3, :3], p) + rel[:, :3, 3]
         q = O.voxel_down(q, O.VOX_S)
         M.add(q @ G0[:3, :3].T + G0[:3, 3], G0[:3, 3])
@@ -95,28 +106,35 @@ def reference_map(i_from, i_to):
 Now the loop. It is the hands-on page's odometry with four keywords added. With all four left at `"own"` it is exactly that odometry, started from a perfect state; each keyword set to `"ref"` replaces one input with the reference. Nothing inside `register`, `deskew` or the map changes. That is the design rule behind it: a stage that takes all its inputs as arguments can be tested inside the loop, while a stage that reaches for global state or computes its own inputs cannot.
 
 ```{python}
-def replay(i_from, i_to, guess="own", start="own", twist="own", map_from="own", warm=30):
+def replay(
+    i_from, i_to, guess="own", start="own", twist="own", map_from="own", warm=30
+):
     """The odometry of the hands-on page from sweep i_from to i_to, started from the reference.
-    Each keyword picks where one input of each step comes from: "own" (the odometry's) or "ref"."""
+    Each keyword picks where one input of each step comes from: "own" (the odometry's) or "ref".
+    """
     M, (t_prev, X_prev) = reference_map(i_from - warm, i_from)
     G_before = ref_pose(t_prev - 0.1)[0]
-    xi = O.log6(np.linalg.inv(G_before) @ X_prev) / 0.1                         # <1>
+    xi = O.log6(np.linalg.inv(G_before) @ X_prev) / 0.1  # <1>
     rows = []
     for i in range(i_from, i_to):
         s = load(i)
         if s is None:
             continue
-        p, tau, t0 = s; G0 = ref_pose(t0)[0]; dt = t0 - t_prev
+        p, tau, t0 = s
+        G0 = ref_pose(t0)[0]
+        dt = t0 - t_prev
         G_prev = ref_pose(t_prev)[0]
-        if twist == "ref":                                                       # <2>
+        if twist == "ref":  # <2>
             xi = O.log6(np.linalg.inv(ref_pose(t_prev - dt)[0]) @ G_prev) / dt
-        base = G_prev if start == "ref" else X_prev                              # <3>
-        X0 = G0 if guess == "ref" else base @ O.exp6(xi * dt)                    # <4>
+        base = G_prev if start == "ref" else X_prev  # <3>
+        X0 = G0 if guess == "ref" else base @ O.exp6(xi * dt)  # <4>
         src = O.voxel_down(O.deskew(p, tau, t0, xi), O.VOX_S)
         X, iters = O.register(src, M, X0)
         xi_new = O.log6(np.linalg.inv(base) @ X) / dt
-        src = O.voxel_down(O.deskew(p, tau, t0, xi if twist == "ref" else xi_new), O.VOX_S)
-        Xm = G0 if map_from == "ref" else X                                      # <5>
+        src = O.voxel_down(
+            O.deskew(p, tau, t0, xi if twist == "ref" else xi_new), O.VOX_S
+        )
+        Xm = G0 if map_from == "ref" else X  # <5>
         M.add(src @ Xm[:3, :3].T + Xm[:3, 3], Xm[:3, 3])
         rows.append((t0 - T0, pos_err(X, G0), rot_err(X, G0), iters))
         xi, X_prev, t_prev = xi_new, X, t0
@@ -132,10 +150,14 @@ Before any test, check the tool on a case where the answer is known in advance. 
 
 ```{python}
 import time
+
 t1 = time.perf_counter()
 check = replay(2400, 2420, guess="ref", map_from="ref")
-print(f"20 sweeps, every input from the reference: largest position error {check[:, 1].max() * 100:.1f} cm, "
-      f"rotation error median {np.median(check[:, 2]):.3f} deg; {time.perf_counter() - t1:.0f} s")
+print(
+    "20 sweeps, every input from the reference: largest position error"
+    f" {check[:, 1].max() * 100:.1f} cm, rotation error median"
+    f" {np.median(check[:, 2]):.3f} deg; {time.perf_counter() - t1:.0f} s"
+)
 ```
 
 Every input from the reference still leaves 11.4 cm and a median 0.287°. That is not zero, and it should not be: the twist used for de-skewing is still the odometry's own, and the registration itself has an error. This number is the floor of the method. It matters below, because any threshold set beneath it can never be passed.
@@ -146,28 +168,39 @@ Remove the loop entirely. Build the map from reference poses with reference de-s
 
 ```{python}
 def registration_alone(i_from, i_to, every=4, warm=30):
-    """Register every `every`-th sweep from its reference pose against a reference map; return rotation errors."""
+    """Register every `every`-th sweep from its reference pose against a reference map;
+    return rotation errors."""
     M, _ = reference_map(i_from - warm, i_from)
     errs = []
     for i in range(i_from, i_to):
         s = load(i)
         if s is None:
             continue
-        p, tau, t0 = s; G0 = ref_pose(t0)[0]
+        p, tau, t0 = s
+        G0 = ref_pose(t0)[0]
         rel = np.linalg.inv(G0) @ ref_pose(tau)
-        q = O.voxel_down(np.einsum("nij,nj->ni", rel[:, :3, :3], p) + rel[:, :3, 3], O.VOX_S)
+        q = O.voxel_down(
+            np.einsum("nij,nj->ni", rel[:, :3, :3], p) + rel[:, :3, 3], O.VOX_S
+        )
         if (i - i_from) % every == 0:
             X, _ = O.register(q, M, G0)
             errs.append(rot_err(X, G0))
-        M.add(q @ G0[:3, :3].T + G0[:3, 3], G0[:3, 3])                          # <1>
+        M.add(q @ G0[:3, :3].T + G0[:3, 3], G0[:3, 3])  # <1>
     return np.array(errs)
 
 reg = {}
 for maxpts in (20, 100):
-    O.MAXPTS = maxpts                                                            # <2>
-    for name, (a, b) in (("early, 100-112 s", (1000, 1125)), ("jump, 265-277 s", (2650, 2775))):
-        e = registration_alone(a, b); reg[(name, maxpts)] = e
-        print(f"{name:17s} MAXPTS {maxpts:3d}: rotation error median {np.median(e):.3f} deg, 90th {np.percentile(e, 90):.3f}, n {len(e)}")
+    O.MAXPTS = maxpts  # <2>
+    for name, (a, b) in (
+        ("early, 100-112 s", (1000, 1125)),
+        ("jump, 265-277 s", (2650, 2775)),
+    ):
+        e = registration_alone(a, b)
+        reg[name, maxpts] = e
+        print(
+            f"{name:17s} MAXPTS {maxpts:3d}: rotation error median {np.median(e):.3f}"
+            f" deg, 90th {np.percentile(e, 90):.3f}, n {len(e)}"
+        )
 O.MAXPTS = 20
 ```
 1. Every sweep goes into the map, registered or not, so the map is as dense as the odometry's own.
@@ -182,15 +215,23 @@ An error of 0.14° per sweep does not by itself explain metres. Independent erro
 Now put the loop back, one cut at a time. Four cells: the guess from the odometry or from the reference, crossed with the map from the odometry's poses or from the reference. Each runs 300 sweeps from 240 s. The first question is whether the replay reproduces the failure at all; if it did not, the cells would say nothing about the full run.
 
 ```{python}
-cells = {"as built": dict(), "guess from the reference": dict(guess="ref"),
-         "map from the reference": dict(map_from="ref"), "both": dict(guess="ref", map_from="ref")}
+cells = {
+    "as built": dict(),
+    "guess from the reference": dict(guess="ref"),
+    "map from the reference": dict(map_from="ref"),
+    "both": dict(guess="ref", map_from="ref"),
+}
 runs = {}
 for name, kw in cells.items():
-    a = replay(2400, 2700, **kw); runs[name] = a
+    a = replay(2400, 2700, **kw)
+    runs[name] = a
     first = a[np.argmax(a[:, 1] > 1.0), 0] if (a[:, 1] > 1.0).any() else None
-    print(f"{name:25s} largest position error {a[:, 1].max():5.2f} m, first over 1 m "
-          f"{'never' if first is None else f'{first:.1f} s'}, sweeps over 2 deg {int((a[:, 2] > 2).sum()):3d} of {len(a)}, "
-          f"largest rotation error {a[:, 2].max():5.1f} deg")
+    print(
+        f"{name:25s} largest position error {a[:, 1].max():5.2f} m, first over 1 m"
+        f" {'never' if first is None else f'{first:.1f} s'}, sweeps over 2 deg"
+        f" {int((a[:, 2] > 2).sum()):3d} of {len(a)}, largest rotation error"
+        f" {a[:, 2].max():5.1f} deg"
+    )
 ```
 
 It does. Started from a perfect state at 240 s, the odometry passes 1 m of error at 254.8 s and reaches 22.00 m within 30 s. A guess at the reference pose removes the failure: no sweep over 2°, 0.30 m at most. A map from the reference does not: 36 sweeps over 2° and 5.14 m.
@@ -203,8 +244,11 @@ The rule written for the first run of this test named a factor only if replacing
 fig, ax = plt.subplots(figsize=(7.5, 3.4))
 for (k, a), c in zip(runs.items(), ["#257de0", "#00b894", "#f47230", "#4a4741"]):
     ax.plot(a[:, 0], a[:, 2], lw=1, color=c, label=k)
-ax.set_yscale("log"); ax.set_xlabel("time from the start of the walk (s)"); ax.set_ylabel("rotation error (deg)")
-ax.legend(ncol=2, fontsize=8, loc="upper left"); plt.show()
+ax.set_yscale("log")
+ax.set_xlabel("time from the start of the walk (s)")
+ax.set_ylabel("rotation error (deg)")
+ax.legend(ncol=2, fontsize=8, loc="upper left")
+plt.show()
 ```
 
 The as-built odometry does not drift away smoothly. From 251 s its rotation error switches between the floor and about 5°, holding each level for a second or two, as if the registration had two minima a few degrees apart and fell into one or the other. That is what the curve looks like; whether two minima exist was not tested. From 265 s both cells that use the odometry's own guess leave for tens of degrees.
@@ -215,36 +259,55 @@ The obvious explanation is that a constant-velocity guess is poor on a walking r
 
 ```{python}
 def Rz(deg):
-    T = np.eye(4); T[:3, :3] = Rotation.from_euler("z", deg, degrees=True).as_matrix(); return T
+    T = np.eye(4)
+    T[:3, :3] = Rotation.from_euler("z", deg, degrees=True).as_matrix()
+    return T
 
 def basin_and_guess(i_from, i_to, offsets=(0, 2, 5, 8), every=12, warm=30):
     M, _ = reference_map(i_from - warm, i_from)
-    ok = {d: [] for d in offsets}; guess = []; prev = []
+    ok = {d: [] for d in offsets}
+    guess = []
+    prev = []
     for i in range(i_from, i_to):
         s = load(i)
         if s is None:
             continue
-        p, tau, t0 = s; G0 = ref_pose(t0)[0]
+        p, tau, t0 = s
+        G0 = ref_pose(t0)[0]
         rel = np.linalg.inv(G0) @ ref_pose(tau)
-        q = O.voxel_down(np.einsum("nij,nj->ni", rel[:, :3, :3], p) + rel[:, :3, 3], O.VOX_S)
-        if len(prev) >= 2:                                                       # <1>
+        q = O.voxel_down(
+            np.einsum("nij,nj->ni", rel[:, :3, :3], p) + rel[:, :3, 3], O.VOX_S
+        )
+        if len(prev) >= 2:  # <1>
             (ta, Ga), (tb, Gb) = prev[-2:]
             Xg = Gb @ O.exp6(O.log6(np.linalg.inv(Ga) @ Gb) / (tb - ta) * (t0 - tb))
             guess.append(rot_err(Xg, G0))
         if (i - i_from) % every == 0:
-            for k, d in enumerate(offsets):                                      # <2>
+            for k, d in enumerate(offsets):  # <2>
                 X, _ = O.register(q, M, G0 @ Rz(d if k % 2 == 0 else -d))
                 ok[d].append(rot_err(X, G0) < 0.5 and pos_err(X, G0) < 0.10)
-        M.add(q @ G0[:3, :3].T + G0[:3, 3], G0[:3, 3]); prev.append((t0, G0))
+        M.add(q @ G0[:3, :3].T + G0[:3, 3], G0[:3, 3])
+        prev.append((t0, G0))
     return {d: float(np.mean(v)) for d, v in ok.items()}, np.array(guess), len(ok[0])
 
 basin = {}
-for name, (a, b) in (("early, 100-125 s", (1000, 1250)), ("jump, 240-265 s", (2400, 2650))):
-    conv, g, n = basin_and_guess(a, b); basin[name] = (conv, g)
+for name, (a, b) in (
+    ("early, 100-125 s", (1000, 1250)),
+    ("jump, 240-265 s", (2400, 2650)),
+):
+    conv, g, n = basin_and_guess(a, b)
+    basin[name] = (conv, g)
     radius = max([d for d, r in conv.items() if r >= 0.9], default=0)
-    print(f"{name}: converged " + ", ".join(f"from {d} deg {r:.0%}" for d, r in conv.items()) + f" (n {n}); radius {radius} deg")
-    print(f"   perfect-history guess: heading error median {np.median(g):.2f}, 99th {np.percentile(g, 99):.2f} deg; "
-          f"beyond the radius {np.mean(g > radius):.1%} of {len(g)}")
+    print(
+        f"{name}: converged "
+        + ", ".join(f"from {d} deg {r:.0%}" for d, r in conv.items())
+        + f" (n {n}); radius {radius} deg"
+    )
+    print(
+        f"   perfect-history guess: heading error median {np.median(g):.2f}, 99th"
+        f" {np.percentile(g, 99):.2f} deg; beyond the radius {np.mean(g > radius):.1%}"
+        f" of {len(g)}"
+    )
 ```
 1. The constant-velocity guess built from the two previous reference poses: the best history the odometry could ever have.
 2. Start turned by $d$ degrees about the vertical, alternating sign. Converged means within 0.5° and 10 cm of the reference.
@@ -258,9 +321,16 @@ A good history makes the guess good enough. The guess that fails in Test 2 is bu
 Two more cells, both with the map built from the odometry's own poses. In one, the twist comes from the reference (for the guess and for de-skewing) while the previous pose stays the odometry's own. In the other, the previous pose comes from the reference while the twist stays the odometry's. The rule: a part is named if replacing it alone cuts the sweeps over 2° by at least 90 %, from 100 to 10 or fewer, while replacing the other does not.
 
 ```{python}
-for name, kw in (("twist from the reference", dict(twist="ref")), ("start from the reference", dict(start="ref"))):
-    a = replay(2400, 2700, **kw); runs[name] = a
-    print(f"{name:25s} largest position error {a[:, 1].max():5.2f} m, sweeps over 2 deg {int((a[:, 2] > 2).sum()):3d} of {len(a)}")
+for name, kw in (
+    ("twist from the reference", dict(twist="ref")),
+    ("start from the reference", dict(start="ref")),
+):
+    a = replay(2400, 2700, **kw)
+    runs[name] = a
+    print(
+        f"{name:25s} largest position error {a[:, 1].max():5.2f} m, sweeps over 2 deg"
+        f" {int((a[:, 2] > 2).sum()):3d} of {len(a)}"
+    )
 ```
 
 Each cuts the sweeps over 2° from 100 to 21, a 79 % cut, and neither reaches 90 %. Each leaves about 1 m. Neither part alone carries the failure, and replacing either removes most of it. The first run, over 100 s, gave the same verdict with different shares (the reference twist cut 71 %, the reference start 50 %).
@@ -286,7 +356,8 @@ Is the failure a few large events, which a detector could catch and repair (re-r
 ```python
 a = runs["as built"]
 r = np.sort(a[:, 2])[::-1]
-share = ...                  # the share of the total rotation error carried by the 20 largest sweeps
+# the share of the total rotation error carried by the 20 largest sweeps
+share = ...
 print(f"the 20 largest: {share:.1%}, median {np.median(a[:, 2]):.2f} deg")
 ```
 
@@ -295,10 +366,14 @@ print(f"the 20 largest: {share:.1%}, median {np.median(a[:, 2]):.2f} deg")
 
 ```{python}
 for k in ("as built", "map from the reference"):
-    a = runs[k]; r = np.sort(a[:, 2])[::-1]
+    a = runs[k]
+    r = np.sort(a[:, 2])[::-1]
     share = r[:20].sum() / r.sum()
-    print(f"{k:23s} the 20 largest sweeps carry {share:.1%} of the rotation error; median {np.median(a[:, 2]):.2f} deg "
-          f"-> {'event-like' if share > 0.5 else 'continuous'}")
+    print(
+        f"{k:23s} the 20 largest sweeps carry {share:.1%} of the rotation error; median"
+        f" {np.median(a[:, 2]):.2f} deg ->"
+        f" {'event-like' if share > 0.5 else 'continuous'}"
+    )
 ```
 
 Both cells come out event-like by that rule: the 20 largest sweeps carry 50.9 % of the total as built, barely over the line, and 71.9 % with the reference map, where the odometry returns to the floor between excursions. The figure shows the difference. With its own map the odometry stays near 5° for seconds at a time, so the bulk of its error sits in many medium sweeps; with a correct map it recovers, and the error concentrates in a few bad ones. The error here is the pose error against the reference, which accumulates, so one wrong registration raises every later sweep too; a detector would need the error of each sweep's increment instead. That is the next thing to compute if you want to design it.

@@ -27,44 +27,61 @@ import numpy as np
 import matplotlib.pyplot as plt
 from recon3d.tsdf import ramp, add, crossing
 
-size = 0.01; depth = (np.arange(200) + 0.5) * size; far = 200 * size          # voxels of 1 cm, so that the grid does not blur the result
+# voxels of 1 cm, so that the grid does not blur the result
+size = 0.01
+depth = (np.arange(200) + 0.5) * size
+far = 200 * size
 
 def fused_thickness(T, trunc, a=0.8):
     D, W = np.zeros(200), np.zeros(200)
-    add(D, W, ramp(depth, a, trunc)); add(D, W, ramp(far - depth, far - a - T, trunc))
+    add(D, W, ramp(depth, a, trunc))
+    add(D, W, ramp(far - depth, far - a - T, trunc))
     front = crossing(depth, D, W)
-    back = far - crossing(depth, D[::-1].copy(), W[::-1].copy())              # the back is a front, seen from the other end
+    # the back is a front, seen from the other end
+    back = far - crossing(depth, D[::-1].copy(), W[::-1].copy())
     return back[0] - front[0] if len(front) and len(back) else np.nan
 
 for T in (0.02, 0.05, 0.10, 0.15, 0.20, 0.30):
-    print(f"wall {100 * T:3.0f} cm: band 5 cm gives {100 * fused_thickness(T, 0.05):5.1f}, on paper {100 * max(T, 0.10 - T):5.1f};"
-          f"   band 15 cm gives {100 * fused_thickness(T, 0.15):5.1f}, on paper {100 * max(T, 0.30 - T):5.1f}")
+    print(
+        f"wall {100 * T:3.0f} cm: band 5 cm gives"
+        f" {100 * fused_thickness(T, 0.05):5.1f}, on paper"
+        f" {100 * max(T, 0.10 - T):5.1f};   band 15 cm gives"
+        f" {100 * fused_thickness(T, 0.15):5.1f}, on paper"
+        f" {100 * max(T, 0.30 - T):5.1f}"
+    )
 ```
 
 Paper and program agree to about a voxel. Read the last column from the bottom up. A wall of 30 cm keeps its thickness. A partition of 10 cm doubles. A board of 2 cm becomes 27 cm thick, thicker than the wall, and the thinner it is the thicker it gets. Seen from one side only, none of this happens, so the same railing can be right in a map of the first walk past it and wrong after the second. More data made it worse.
 
-This is a property of the average and not of the voxel size. The voxels here are 1 cm wide.
+@curless1996volumetric [sec. 7] name the thickening of thin surfaces among the limits of their method. It is a property of the average and not of the voxel size. The voxels here are 1 cm wide.
 
 ## Too narrow: readings fall out {#too-narrow-readings-fall-out}
 
 The band also has to hold the noise. A voxel just behind the wall is dropped by every reading that falls short of it by more than $\tau$. The readings that remain are the long ones, and their mean is too far away. Send readings with an error of 2 cm through bands of different width:
 
 ```{python}
-truth, sigma = 0.8, 0.02; readings = truth + np.random.default_rng(3).normal(0, sigma, 4000)
-print("band (cm)   surface off by (mm)   weight just behind the wall, share of the readings")
+truth, sigma = 0.8, 0.02
+readings = truth + np.random.default_rng(3).normal(0, sigma, 4000)
+print(
+    "band (cm)   surface off by (mm)   weight just behind the wall, share of the"
+    " readings"
+)
 for trunc in (0.01, 0.02, 0.03, 0.04, 0.06, 0.10, 0.15):
     D, W = np.zeros(200), np.zeros(200)
     for r in readings:
         add(D, W, ramp(depth, r, trunc))
     z = crossing(depth, D, W)
-    print(f"{100 * trunc:7.0f}   {1000 * (z[0] - truth) if len(z) else np.nan:17.2f}   {W[80] / len(readings):20.2f}")
+    print(
+        f"{100 * trunc:7.0f}   {1000 * (z[0] - truth) if len(z) else np.nan:17.2f}  "
+        f" {W[80] / len(readings):20.2f}"
+    )
 print(f"the mean of the readings is off by {1000 * (readings.mean() - truth):.2f} mm")
 ```
 
 At three standard deviations, 6 cm, the band costs a tenth of a millimetre. At two it costs 1.2 mm, at one 9 mm, and a band of half a standard deviation puts the wall 24 mm too far away. The last column shows the cause. When a tenth of the readings no longer reach the voxel behind the wall, it is the short tenth that is missing.
 
-So the band is squeezed from both sides: wider than about three standard deviations of the noise, thinner than the thinnest wall you want to keep. For this sensor the noise is about 1.2 cm (Chapter 6), errors of the pose add to it, and the course uses 15 cm, three voxels. That is safe for the noise and pays with every thin object seen from both sides. Curless and Levoy describe the same squeeze for the weight behind the surface: it "should persist far enough behind the surface to ensure that all distance ramps will contribute in the vicinity of the final zero crossing" (1996, Sect. 3), and no further.
+So the band is squeezed from both sides: wider than about three standard deviations of the noise, thinner than the thinnest wall you want to keep. For this sensor the noise is about 1.2 cm (Chapter 6), errors of the pose add to it, and the course uses 15 cm, three voxels. That is safe for the noise and pays with every thin object seen from both sides. @curless1996volumetric [sec. 3] describe the same squeeze for the weight behind the surface: it "should persist far enough behind the surface to ensure that all distance ramps will contribute in the vicinity of the final zero crossing", but "should also be as narrow as possible to avoid influencing surfaces on the other side".
 
 ## Weights {#weights}
 
-`add` takes a weight, and so far it was always 1. If some readings are better than others, they should count more, and Section 18.4 finds how much more. Curless and Levoy weight by the cosine of the angle between beam and surface, because grazing readings are the least reliable. Chapter 2 tried that on a sphere: it passed its test with 10 cm voxels and not with 20. VDBFusion lets the user supply a function (Vizzo et al., 2022, Sect. 4.4). The lab of this chapter uses 1, so each voxel holds a plain mean.
+`add` takes a weight, and so far it was always 1. If some readings are better than others, they should count more, and Section 18.4 finds how much more. For their triangulation scanner, @curless1996volumetric weight by the cosine of the angle between the beam and the surface normal, because readings at grazing angles are less certain (sec. 3). Chapter 2 tried that on a sphere: it passed its test with 10 cm voxels and not with 20. VDBFusion lets the user supply a function [@vizzo2022vdbfusion, sec. 4.4]. The lab of this chapter uses 1, so each voxel holds a plain mean.

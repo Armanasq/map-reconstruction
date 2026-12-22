@@ -25,10 +25,13 @@ from scipy.spatial import cKDTree
 from scipy.spatial.transform import Rotation
 from recon3d import spires as SP
 from recon3d.cloud import thin
-from recon3d.register import kabsch, transform, difference, normals, plane_system, exp      # written in 27.1 and 27.2
+
+# written in 27.1 and 27.2
+from recon3d.register import kabsch, transform, difference, normals, plane_system, exp
 
 ts, T_ref = SP.tum(SP.seq_dir("kb04") / "processed/trajectory/gt-tum.txt")
-sweeps = SP.Sweeps("kb04"); i = len(sweeps) // 2
+sweeps = SP.Sweeps("kb04")
+i = len(sweeps) // 2
 
 def cloud(k):
     P, G = SP.sweep_in_lidar_frame(sweeps, k, ts, T_ref)
@@ -46,24 +49,37 @@ What does a caller need? An odometry calls this ten times a second and has to de
 ```{python}
 @dataclass
 class Fit:
-    T: np.ndarray               # 4 x 4, target from source
-    rms: float                  # m, over the matched points
-    overlap: float              # share of the source points with a partner
-    weakest: float              # smallest eigenvalue of the translation information, 0 to 1/3
-    direction: np.ndarray       # the direction it belongs to, target frame
+    T: np.ndarray  # 4 x 4, target from source
+    rms: float  # m, over the matched points
+    overlap: float  # share of the source points with a partner
+    # smallest eigenvalue of the translation information, 0 to 1/3
+    weakest: float
+    direction: np.ndarray  # the direction it belongs to, target frame
     iterations: int
     converged: bool
 
-def icp(source, target, guess=None, max_distance=1.0, iterations=60, tolerance=1e-6, target_normals=None):
-    T = np.eye(4) if guess is None else np.array(guess, float)                       # <1>
+def icp(
+    source,
+    target,
+    guess=None,
+    max_distance=1.0,
+    iterations=60,
+    tolerance=1e-6,
+    target_normals=None,
+):
+    T = np.eye(4) if guess is None else np.array(guess, float)  # <1>
     N = normals(target) if target_normals is None else target_normals
     tree, converged = cKDTree(target), False
 
-    def match(T):                                                                    # <2>
+    def match(T):  # <2>
         S = transform(T, source)
-        d, j = tree.query(S, distance_upper_bound=max_distance); ok = np.isfinite(d)
-        if ok.sum() < 6:                                                             # <3>
-            raise ValueError(f"only {ok.sum()} points have a partner within {max_distance} m: the guess is too far off")
+        d, j = tree.query(S, distance_upper_bound=max_distance)
+        ok = np.isfinite(d)
+        if ok.sum() < 6:  # <3>
+            raise ValueError(
+                f"only {ok.sum()} points have a partner within {max_distance} m: the"
+                " guess is too far off"
+            )
         return S[ok], target[j[ok]], N[j[ok]], ok.mean()
 
     for it in range(1, iterations + 1):
@@ -72,12 +88,21 @@ def icp(source, target, guess=None, max_distance=1.0, iterations=60, tolerance=1
         x = np.linalg.solve(A.T @ A, -A.T @ r)
         T = exp(x) @ T
         if np.linalg.norm(x[:3]) + np.linalg.norm(x[3:]) < tolerance:
-            converged = True; break
+            converged = True
+            break
 
-    S, Q, Nq, overlap = match(T)                                                     # <4>
+    S, Q, Nq, overlap = match(T)  # <4>
     r, _ = plane_system(S, Q, Nq)
     size, axis = np.linalg.eigh(Nq.T @ Nq / len(Nq))
-    return Fit(T, float(np.sqrt(np.mean(r ** 2))), float(overlap), float(size[0]), axis[:, 0], it, converged)
+    return Fit(
+        T,
+        float(np.sqrt(np.mean(r**2))),
+        float(overlap),
+        float(size[0]),
+        axis[:, 0],
+        it,
+        converged,
+    )
 ```
 1. A copy. Without `np.array`, a later in-place change would alter the caller's guess
 2. Matching is needed inside the loop and once after it. A function inside the function keeps the two from drifting apart
@@ -85,14 +110,24 @@ def icp(source, target, guess=None, max_distance=1.0, iterations=60, tolerance=1
 4. The evidence is measured at the final pose
 
 ```{python}
-source, G_s = cloud(i); target, G_t = cloud(i + 10); T_true = np.linalg.inv(G_t) @ G_s
+source, G_s = cloud(i)
+target, G_t = cloud(i + 10)
+T_true = np.linalg.inv(G_t) @ G_s
 fit = icp(source, target)
-print(f"{fit.iterations} iterations, converged {fit.converged}; RMS {fit.rms * 100:.1f} cm, overlap {fit.overlap:.0%}, weakest {fit.weakest:.2f}")
+print(
+    f"{fit.iterations} iterations, converged {fit.converged}; RMS {fit.rms * 100:.1f}"
+    f" cm, overlap {fit.overlap:.0%}, weakest {fit.weakest:.2f}"
+)
 print("from the reference: %.3f m, %.2f deg" % difference(T_true, fit.T))
 
 import recon3d.register as course
+
 f2 = course.icp(source, target)
-print("same as the course's recon3d/register.py:", np.abs(fit.T - f2.T).max() < 1e-12, abs(fit.weakest - f2.weakest) < 1e-12)
+print(
+    "same as the course's recon3d/register.py:",
+    np.abs(fit.T - f2.T).max() < 1e-12,
+    abs(fit.weakest - f2.weakest) < 1e-12,
+)
 ```
 
 The identity was the guess, 1.25 m and 6.5° from the answer. These are Section 27.3's numbers for the good case. If yours differ in the third digit, check first that `thin` uses 0.2 m and `normals` 20 neighbours.
@@ -103,37 +138,62 @@ A comparison with the course's code shows that two programs agree. These tests c
 
 ```{python}
 def room(n=6000, seed=0):
-    """Points on the floor and three walls of a 10 x 8 x 3 m room, sensor inside it at the origin."""
-    g = np.random.default_rng(seed); u, k = g.random((n, 2)), g.integers(0, 4, n)
-    faces = [np.c_[10 * u[:, 0], 8 * u[:, 1], 0 * u[:, 0]], np.c_[0 * u[:, 0], 8 * u[:, 0], 3 * u[:, 1]],
-             np.c_[10 * u[:, 0], 0 * u[:, 0], 3 * u[:, 1]], np.c_[10 * u[:, 0], 8 + 0 * u[:, 0], 3 * u[:, 1]]]
+    """Points on the floor and three walls of a 10 x 8 x 3 m room, sensor inside it at
+    the origin."""
+    g = np.random.default_rng(seed)
+    u, k = g.random((n, 2)), g.integers(0, 4, n)
+    faces = [
+        np.c_[10 * u[:, 0], 8 * u[:, 1], 0 * u[:, 0]],
+        np.c_[0 * u[:, 0], 8 * u[:, 0], 3 * u[:, 1]],
+        np.c_[10 * u[:, 0], 0 * u[:, 0], 3 * u[:, 1]],
+        np.c_[10 * u[:, 0], 8 + 0 * u[:, 0], 3 * u[:, 1]],
+    ]
     return np.choose(k[:, None], faces) - [5, 4, 1]
 
-move = exp(np.r_[np.radians(3) * np.array([.3, .2, .93]) / np.linalg.norm([.3, .2, .93]), .24, -.15, .1])     # 0.3 m, 3 deg
+# 0.3 m, 3 deg
+move = exp(
+    np.r_[
+        np.radians(3) * np.array([0.3, 0.2, 0.93]) / np.linalg.norm([0.3, 0.2, 0.93]),
+        0.24,
+        -0.15,
+        0.1,
+    ]
+)
 
 def test_recovers_a_known_motion():
-    rng = np.random.default_rng(27); P = room()
-    moved_back = transform(np.linalg.inv(move), P)                                                            # <1>
-    f = icp(moved_back + rng.normal(0, .01, P.shape), P + rng.normal(0, .01, P.shape))
+    rng = np.random.default_rng(27)
+    P = room()
+    moved_back = transform(np.linalg.inv(move), P)  # <1>
+    f = icp(moved_back + rng.normal(0, 0.01, P.shape), P + rng.normal(0, 0.01, P.shape))
     metres, degrees = difference(move, f.T)
     assert f.converged and metres < 0.005 and degrees < 0.05, (metres, degrees)
 
 def test_flat_ground_reports_that_it_can_slide():
-    P = room(); ground = P[P[:, 2] < -0.99]
-    N = np.tile([0.0, 0.0, 1.0], (len(ground), 1)) + np.random.default_rng(1).normal(0, 1e-3, (len(ground), 3))   # <2>
+    P = room()
+    ground = P[P[:, 2] < -0.99]
+    N = np.tile([0.0, 0.0, 1.0], (len(ground), 1)) + np.random.default_rng(1).normal(
+        0, 1e-3, (len(ground), 3)
+    )  # <2>
     f = icp(ground, ground, target_normals=N / np.linalg.norm(N, axis=1, keepdims=True))
     assert f.weakest < 1e-3 and abs(f.direction[2]) < 0.05, (f.weakest, f.direction)
 
 def test_refuses_a_guess_that_matches_nothing():
-    far = np.eye(4); far[0, 3] = 100.0
+    far = np.eye(4)
+    far[0, 3] = 100.0
     try:
         icp(room(), room(), far)
     except ValueError as e:
-        assert "too far off" in str(e); return
+        assert "too far off" in str(e)
+        return
     raise AssertionError("returned a pose from nothing")
 
-for test in (test_recovers_a_known_motion, test_flat_ground_reports_that_it_can_slide, test_refuses_a_guess_that_matches_nothing):
-    test(); print("passed:", test.__name__)
+for test in (
+    test_recovers_a_known_motion,
+    test_flat_ground_reports_that_it_can_slide,
+    test_refuses_a_guess_that_matches_nothing,
+):
+    test()
+    print("passed:", test.__name__)
 ```
 1. The source is made from the target with a motion we choose, so the true answer is known exactly. Noise is added to both, independently. Without noise the test would pass for reasons that never occur in practice
 2. Normals of a perfect plane are all identical and make $A^\top A$ singular, so `solve` would raise an error. A milliradian of scatter is still a flat ground, and closer to what real normals look like
@@ -142,23 +202,40 @@ One of these can mislead you. A program with a wrong Jacobian may still pass the
 
 ## Step 3. Against an implementation you did not write {#ch27-step-known}
 
-Open3D's point-to-plane ICP was written by other people in another language. Give both the same clouds, the same normals and the same limits:
+The point-to-plane ICP of Open3D [@zhou2018open3d] was written by other people in another language. Give both the same clouds, the same normals and the same limits:
 
 ```{python}
 import open3d as o3d
+
 reg = o3d.pipelines.registration
 
 def open3d_icp(source, target, N, guess, max_distance=1.0):
-    s, t = (o3d.geometry.PointCloud(o3d.utility.Vector3dVector(P)) for P in (source, target))
+    s, t = (
+        o3d.geometry.PointCloud(o3d.utility.Vector3dVector(P)) for P in (source, target)
+    )
     t.normals = o3d.utility.Vector3dVector(N)
-    return reg.registration_icp(s, t, max_distance, guess, reg.TransformationEstimationPointToPlane(),
-                                reg.ICPConvergenceCriteria(relative_fitness=1e-9, relative_rmse=1e-9, max_iteration=200))      # <1>
+    return reg.registration_icp(
+        s,
+        t,
+        max_distance,
+        guess,
+        reg.TransformationEstimationPointToPlane(),
+        reg.ICPConvergenceCriteria(
+            relative_fitness=1e-9, relative_rmse=1e-9, max_iteration=200
+        ),
+    )  # <1>
 
 theirs = open3d_icp(source, target, normals(target), np.eye(4))
-print("yours and Open3D's differ by %.1e m, %.1e deg" % difference(fit.T, theirs.transformation))
-print(f"their 'fitness' {theirs.fitness:.4f}, your overlap {fit.overlap:.4f}; their 'inlier_rmse' {theirs.inlier_rmse * 100:.1f} cm, your RMS {fit.rms * 100:.1f} cm")
+print(
+    "yours and Open3D's differ by %.1e m, %.1e deg"
+    % difference(fit.T, theirs.transformation)
+)
+print(
+    f"their 'fitness' {theirs.fitness:.4f}, your overlap {fit.overlap:.4f}; their"
+    f" 'inlier_rmse' {theirs.inlier_rmse * 100:.1f} cm, your RMS {fit.rms * 100:.1f} cm"
+)
 ```
-1. Open3D stops when fitness and RMSE change by less than these fractions. Its default of $10^{-6}$ is looser than your tolerance on the step, so tighten it or the comparison measures the stopping rules
+1. Open3D stops when fitness and RMSE change by less than these fractions. Its default of $10^{-6}$ [@open3d-docs] is looser than your tolerance on the step, so tighten it or the comparison measures the stopping rules
 
 The poses agree to the last digits of double precision: with the same normals, limit and stopping rule, both programs solve the same equations. The reported errors do not agree at all, 32.0 cm against 7.2 cm, for one and the same pose. Open3D's `inlier_rmse` is the distance to the partner point even when the cost being minimised is the distance to its plane. Read a library's definition of a number before comparing it with yours.
 
@@ -187,17 +264,41 @@ for a in np.linspace(200, len(sweeps) - 400, 30).astype(int):
         except ValueError:
             continue
         m, deg = difference(truth, f.T)
-        table.append((gap / 10, difference(truth, np.eye(4))[0], m, deg, f.rms, f.overlap, f.weakest, accept(f), m < 0.10 and deg < 1))
+        table.append((
+            gap / 10,
+            difference(truth, np.eye(4))[0],
+            m,
+            deg,
+            f.rms,
+            f.overlap,
+            f.weakest,
+            accept(f),
+            m < 0.10 and deg < 1,
+        ))
 table = np.array(table)
 right, passed = table[:, 8] == 1, table[:, 7] == 1
 print("gap   guess off by (median)   right    accepted")
 for g in (1, 3, 10):
-    k = table[:, 0] == g; print(f"{g:3.0f} s {np.median(table[k, 1]):12.2f} m {right[k].sum():13d}/{k.sum()} {passed[k].sum():8d}/{k.sum()}")
-print(f"\nright and accepted {np.sum(right & passed)},  right but refused {np.sum(right & ~passed)}")
-print(f"wrong and refused  {np.sum(~right & ~passed)},  wrong but accepted {np.sum(~right & passed)}")
+    k = table[:, 0] == g
+    print(
+        f"{g:3.0f} s {np.median(table[k, 1]):12.2f} m {right[k].sum():13d}/{k.sum()}"
+        f" {passed[k].sum():8d}/{k.sum()}"
+    )
+print(
+    f"\nright and accepted {np.sum(right & passed)},  right but refused"
+    f" {np.sum(right & ~passed)}"
+)
+print(
+    f"wrong and refused  {np.sum(~right & ~passed)},  wrong but accepted"
+    f" {np.sum(~right & passed)}"
+)
 print("\nthe disagreements between rule and truth:")
 for g, start, m, deg, rms, over, weak, acc, ok in table[right != passed]:
-    print(f"  {g:2.0f} s  {'accepted' if acc else 'refused '}  true error {m:5.2f} m {deg:6.2f} deg   RMS {rms * 100:4.1f} cm  matched {over:.0%}  weakest {weak:.3f}")
+    print(
+        f"  {g:2.0f} s  {'accepted' if acc else 'refused '}  true error {m:5.2f} m"
+        f" {deg:6.2f} deg   RMS {rms * 100:4.1f} cm  matched {over:.0%}  weakest"
+        f" {weak:.3f}"
+    )
 ```
 
 ```{python}
@@ -205,10 +306,19 @@ for g, start, m, deg, rms, over, weak, acc, ok in table[right != passed]:
 #| fig-cap: "All registrations of Step 4. Left: residual against true error; right: matched share against true error. Blue circles are right (within 10 cm and 1°), orange crosses are wrong. The dashed line is the rule's 70 %."
 #| fig-alt: "Two scatter plots with true error on a logarithmic horizontal axis. In the left plot the residuals of right and wrong registrations overlap. In the right plot almost all right ones lie above the 70 percent line and the wrong ones spread below it."
 fig, ax = plt.subplots(1, 2, figsize=(9, 3.6))
-for k, c, mk, name in ((right, "#257de0", "o", "right"), (~right, "#d9541e", "x", "wrong")):
-    ax[0].plot(table[k, 2], table[k, 4] * 100, mk, color=c, ms=5, label=name); ax[1].plot(table[k, 2], table[k, 5] * 100, mk, color=c, ms=5)
-ax[1].axhline(70, ls="--", lw=1, color="#4a4741"); ax[0].set_ylabel("residual RMS (cm)"); ax[1].set_ylabel("matched share (%)"); ax[0].legend()
-[(a.set_xscale("log"), a.set_xlabel("true error (m)")) for a in ax]; plt.tight_layout(); plt.show()
+for k, c, mk, name in (
+    (right, "#257de0", "o", "right"),
+    (~right, "#d9541e", "x", "wrong"),
+):
+    ax[0].plot(table[k, 2], table[k, 4] * 100, mk, color=c, ms=5, label=name)
+    ax[1].plot(table[k, 2], table[k, 5] * 100, mk, color=c, ms=5)
+ax[1].axhline(70, ls="--", lw=1, color="#4a4741")
+ax[0].set_ylabel("residual RMS (cm)")
+ax[1].set_ylabel("matched share (%)")
+ax[0].legend()
+[(a.set_xscale("log"), a.set_xlabel("true error (m)")) for a in ax]
+plt.tight_layout()
+plt.show()
 ```
 
 With a guess a second old, ICP is right 29 times in 30. After three seconds it is right about half the time, after ten seconds once. The rule agrees with the truth in 84 of the 90 cases. The six disagreements are worth more than the 84, and they come in two kinds.
@@ -221,14 +331,15 @@ It is tempting to raise the thresholds until the three disappear. That would be 
 
 ## Step 5. Your turn: people walk through sweeps {#ch27-step-huber}
 
-Least squares gives a point 30 cm from its plane 900 times the pull of one at 1 cm. In a courtyard with people in it, such points exist. Section 3.5 gave the remedy: the Huber weight, 1 for residuals up to a size $k$ and $k/|r|$ beyond it, so that a far point pulls no harder than one at distance $k$. In the normal equations of [Section 27.2](27-02-iterating-icp-and-its-variants.qmd#ch27-p2l) each row and residual is then weighted: $A^\top W A\,\mathbf x = -A^\top W\,\mathbf r$.
+Least squares gives a point 30 cm from its plane 900 times the pull of one at 1 cm. In a courtyard with people in it, such points exist. Section 3.5 gave the remedy: the weight of Huber's estimator [@huber1964robust], 1 for residuals up to a size $k$ and $k/|r|$ beyond it, so that a far point pulls no harder than one at distance $k$. In the normal equations of [Section 27.2](27-02-iterating-icp-and-its-variants.qmd#ch27-p2l) each row and residual is then weighted: $A^\top W A\,\mathbf x = -A^\top W\,\mathbf r$.
 
 Write `icp_huber` with $k = 5$ cm. Then predict two things before running it on the pair of Step 1. Will the RMS residual that `Fit` reports go up or down? Will the pose move by more than a centimetre?
 
 ```python
 def huber_step(r, A, k=0.05):
-    w = ...                                  # gap 1: (n,), 1 inside k, k/|r| outside
-    x = ...                                  # gap 2: the weighted normal equations. A * w[:, None] scales the rows
+    w = ...  # gap 1: (n,), 1 inside k, k/|r| outside
+    # gap 2: the weighted normal equations. A * w[:, None] scales the rows
+    x = ...
     return x
 ```
 
@@ -243,17 +354,27 @@ def huber_step(r, A, k=0.05):
 def icp_steps(source, target, T, step, iterations=100, max_distance=1.0):
     N, tree = normals(target), cKDTree(target)
     for _ in range(iterations):
-        S = transform(T, source); d, j = tree.query(S, distance_upper_bound=max_distance); ok = np.isfinite(d)
-        r, A = plane_system(S[ok], target[j[ok]], N[j[ok]]); x = step(r, A); T = exp(x) @ T
+        S = transform(T, source)
+        d, j = tree.query(S, distance_upper_bound=max_distance)
+        ok = np.isfinite(d)
+        r, A = plane_system(S[ok], target[j[ok]], N[j[ok]])
+        x = step(r, A)
+        T = exp(x) @ T
         if np.linalg.norm(x) < 1e-6:
             break
-    S = transform(T, source); d, j = tree.query(S, distance_upper_bound=max_distance); ok = np.isfinite(d)
+    S = transform(T, source)
+    d, j = tree.query(S, distance_upper_bound=max_distance)
+    ok = np.isfinite(d)
     return T, plane_system(S[ok], target[j[ok]], N[j[ok]])[0]
 
 plain = lambda r, A: np.linalg.solve(A.T @ A, -A.T @ r)
 for name, step in (("least squares", plain), ("Huber, 5 cm", huber_step)):
     T, r = icp_steps(source, target, np.eye(4), step)
-    print(f"{name:14s} RMS {np.sqrt(np.mean(r ** 2)) * 100:.2f} cm, median |r| {np.median(np.abs(r)) * 100:.2f} cm; from the reference %.3f m, %.3f deg" % difference(T_true, T))
+    print(
+        f"{name:14s} RMS {np.sqrt(np.mean(r ** 2)) * 100:.2f} cm, median |r|"
+        f" {np.median(np.abs(r)) * 100:.2f} cm; from the reference %.3f m, %.3f deg"
+        % difference(T_true, T)
+    )
     ends = T if name.startswith("least") else (ends, T)
 print("the two poses differ by %.4f m, %.3f deg" % difference(*ends))
 ```
@@ -263,12 +384,17 @@ Neither number moves much. The RMS stays at 7.17 cm, since `Fit` reports the pla
 
 ## Step 6. No guess at all {#ch27-step-global}
 
-FPFH describes each point by a histogram of the angles between its normal and its neighbours' normals (Rusu et al. 2009). Matching descriptors gives candidate pairs, most of them wrong; RANSAC draws three pairs at a time, solves for the motion with `kabsch`, and keeps the motion most pairs agree with. Then ICP refines. The descriptor is Open3D's; the matching and the RANSAC are written here, because Open3D 0.20's RANSAC does not give the same answer twice even with its seed set (the lab's History), and a result that changes between runs cannot be checked.
+FPFH describes each point by a histogram of the angles between its normal and its neighbours' normals [@rusu2009fast]. Matching descriptors gives candidate pairs, most of them wrong; RANSAC [@fischler1981random] draws three pairs at a time, solves for the motion with `kabsch`, and keeps the motion most pairs agree with. Then ICP refines. The descriptor is Open3D's; the matching and the RANSAC are written here, because Open3D 0.20's RANSAC does not give the same answer twice even with its seed set (the lab's History), and a result that changes between runs cannot be checked.
 
 ```{python}
-from labs.ch27 import register as RG                                        # the published lab, for the cross-check only
+# the published lab, for the cross-check only
+from labs.ch27 import register as RG
+
 RG._init()
-Sc, Tc = RG.cloud(SP.sweep_in_lidar_frame(sweeps, i, ts, T_ref)[0], 0.2), RG.cloud(SP.sweep_in_lidar_frame(sweeps, i + 10, ts, T_ref)[0], 0.2)      # Open3D clouds
+# Open3D clouds
+Sc, Tc = RG.cloud(SP.sweep_in_lidar_frame(sweeps, i, ts, T_ref)[0], 0.2), RG.cloud(
+    SP.sweep_in_lidar_frame(sweeps, i + 10, ts, T_ref)[0], 0.2
+)
 Tref, Tk, base = T_true, move, fit.T
 err = difference
 ```
@@ -280,19 +406,28 @@ VOX_G = 0.5
 
 def features(c):
     d = c.voxel_down_sample(VOX_G)
-    d.estimate_normals(o3d.geometry.KDTreeSearchParamHybrid(radius=1.0, max_nn=30))                       # <1>
-    f = reg.compute_fpfh_feature(d, o3d.geometry.KDTreeSearchParamHybrid(radius=5 * VOX_G, max_nn=100))   # <2>
-    return np.asarray(d.points), np.asarray(f.data).T                                                     # <3>
+    d.estimate_normals(
+        o3d.geometry.KDTreeSearchParamHybrid(radius=1.0, max_nn=30)
+    )  # <1>
+    f = reg.compute_fpfh_feature(
+        d, o3d.geometry.KDTreeSearchParamHybrid(radius=5 * VOX_G, max_nn=100)
+    )  # <2>
+    return np.asarray(d.points), np.asarray(f.data).T  # <3>
 
 def mutual_pairs(fs, ft):
-    a_ = cKDTree(ft).query(fs, workers=-1)[1]; b_ = cKDTree(fs).query(ft, workers=-1)[1]
-    i_ = np.nonzero(b_[a_] == np.arange(len(a_)))[0]                                                      # <4>
+    a_ = cKDTree(ft).query(fs, workers=-1)[1]
+    b_ = cKDTree(fs).query(ft, workers=-1)[1]
+    i_ = np.nonzero(b_[a_] == np.arange(len(a_)))[0]  # <4>
     return i_, a_[i_]
 
 (ps_, fs_), (pt_, ft_) = features(Sc), features(Tc)
 ia, ib = mutual_pairs(fs_, ft_)
 good = np.linalg.norm(ps_[ia] @ Tref[:3, :3].T + Tref[:3, 3] - pt_[ib], axis=1) < 0.75
-print(f"{len(ps_):,} and {len(pt_):,} points at 0.5 m, 33 numbers each; {len(ia)} mutual pairs, of which {good.sum()} ({good.mean():.0%}) agree with the reference within 0.75 m")
+print(
+    f"{len(ps_):,} and {len(pt_):,} points at 0.5 m, 33 numbers each; {len(ia)} mutual"
+    f" pairs, of which {good.sum()} ({good.mean():.0%}) agree with the reference within"
+    " 0.75 m"
+)
 ```
 1. New normals at the coarser spacing, from up to 30 neighbours within 1 m
 2. The histogram radius, 2.5 m, is five voxels: enough neighbours (up to 100) for a histogram that says something about the shape
@@ -302,37 +437,52 @@ print(f"{len(ps_):,} and {len(pt_):,} points at 0.5 m, 33 numbers each; {len(ia)
 RANSAC needs Kabsch for many triples at once. Your `kabsch` of Section 27.1 takes one set of points; the same algebra works on a stack of sets, with the SVD and the determinant applied along the last two axes:
 
 ```{python}
-def kabsch_batch(P, Q):                                                     # P, Q: (batch, n, 3)
+# P, Q: (batch, n, 3)
+def kabsch_batch(P, Q):
     p_, q_ = P.mean(1, keepdims=True), Q.mean(1, keepdims=True)
     U, _, Vt = np.linalg.svd(np.swapaxes(P - p_, 1, 2) @ (Q - q_))
     V_, Ut = np.swapaxes(Vt, 1, 2), np.swapaxes(U, 1, 2)
-    D = np.zeros(U.shape); D[:, 0, 0] = D[:, 1, 1] = 1; D[:, 2, 2] = np.sign(np.linalg.det(V_ @ Ut))
+    D = np.zeros(U.shape)
+    D[:, 0, 0] = D[:, 1, 1] = 1
+    D[:, 2, 2] = np.sign(np.linalg.det(V_ @ Ut))
     R = V_ @ D @ Ut
     return R, q_[:, 0] - np.einsum("bij,bj->bi", R, p_[:, 0])
 
-Pb = np.random.default_rng(1).normal(size=(4, 3, 3)); Qb = Pb @ Tk[:3, :3].T + Tk[:3, 3]
-R1 = kabsch(Pb[2], Qb[2])[:3, :3]; Rb, tb_ = kabsch_batch(Pb, Qb)
-print(f"batch vs one at a time: {np.abs(Rb[2] - R1).max():.1e}; recovers the known motion: {np.abs(Rb - Tk[:3, :3]).max():.1e}")
+Pb = np.random.default_rng(1).normal(size=(4, 3, 3))
+Qb = Pb @ Tk[:3, :3].T + Tk[:3, 3]
+R1 = kabsch(Pb[2], Qb[2])[:3, :3]
+Rb, tb_ = kabsch_batch(Pb, Qb)
+print(
+    f"batch vs one at a time: {np.abs(Rb[2] - R1).max():.1e}; recovers the known"
+    f" motion: {np.abs(Rb - Tk[:3, :3]).max():.1e}"
+)
 ```
 
-The RANSAC loop. Each of 100,000 hypotheses comes from three random pairs. Before Kabsch, a cheap test throws most bad triples away: a rigid motion keeps distances, so the three edge lengths of the source triangle must match those of the target triangle (ratio at least 0.9, Open3D's `CorrespondenceCheckerBasedOnEdgeLength`). A hypothesis is scored by how many pairs it brings within 0.75 m (1.5 voxels); the best is refitted on all of its inliers.
+The RANSAC loop. Each of 100,000 hypotheses comes from three random pairs. Before Kabsch, a cheap test throws most bad triples away: a rigid motion keeps distances, so the three edge lengths of the source triangle must match those of the target triangle (ratio at least 0.9, as in Open3D's `CorrespondenceCheckerBasedOnEdgeLength`). A hypothesis is scored by how many pairs it brings within 0.75 m (1.5 voxels); the best is refitted on all of its inliers.
 
 ```{python}
 def ransac(P, Q, seed=2701, iters=100000, batch=5000, th=1.5 * VOX_G):
-    rng_ = np.random.default_rng(seed); best, bestn = None, -1
-    for _ in range(iters // batch):                                                                       # <1>
-        k_ = rng_.integers(0, len(P), (batch, 3)); A, B = P[k_], Q[k_]
-        ea = np.linalg.norm(A - A[:, [1, 2, 0]], axis=2); eb = np.linalg.norm(B - B[:, [1, 2, 0]], axis=2)   # <2>
-        ok = np.all(np.minimum(ea, eb) >= 0.9 * np.maximum(ea, eb), axis=1) & (ea.min(1) > 1e-6)           # <3>
+    rng_ = np.random.default_rng(seed)
+    best, bestn = None, -1
+    for _ in range(iters // batch):  # <1>
+        k_ = rng_.integers(0, len(P), (batch, 3))
+        A, B = P[k_], Q[k_]
+        ea = np.linalg.norm(A - A[:, [1, 2, 0]], axis=2)
+        eb = np.linalg.norm(B - B[:, [1, 2, 0]], axis=2)  # <2>
+        ok = np.all(np.minimum(ea, eb) >= 0.9 * np.maximum(ea, eb), axis=1) & (
+            ea.min(1) > 1e-6
+        )  # <3>
         if not ok.any():
             continue
         R, t_ = kabsch_batch(A[ok], B[ok])
-        r = np.einsum("bij,nj->bni", R, P) + t_[:, None] - Q[None]                                         # <4>
-        n = (np.einsum("bni,bni->bn", r, r) < th * th).sum(1); j = int(np.argmax(n))
+        r = np.einsum("bij,nj->bni", R, P) + t_[:, None] - Q[None]  # <4>
+        n = (np.einsum("bni,bni->bn", r, r) < th * th).sum(1)
+        j = int(np.argmax(n))
         if n[j] > bestn:
             bestn, best = int(n[j]), (R[j], t_[j])
-    R, t_ = best; inl = np.linalg.norm(P @ R.T + t_ - Q, axis=1) < th
-    return kabsch(P[inl], Q[inl]), int(inl.sum())                                                         # <5>
+    R, t_ = best
+    inl = np.linalg.norm(P @ R.T + t_ - Q, axis=1) < th
+    return kabsch(P[inl], Q[inl]), int(inl.sum())  # <5>
 ```
 1. 20 batches of 5,000 hypotheses: one Python iteration per batch, the rest in NumPy. A loop over 100,000 single hypotheses would spend most of its time in the interpreter
 2. The three edges of each triangle: point 0 to 1, 1 to 2, 2 to 0
@@ -343,10 +493,17 @@ def ransac(P, Q, seed=2701, iters=100000, batch=5000, th=1.5 * VOX_G):
 A known answer first: 300 pairs moved by Step 2's known motion, 60 % of them replaced by random points.
 
 ```{python}
-rng = np.random.default_rng(7); P0 = rng.uniform(-10, 10, (300, 3)); Q0 = P0 @ Tk[:3, :3].T + Tk[:3, 3]
-bad = rng.random(300) < 0.6; Q0[bad] = rng.uniform(-10, 10, (bad.sum(), 3))
+rng = np.random.default_rng(7)
+P0 = rng.uniform(-10, 10, (300, 3))
+Q0 = P0 @ Tk[:3, :3].T + Tk[:3, 3]
+bad = rng.random(300) < 0.6
+Q0[bad] = rng.uniform(-10, 10, (bad.sum(), 3))
 T0_, n0 = ransac(P0, Q0)
-print(f"{(~bad).sum()} true pairs of 300; RANSAC keeps {n0}; error against the known motion %.1e m, %.1e deg" % err(Tk, T0_))
+print(
+    f"{(~bad).sum()} true pairs of 300; RANSAC keeps {n0}; error against the known"
+    " motion %.1e m, %.1e deg"
+    % err(Tk, T0_)
+)
 ```
 
 Now the real pair, against the lab's `fpfh` with the same seed, and refined by ICP:
@@ -355,11 +512,18 @@ Now the real pair, against the lab's `fpfh` with the same seed, and refined by I
 t0 = time.time()
 Tg, n_in = ransac(ps_[ia], pt_[ib])
 t_g = time.time() - t0
-refined = icp(source, target, Tg); Tgr = refined.T
+refined = icp(source, target, Tg)
+Tgr = refined.T
 e_raw, e_ref = err(Tref, Tg), err(base, Tgr)
-print(f"yours vs the lab's fpfh: {np.abs(Tg - RG.fpfh(Sc, Tc)).max():.1e}; {n_in} inliers; {t_g:.1f} s")
+print(
+    f"yours vs the lab's fpfh: {np.abs(Tg - RG.fpfh(Sc, Tc)).max():.1e}; {n_in}"
+    f" inliers; {t_g:.1f} s"
+)
 print(f"FPFH + RANSAC: {e_raw[0] * 100:.1f} cm, {e_raw[1]:.2f} deg from the reference")
-print(f"after ICP: {e_ref[0] * 1000:.3f} mm, {e_ref[1]:.5f} deg from ICP's optimum started at the reference")
+print(
+    f"after ICP: {e_ref[0] * 1000:.3f} mm, {e_ref[1]:.5f} deg from ICP's optimum"
+    " started at the reference"
+)
 ```
 
 A fifth of the matches is right, and RANSAC finds the motion from them without any guess. The refinement then lands on the same optimum that ICP reached in Step 1 from the identity.
@@ -367,8 +531,13 @@ A fifth of the matches is right, and RANSAC finds the motion from them without a
 A seed makes a random result repeatable. It does not make it representative: this one draw could be a lucky or an unlucky one. So run the same search with ten seeds and look at the spread:
 
 ```{python}
-draws = np.array([difference(T_true, ransac(ps_[ia], pt_[ib], seed=s)[0]) for s in range(10)])
-print("coarse pose, ten seeds, distance from the reference (cm):", np.sort(draws[:, 0] * 100).round(1))
+draws = np.array(
+    [difference(T_true, ransac(ps_[ia], pt_[ib], seed=s)[0]) for s in range(10)]
+)
+print(
+    "coarse pose, ten seeds, distance from the reference (cm):",
+    np.sort(draws[:, 0] * 100).round(1),
+)
 print("rotation (deg):", np.sort(draws[:, 1]).round(2))
 ```
 

@@ -48,28 +48,38 @@ print(len(ground), "ground points")
 
 ## Step 2. Fit a plane by total least squares {#ch03-step-tls}
 
-Subtract the centroid; the plane's normal is the direction in which the points spread least, the last right singular vector of the centred points (Section 3.2).
+Subtract the centroid; the plane's normal is the direction in which the points spread least, the last right singular vector of the centred points [@szeliski2022computer, app. A.2.1], as Section 3.2 explains.
 
 ```{python}
 c = ground.mean(0)
 U, s, Vt = np.linalg.svd(ground - c, full_matrices=False)
-n = Vt[-1] * np.sign(Vt[-1, 2])               # point the normal up
-r = (ground - c) @ n                           # signed distances to the plane
+n = Vt[-1] * np.sign(Vt[-1, 2])  # point the normal up
+r = (ground - c) @ n  # signed distances to the plane
 print("normal", n.round(4))
 print(f"tilt from vertical {np.degrees(np.arccos(n[2])):.2f} deg")
 print(f"singular values {s.round(2)}")
-print(f"residual: std {r.std() * 1000:.1f} mm, "
-      f"median |r| {np.median(np.abs(r)) * 1000:.1f} mm")
+print(
+    f"residual: std {r.std() * 1000:.1f} mm, "
+    f"median |r| {np.median(np.abs(r)) * 1000:.1f} mm"
+)
 ```
 
 ```{python}
 #| label: fig-ch03-hands-resid
 #| fig-cap: "Distance of each ground point from the fitted plane, seen from above. The ground is not a plane at the centimetre level; residuals of a few centimetres follow the shape of the lawn and path."
 plt.figure(figsize=(5.5, 4.5))
-sc = plt.scatter(ground[:, 0] - c[0], ground[:, 1] - c[1], c=r * 100, s=2,
-                 cmap="coolwarm", vmin=-5, vmax=5)
+sc = plt.scatter(
+    ground[:, 0] - c[0],
+    ground[:, 1] - c[1],
+    c=r * 100,
+    s=2,
+    cmap="coolwarm",
+    vmin=-5,
+    vmax=5,
+)
 plt.colorbar(sc, label="residual (cm)")
-plt.gca().set(aspect="equal", xlabel="east (m)", ylabel="north (m)"); plt.show()
+plt.gca().set(aspect="equal", xlabel="east (m)", ylabel="north (m)")
+plt.show()
 ```
 
 The smallest singular value is small against the other two, so the points are nearly planar and the normal is well determined. If the two smallest were close, the patch would look like a line or a blob and its normal would be arbitrary.
@@ -82,7 +92,7 @@ $$
 \operatorname{var}(\hat\theta_u) \ge \frac{\sigma^2}{\sum_i (u_i - \bar u)^2},
 $$ {#eq-ch03-hands-crb}
 
-the Cramér-Rao bound of Section 3.3. Its consequence is practical: a long thin patch fixes the slope across its width badly, because the $w_i$ hardly spread. The question for this step is whether the SVD fit of Step 2 reaches the bound, and the way to answer it is a Monte Carlo experiment: simulate many noisy planes whose truth you know, fit each, and compare the spread of the fitted slopes with the bound.
+the Cramér-Rao bound of Section 3.3 [@barfoot2024state, sec. 2.1.10]. Its consequence is practical: a long thin patch fixes the slope across its width badly, because the $w_i$ hardly spread. The question for this step is whether the SVD fit of Step 2 reaches the bound, and the way to answer it is a Monte Carlo experiment: simulate many noisy planes whose truth you know, fit each, and compare the spread of the fitted slopes with the bound.
 
 The experiment is three functions. The first two are pure arithmetic, so test them on inputs small enough to do by hand.
 
@@ -92,10 +102,10 @@ The experiment is three functions. The first two are pure arithmetic, so test th
 
 ```{python}
 def bound(uw, sigma):
-    return sigma ** 2 / ((uw - uw.mean(0)) ** 2).sum(0)
+    return sigma**2 / ((uw - uw.mean(0)) ** 2).sum(0)
 
 def slopes(nrm, Rp):
-    local = Rp.T @ nrm                         # <1>
+    local = Rp.T @ nrm  # <1>
     return np.array([-local[0], -local[1]])
 
 def tls_normal(p):
@@ -104,8 +114,13 @@ def tls_normal(p):
 uw4 = np.array([[-1, 0], [1, 0], [0, -0.1], [0, 0.1]])
 print("bound of the four-point patch (rad^2):", bound(uw4, 0.02))
 g = np.random.default_rng(0).uniform(-1, 1, (50, 2))
-nrm = tls_normal(np.c_[g, 0.01 * g[:, 0]]); nrm *= np.sign(nrm[2])
-print("slopes of the noise-free plane z = 0.01 u: {:.7f} {:.7f}".format(*slopes(nrm, np.eye(3))))
+nrm = tls_normal(np.c_[g, 0.01 * g[:, 0]])
+nrm *= np.sign(nrm[2])
+print(
+    "slopes of the noise-free plane z = 0.01 u: {:.7f} {:.7f}".format(
+        *slopes(nrm, np.eye(3))
+    )
+)
 ```
 1. `Rp.T` takes the world normal back into the plane's own frame, where the truth is $(0, 0, 1)$
 
@@ -113,20 +128,34 @@ The third function simulates one plane. It draws the true positions uniformly on
 
 ```{python}
 def trial(rng, n, L, aspect, sigma, tilt_deg=0.0):
-    uw = np.c_[rng.uniform(-L / 2, L / 2, n), rng.uniform(-aspect * L / 2, aspect * L / 2, n)]
+    uw = np.c_[
+        rng.uniform(-L / 2, L / 2, n), rng.uniform(-aspect * L / 2, aspect * L / 2, n)
+    ]
     t = np.radians(tilt_deg)
-    Rp = np.array([[np.cos(t), 0, -np.sin(t)], [0, 1, 0], [np.sin(t), 0, np.cos(t)]])   # <1>
-    p = np.c_[uw, np.zeros(n)] @ Rp.T + rng.normal(0, sigma, (n, 3))                 # <2>
-    nrm = tls_normal(p); nrm *= np.sign(nrm @ Rp[:, 2])                              # <3>
-    ab = np.linalg.lstsq(np.c_[p[:, :2], np.ones(n)], p[:, 2], rcond=None)[0]        # <4>
-    ols = np.array([-ab[0], -ab[1], 1.0]); ols /= np.linalg.norm(ols)
+    Rp = np.array(
+        [[np.cos(t), 0, -np.sin(t)], [0, 1, 0], [np.sin(t), 0, np.cos(t)]]
+    )  # <1>
+    p = np.c_[uw, np.zeros(n)] @ Rp.T + rng.normal(0, sigma, (n, 3))  # <2>
+    nrm = tls_normal(p)
+    nrm *= np.sign(nrm @ Rp[:, 2])  # <3>
+    ab = np.linalg.lstsq(np.c_[p[:, :2], np.ones(n)], p[:, 2], rcond=None)[0]  # <4>
+    ols = np.array([-ab[0], -ab[1], 1.0])
+    ols /= np.linalg.norm(ols)
     return slopes(nrm, Rp), bound(uw, sigma), slopes(ols, Rp)
 
 def mc(n, aspect, M, sigma=0.02, L=2.0, tilt=0.0, seed=1):
-    rng = np.random.default_rng(seed + n + int(aspect * 1000) + int(tilt))           # <5>
-    T, B, O = map(np.array, zip(*(trial(rng, n, L, aspect, sigma, tilt) for _ in range(M))))
-    return dict(ratio=T.var(0) / B.mean(0), mean_bound=B.mean(0),                    # <6>
-                bias_tls=T.mean(0), se_tls=T.std(0) / np.sqrt(M), bias_ols=O.mean(0), se_ols=O.std(0) / np.sqrt(M))
+    rng = np.random.default_rng(seed + n + int(aspect * 1000) + int(tilt))  # <5>
+    T, B, O = map(
+        np.array, zip(*(trial(rng, n, L, aspect, sigma, tilt) for _ in range(M)))
+    )
+    return dict(
+        ratio=T.var(0) / B.mean(0),
+        mean_bound=B.mean(0),  # <6>
+        bias_tls=T.mean(0),
+        se_tls=T.std(0) / np.sqrt(M),
+        bias_ols=O.mean(0),
+        se_ols=O.std(0) / np.sqrt(M),
+    )
 ```
 1. A rotation by `tilt_deg` about $y$. Its third column is the true normal in the world
 2. Points as rows, so the rotation is applied as `@ Rp.T`; then noise on every coordinate, the in-plane ones included
@@ -143,32 +172,46 @@ from labs.ch03 import crb
 rows = {}
 for aspect in (1.0, 0.1):
     rows[aspect] = res = mc(n=100, aspect=aspect, M=400)
-    print(f"aspect {aspect:4}: variance / bound = {res['ratio'].round(3)}  "
-          f"bound (mrad^2) = {(res['mean_bound'] * 1e6).round(3)}")
+    print(
+        f"aspect {aspect:4}: variance / bound = {res['ratio'].round(3)}  "
+        f"bound (mrad^2) = {(res['mean_bound'] * 1e6).round(3)}"
+    )
     lab = crb.run(n=100, aspect=aspect, M=400, sigma=0.02)
-    print(f"              the lab's crb.run: ratios {np.round(lab['ratio'], 3)}, "
-          f"largest difference from yours {np.abs(res['ratio'] - lab['ratio']).max():.1e}")
-print(f"growth of the cross-strip bound: {rows[0.1]['mean_bound'][1] / rows[1.0]['mean_bound'][1]:.1f}x")
+    print(
+        f"              the lab's crb.run: ratios {np.round(lab['ratio'], 3)}, "
+        f"largest difference from yours {np.abs(res['ratio'] - lab['ratio']).max():.1e}"
+    )
+print(
+    "growth of the cross-strip bound:"
+    f" {rows[0.1]['mean_bound'][1] / rows[1.0]['mean_bound'][1]:.1f}x"
+)
 ```
 
 All four ratios fall inside the predicted band (0.903 to 1.094), so on these patches the SVD fit is as good as any unbiased estimator can be. Narrowing the patch to a tenth of its width multiplied the bound for the slope across it by 99.2, against 100 predicted, and left the other slope's bound unchanged. Your Monte Carlo and the lab's `crb.run` give the same ratios to the last bit, because both draw the same random numbers in the same order. The lab's full run repeats this with 4,000 trials and up to 10,000 points per plane.
 
 ## Step 4. Why not ordinary least squares? {#ch03-step-ols}
 
-Regressing $z$ on $x$ and $y$ treats $x$ and $y$ as exact. On a steep plane the noise in them is large, and the slope comes out too small. The size of that bias has a textbook form, the attenuation of a regression slope by errors in the regressor: the fitted slope is the true one times $\operatorname{var}(x_\text{true}) / (\operatorname{var}(x_\text{true}) + \sigma^2)$. On a patch tilted by 60°, $x_\text{true} = u\cos 60^\circ$ with $u$ uniform on $\pm 1$ m, so $\operatorname{var}(x_\text{true}) = \tfrac13 \cdot \tfrac14$. Work out the predicted bias first, then run both estimators:
+Regressing $z$ on $x$ and $y$ treats $x$ and $y$ as exact. On a steep plane the noise in them is large, and the slope comes out too small. The size of that bias has a known form, the attenuation of a regression slope by errors in the regressor [@berglund2012regression]: the fitted slope is the true one times $\operatorname{var}(x_\text{true}) / (\operatorname{var}(x_\text{true}) + \sigma^2)$. On a patch tilted by 60°, $x_\text{true} = u\cos 60^\circ$ with $u$ uniform on $\pm 1$ m, so $\operatorname{var}(x_\text{true}) = \tfrac13 \cdot \tfrac14$. Work out the predicted bias first, then run both estimators:
 
 ```{python}
-f = (1 / 12) / (1 / 12 + 0.02 ** 2)
+f = (1 / 12) / (1 / 12 + 0.02**2)
 pred = np.degrees(np.arctan(np.tan(np.radians(60)) * f)) - 60
-print(f"predicted OLS bias: attenuation factor {f:.5f}, slope angle off by {pred:+.4f} deg")
+print(
+    f"predicted OLS bias: attenuation factor {f:.5f}, slope angle off by"
+    f" {pred:+.4f} deg"
+)
 res = mc(n=100, aspect=1.0, M=400, tilt=60)
 for name in ("tls", "ols"):
     b, se = np.degrees(res[f"bias_{name}"][0]), np.degrees(res[f"se_{name}"][0])
-    print(f"{name.upper()}: mean tilt error {b:+.4f} deg (standard error {se:.4f}), "
-          f"{abs(b) / se:.1f} standard errors")
+    print(
+        f"{name.upper()}: mean tilt error {b:+.4f} deg (standard error {se:.4f}), "
+        f"{abs(b) / se:.1f} standard errors"
+    )
 lab = crb.run(n=100, aspect=1.0, M=400, sigma=0.02, tilt=60)
-print("the lab's crb.run on the same trials: OLS bias equal to yours:",
-      np.array_equal(res["bias_ols"], lab["bias_ols_rad"]))
+print(
+    "the lab's crb.run on the same trials: OLS bias equal to yours:",
+    np.array_equal(res["bias_ols"], lab["bias_ols_rad"]),
+)
 ```
 
 The prediction holds. OLS underestimates the slope by 0.1224°, 12.3 standard errors from zero and 0.0035° from the attenuation formula's 0.1189°, well within one standard error of 0.0100°. TLS is 0.3 standard errors from zero: no bias detectable with 400 trials.
@@ -179,28 +222,40 @@ Fitting a sphere $\mathbf x = (\mathbf c, R)$ to points has no closed form. Mini
 
 $$\frac{\partial r_i}{\partial \mathbf c} = -\frac{(\mathbf p_i - \mathbf c)^\top}{\lVert\mathbf p_i - \mathbf c\rVert}, \qquad \frac{\partial r_i}{\partial R} = -1 .$$
 
-Gauss-Newton solves $J^\top J\,\Delta\mathbf x = -J^\top\mathbf r$ and steps. Levenberg-Marquardt adds $\lambda\,\mathrm{diag}(J^\top J)$ to the left side and accepts a step only if the cost falls: after a rejected step it doubles $\lambda$ (shorter, more gradient-like steps), after an accepted one it divides it by 3 (Section 3.4). Write both in one function:
+Gauss-Newton solves $J^\top J\,\Delta\mathbf x = -J^\top\mathbf r$ and steps. Levenberg-Marquardt [@levenberg1944method; @marquardt1963algorithm] adds $\lambda\,\mathrm{diag}(J^\top J)$ to the left side and accepts a step only if the cost falls: after a rejected step it doubles $\lambda$ (shorter, more gradient-like steps), after an accepted one it divides it by 3 (Section 3.4). Write both in one function:
 
 ```{python}
 def res_jac(x, p):
-    d = p - x[:3]; nrm = np.linalg.norm(d, axis=1)
+    d = p - x[:3]
+    nrm = np.linalg.norm(d, axis=1)
     return nrm - x[3], np.c_[-d / nrm[:, None], -np.ones(len(p))]
 
 def lm(p, x, lam=1e-3, damp=True, iters=60):
-    r, J = res_jac(x, p); cost = [0.5 * r @ r]
+    r, J = res_jac(x, p)
+    cost = [0.5 * r @ r]
     for _ in range(iters):
-        A = J.T @ J; g = J.T @ r
+        A = J.T @ J
+        g = J.T @ r
         try:
-            dx = np.linalg.solve(A + (lam * np.diag(np.diag(A)) if damp else 0), -g)   # <1>
+            dx = np.linalg.solve(
+                A + (lam * np.diag(np.diag(A)) if damp else 0), -g
+            )  # <1>
         except np.linalg.LinAlgError:
-            cost.append(float("nan")); break                                         # <2>
-        r1, J1 = res_jac(x + dx, p); c1 = 0.5 * r1 @ r1
-        if c1 < cost[-1] or not damp:                                                # <3>
-            x, r, J = x + dx, r1, J1; lam /= 3; cost.append(c1)
-            if np.abs(J.T @ r).max() < 1e-13 or np.abs(dx).max() < 1e-15 * (np.abs(x).max() + 1e-15):
-                break                                                                # <4>
+            cost.append(float("nan"))
+            break  # <2>
+        r1, J1 = res_jac(x + dx, p)
+        c1 = 0.5 * r1 @ r1
+        if c1 < cost[-1] or not damp:  # <3>
+            x, r, J = x + dx, r1, J1
+            lam /= 3
+            cost.append(c1)
+            if np.abs(J.T @ r).max() < 1e-13 or np.abs(dx).max() < 1e-15 * (
+                np.abs(x).max() + 1e-15
+            ):
+                break  # <4>
         else:
-            lam *= 2; cost.append(cost[-1])
+            lam *= 2
+            cost.append(cost[-1])
     return x, cost
 ```
 1. With `damp=False` this is plain Gauss-Newton
@@ -214,45 +269,71 @@ The points cover a 20° cap of a sphere of radius 1 m centred at the origin, wit
 from labs.ch03 import lm as LM
 
 def cap(rng, n, alpha_deg, sigma=0.02):
-    ct = rng.uniform(np.cos(np.radians(alpha_deg)), 1, n)          # <1>
-    st = np.sqrt(1 - ct ** 2); ph = rng.uniform(0, 2 * np.pi, n)
+    ct = rng.uniform(np.cos(np.radians(alpha_deg)), 1, n)  # <1>
+    st = np.sqrt(1 - ct**2)
+    ph = rng.uniform(0, 2 * np.pi, n)
     return np.c_[st * np.cos(ph), st * np.sin(ph), ct] + rng.normal(0, sigma, (n, 3))
 
 q = cap(np.random.default_rng(0), 100_000, 20.0, sigma=0.0)
-print(f"noise-free cap: radius {np.linalg.norm(q, axis=1).min():.12f} .. {np.linalg.norm(q, axis=1).max():.12f}, "
-      f"mean height {q[:, 2].mean():.4f} (hand: {(1 + np.cos(np.radians(20))) / 2:.4f})")
-pts = cap(np.random.default_rng(3), 500, 20.0)           # true centre (0, 0, 0), R = 1 m
-print("your cap and the lab's, same generator:", np.array_equal(pts, LM.cap(np.random.default_rng(3), 500, 20.0)))
+print(
+    f"noise-free cap: radius {np.linalg.norm(q, axis=1).min():.12f} .."
+    f" {np.linalg.norm(q, axis=1).max():.12f}, mean height {q[:, 2].mean():.4f} (hand:"
+    f" {(1 + np.cos(np.radians(20))) / 2:.4f})"
+)
+# true centre (0, 0, 0), R = 1 m
+pts = cap(np.random.default_rng(3), 500, 20.0)
+print(
+    "your cap and the lab's, same generator:",
+    np.array_equal(pts, LM.cap(np.random.default_rng(3), 500, 20.0)),
+)
 ```
 1. $\cos\theta$ uniform between $\cos\alpha$ and 1, as in Chapter 2's scanner
 
 Try three starts, with and without damping, and run the lab's `lm` on the same starts to check yours:
 
 ```{python}
-starts = {"near": [0.3, -0.2, -0.5, 1.6],
-          "far": [1.0, 1.0, -2.0, 3.0],
-          "wrong side": [0.0, 0.0, 3.0, 2.0]}
+starts = {
+    "near": [0.3, -0.2, -0.5, 1.6],
+    "far": [1.0, 1.0, -2.0, 3.0],
+    "wrong side": [0.0, 0.0, 3.0, 2.0],
+}
 traces, agree = {}, 0
 for name, x0 in starts.items():
     for damp in (False, True):
         x, cost = lm(pts, np.array(x0), damp=damp)
         x_lab, cost_lab = LM.lm(pts, np.array(x0), damp=damp, iters=60)
-        agree += np.array_equal(x, x_lab) and np.array_equal(cost, cost_lab, equal_nan=True)
+        agree += np.array_equal(x, x_lab) and np.array_equal(
+            cost, cost_lab, equal_nan=True
+        )
         traces[name, damp] = cost
-        print(f"{name:10s} damping {damp!s:5}: R = {x[3]:12.4f}, "
-              f"final cost {cost[-1]:.4g}")
-print(f"your lm and the lab's give identical results and cost traces in {agree} of 6 runs")
+        print(
+            f"{name:10s} damping {damp!s:5}: R = {x[3]:12.4f}, "
+            f"final cost {cost[-1]:.4g}"
+        )
+print(
+    f"your lm and the lab's give identical results and cost traces in {agree} of 6 runs"
+)
 ```
 
-An independent check: SciPy's `least_squares` with `method="lm"` calls MINPACK, a separate implementation of the same algorithm. From the near start it should reach the same minimum.
+An independent check: SciPy's `least_squares` [@virtanen2020scipy] with `method="lm"` calls MINPACK, a separate implementation of the same algorithm [@more1978levenberg]. From the near start it should reach the same minimum.
 
 ```{python}
 from scipy.optimize import least_squares
+
 x_near, _ = lm(pts, np.array(starts["near"]), iters=100)
-ref = least_squares(lambda x: res_jac(x, pts)[0], starts["near"], jac=lambda x: res_jac(x, pts)[1],
-                    method="lm", xtol=1e-15, ftol=1e-15, gtol=1e-15)
-print(f"yours R = {x_near[3]:.6f} m, MINPACK R = {ref.x[3]:.6f} m, "
-      f"largest parameter difference {np.abs(x_near - ref.x).max():.1e} m")
+ref = least_squares(
+    lambda x: res_jac(x, pts)[0],
+    starts["near"],
+    jac=lambda x: res_jac(x, pts)[1],
+    method="lm",
+    xtol=1e-15,
+    ftol=1e-15,
+    gtol=1e-15,
+)
+print(
+    f"yours R = {x_near[3]:.6f} m, MINPACK R = {ref.x[3]:.6f} m, "
+    f"largest parameter difference {np.abs(x_near - ref.x).max():.1e} m"
+)
 ```
 
 They agree to 7.1e-09 m, a few nanometres, but not exactly. The lab's check L1 asked for 1 nm and failed for the same reason (see the end of this page).
@@ -263,17 +344,20 @@ They agree to 7.1e-09 m, a few nanometres, but not exactly. The lab's check L1 a
 for damp in (False, True):
     cost = np.array(traces["far", damp])
     plt.semilogy(cost[np.isfinite(cost)], label=f"damping {damp}")
-plt.xlabel("iteration"); plt.ylabel("cost"); plt.legend(); plt.show()
+plt.xlabel("iteration")
+plt.ylabel("cost")
+plt.legend()
+plt.show()
 ```
 
 From the near start both versions find $R = 0.975$ m. From the far start only the damped one does. From the start on the wrong side of the cap both fail: the damped iteration lowers the cost at every step, and the cost keeps falling as the sphere grows towards a plane through the points, so it runs off to a radius of 34 km, where the normal equations become singular and the cost turns into NaN. Damping protects against overshooting; it does not choose the right basin. The fitted radius, 0.975 m rather than 1, is the noise: on a 20° cap a 2 cm error moves the radius and the centre together.
 
-A closed-form start is the usual remedy. The algebraic fit (Section 3.4) solves a linear system for $(\mathbf c, R)$ in one step. You wrote it in Chapter 2: expand $\lVert\mathbf p - \mathbf c\rVert^2 = R^2$ into $2\mathbf p\cdot\mathbf c + k = \lVert\mathbf p\rVert^2$ with $k = R^2 - \lVert\mathbf c\rVert^2$, and solve for $(\mathbf c, k)$:
+A closed-form start is the usual remedy. The algebraic fit of Section 3.4 [for circles, see @kasa1976circle] solves a linear system for $(\mathbf c, R)$ in one step. You wrote it in Chapter 2: expand $\lVert\mathbf p - \mathbf c\rVert^2 = R^2$ into $2\mathbf p\cdot\mathbf c + k = \lVert\mathbf p\rVert^2$ with $k = R^2 - \lVert\mathbf c\rVert^2$, and solve for $(\mathbf c, k)$:
 
 ```{python}
 def algebraic(p):
     A = np.c_[2 * p, np.ones(len(p))]
-    s = np.linalg.lstsq(A, (p ** 2).sum(1), rcond=None)[0]
+    s = np.linalg.lstsq(A, (p**2).sum(1), rcond=None)[0]
     return np.r_[s[:3], np.sqrt(s[3] + s[:3] @ s[:3])]
 
 print("algebraic fit:", algebraic(pts).round(4), " lab's:", LM.algebraic(pts).round(4))
@@ -283,11 +367,11 @@ Here it is a poor answer: on a small cap with noise it returns a sphere of half 
 
 ## Step 6. Outliers on one side, and Huber weights {#ch03-step-robust}
 
-Outliers that sit evenly above the whole patch only shift a plane; they cannot tilt it. A person or a bench on one part of the lawn can. Huber's estimate limits each point's pull. It is found by iteratively reweighted least squares (IRLS): fit, compute each residual $r_i = \mathbf n\cdot\mathbf p_i - d$, give each point the weight
+Outliers that sit evenly above the whole patch only shift a plane; they cannot tilt it. A person or a bench on one part of the lawn can. Huber's estimate [@huber1964robust] limits each point's pull. It is found by iteratively reweighted least squares, IRLS [@holland1977robust]: fit, compute each residual $r_i = \mathbf n\cdot\mathbf p_i - d$, give each point the weight
 
 $$w_i = \min\!\left(1, \frac{k s}{|r_i|}\right), \qquad k = 1.345,$$
 
-and fit again with those weights, until the normal stops moving. $s$ is the noise scale; $k = 1.345$ keeps 95 % of the efficiency of least squares when the noise is Gaussian. The weighted fit is Step 2's SVD with the weighted centroid and each centred point scaled by $\sqrt{w_i}$:
+and fit again with those weights, until the normal stops moving. $s$ is the noise scale; $k = 1.345$ keeps 95 % of the efficiency of least squares when the noise is Gaussian [@fox2018robust, sec. 2]. The weighted fit is Step 2's SVD with the weighted centroid and each centred point scaled by $\sqrt{w_i}$:
 
 ```{python}
 K = 1.345
@@ -295,16 +379,18 @@ K = 1.345
 def tls(p, w=None):
     w = np.ones(len(p)) if w is None else w
     c = (w[:, None] * p).sum(0) / w.sum()
-    n = np.linalg.svd(np.sqrt(w)[:, None] * (p - c), full_matrices=False)[2][-1]   # <1>
+    n = np.linalg.svd(np.sqrt(w)[:, None] * (p - c), full_matrices=False)[2][-1]  # <1>
     return n, float(n @ c)
 
 def irls(p, s):
     n, d = tls(p)
     for it in range(1, 500):
         r = p @ n - d
-        w = np.minimum(1.0, K * s / np.maximum(np.abs(r), 1e-300))                  # <2>
-        n1, d1 = tls(p, w); n1 *= np.sign(n1 @ n)                                   # <3>
-        done = np.linalg.norm(n1 - n) < 1e-13; n, d = n1, d1
+        w = np.minimum(1.0, K * s / np.maximum(np.abs(r), 1e-300))  # <2>
+        n1, d1 = tls(p, w)
+        n1 *= np.sign(n1 @ n)  # <3>
+        done = np.linalg.norm(n1 - n) < 1e-13
+        n, d = n1, d1
         if done:
             break
     return n, d, it
@@ -321,12 +407,12 @@ from labs.ch03 import robust as RB
 def angle(m1, m2):
     return np.degrees(np.arccos(min(1.0, abs(m1 @ m2))))
 
-s = 1.4826 * np.median(np.abs(r))          # noise scale from step 2 (MAD)
+s = 1.4826 * np.median(np.abs(r))  # noise scale from step 2 (MAD)
 n_tls0, _ = tls(ground)
 n_hub0, _, _ = irls(ground, s)
 
 rng = np.random.default_rng(3)
-side = np.nonzero(ground[:, 0] - c[0] > 1.0)[0]     # the east side of the patch
+side = np.nonzero(ground[:, 0] - c[0] > 1.0)[0]  # the east side of the patch
 idx = rng.choice(side, len(ground) // 10, replace=False)
 dirty = ground.copy()
 dirty[idx, 2] += rng.uniform(0.2, 1.0, len(idx))
@@ -338,18 +424,21 @@ print(f"TLS   tilts by {angle(n_tls, n_tls0):.3f} deg")
 print(f"Huber tilts by {angle(n_hub, n_hub0):.3f} deg ({its} iterations)")
 print(f"clean data: Huber and TLS differ by {angle(n_hub0, n_tls0):.3f} deg")
 n_lab, d_lab, its_lab = RB.irls(dirty, s)
-print(f"your irls and the lab's: normal components differ by {np.abs(n_hub - n_lab).max():.1e}, "
-      f"offsets differ by {abs(d_hub - d_lab):.1e} m, iterations {its} and {its_lab}")
+print(
+    "your irls and the lab's: normal components differ by"
+    f" {np.abs(n_hub - n_lab).max():.1e}, offsets differ by {abs(d_hub - d_lab):.1e} m,"
+    f" iterations {its} and {its_lab}"
+)
 ```
 
 Huber's weights cut the tilt to about a sixth, and do not remove it: the weight falls as $1/|r|$ but never reaches zero, so every outlier keeps some pull. Section 3.5 measures that bias and replaces Huber with Tukey's biweight, whose weight does reach zero. The last line is a reminder that "the plane" of a real lawn depends on the estimator, by a few tenths of a degree, before any outlier is added.
 
 ## Step 7. Single precision at map scale {#ch03-step-float}
 
-A float32 has a 24-bit significand, so the gap between neighbouring representable numbers, the ULP, grows with magnitude. Print it at the scales a map meets:
+A float32 has a 24-bit significand [@goldberg1991what], so the gap between neighbouring representable numbers, the ULP, grows with magnitude. Print it at the scales a map meets:
 
 ```{python}
-for x in (1.0, 30.0, 1e3, 1e5, 5.7e6):          # last: a UTM northing in metres
+for x in (1.0, 30.0, 1e3, 1e5, 5.7e6):  # last: a UTM northing in metres
     print(f"{x:>12,.0f} m: float32 ULP = {np.spacing(np.float32(x)) * 1000:10.4f} mm")
 ```
 
@@ -363,7 +452,7 @@ def dist32(x64, y64):
     diff = np.sqrt(((x - y) ** 2).sum(1, dtype=np.float32))
     xx, yy = (x * x).sum(1, dtype=np.float32), (y * y).sum(1, dtype=np.float32)
     xy = (x * y).sum(1, dtype=np.float32)
-    expand = np.sqrt(np.maximum(xx + yy - np.float32(2) * xy, np.float32(0)))    # <1>
+    expand = np.sqrt(np.maximum(xx + yy - np.float32(2) * xy, np.float32(0)))  # <1>
     return diff.astype(np.float64), expand.astype(np.float64)
 ```
 1. Rounding can make $\lVert\mathbf x\rVert^2 + \lVert\mathbf y\rVert^2 - 2\mathbf x\cdot\mathbf y$ slightly negative; the `maximum` stops the square root returning NaN
@@ -373,23 +462,31 @@ Run it on ground points moved 1 km from the origin, against distances computed i
 ```{python}
 from labs.ch03 import fp32
 
-x64 = ground[:2000] + np.array([1e3, 1e3, 0])   # 1 km from the origin
-y64 = x64 + rng.normal(0, 0.05, x64.shape)       # neighbours about 8 cm away
-ref = np.linalg.norm(x64 - y64, axis=1)          # float64: the reference
+x64 = ground[:2000] + np.array([1e3, 1e3, 0])  # 1 km from the origin
+y64 = x64 + rng.normal(0, 0.05, x64.shape)  # neighbours about 8 cm away
+ref = np.linalg.norm(x64 - y64, axis=1)  # float64: the reference
 diff, expand = dist32(x64, y64)
 e_d, e_e = np.abs(diff - ref), np.abs(expand - ref)
 print(f"true distances: median {np.median(ref) * 100:.1f} cm")
 print(f"float32 |x - y|:          median error {np.median(e_d) * 1e6:8.2f} um")
-print(f"float32 expanded formula: median error {np.median(e_e) * 1e6:8.2f} um, "
-      f"{np.mean(expand == 0):.0%} come out as exactly 0")
+print(
+    f"float32 expanded formula: median error {np.median(e_e) * 1e6:8.2f} um, "
+    f"{np.mean(expand == 0):.0%} come out as exactly 0"
+)
 _, e = fp32.errors(x64, y64)
-print("lab's medians (um):", round(e["f32_diff"]["median_m"] * 1e6, 2), round(e["f32_expand"]["median_m"] * 1e6, 2),
-      "| equal to yours:", e["f32_diff"]["median_m"] == np.median(e_d) and e["f32_expand"]["median_m"] == np.median(e_e))
+print(
+    "lab's medians (um):",
+    round(e["f32_diff"]["median_m"] * 1e6, 2),
+    round(e["f32_expand"]["median_m"] * 1e6, 2),
+    "| equal to yours:",
+    e["f32_diff"]["median_m"] == np.median(e_d)
+    and e["f32_expand"]["median_m"] == np.median(e_e),
+)
 ```
 
 ## Step 8. Your turn: a weight that reaches zero {#ch03-step-yourturn}
 
-Huber keeps some pull from every outlier. Tukey's biweight does not: with $a_i = r_i / (c s)$ and $c = 4.685$,
+Huber keeps some pull from every outlier. Tukey's biweight does not [@fox2018robust, table 1]: with $a_i = r_i / (c s)$ and $c = 4.685$,
 
 $$w_i = (1 - a_i^2)^2 \ \text{ if } |a_i| < 1, \qquad w_i = 0 \ \text{ otherwise.}$$
 
@@ -399,15 +496,18 @@ Its loss is not convex, so start it from the Huber plane, not from plain TLS. Wr
 def biweight(p, s, n, d, c_bw=4.685):
     for it in range(1, 500):
         a = (p @ n - d) / (c_bw * s)
-        w = ...                                             # gap 1: the biweight
-        n1, d1 = tls(p, w); n1 *= np.sign(n1 @ n)
-        done = np.linalg.norm(n1 - n) < 1e-13 and abs(d1 - d) < 1e-13; n, d = n1, d1
+        w = ...  # gap 1: the biweight
+        n1, d1 = tls(p, w)
+        n1 *= np.sign(n1 @ n)
+        done = np.linalg.norm(n1 - n) < 1e-13 and abs(d1 - d) < 1e-13
+        n, d = n1, d1
         if done:
             break
     return n, d, it, w
 
 n_bw, d_bw, it_bw, w_bw = biweight(dirty, s, n_hub, d_hub)
-print(f"biweight tilts by {...:.3f} deg")                   # gap 2: angle to which clean fit?
+# gap 2: angle to which clean fit?
+print(f"biweight tilts by {...:.3f} deg")
 ```
 
 ::: {.callout-note collapse="true"}
@@ -417,23 +517,35 @@ print(f"biweight tilts by {...:.3f} deg")                   # gap 2: angle to wh
 def biweight(p, s, n, d, c_bw=4.685):
     for it in range(1, 500):
         a = (p @ n - d) / (c_bw * s)
-        w = np.where(np.abs(a) < 1, (1 - a ** 2) ** 2, 0.0)
-        n1, d1 = tls(p, w); n1 *= np.sign(n1 @ n)
-        done = np.linalg.norm(n1 - n) < 1e-13 and abs(d1 - d) < 1e-13; n, d = n1, d1
+        w = np.where(np.abs(a) < 1, (1 - a**2) ** 2, 0.0)
+        n1, d1 = tls(p, w)
+        n1 *= np.sign(n1 @ n)
+        done = np.linalg.norm(n1 - n) < 1e-13 and abs(d1 - d) < 1e-13
+        n, d = n1, d1
         if done:
             break
     return n, d, it, w
 
 n_hub0, d_hub0, _ = irls(ground, s)
-n_bw0, d_bw0, _, _ = biweight(ground, s, n_hub0, d_hub0)               # the clean lawn, for comparison
+# the clean lawn, for comparison
+n_bw0, d_bw0, _, _ = biweight(ground, s, n_hub0, d_hub0)
 n_bw, d_bw, it_bw, w_bw = biweight(dirty, s, n_hub, d_hub)
 print(f"cut-off c s = {4.685 * s * 100:.1f} cm; {it_bw} iterations")
-print(f"biweight tilts by {angle(n_bw, n_bw0):.3f} deg (Huber {angle(n_hub, n_hub0):.3f}, TLS {angle(n_tls, n_tls0):.3f})")
-print(f"outliers with zero weight: {(w_bw[idx] == 0).sum()} of {len(idx)}; "
-      f"other points with zero weight: {(w_bw == 0).sum() - (w_bw[idx] == 0).sum()}")
+print(
+    f"biweight tilts by {angle(n_bw, n_bw0):.3f} deg (Huber {angle(n_hub, n_hub0):.3f},"
+    f" TLS {angle(n_tls, n_tls0):.3f})"
+)
+print(
+    f"outliers with zero weight: {(w_bw[idx] == 0).sum()} of {len(idx)}; "
+    f"other points with zero weight: {(w_bw == 0).sum() - (w_bw[idx] == 0).sum()}"
+)
 from labs.ch03.fix_robust import biweight as lab_biweight
+
 n_l, d_l, it_l, _ = lab_biweight(dirty, s, (n_hub, d_hub))
-print(f"lab's biweight: normal components differ from yours by {np.abs(n_bw - n_l).max():.1e}, offsets by {abs(d_bw - d_l):.1e} m")
+print(
+    "lab's biweight: normal components differ from yours by"
+    f" {np.abs(n_bw - n_l).max():.1e}, offsets by {abs(d_bw - d_l):.1e} m"
+)
 ```
 
 The biweight tilts the plane by 0.052 deg, against 0.371 for Huber and 2.307 for plain TLS. Its cut-off $cs$ is 11.8 cm, and 786 of the 795 outliers end with zero weight, so they no longer pull at all. The weight also drops 119 lawn points that were not lifted: their residuals exceed the cut-off, and on a lawn whose own residuals have a standard deviation of 53.6 mm that happens. Why the other nine lifted points keep some weight was not tested here. The lab's biweight (`labs/ch03/fix_robust.py`) gives the same plane to the last bit. Section 3.5 runs it on the synthetic set of check R2.

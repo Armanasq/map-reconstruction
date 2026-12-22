@@ -4,7 +4,7 @@ onmessage = async function (e) {
   var m = e.data;
   try {
     if (m.type === "start") {
-      importScripts(CDN + "pyodide.js"); postMessage({ type: "note", text: "Loading Python…" });
+      importScripts(CDN + "pyodide.js"); postMessage({ type: "note", text: "Loading Python. The first time takes longer…" });
       py = await loadPyodide({ indexURL: CDN }); postMessage({ type: "note", text: "Loading " + m.needs.join(", ") + "…" });
       await py.loadPackage(m.needs);
       py.FS.writeFile("core.py", await (await fetch(m.base + "core.py")).text());

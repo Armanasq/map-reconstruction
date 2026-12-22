@@ -1,0 +1,57 @@
+"""Use the site the way readers do, in a browser: python docs/tools/check_behaviour.py docs/_site
+H1 opening a page and scrolling to its end marks nothing as done; the button does, in the navigator and in the count, and takes it back
+H2 the front page offers to continue: at the page last opened, or at the next one if that page is done; references do not count
+H3 a link in the text leads away and "Back to" returns to the same height
+H4 on a phone the menu opens, says Close, offers Home, and Escape returns the focus; "On this page" lists the headings
+H5 on a long page the navigator keeps the current heading in view
+H6 the search names the chapter of each result, and "chapter 27" finds Chapter 27
+H7 no page shares its title with another
+H8 the printed page is dark on light when it is printed from the dark theme
+H9 the 3D model of Chapter 2 is drawn
+"""
+import collections, functools, re, sys, threading
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from playwright.sync_api import sync_playwright
+
+site = Path(sys.argv[1]).resolve(); bad = []
+class Quiet(SimpleHTTPRequestHandler):
+    def log_message(self, *x): pass
+srv = ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Quiet, directory=str(site))); threading.Thread(target=srv.serve_forever, daemon=True).start()
+B = f"http://localhost:{srv.server_port}/"
+def say(k, ok, what):
+    print(k, "PASS" if ok else "FAIL", what); bad.extend([] if ok else [k])
+C1 = "01-what-3d-map-reconstruction-is/"; P = C1 + "01-03-what-a-map-is-for-decides-how-it-is-built.html"
+LONG = "18-truncated-signed-distance-fusion/01-building-the-engine.html"
+with sync_playwright() as p:
+    b = p.chromium.launch(args=["--use-gl=swiftshader", "--enable-webgl", "--ignore-gpu-blocklist"])
+    c = b.new_context(viewport={"width": 1366, "height": 800}); g = c.new_page(); go = lambda u: (g.goto(B + u, wait_until="load"), g.wait_for_timeout(700))
+    go(P); g.keyboard.press("End"); g.wait_for_timeout(900); a = g.locator("#cn [data-done]").count()
+    g.click(".cn-done button"); n = g.locator("#cn .cn-pages [data-done]").count(); t = g.inner_text(".cn-count"); g.click(".cn-done button"); z = g.locator("#cn [data-done]").count()
+    say("H1", (a, n, z) == (0, 1, 0) and re.match(r"1 of \d+ pages done", t), f"done marks before, after, taken back: {a}, {n}, {z}; {t}")
+    go("index.html"); one = g.inner_text(".cb-actions a:first-child"); go(P); g.click(".cn-done button"); go("index.html"); two = g.inner_text(".cb-actions a:first-child")
+    go(C1 + "references.html"); go("index.html"); three = g.inner_text(".cb-actions a:first-child")
+    say("H2", one.startswith("Continue: 1.3") and two.startswith("Continue: 1.4") and three == two, f"{one} | {two} | after references: {three}")
+    go(LONG); g.evaluate("scrollTo(0, 6000)"); g.wait_for_timeout(600); y0 = g.evaluate("scrollY")
+    href = g.evaluate("""() => { const a = [...document.querySelectorAll('main p a[href]')].filter(a => a.origin === location.origin && a.pathname !== location.pathname); const e = a.sort((x, y) => Math.abs(x.getBoundingClientRect().top - 300) - Math.abs(y.getBoundingClientRect().top - 300))[0]; e.scrollIntoView({block: 'center'}); return e.href }""")
+    g.wait_for_timeout(600); y0 = g.evaluate("scrollY"); g.evaluate("h => [...document.querySelectorAll('main p a[href]')].find(a => a.href === h && Math.abs(a.getBoundingClientRect().top) < innerHeight).click()", href); g.wait_for_load_state("load"); g.wait_for_timeout(900)
+    back = g.locator("#cn .cn-back"); words = back.inner_text(); back.click(); g.wait_for_load_state("load"); g.wait_for_timeout(2500); y1 = g.evaluate("scrollY"); say("H3", abs(y1 - y0) < 80, f"{words}: left at {y0:.0f}, returned to {y1:.0f}")
+    hid = []
+    for f in (.3, .6, .95):
+        g.evaluate("f => scrollTo(0, f * (document.body.scrollHeight - innerHeight))", f); g.wait_for_timeout(700)
+        hid.append(g.evaluate("() => { const a = document.querySelector('#cn #TOC a.active'), n = document.getElementById('cn').getBoundingClientRect(); if (!a) return 'none'; const r = a.getBoundingClientRect(); return r.top >= n.top && r.bottom <= n.bottom }"))
+    say("H5", all(h is True for h in hid), f"at 30, 60 and 95 %: {hid}")
+    go("18-truncated-signed-distance-fusion/exercises.html"); g.keyboard.press("/"); g.keyboard.type("chapter 27"); g.wait_for_timeout(2500); r = g.locator(".search-result-title").all_inner_texts()[:8]
+    g.keyboard.press("Control+a"); g.keyboard.type("exercises"); g.wait_for_timeout(1500); r2 = g.locator(".search-result-title").all_inner_texts()[:8]
+    say("H6", any("Chapter 27" in x for x in r) and len(set(r2)) == len(r2) > 2, f"{r[:3]} | {r2[:3]}")
+    go("02-tools-and-environment/02-03-viewing-3d-data.html"); g.locator("model-viewer").scroll_into_view_if_needed(); g.wait_for_timeout(6000)
+    m = g.evaluate("() => { const e = document.querySelector('model-viewer'); return [!!customElements.get('model-viewer'), e.loaded, e.clientWidth, e.clientHeight] }"); say("H9", m[0] and m[1] and m[3] > 200, f"registered, loaded, size: {m}")
+    c.close(); c = b.new_context(viewport={"width": 390, "height": 844}, color_scheme="dark"); g = c.new_page(); go(LONG)
+    g.click(".cn-open"); lab = g.inner_text(".cn-open"); home = g.locator(".cn-quick a").first.is_visible(); g.keyboard.press("Escape"); f = g.evaluate("document.activeElement.className"); g.click(".cn-here summary"); k = g.locator(".cn-here a").count()
+    say("H4", lab == "Close" and home and "cn-open" in f and k > 5, f"label {lab}, home visible {home}, focus on {f}, {k} headings")
+    g.emulate_media(media="print"); col = g.evaluate("() => ['main p', 'main h2', 'main .cell-output pre', 'main pre code span'].map(q => { const e = document.querySelector(q); return e ? getComputedStyle(e).color : null })")
+    lum = [sum(map(float, re.findall(r"[\d.]+", x)[:3])) for x in col if x]; say("H8", max(lum) < 330, f"{col}")
+    b.close()
+titles = collections.Counter(re.search(r"<title>(.*?)</title>", f.read_text(errors="replace"), re.S)[1].strip() for f in site.rglob("*.html") if "site_libs" not in f.parts and "refresh" not in f.read_text(errors="replace")[:3000] and "<title>" in f.read_text(errors="replace"))
+two = [x for x in titles.items() if x[1] > 1]; say("H7", not two, f"{len(titles)} titles, shared: {two[:4]}")
+sys.exit(bool(bad))

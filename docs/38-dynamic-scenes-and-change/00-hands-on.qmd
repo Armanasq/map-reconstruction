@@ -35,23 +35,31 @@ Plumbing first: read the reference trajectory, pick a sweep 200 s into the walk 
 from labs.ch38 import change as C
 from recon3d import spires as SP
 
-ts, T = SP.tum(SP.seq_dir("kb04") / "processed/trajectory/gt-tum.txt"); S = SP.Sweeps("kb04")
+ts, T = SP.tum(SP.seq_dir("kb04") / "processed/trajectory/gt-tum.txt")
+S = SP.Sweeps("kb04")
 
 def sweep(i):
     a = S[int(i)]
-    d = SP.deskew(a, ts, T, rmax=30.0)                                   # <1>
-    keep = ~SP.dual_duplicate_mask(a)[d["keep"]]                         # <2>
+    d = SP.deskew(a, ts, T, rmax=30.0)  # <1>
+    keep = ~SP.dual_duplicate_mask(a)[d["keep"]]  # <2>
     p, o, t, ring = d["p"][keep], d["o"][keep], d["t"][keep], d["ring"][keep]
     tm = float(np.median(t))
-    Gm = SP.interp(ts, T, [tm])[0] @ SP.T_BASE_LIDAR                     # <3>
+    Gm = SP.interp(ts, T, [tm])[0] @ SP.T_BASE_LIDAR  # <3>
     return dict(p=p, o=o, t=t, ring=ring, tm=tm, o_mid=Gm[:3, 3], R=Gm[:3, :3])
 
 C._G.update(S={"kb04": S}, traj={"kb04": (ts, T)}, t0={"kb04": float(S.t[0])})
-ia = int(np.searchsorted(S.t, S.t[0] + 200)); ib = int(np.searchsorted(S.t, S.t[ia] + 20))
+ia = int(np.searchsorted(S.t, S.t[0] + 200))
+ib = int(np.searchsorted(S.t, S.t[ia] + 20))
 A, B = sweep(ia), sweep(ib)
 lab = C.sweep("kb04", ia)
-print(f"your sweep vs the lab's: points identical {np.array_equal(A['p'], lab['p'])}, pose identical {np.array_equal(A['R'], lab['R'])}")
-print(f"sweep A: {len(A['p']):,} points; sweep B: {len(B['p']):,} points; B's sensor at {np.round(B['o_mid'], 1)} m")
+print(
+    f"your sweep vs the lab's: points identical {np.array_equal(A['p'], lab['p'])},"
+    f" pose identical {np.array_equal(A['R'], lab['R'])}"
+)
+print(
+    f"sweep A: {len(A['p']):,} points; sweep B: {len(B['p']):,} points; B's sensor at"
+    f" {np.round(B['o_mid'], 1)} m"
+)
 ```
 1. Each return placed in the world with the pose at its own time stamp; `d["keep"]` says which rows of the raw sweep survived the range cut
 2. The duplicate mask is computed on the raw sweep, so it is indexed with `d["keep"]` to line it up with the de-skewed rows
@@ -66,17 +74,17 @@ $$\mathbf v = R^\top(\mathbf q - \mathbf o), \quad r = \lVert\mathbf v\rVert, \q
 Write that first. It is used for B's returns and, later, for A's points.
 
 ```{python}
-NAZ = 600                                       # azimuth cells, 0.6 deg each
+NAZ = 600  # azimuth cells, 0.6 deg each
 
 def to_sensor(q, o, R):
-    v = (q - o) @ R                             # <1>
+    v = (q - o) @ R  # <1>
     r = np.linalg.norm(v, axis=1)
     az = np.arctan2(v[:, 1], v[:, 0])
-    el = np.arcsin(np.clip(v[:, 2] / np.maximum(r, 1e-9), -1, 1))   # <2>
+    el = np.arcsin(np.clip(v[:, 2] / np.maximum(r, 1e-9), -1, 1))  # <2>
     return az, el, r
 
 def az_cell(az):
-    return np.floor((az + np.pi) / (2 * np.pi / NAZ)).astype(np.int64) % NAZ   # <3>
+    return np.floor((az + np.pi) / (2 * np.pi / NAZ)).astype(np.int64) % NAZ  # <3>
 ```
 1. `(q - o) @ R` is $R^\top(\mathbf q - \mathbf o)$ for each row: rows of `q` are points, so the transpose sits on the other side
 2. The clip guards against rounding pushing $v_z / r$ just past ±1, which would give NaN
@@ -86,8 +94,11 @@ A point straight along the sensor's $y$ axis, 2 m away, is a known answer: azimu
 
 ```{python}
 az, el, r = to_sensor(np.array([[0.0, 2.0, 0.0]]), np.zeros(3), np.eye(3))
-print(f"az {np.degrees(az[0]):.1f} deg, el {np.degrees(el[0]):.1f} deg, r {r[0]:.1f} m, cell {az_cell(az)[0]}; "
-      f"az = +pi goes to cell {az_cell(np.array([np.pi]))[0]}, az = -pi to cell {az_cell(np.array([-np.pi]))[0]}")
+print(
+    f"az {np.degrees(az[0]):.1f} deg, el {np.degrees(el[0]):.1f} deg, r {r[0]:.1f} m,"
+    f" cell {az_cell(az)[0]}; az = +pi goes to cell {az_cell(np.array([np.pi]))[0]}, az"
+    f" = -pi to cell {az_cell(np.array([-np.pi]))[0]}"
+)
 ```
 
 Each image cell is a (ring, azimuth cell) pair and keeps the nearest return that falls in it: a farther return in the same cell is behind something and says nothing about the space in front. Sorting by cell and then by range puts each cell's nearest return first.
@@ -96,14 +107,26 @@ Each image cell is a (ring, azimuth cell) pair and keeps the nearest return that
 def build_image(p, ring, o, R):
     az, el, r = to_sensor(p, o, R)
     cell = ring.astype(np.int64) * NAZ + az_cell(az)
-    order = np.lexsort((r, cell))                         # <1>
-    cs = cell[order]; first = np.r_[True, cs[1:] != cs[:-1]]   # <2>
+    order = np.lexsort((r, cell))  # <1>
+    cs = cell[order]
+    first = np.r_[True, cs[1:] != cs[:-1]]  # <2>
     return dict(cell=cs[first], r=r[order][first], el=el[order][first])
 
-toy = build_image(np.array([[5.0, 0, 0], [3.0, 0.01, 0], [8.0, 0, 0.0]]), np.array([7, 7, 7]), np.zeros(3), np.eye(3))
-print(f"tiny input, three returns in one cell at 5, 3 and 8 m: the cell keeps {toy['r'][0]:.7f} m")
+toy = build_image(
+    np.array([[5.0, 0, 0], [3.0, 0.01, 0], [8.0, 0, 0.0]]),
+    np.array([7, 7, 7]),
+    np.zeros(3),
+    np.eye(3),
+)
+print(
+    "tiny input, three returns in one cell at 5, 3 and 8 m: the cell keeps"
+    f" {toy['r'][0]:.7f} m"
+)
 im = build_image(B["p"], B["ring"], B["o_mid"], B["R"])
-print(f"{len(im['cell']):,} of {64 * NAZ:,} cells hold a return ({len(im['cell']) / (64 * NAZ):.0%})")
+print(
+    f"{len(im['cell']):,} of {64 * NAZ:,} cells hold a return"
+    f" ({len(im['cell']) / (64 * NAZ):.0%})"
+)
 ```
 1. `np.lexsort` sorts by the last key first: by cell, then by range within a cell
 2. `first` marks the first entry of each run of equal cells, which after the sort is the nearest return
@@ -113,9 +136,15 @@ The tiny input puts three returns in one cell, at (5, 0, 0), (3, 0.01, 0) and (8
 ```{python}
 #| label: fig-ch38-hands-image
 #| fig-cap: "Sweep B as a range image: 64 rings by 600 azimuth cells, each the nearest return of its cell. White cells hold no return."
-Rimg = np.full(64 * NAZ, np.nan); Rimg[im["cell"]] = im["r"]
-plt.imshow(Rimg.reshape(64, NAZ), origin="lower", aspect="auto", cmap="viridis_r", vmax=30); plt.colorbar(label="range (m)")
-plt.xlabel("azimuth cell (0.6 deg)"); plt.ylabel("ring"); plt.show()
+Rimg = np.full(64 * NAZ, np.nan)
+Rimg[im["cell"]] = im["r"]
+plt.imshow(
+    Rimg.reshape(64, NAZ), origin="lower", aspect="auto", cmap="viridis_r", vmax=30
+)
+plt.colorbar(label="range (m)")
+plt.xlabel("azimuth cell (0.6 deg)")
+plt.ylabel("ring")
+plt.show()
 ```
 
 The lower rings look down and see the ground a few metres away; the upper rings see the buildings or nothing. Only 62 % of the cells hold a return: the sky and two patches of the lowest rings stay empty. An empty cell gives no information, which is why the test reports "untested" rather than "through" for points in those directions.
@@ -139,19 +168,22 @@ def classify(im, q, o, R):
     ring_of = im["cell"] // NAZ
     ring_el = np.full(64, np.nan)
     for k in np.unique(ring_of):
-        ring_el[k] = np.median(im["el"][ring_of == k])           # <1>
-    az, el, r = to_sensor(q, o, R); a = az_cell(az)
-    tol = np.arctan(VOX / 2 / np.maximum(r, 1e-9)) + ELTOL0      # <2>
-    best = np.full(len(q), np.inf); j_best = np.full(len(q), -1)
-    for k in np.nonzero(np.isfinite(ring_el))[0]:                # <3>
+        ring_el[k] = np.median(im["el"][ring_of == k])  # <1>
+    az, el, r = to_sensor(q, o, R)
+    a = az_cell(az)
+    tol = np.arctan(VOX / 2 / np.maximum(r, 1e-9)) + ELTOL0  # <2>
+    best = np.full(len(q), np.inf)
+    j_best = np.full(len(q), -1)
+    for k in np.nonzero(np.isfinite(ring_el))[0]:  # <3>
         idx = np.nonzero(np.abs(ring_el[k] - el) < np.radians(3.0))[0]
         if len(idx) == 0:
             continue
         c = k * NAZ + a[idx]
         j = np.minimum(np.searchsorted(im["cell"], c), len(im["cell"]) - 1)
         d = np.abs(im["el"][j] - el[idx])
-        better = (im["cell"][j] == c) & (d < best[idx])          # <4>
-        best[idx[better]] = d[better]; j_best[idx[better]] = j[better]
+        better = (im["cell"][j] == c) & (d < best[idx])  # <4>
+        best[idx[better]] = d[better]
+        j_best[idx[better]] = j[better]
     ok = (j_best >= 0) & (best <= tol) & (r <= RMAX) & (r > 0.5)
     tau = np.maximum(0.15, 0.02 * r)
     rB = np.where(ok, im["r"][np.maximum(j_best, 0)], np.nan)
@@ -171,12 +203,21 @@ A known answer by construction: take returns that B itself kept as the nearest o
 ```{python}
 azB, _, rB = to_sensor(B["p"], B["o_mid"], B["R"])
 key = B["ring"].astype(np.int64) * NAZ + az_cell(azB)
-nearest = rB == im["r"][np.searchsorted(im["cell"], key).clip(0, len(im["cell"]) - 1)]   # <1>
+nearest = (
+    rB == im["r"][np.searchsorted(im["cell"], key).clip(0, len(im["cell"]) - 1)]
+)  # <1>
 pick = np.nonzero(nearest & (rB > 3) & (rB < 25))[0][::50]
 u = (B["p"][pick] - B["o_mid"]) / rB[pick, None]
-for name, dr, want in (("1 m short", -1.0, 1), ("at the return", 0.0, 2), ("1 m beyond", 1.0, 3)):
+for name, dr, want in (
+    ("1 m short", -1.0, 1),
+    ("at the return", 0.0, 2),
+    ("1 m beyond", 1.0, 3),
+):
     c_ = classify(im, B["o_mid"] + u * (rB[pick, None] + dr), B["o_mid"], B["R"])
-    print(f"{name:14s}: {(c_ == want).sum()} of {(c_ > 0).sum()} tested points get code {want}; {(c_ == 0).sum()} untested")
+    print(
+        f"{name:14s}: {(c_ == want).sum()} of {(c_ > 0).sum()} tested points get code"
+        f" {want}; {(c_ == 0).sum()} untested"
+    )
 ```
 1. A return is the nearest of its cell when its range equals the range the image stored for that cell
 
@@ -186,12 +227,20 @@ Now run your test, and check it against the lab's version of the same function. 
 
 ```{python}
 code = classify(im, A["p"], B["o_mid"], B["R"])
-lab = C.classify(C.range_image(B["p"], B["o_mid"], B["R"]), B["ring"], A["p"], B["o_mid"], B["R"])
-print(f"your classify and the lab's agree on {(code == lab).sum():,} of {len(code):,} points")
+lab = C.classify(
+    C.range_image(B["p"], B["o_mid"], B["R"]), B["ring"], A["p"], B["o_mid"], B["R"]
+)
+print(
+    f"your classify and the lab's agree on {(code == lab).sum():,} of {len(code):,}"
+    " points"
+)
 names = ["untested", "through", "consistent", "occluded"]
 for k, n in enumerate(names):
     print(f"{n:10s} {(code == k).sum():6d}  ({(code == k).mean():.1%})")
-print(f"sensor moved {np.linalg.norm(A['o_mid'] - B['o_mid']):.1f} m between the two sweeps")
+print(
+    f"sensor moved {np.linalg.norm(A['o_mid'] - B['o_mid']):.1f} m between the two"
+    " sweeps"
+)
 ```
 
 Most of sweep A's points (73.7 %) are untested by B: B stood 16.4 m away, so many of A's points fall between B's rings or outside 30 m. Of the tested points, most are consistent (4,101) or hidden behind something nearer (2,838). 274 points, 1.0 % of A, are "through".
@@ -201,9 +250,17 @@ Most of sweep A's points (73.7 %) are untested by B: B stood 16.4 m away, so man
 #| fig-cap: "Sweep A's points seen from above, coloured by the test against sweep B. The crosses are the two sensor positions."
 col = {0: "#d9d9d9", 2: "#4c78a8", 3: "#b0b0b0", 1: "#e45756"}
 for k in (0, 3, 2, 1):
-    m = code == k; plt.scatter(A["p"][m, 0], A["p"][m, 1], s=0.3 if k != 1 else 2, c=col[k], label=names[k])
-plt.scatter(*A["o_mid"][:2], marker="x", c="k"); plt.scatter(*B["o_mid"][:2], marker="x", c="k")
-plt.gca().set_aspect("equal"); plt.legend(markerscale=8, fontsize=8); plt.xlabel("x (m)"); plt.ylabel("y (m)"); plt.show()
+    m = code == k
+    plt.scatter(
+        A["p"][m, 0], A["p"][m, 1], s=0.3 if k != 1 else 2, c=col[k], label=names[k]
+    )
+plt.scatter(*A["o_mid"][:2], marker="x", c="k")
+plt.scatter(*B["o_mid"][:2], marker="x", c="k")
+plt.gca().set_aspect("equal")
+plt.legend(markerscale=8, fontsize=8)
+plt.xlabel("x (m)")
+plt.ylabel("y (m)")
+plt.show()
 ```
 
 The red points are not where a person could have been. Most lie on the ground, along A's rings, and some on the wall to the north. The ground did not move, so these are false alarms of the test itself. This page does not test why they happen there; the lab measures how often they happen on surfaces the survey confirms.
@@ -214,17 +271,33 @@ Put a synthetic walker, an upright cylinder of radius 0.3 m, 4 m in front of the
 
 ```{python}
 def walker_hit(P, O, centre, radius=0.3):
-    d = P - O; oc = O[:, :2] - centre; dd = d[:, :2]
-    a = (dd ** 2).sum(1); b = 2 * (oc * dd).sum(1); c = (oc ** 2).sum(1) - radius ** 2
-    disc = b * b - 4 * a * c                                                                  # <1>
-    s = np.where(disc >= 0, (-b - np.sqrt(np.maximum(disc, 0))) / (2 * np.maximum(a, 1e-12)), 2.0)   # <2>
+    d = P - O
+    oc = O[:, :2] - centre
+    dd = d[:, :2]
+    a = (dd**2).sum(1)
+    b = 2 * (oc * dd).sum(1)
+    c = (oc**2).sum(1) - radius**2
+    disc = b * b - 4 * a * c  # <1>
+    s = np.where(
+        disc >= 0, (-b - np.sqrt(np.maximum(disc, 0))) / (2 * np.maximum(a, 1e-12)), 2.0
+    )  # <2>
     z = O[:, 2] + s * d[:, 2]
-    hit = (disc >= 0) & (s > 0) & (s < 1) & (z <= O[:, 2] - 0.2) & (z >= O[:, 2] - 2.0)       # <3>
-    Pw = P.copy(); Pw[hit] = O[hit] + s[hit, None] * d[hit]
+    hit = (
+        (disc >= 0) & (s > 0) & (s < 1) & (z <= O[:, 2] - 0.2) & (z >= O[:, 2] - 2.0)
+    )  # <3>
+    Pw = P.copy()
+    Pw[hit] = O[hit] + s[hit, None] * d[hit]
     return Pw, hit
 
-Pt, ht = walker_hit(np.array([[8.0, 0, -1], [8.0, 3, -1], [8.0, 0, 3]]), np.zeros((3, 3)), np.array([4.0, 0]))
-print(f"tiny input: hits {ht.tolist()}; the first ray now ends at {np.round(Pt[0], 4).tolist()}")
+Pt, ht = walker_hit(
+    np.array([[8.0, 0, -1], [8.0, 3, -1], [8.0, 0, 3]]),
+    np.zeros((3, 3)),
+    np.array([4.0, 0]),
+)
+print(
+    f"tiny input: hits {ht.tolist()}; the first ray now ends at"
+    f" {np.round(Pt[0], 4).tolist()}"
+)
 ```
 1. A negative discriminant: the ray's line misses the circle
 2. The entry point, the smaller root. Where there is no hit, `s = 2` puts it outside $(0, 1)$ so the test below rejects it; `np.maximum(a, 1e-12)` guards a ray with no horizontal extent
@@ -234,12 +307,19 @@ By hand: the first ray, from the origin to (8, 0, −1), enters the circle of ra
 
 ```{python}
 import labs.ch20.obs as O20
-fwd = A["R"][:, 0].copy(); fwd[2] = 0; fwd /= np.linalg.norm(fwd)
+
+fwd = A["R"][:, 0].copy()
+fwd[2] = 0
+fwd /= np.linalg.norm(fwd)
 centre = A["o_mid"][:2] + 4 * fwd[:2]
 Pw, hit = walker_hit(A["p"], A["o"], centre)
-O20.G["walkers"] = [dict(t0=float(np.median(A["t"]) - S.t[0]), c=centre, v=np.zeros(2))]       # the lab's version, for the check
+# the lab's version, for the check
+O20.G["walkers"] = [dict(t0=float(np.median(A["t"]) - S.t[0]), c=centre, v=np.zeros(2))]
 Pw_lab, hit_lab = O20.walkers_hit(A["p"], A["o"], A["t"] - S.t[0], A["o"][:, 2])
-print(f"yours vs the lab's walker: same hits {np.array_equal(hit, hit_lab)}, same points {np.array_equal(Pw, Pw_lab)}")
+print(
+    f"yours vs the lab's walker: same hits {np.array_equal(hit, hit_lab)}, same points"
+    f" {np.array_equal(Pw, Pw_lab)}"
+)
 cw = classify(im, Pw[hit], B["o_mid"], B["R"])
 print(f"returns that hit the walker: {hit.sum()}")
 for k, n in enumerate(names):
@@ -259,14 +339,17 @@ $$n_\text{through} \ge 2 \quad\text{and}\quad n_\text{through} \ge n_\text{consi
 Fill in the two gaps, then run it. Predict first: will more or fewer of A's points be flagged than the 274 that one sweep called "through"?
 
 ```python
-others = [ib, ib + 50, ib + 100, ib + 150, ib + 200]      # sweeps 20 s to 40 s after A
-n_through = np.zeros(len(A["p"]), int); n_consistent = np.zeros(len(A["p"]), int)
+others = [ib, ib + 50, ib + 100, ib + 150, ib + 200]  # sweeps 20 s to 40 s after A
+n_through = np.zeros(len(A["p"]), int)
+n_consistent = np.zeros(len(A["p"]), int)
 for i in others:
     X = sweep(i)
-    code_i = classify(build_image(X["p"], X["ring"], X["o_mid"], X["R"]), A["p"], X["o_mid"], X["R"])
-    n_through += ...          # gap 1
+    code_i = classify(
+        build_image(X["p"], X["ring"], X["o_mid"], X["R"]), A["p"], X["o_mid"], X["R"]
+    )
+    n_through += ...  # gap 1
     n_consistent += ...
-flag = ...                    # gap 2
+flag = ...  # gap 2
 print(f"{flag.sum()} of {len(flag):,} points flagged")
 ```
 
@@ -276,15 +359,23 @@ print(f"{flag.sum()} of {len(flag):,} points flagged")
 ```{python}
 others = [ib, ib + 50, ib + 100, ib + 150, ib + 200]
 print("seconds after A:", [round(float(S.t[i] - S.t[ia]), 1) for i in others])
-n_through = np.zeros(len(A["p"]), int); n_consistent = np.zeros(len(A["p"]), int)
+n_through = np.zeros(len(A["p"]), int)
+n_consistent = np.zeros(len(A["p"]), int)
 for i in others:
     X = sweep(i)
-    code_i = classify(build_image(X["p"], X["ring"], X["o_mid"], X["R"]), A["p"], X["o_mid"], X["R"])
+    code_i = classify(
+        build_image(X["p"], X["ring"], X["o_mid"], X["R"]), A["p"], X["o_mid"], X["R"]
+    )
     n_through += code_i == 1
     n_consistent += code_i == 2
 flag = (n_through >= 2) & (n_through >= n_consistent)
-print(f"{flag.sum()} of {len(flag):,} points flagged; one sweep alone called {(code == 1).sum()} through")
-print(f"points tested by at least one sweep: {((n_through + n_consistent) > 0).sum():,}")
+print(
+    f"{flag.sum()} of {len(flag):,} points flagged; one sweep alone called"
+    f" {(code == 1).sum()} through"
+)
+print(
+    f"points tested by at least one sweep: {((n_through + n_consistent) > 0).sum():,}"
+)
 ```
 
 The rule flags 387 points, more than the 274 that sweep B alone called "through", although it asks for two sweeps to agree. The reason is coverage: the five sweeps between them test 12,174 of A's points, against 7,213 for B alone. Requiring agreement makes each flag harder to earn; testing from more places gives more points the chance.
@@ -298,14 +389,33 @@ The lab (`labs/ch38/change.py`) runs the same test over the whole region: every 
 
 ```{python}
 import json
-r = json.loads(Path("results/ch38/full/change.json").read_text()); w1 = r["38.1"]
-print(f"checks: K1 {r['K1']['PASS']}, K2 {r['K2']['PASS']} ({r['K2']['flagged_of_tested']:.1%} of the cube flagged), K3 {w1['K3']['PASS']}")
-print(f"walker voxels {w1['walker_voxels']}, tested {w1['walker_tested']}; surveyed non-walker voxels {w1['surveyed_nonwalker']}")
+
+r = json.loads(Path("results/ch38/full/change.json").read_text())
+w1 = r["38.1"]
+print(
+    f"checks: K1 {r['K1']['PASS']}, K2 {r['K2']['PASS']}"
+    f" ({r['K2']['flagged_of_tested']:.1%} of the cube flagged), K3 {w1['K3']['PASS']}"
+)
+print(
+    f"walker voxels {w1['walker_voxels']}, tested {w1['walker_tested']}; surveyed"
+    f" non-walker voxels {w1['surveyed_nonwalker']}"
+)
 for d in ("V", "C"):
-    print(f"detector {d}: finds {w1[d]['recall_tested']:.1%} of tested walker voxels, flags {w1[d]['flag_rate_surveyed']:.1%} of surveyed voxels")
+    print(
+        f"detector {d}: finds {w1[d]['recall_tested']:.1%} of tested walker voxels,"
+        f" flags {w1[d]['flag_rate_surveyed']:.1%} of surveyed voxels"
+    )
 for k in ("03|04", "04|03", "04a|04b", "04b|04a"):
-    x = r["38.2"][k]; print(f"{k:8s} flagged {x['flagged_share']:.2%} of {x['compared']} compared voxels; of those flagged, {x['flagged_within_5cm_of_survey']:.0%} lie on the survey")
-d = r["38.2"]["cross_minus_control"]; print(f"cross minus control: {100 * d['diff']:+.2f} +- {100 * d['se']:.2f} percentage points over {d['blocks']} blocks")
+    x = r["38.2"][k]
+    print(
+        f"{k:8s} flagged {x['flagged_share']:.2%} of {x['compared']} compared voxels;"
+        f" of those flagged, {x['flagged_within_5cm_of_survey']:.0%} lie on the survey"
+    )
+d = r["38.2"]["cross_minus_control"]
+print(
+    f"cross minus control: {100 * d['diff']:+.2f} +- {100 * d['se']:.2f} percentage"
+    f" points over {d['blocks']} blocks"
+)
 ```
 
 Over the whole walk the test finds 99.0 % of the walker voxels it can test, and the count filter 98.6 %. The difference is in what else they remove: the test flags 5.5 % of the voxels the survey confirms, the count filter twice as many. Between sessions, every direction flags between 7.5 % and 10.8 % of the voxels it compares, and the control, two halves of one session, falls in the same range. The difference between the two, zero to within 0.72 percentage points, is no evidence of change between 03 and 04, nor of its absence: Section 38.4 explains why the lab could not have detected a difference of 1 point. One thing does differ: of the voxels in 03 that 04 flags, only 7 % lie on the survey, against 21 to 25 % in the other three comparisons.

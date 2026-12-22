@@ -1,12 +1,14 @@
 """Give every rendered page the course navigator. Quarto runs this after rendering (project.post-render in _quarto.yml).
 
 Quarto writes the whole sidebar tree (about 500 links, 160 KB) into every page and the Coursebook template hides it. This script reads
-that tree, takes it out, and puts in its place a navigator that holds what a reader on this page needs: the stage of the
-pipeline, the chapter with its neighbours, the chapter's pages with the headings of this one, and the list of all chapters.
+that tree, takes it out, and puts in its place a navigator that holds what a reader on this page needs: the chapter, its pages
+with the headings of this one, the neighbouring chapters, and the list of all chapters. The same pass builds the links at the
+page end and the footer, turns every "Chapter 12" and "Section 18.4" in the text into a link, keeps numbers with their units,
+lets table columns follow their contents, and gives each page a title of its own for browser tabs and the search.
 It is plain HTML, so it works without JavaScript; assets/nav.js adds progress, resuming and the small-screen panel.
 Running it twice changes nothing. Standard library only.
 """
-import html, os, re, sys
+import html, json, os, re, sys, urllib.parse
 from html.parser import HTMLParser
 from pathlib import Path
 
@@ -73,67 +75,158 @@ def course(sidebar):
 
 
 esc = lambda s: html.escape(s, quote=True)
-MINOR = {"exercises": "Exercises", "references": "References", "state-of-this-chapter": "State", "run-it-yourself": "Run it"}
+MINOR = ("exercises", "references", "state-of-this-chapter", "run-it-yourself")
+stem = lambda h: h.split("/")[-1][:-5]
+folder = lambda h: h.split("/")[-2]
+
+
+def find(parts, here):
+    """The chapters in order, and the position of this page's chapter among them (None outside the chapters)."""
+    chapters = [c for _, cs in parts for c in cs]
+    return chapters, next((i for i, c in enumerate(chapters) if folder(c[1]) == here.split("/")[0]), None)
+
+
+def entry(text, h, attr="", more=""):
+    """One row of the list: a section with its number, or a page known by its name."""
+    m = re.match(r"(\d+\.\d+)\s+(.*)", text)
+    inner = f'<span class="cn-n">{m[1]}</span> <span>{esc(m[2])}</span>' if m else f"<span>{esc(text)}</span>"
+    return f'<li{"" if m else " class=cn-named"}><a href="{esc(h)}"{attr}>{inner}</a>{more}</li>'
 
 
 def navigator(top, parts, here, toc):
-    chapters = [(part, c) for part, cs in parts for c in cs]
-    folder = here.split("/")[0]; k = next((i for i, (_, c) in enumerate(chapters) if c[1].split("/")[-2] == folder), None)
-    num = int(folder[:2]) if k is not None else None
-    crumb, o = [], ['<div class="cn" id="cn"><nav aria-label="Course">', '<a class="cn-back" hidden></a>']
+    chapters, k = find(parts, here); crumb, o = [], ['<div class="cn" id="cn"><nav aria-label="Course">', '<a class="cn-back" hidden></a>',
+                '<p class="cn-quick">' + " ".join(f'<a href="{esc(h)}">{esc(t_)}</a>' for t_, h in top) + "</p>"]
     if k is not None:
-        part, (name, href, pages) = chapters[k]; on = STAGE_OF[num]
-        o.append('<ol class="cn-pipe" aria-label="Stages of a reconstruction, in the order data flows">')
-        for i, (s, note) in enumerate(STAGES):
-            target = next(c[1] for _, c in chapters if c[1].split("/")[-2].startswith(f"{FIRST[i]:02d}-"))
-            o.append(f'<li{" class=on" if i in on else ""}><a href="{esc(target)}" title="{esc(note)}">{s}'
-                     + ('<span class="visually-hidden"> (this chapter)</span>' if i in on else "") + "</a></li>")
-        o.append("</ol>")
-        if not on:
-            o.append('<p class="cn-note">Foundations, used by every stage</p>')
-        near = lambda j, word, arrow: (f'<a class="cn-step" href="{esc(chapters[j][1][1])}" aria-label="{word} chapter: {esc(chapters[j][1][0])}" '
-                                       f'title="{esc(chapters[j][1][0])}">{arrow}</a>' if 0 <= j < len(chapters) else '<span class="cn-step"></span>')
-        cur = here.endswith("/index.html")
-        n_, title = name.split(". ", 1)
-        o.append(f'<div class="cn-chap">{near(k - 1, "Previous", "&larr;")}<a class="cn-title" href="{esc(href)}"{" aria-current=page" if cur else ""}>'
-                 f'<span class="cn-n">{n_}</span> {esc(title)}</a>{near(k + 1, "Next", "&rarr;")}</div>')
-        if cur and toc:
-            o.append(toc)
-        o.append('<ul class="cn-pages">'); minor = []; file = here.split("/")[-1]; label = None
+        name, href, pages = chapters[k]; cur = here.endswith("/index.html"); n_, title = name.split(". ", 1)
+        o.append(f'<a class="cn-title" href="{esc(href)}"{" aria-current=page" if cur else ""}><span class="cn-n">{n_}</span> <span>{esc(title)}</span></a>'
+                 '<p class="cn-count" hidden></p>')
+        main, minor, label = [], [], None
         for text, h in pages:
-            f = h.split("/")[-1]; stem = f[:-5]; is_here = f == file
-            label = text if is_here else label
-            attr = ' aria-current="page"' if is_here else ""
-            if stem in MINOR:
-                minor.append(f'<a href="{esc(h)}"{attr}>{MINOR[stem]}</a>'); minor += [toc] if is_here and toc else []; continue
-            m = re.match(r"(\d+\.\d+)\s+(.*)", text)
-            if m:
-                tag, words = m[1], m[2]
-            else:                                              # by file name: titles are free to change
-                tag = "Look" if stem.startswith("02-") else "Build" if stem.startswith("00-") else "Lab" if stem.startswith("lab") or stem == "the-lab" else "Test" if re.match(r"01-\D", stem) else ""
-                words = re.sub(r"^(Hands-on|Engineering|Lab): *", "", text); words = words[0].upper() + words[1:]
-            shown = f'<span class="cn-n">{tag}</span> {esc(words)}'
-            o.append(f'<li><a href="{esc(h)}"{attr}>{shown}</a>{toc if is_here else ""}</li>')
-        o.append("</ul>")
+            is_here = h.split("/")[-1] == here.split("/")[-1]; label = text if is_here else label
+            (minor if stem(h) in MINOR else main).append(entry(text, h, ' aria-current="page"' if is_here else "", toc if is_here else ""))
+        o.append('<ul class="cn-pages">' + "\n".join(main) + "</ul>")
         if minor:
-            o.append('<p class="cn-minor">' + " ".join(minor) + "</p>")
-        crumb = [(part, None), (f"{n_}. {title}", href if not cur else None)] + ([(label, None)] if label else [])
+            o.append('<ul class="cn-pages cn-minor">' + "\n".join(minor) + "</ul>")
+        near = [(w, chapters[q]) for w, q in (("Previous", k - 1), ("Next", k + 1)) if 0 <= q < len(chapters)]
+        o.append('<ul class="cn-pages cn-near">' + "".join(
+            f'<li class="cn-named"><a href="{esc(c[1])}"><span><span class="cn-word">{w} chapter</span> {esc(c[0])}</span></a></li>' for w, c in near) + "</ul>")
+        crumb = [(name, None if cur else href)] + ([(label, None)] if label else [])
     elif toc:
         o.append(toc)
     o.append(f'<details class="cn-all"{"" if k is not None else " open"}><summary>All chapters</summary><ul class="cn-top">')
-    o += [f'<li><a href="{esc(h)}">{esc(t_)}</a></li>' for t_, h in top]
+    o += [f'<li><a href="{esc(h)}"{" aria-current=page" if h.split("../")[-1] == here else ""}>{esc(t_)}</a></li>' for t_, h in top]
     o.append("</ul>")
     for part, cs in parts:
         o.append(f'<h2 class="cn-part">{esc(part)}</h2><ul>')
-        for name, h, _ in cs:
-            n_, title = name.split(". ", 1); same = k is not None and h == chapters[k][1][1]
-            o.append(f'<li{" class=cur" if same else ""} data-ch="{esc(h.split("/")[-2])}"><a href="{esc(h)}"><span class="cn-n">{n_}</span> {esc(title)}</a></li>')
+        for name, h, pages in cs:
+            n_, title = name.split(". ", 1); same = k is not None and h == chapters[k][1]
+            count = 1 + sum(stem(q) not in ("references", "state-of-this-chapter") for _, q in pages)
+            o.append(f'<li{" class=cur" if same else ""} data-ch="{esc(folder(h))}" data-n="{count}"><a href="{esc(h)}"><span class="cn-n">{n_}</span> <span>{esc(title)}</span></a></li>')
         o.append("</ul>")
     o.append("</details></nav></div>")
     trail = '<nav class="cn-crumb" aria-label="Breadcrumb"><ol>' + "".join(
         "<li>" + (f'<a href="{esc(h)}">{esc(t_)}</a>' if h else f"<span>{esc(t_)}</span>") + "</li>" for t_, h in crumb) + "</ol></nav>" if crumb else ""
-    pages_n = len([1 for _ in chapters[k][1][2]]) + 1 if k is not None else 0
-    return "\n".join(o), trail, pages_n
+    return "\n".join(o), trail
+
+
+def pipeline(num, chapters):
+    """On a chapter's first page: which stage of a reconstruction it belongs to."""
+    on = STAGE_OF[num]; o = []
+    for i, (s, note) in enumerate(STAGES):
+        target = next(c[1] for c in chapters if folder(c[1]).startswith(f"{FIRST[i]:02d}-"))
+        o.append(f'<li{" class=on" if i in on else ""}><a href="{esc(target)}">{s}</a><span>{esc(note)}</span></li>')
+    words = " and ".join(STAGES[i][0].lower() for i in on) if len(on) < 5 else "all five"
+    say = f'This chapter works on the stage{"s" if len(on) > 1 else ""}: {words}' if on else "This chapter is a foundation that every stage uses"
+    return f'<div class="cn-pipe"><p>{say}</p><ol aria-label="Stages of a reconstruction, in the order data flows">' + "".join(o) + "</ol></div>"
+
+
+def page_end(parts, here):
+    """Links to the page before and after, in reading order; where the chapter changes, they name the chapter."""
+    chapters, k = find(parts, here)
+    order = []
+    for name, h, pages in chapters:
+        order.append((name, h, name, True)); order += [(text, q, name, False) for text, q in pages]
+    at = next((i for i, x in enumerate(order) if x[1].split("../")[-1] == here or (k is not None and x[1].split("/")[-2:] == here.split("/"))), None)
+    if at is None:
+        return ""
+    o = []
+    for word, cls, q in (("Previous", "prev", at - 1), ("Next", "next", at + 1)):
+        if not 0 <= q < len(order):
+            continue
+        text, h, name, first = order[q]; other = name != order[at][2]
+        small = f"{word} chapter" if other and first else f"{word}: end of Chapter {name.split('.')[0]}" if other else word
+        o.append(f'<a class="cn-{cls}" rel="{cls}" href="{esc(h)}"><span class="cn-word">{small}</span><span class="cn-to">{esc(text)}</span></a>')
+    return '<nav class="page-navigation" aria-label="Page">' + "".join(o) + "</nav>"
+
+
+SKIP = {"a", "h1", "h2", "h3", "h4", "h5", "h6", "pre", "code", "script", "style", "svg", "button", "summary", "label", "option", "title", "textarea"}
+UNIT = r"(?:nm|µm|mm|cm|dm|km|m|ns|µs|ms|s|min|h|Hz|kHz|MHz|GHz|kB|MB|GB|TB|KiB|MiB|GiB|rad|mrad|px|pixels|kg|W|V|K|%|°|°/s|m/s|points|returns|sweeps)"
+REF = re.compile(r"\b(Chapter|Section)[ \u00a0\n](\d{1,2})(?:\.(\d{1,2}))?(?![\d.]*\d)")
+OUTSIDE = re.compile(r"(?i)(handbook|textbook|manual|szeliski|bishop|hartley|barfoot|thrun|et al\.|paper|thesis|specification|dissertation)[^.;]{0,60}$")
+
+
+def text_pass(t, here, targets, missing):
+    """Everything done to running text inside <main>: links for chapter and section numbers, and spaces that must not break."""
+    i, j = t.find("<main"), t.find("</main>")
+    if i < 0:
+        return t
+    figures, seen = set(), set()
+
+    def name(m):                                               # captions get an address, so that a mention can lead to its figure
+        k = re.match(r"\s*(?:<[^>]+>\s*)*Figure(?:&nbsp;|\s)(\d+(?:\.\d+)?)", m[2])
+        if not k or k[1] in figures:
+            return m[0]
+        figures.add(k[1]); return f'<figcaption id="figure-{k[1]}"{re.sub(r" id=.[^ >]*", "", m[1])}>{m[2]}'
+    t = re.sub(r"<figcaption([^>]*)>(.{0,200})", name, t, flags=re.S); j = t.find("</main>"); open_ = set()
+    out, depth, cited = [], {}, 0; own = here.split("/")[0][:2]; before = ""
+    for piece in re.split(r"(<!--.*?-->|<[^>]+>)", t[i:j], flags=re.S):
+        if piece.startswith("<"):
+            m = re.match(r"<(/?)([a-zA-Z][\w-]*)", piece)
+            if m and m[2].lower() in SKIP and not piece.endswith("/>"):
+                depth[m[2].lower()] = depth.get(m[2].lower(), 0) + (-1 if m[1] else 1)
+            if m and m[2] == "figcaption":
+                (open_.discard if m[1] else open_.add)("figcaption")
+            if m and m[2] == "span":
+                cited = cited + 1 if (cited and not m[1]) or 'class="citation"' in piece else max(0, cited - bool(m[1])) if cited else 0
+            if m and m[2].lower() in ("p", "li", "td", "div"):
+                before = ""
+            out.append(piece); continue
+        if not piece.strip() or any(v > 0 for v in depth.values()):
+            out.append(piece); before += piece; continue
+
+        def link(m):
+            words = m[0].replace(" ", "\u00a0").replace("\n", "\u00a0"); n = int(m[2])
+            if m[1] == "Section" and (not m[3] or here.endswith("/references.html")) or cited or OUTSIDE.search((before + piece[:m.start()])[-90:]):
+                return words
+            h = targets.get((n, int(m[3])) if m[3] else n)
+            if not h:
+                missing.append((here, m[0])); return words
+            return words if h == here or (not m[3] and f"{n:02d}" == own) else f'<a class="cn-ref" href="{"../" * here.count("/")}{h}">{words}</a>'
+        done = REF.sub(link, piece)
+        done = re.sub(rf"(?<![\w.])([\d.,]*\d) (?={UNIT}(?![\w]))", "\\1\u00a0", done)
+        done = re.sub(r"\b(Figure|Table|Eq\.|Eqs\.|Step|Listing) (?=\d)", "\\1\u00a0", done)
+        done = re.sub(r"\bFigure\u00a0(\d+(?:\.\d+)?)(?![\d.]*\d)", lambda m: f'<a class="cn-ref" href="#figure-{m[1]}">{m[0]}</a>' if m[1] in figures and "figcaption" not in open_ else m[0], done)
+        out.append(done); before += piece
+    return t[:i] + "".join(out) + t[j:]
+
+
+def tables(t):
+    """Columns as wide as their contents ask (Quarto fixes them by the dashes in the source), and a true minus sign."""
+    def fix(m):
+        x = re.sub(r"<colgroup>.*?</colgroup>", "", m[0], flags=re.S)
+        x = re.sub(r"(<td[^>]*>\s*)-(?=\d)", "\\1\u2212", x)
+        rows = [re.findall(r"<t([dh])\b([^>]*)>(.*?)</t\1>", r_, re.S) for r_ in re.findall(r"<tr[^>]*>(.*?)</tr>", x, re.S)]; body = [r_ for r_ in rows if r_ and r_[0][0] == "d"]
+        if body and "colspan" not in x and "rowspan" not in x and len({len(r_) for r_ in rows if r_}) == 1:      # columns of numbers end under each other
+            plain = lambda c: html.unescape(re.sub(r"<[^>]+>", "", c)).strip(); number = re.compile(r"^[\u2212+±<>≈~]?\s*\d[\d,. \u00a0\u202f]*(?:[eE][-\u2212+]?\d+)?\s*(?:%|[a-zµ°/²³]{1,5})?$")
+            right = [sum(bool(number.match(plain(r_[c][2]))) for r_ in body) >= .7 * len(body) and len(body) > 1 and c > 0 for c in range(len(body[0]))]
+            at = [0]
+
+            def cell(m):
+                c = at[0] % len(right); at[0] += 1
+                return f'<t{m[1]} class="num"{re.sub(r" (?:class|style)=.[^>]*?[\"]", "", m[2])}>' if right[c] else m[0]
+            x = re.sub(r"<t([dh])\b([^>]*)>", cell, x)
+        return x.replace("<table", '<table data-long="1"', 1) if x.count("<tr") > 13 else x
+    return re.sub(r"<table\b(?:(?!<table\b).)*?</table>", fix, t, flags=re.S)
 
 
 def describe(t):
@@ -147,7 +240,62 @@ def describe(t):
     return re.sub(r"<figure\b(?:(?!<figure\b).)*?</figure>", fix, t, flags=re.S)
 
 
-def rewrite(path):
+def flows(t):
+    """A flowchart that is one line of steps becomes a list of boxes: text that wraps, scales and can be read aloud.
+    A branching one that is too wide to read from left to right is drawn from top to bottom."""
+    def fix(m):
+        src = html.unescape(m[1]); label, order, nexts, prevs = {}, [], {}, {}
+        lines = [l.strip() for l in src.strip().split("\n") if l.strip() and not l.strip().startswith("%%")]; plain = "subgraph" not in src and "&" not in re.sub(r'".*?"', "", src)
+        node = r'(\w+)(?:\s*(?:\[\[|\[\(|\(\[|\{\{|\[|\(|\{)\s*"?(.*?)"?\s*(?:\]\]|\)\]|\]\)|\}\}|\]|\)|\})(?=\s*(?:--|==|-\.|$|;)))?'
+        for l in lines[1:]:
+            parts = re.split(r"\s*(?:-->|==>|-\.->|---)\s*", l.rstrip(";")); ids = []
+            for q in parts:
+                k = re.fullmatch(node, q)
+                if not k:
+                    plain = plain and l.startswith(("style", "classDef", "class ", "linkStyle", "accTitle", "accDescr")); break
+                ids.append(k[1]); order += [k[1]] if k[1] not in order else []
+                if k[2]:
+                    label[k[1]] = k[2]
+            for x, y in zip(ids, ids[1:]):
+                nexts.setdefault(x, []).append(y); prevs.setdefault(y, []).append(x)
+        first = [x for x in order if x not in prevs]
+        if plain and len(first) == 1 and len(order) > 3 and all(len(v) == 1 for v in [*nexts.values(), *prevs.values()]) and sum(map(len, nexts.values())) == len(order) - 1:
+            path = [first[0]]
+            while path[-1] in nexts:
+                path.append(nexts[path[-1]][0])
+            if len(path) == len(order):
+                say = lambda x: re.sub(r"\s*<br\s*/?>\s*", " ", label.get(x, x))
+                return '<ol class="cn-flow">' + "".join(f"<li>{esc(html.unescape(say(x)))}</li>" for x in path) + "</ol>"
+        return m[0].replace("flowchart LR", "flowchart TB", 1) if len(order) >= 6 else m[0]
+    return re.sub(r'<pre class="mermaid[^"]*"[^>]*>(.*?)</pre>', fix, t, flags=re.S)
+
+
+def long_code(t):
+    """A block with a line that no box holds (a command, a string) wraps; all others keep their lines and scroll."""
+    def fix(m):
+        n = max(len(html.unescape(re.sub(r"<[^>]+>", "", l))) for l in m[2].split("\n"))
+        return m[1].replace('class="', 'class="cn-wrap ', 1) + m[2] if n > 96 else m[0]
+    return re.sub(r'(<pre class="sourceCode[^"]*"[^>]*>)(.*?</pre>)', fix, t, flags=re.S)
+
+
+def plates(t):
+    """A picture of the page's own plates opens at full size, as the pictures of the cells do."""
+    return re.sub(r'(<figure class="plate">.*?</figure>)', lambda m: re.sub(r'<img\b[^>]*?src="([^"]+)"[^>]*>', lambda k: f'<a class="cn-full" href="{k[1]}" title="Open at full size">{k[0]}</a>', m[1]) if "<a" not in m[1].split("<figcaption")[0] else m[1], t, flags=re.S)
+
+
+def targets_of(parts):
+    """Chapter 18 -> its first page; Section 18.4 -> that page. Paths from the site's root."""
+    out = {}; clean = lambda h: h.split("../")[-1]
+    for name, h, pages in (c for _, cs in parts for c in cs):
+        n = int(name.split(".")[0]); full = lambda q: folder(h) + "/" + q.split("/")[-1]; out[n] = full(h)
+        for text, q in pages:
+            m = re.match(r"(\d+)\.(\d+)\s", text)
+            if m:
+                out[int(m[1]), int(m[2])] = full(q)
+    return out
+
+
+def rewrite(path, missing):
     t = path.read_text(encoding="utf-8")
     if 'id="cn"' in t or '<nav id="quarto-sidebar"' not in t:
         return False
@@ -159,28 +307,87 @@ def rewrite(path):
         if m.start() > j or e < i:                             # outside the sidebar: take it out of the page as well
             t = t[:m.start()] + t[e:]; i = t.index('<nav id="quarto-sidebar"'); j = element(t, i); side = t[i:j]
         toc = re.sub(r'<h2 id="toc-title">.*?</h2>', "", toc)
+        toc = re.sub(r'<div class="toc-actions">.*?</div>', "", toc, flags=re.S)
     here = path.relative_to(SITE).as_posix()
-    top, parts = course(side)
-    nav, trail, n = navigator(top, parts, here, toc)
+    top, parts = course(side); chapters, k = find(parts, here)
+    nav, trail = navigator(top, parts, here, toc)
     tools = re.search(r'<div class="sidebar-tools-main">.*?</div>', side, re.S)
     # kept hidden: the template's script moves the colour switch and the search box from here into the page head
     keep = '<nav id="quarto-sidebar" hidden aria-hidden="true">' + (tools[0] if tools else "") + '<div id="quarto-search" title="Search"></div></nav>'
     t = t[:i] + keep + nav + t[j:]
     root = "../" * here.count("/")
+
+    # the page end: one box, the width of the article
+    m = re.search(r'<nav class="page-navigation"[^>]*>', t)
+    if m:
+        t = t[:m.start()] + page_end(parts, here) + t[element(t, m.start()):]
+    m = re.search(r'<footer class="footer">.*?</footer>', t, re.S)
+    if m:
+        source = re.search(r'href="(https://github\.com/[^"]+/blob/[^"]+\.qmd)"', t); say = re.search(r'<div class="nav-footer-left">\s*(.*?)\s*</div>', m[0], re.S)
+        title = html.unescape(re.sub(r"<[^>]+>", "", (re.search(r"<title>(.*?)</title>", t, re.S) or ["", here])[1])).strip()
+        repo = source[1].split("/blob/")[0] if source else ""
+        ask = f'{repo}/issues/new?' + urllib.parse.urlencode({"title": f"{here}: ", "body": f"Page: {title}\n\nWhat is wrong:\n"})
+        t = t[:m.start()] + '<footer class="footer"><div class="nav-footer">' + (
+            f'<p class="cn-links"><a href="{esc(source[1])}">View source</a> <a href="{esc(ask)}">Report an issue</a></p>' if source else "") + (say[1] if say else "") + "</div></footer>" + t[m.end():]
+
+    if k is not None:
+        n_, title = chapters[k][0].split(". ", 1)
+        if here.endswith("/index.html"):
+            t = t.replace('<h1 class="title">', '<h1 class="title" data-chapter="1">', 1)
+            e = element(t, t.index('<header id="title-block-header"'), "header"); t = t[:e] + pipeline(int(n_), chapters) + t[e:]
+        else:                                                  # the chapter above the title: a reader from a search engine starts here
+            t = re.sub(r'<p class="subtitle lead">.*?</p>', "", t, count=1, flags=re.S)
+            t = t.replace('<h1 class="title">', f'<p class="cn-over"><a href="{esc(chapters[k][1])}">Chapter {n_}: {esc(title)}</a></p><h1 class="title">', 1)
+        t = re.sub(r"<title>.*?</title>", lambda _: f"<title>{esc(page_name(parts, here))} | 3D Map Reconstruction</title>", t, count=1, flags=re.S)
+
+    t = long_code(plates(flows(t))); t = tables(text_pass(t, here, targets_of(parts), missing))
     head = f'<link rel="stylesheet" href="{root}assets/nav.css"><script>document.documentElement.classList.add("cn-js")</script>'
     t = t.replace("</head>", head + "</head>", 1)
-    t = t.replace('<nav class="cb-head-nav" aria-label="Course">', trail + '<nav class="cb-head-nav" aria-label="Tools">', 1)
-    t = t.replace('<header class="cb-head"', '<header class="cb-head" data-pages="%d"' % n, 1)
-    t = t.replace("</body>", f'<script src="{root}assets/nav.js" data-root="{root}"></script></body>', 1)
+    t = t.replace('<nav class="cb-head-nav" aria-label="Course">', trail + '<nav class="cb-head-nav" aria-label="Tools">', 1).replace(">Road map</a>", ">Course map</a>", 1)
+    if here == "toc/index.html":
+        t = re.sub(r'(<nav class="cb-head-nav"[^>]*><a )', r'\1aria-current="page" ', t, count=1)
+    t = t.replace("</body>", f'<script defer src="{root}assets/nav.js" data-root="{root}"></script></body>', 1)
     path.write_text(describe(t), encoding="utf-8")
     return True
+
+
+def page_name(parts, here):
+    """A name that is not shared by 42 pages: "Exercises, Chapter 18: Truncated signed distance fusion"."""
+    chapters, k = find(parts, here); name, _, pages = chapters[k]; n_, title = name.split(". ", 1)
+    text = next((x for x, h in pages if h.split("/")[-1] == here.split("/")[-1]), None)
+    return f"Chapter {n_}: {title}" if text is None else text if re.match(r"\d+\.\d+ ", text) else f"{text}, Chapter {n_}: {title}"
+
+
+def search_index(names):
+    """The search shows and matches the page's own name, and not the words of the page head."""
+    f = SITE / "search.json"
+    if not f.exists():
+        return
+    rows = json.loads(f.read_text(encoding="utf-8"))
+    for r_ in rows:
+        r_["title"] = names.get(r_["href"].split("#")[0], r_["title"])
+        r_["text"] = re.sub(r"^\s*3D Map Reconstruction\s*(Road map|Course map)\s*", "", r_["text"])
+        r_["text"] = re.sub(r"\\\(|\\\)|\\\[|\\\]", "", r_["text"])
+    f.write_text(json.dumps(rows, indent=1, ensure_ascii=False), encoding="utf-8")
 
 
 def main():
     given = [Path(p) for p in (sys.argv[1:] or os.environ.get("QUARTO_PROJECT_OUTPUT_FILES", "").split("\n")) if p]
     files = [(p if p.is_absolute() else Path.cwd() / p) for p in given] or list(SITE.rglob("*.html"))
-    done = sum(rewrite(f.resolve()) for f in files if f.suffix == ".html" and "site_libs" not in f.parts)
+    missing, done = [], 0
+    for f in files:
+        if f.suffix == ".html" and "site_libs" not in f.parts:
+            done += rewrite(f.resolve(), missing)
+    names = {}
+    for f in SITE.rglob("*.html"):
+        if "site_libs" not in f.parts:
+            m = re.search(r"<title>(.*?)</title>", f.read_text(encoding="utf-8"), re.S)
+            if m and " | 3D Map Reconstruction" in m[1]:
+                names[f.relative_to(SITE).as_posix()] = html.unescape(m[1]).split(" | 3D")[0]
+    search_index(names)
     print(f"navigator: {done} of {len(files)} pages")
+    for page, what in sorted(set(missing)):
+        print(f"navigator: {page}: {what} has no page to link to")
 
 
 if __name__ == "__main__":

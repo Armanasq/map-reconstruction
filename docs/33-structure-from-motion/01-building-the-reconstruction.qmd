@@ -6,10 +6,13 @@ subtitle: "Chapter 33 · Structure from motion"
 ```{python}
 #| include: false
 exec(open("../_setup.py").read())
-import pycolmap; pycolmap.logging.minloglevel = 1     # COLMAP's informational lines off on this page
+# COLMAP's informational lines off on this page
+import pycolmap
+
+pycolmap.logging.minloglevel = 1
 ```
 
-The hands-on page ran COLMAP on twenty seconds of the walk, aligned the result and scored it, and wrote one registration step by hand. The lab did the same for the whole walk and got a trajectory eight times worse than the dataset's own COLMAP run, with the cause left open (Section 33.6). This page treats the pipeline as something you build and are responsible for: what the images and the walk demand of it, the contract between each part and the next, which of those contracts the lab's settings break without any message, what numerical care the geometry needs and what it turned out not to need, which developer mistakes each check sees, and the tests a repository should keep. Rotations, frames and the pose library's conventions are the subject of [Chapter 4's engineering page](../04-rotations-and-frames/01-the-pose-library.qmd), and Gauss–Newton, the gauge and sparse solvers that of [Chapter 30's](../30-loop-closure-and-pose-graph-optimisation/01-building-the-solver.qmd); neither is repeated here.
+The hands-on page ran COLMAP [@schonberger2016structure] on twenty seconds of the walk, aligned the result and scored it, and wrote one registration step by hand. The lab did the same for the whole walk and got a trajectory eight times worse than the dataset's own COLMAP run, with the cause left open (Section 33.6). This page treats the pipeline as something you build and are responsible for: what the images and the walk demand of it, the contract between each part and the next, which of those contracts the lab's settings break without any message, what numerical care the geometry needs and what it turned out not to need, which developer mistakes each check sees, and the tests a repository should keep. Rotations, frames and the pose library's conventions are the subject of [Chapter 4's engineering page](../04-rotations-and-frames/01-the-pose-library.qmd), and Gauss–Newton, the gauge and sparse solvers that of [Chapter 30's](../30-loop-closure-and-pose-graph-optimisation/01-building-the-solver.qmd); neither is repeated here.
 
 Each prediction on this page was written before the experiment it predicts was first run, in a scratch script that this page then became; where an exploratory run came first, the page says so. Where a prediction failed, it stays failed.
 
@@ -36,11 +39,16 @@ from labs.ch33 import sfm as S
 from labs.ch32.mvg import features, cam_pose
 from labs.ch32.geom import match, decompose_E, rot_err
 
-img = S.Images(); t0 = img.t[0][0]
+img = S.Images()
+t0 = img.t[0][0]
 ts_ref, T_ref = SP.tum(SP.seq_dir("kb04") / "processed/trajectory/gt-tum.txt")
-OUT = Path("runs/ch33/engineering"); OUT.mkdir(parents=True, exist_ok=True)
+OUT = Path("runs/ch33/engineering")
+OUT.mkdir(parents=True, exist_ok=True)
 survey = cKDTree(xyz(read_pcd(SP.tls_path("kb04"))).astype(np.float64))
-print(f"{len(img.t[0]):,} cam0 images over {img.t[0][-1] - t0:.0f} s; survey of {survey.n:,} points")
+print(
+    f"{len(img.t[0]):,} cam0 images over {img.t[0][-1] - t0:.0f} s; survey of"
+    f" {survey.n:,} points"
+)
 ```
 
 ## What the walk asks of the images {#ch33-eng-demand}
@@ -49,13 +57,19 @@ Start with what one pixel is worth, because every threshold later is a pixel thr
 
 ```{python}
 cam = S.CAMS[0]
-def dtheta_d(t):                                                    # derivative of the distortion polynomial
-    k1, k2, k3, k4 = cam.k; t2 = t * t
+
+# derivative of the distortion polynomial
+def dtheta_d(t):
+    k1, k2, k3, k4 = cam.k
+    t2 = t * t
     return 1 + t2 * (3 * k1 + t2 * (5 * k2 + t2 * (7 * k3 + t2 * 9 * k4)))
+
 for deg in (0, 30, 60, 82.7):
     t = np.radians(deg)
-    print(f"{deg:5.1f} deg off axis: fisheye {np.degrees(1 / (cam.fx * dtheta_d(t))):.4f} deg per pixel, "
-          f"pinhole {np.degrees(np.cos(t) ** 2 / cam.fx):.4f}")
+    print(
+        f"{deg:5.1f} deg off axis: fisheye {np.degrees(1 / (cam.fx * dtheta_d(t))):.4f}"
+        f" deg per pixel, pinhole {np.degrees(np.cos(t) ** 2 / cam.fx):.4f}"
+    )
 ```
 
 One fisheye pixel is 0.082° on the axis, 0.096° at 60° and 0.139° at the edge of the field: it coarsens by a factor of 1.7 over the whole image. A pinhole of the same focal length would shrink its pixel to a quarter of that angle at 60°. This is what lets the lab, and Chapter 32, express the RANSAC threshold once as an angle, 2 px divided by the focal length, and apply it everywhere in the image. A pinhole pipeline that did the same would be four times too tolerant at 60° off axis.
@@ -67,36 +81,71 @@ tt = np.arange(ts_ref[0], ts_ref[-1] - 0.5, 0.05)
 A, B = SP.interp(ts_ref, T_ref, tt), SP.interp(ts_ref, T_ref, tt + 0.05)
 ok = np.isfinite(A[:, 0, 0]) & np.isfinite(B[:, 0, 0])
 speed = np.linalg.norm(B[ok, :3, 3] - A[ok, :3, 3], axis=1) / 0.05
-turn = np.degrees(np.linalg.norm(Rotation.from_matrix(np.einsum("nji,njk->nik", A[ok, :3, :3], B[ok, :3, :3])).as_rotvec(), axis=1)) / 0.05
-print(f"speed: median {np.median(speed):.2f} m/s, 95th percentile {np.percentile(speed, 95):.2f}")
-print(f"turning rate: median {np.median(turn):.1f} deg/s, 95th percentile {np.percentile(turn, 95):.1f}, 99th {np.percentile(turn, 99):.1f}")
-print(f"between two 20 Hz frames at the 95th-percentile rate: {np.percentile(turn, 95) * 0.05:.1f} deg, "
-      f"{np.radians(np.percentile(turn, 95) * 0.05) * cam.fx:.0f} px at the image centre")
-print(f"blur per millisecond of exposure at that rate: {np.radians(np.percentile(turn, 95)) * 1e-3 * cam.fx:.2f} px")
+turn = (
+    np.degrees(
+        np.linalg.norm(
+            Rotation.from_matrix(
+                np.einsum("nji,njk->nik", A[ok, :3, :3], B[ok, :3, :3])
+            ).as_rotvec(),
+            axis=1,
+        )
+    )
+    / 0.05
+)
+print(
+    f"speed: median {np.median(speed):.2f} m/s, 95th percentile"
+    f" {np.percentile(speed, 95):.2f}"
+)
+print(
+    f"turning rate: median {np.median(turn):.1f} deg/s, 95th percentile"
+    f" {np.percentile(turn, 95):.1f}, 99th {np.percentile(turn, 99):.1f}"
+)
+print(
+    "between two 20 Hz frames at the 95th-percentile rate:"
+    f" {np.percentile(turn, 95) * 0.05:.1f} deg,"
+    f" {np.radians(np.percentile(turn, 95) * 0.05) * cam.fx:.0f} px at the image centre"
+)
+print(
+    "blur per millisecond of exposure at that rate:"
+    f" {np.radians(np.percentile(turn, 95)) * 1e-3 * cam.fx:.2f} px"
+)
 ```
 
-The operator walks at a steady 1.2 m/s and turns a lot: the median rate is close to 20° per second. Between consecutive 20 Hz frames even the 95th-percentile turn moves the image by 31 px, so matching neighbours is easy. The cameras are global shutter (Section 10.2), so the turning does not skew the rows; it does smear them during the exposure, about 0.6 px per millisecond at the 95th-percentile rate. The exposure times are not in the files (Section 7.3), so the blur itself is not known.
+The operator walks at a steady 1.2 m/s and turns a lot: the median rate is close to 20° per second. Between consecutive 20 Hz frames even the 95th-percentile turn moves the image by 31 px, so matching neighbours is easy. The cameras are global shutter [@tao2025oxford, p. 840] (Section 10.2), so the turning does not skew the rows; it does smear them during the exposure, about 0.6 px per millisecond at the 95th-percentile rate. The exposure times are not in the files (Section 7.3), so the blur itself is not known.
 
 The real question is how far apart two images can be and still be matched, because that sets how many images the pipeline must carry. The lab keeps one frame every 2 s, one in 40. Here is the answer measured at eight places along the walk, with COLMAP's own two-view estimator as the verifier and the reference trajectory as the judge of its rotation. The Chapter 32 matcher builds a k-d tree over 128-dimensional descriptors, which is exact but slow; a brute-force version on the matrix of dot products is written here and checked against it first. The two return the same 4,752 matches except for three pairs, and the brute-force version is several tens of times faster (the printed ratio moves with the machine's load).
 
 ```{python}
 def match_fast(d1, d2, ratio=0.8):
-    """Mutual nearest neighbours passing Lowe's ratio test, as labs.ch32.geom.match, by one matrix product."""
-    sim = d1 @ d2.T                                                  # <1>
+    """Mutual nearest neighbours passing Lowe's ratio test, as labs.ch32.geom.match, by
+    one matrix product."""
+    sim = d1 @ d2.T  # <1>
     j = np.argpartition(-sim, 1, axis=1)[:, :2]
-    s = np.take_along_axis(sim, j, 1); o = np.argsort(-s, 1)
+    s = np.take_along_axis(sim, j, 1)
+    o = np.argsort(-s, 1)
     j, s = np.take_along_axis(j, o, 1), np.take_along_axis(s, o, 1)
-    dist = np.sqrt(np.maximum(2 - 2 * s, 0))                         # <2>
+    dist = np.sqrt(np.maximum(2 - 2 * s, 0))  # <2>
     back = np.argmax(sim, axis=0)
-    i = np.nonzero((dist[:, 0] < ratio * dist[:, 1]) & (back[j[:, 0]] == np.arange(len(d1))))[0]
+    i = np.nonzero(
+        (dist[:, 0] < ratio * dist[:, 1]) & (back[j[:, 0]] == np.arange(len(d1)))
+    )[0]
     return np.c_[i, j[i, 0]]
 
-i1 = img.nearest(0, t0 + 300); i2 = img.nearest(0, img.t[0][i1] + 1.0)
-k1, d1 = features(img.gray(0, i1)); k2, d2 = features(img.gray(0, i2))
-t = time.perf_counter(); m_tree = match(d1, d2); t_tree = time.perf_counter() - t
-t = time.perf_counter(); m_fast = match_fast(d1, d2); t_fast = time.perf_counter() - t
+i1 = img.nearest(0, t0 + 300)
+i2 = img.nearest(0, img.t[0][i1] + 1.0)
+k1, d1 = features(img.gray(0, i1))
+k2, d2 = features(img.gray(0, i2))
+t = time.perf_counter()
+m_tree = match(d1, d2)
+t_tree = time.perf_counter() - t
+t = time.perf_counter()
+m_fast = match_fast(d1, d2)
+t_fast = time.perf_counter() - t
 same = len({tuple(x) for x in m_tree} & {tuple(x) for x in m_fast})
-print(f"k-d tree {len(m_tree):,} matches, brute force {len(m_fast):,}, identical pairs {same:,}; brute force {t_tree / t_fast:.0f}x faster")
+print(
+    f"k-d tree {len(m_tree):,} matches, brute force {len(m_fast):,}, identical pairs"
+    f" {same:,}; brute force {t_tree / t_fast:.0f}x faster"
+)
 ```
 1. The descriptors are unit vectors, so the dot product ranks neighbours exactly as the Euclidean distance does
 2. $\lVert a - b\rVert^2 = 2 - 2\,a\cdot b$ for unit vectors; the ratio test needs distances, not similarities
@@ -104,34 +153,82 @@ print(f"k-d tree {len(m_tree):,} matches, brute force {len(m_fast):,}, identical
 The prediction for the sweep, written before it was run and after a smoke run on one place in which an 8 s gap failed after a turn of 105°: verification fails (fewer than 100 inliers) only for pairs that turned by more than 60°, and every pair that turned by less than 30° verifies with a rotation error below 0.5°.
 
 ```{python}
-pc_cam = pycolmap.Camera(model="OPENCV_FISHEYE", width=1440, height=1080, params=[cam.fx, cam.fy, cam.cx, cam.cy, *cam.k])
-ro = pycolmap.RANSACOptions(); ro.max_error = 2.0; ro.random_seed = 33
+pc_cam = pycolmap.Camera(
+    model="OPENCV_FISHEYE",
+    width=1440,
+    height=1080,
+    params=[cam.fx, cam.fy, cam.cx, cam.cy, *cam.k],
+)
+ro = pycolmap.RANSACOptions()
+ro.max_error = 2.0
+ro.random_seed = 33
 rows, pairs_1s = [], []
 for s in np.linspace(t0 + 60, img.t[0][-1] - 60, 8):
-    i1 = img.nearest(0, s); W1 = cam_pose(0, img.t[0][i1]); k1, d1 = features(img.gray(0, i1))
+    i1 = img.nearest(0, s)
+    W1 = cam_pose(0, img.t[0][i1])
+    k1, d1 = features(img.gray(0, i1))
     for gap in (0.5, 1, 2, 4, 8):
-        i2 = img.nearest(0, img.t[0][i1] + gap); W2 = cam_pose(0, img.t[0][i2])
+        i2 = img.nearest(0, img.t[0][i1] + gap)
+        W2 = cam_pose(0, img.t[0][i2])
         if not (np.isfinite(W1).all() and np.isfinite(W2).all()):
             continue
-        k2, d2 = features(img.gray(0, i2)); m = match_fast(d1, d2); Trel = np.linalg.inv(W2) @ W1   # <1>
-        r = pycolmap.estimate_relative_pose(pc_cam, k1[m[:, 0]].astype(float), pc_cam, k2[m[:, 1]].astype(float), ro) if len(m) >= 8 else None
+        k2, d2 = features(img.gray(0, i2))
+        m = match_fast(d1, d2)
+        Trel = np.linalg.inv(W2) @ W1  # <1>
+        r = (
+            pycolmap.estimate_relative_pose(
+                pc_cam, k1[m[:, 0]].astype(float), pc_cam, k2[m[:, 1]].astype(float), ro
+            )
+            if len(m) >= 8
+            else None
+        )
         inl = np.asarray(r["inlier_mask"]) if r else np.zeros(len(m), bool)
-        err = rot_err(r["cam2_from_cam1"].matrix()[:3, :3], Trel[:3, :3]) if r else np.inf
-        rows.append((s - t0, gap, np.linalg.norm(Trel[:3, 3]), rot_err(np.eye(3), Trel[:3, :3]), len(m), int(inl.sum()), err))
+        err = (
+            rot_err(r["cam2_from_cam1"].matrix()[:3, :3], Trel[:3, :3]) if r else np.inf
+        )
+        rows.append((
+            s - t0,
+            gap,
+            np.linalg.norm(Trel[:3, 3]),
+            rot_err(np.eye(3), Trel[:3, :3]),
+            len(m),
+            int(inl.sum()),
+            err,
+        ))
         if gap == 1:
             pairs_1s.append((k1[m[:, 0]], k2[m[:, 1]], inl, Trel))
 R_ = np.array(rows)
 for gap in (0.5, 1, 2, 4, 8):
     g = R_[R_[:, 1] == gap]
-    print(f"gap {gap:3} s: moved {np.median(g[:, 2]):4.1f} m, turned {np.median(g[:, 3]):5.1f} deg (median); "
-          f"inliers median {np.median(g[:, 5]):5.0f}, fewest {g[:, 5].min():5.0f}; rotation error median {np.median(g[:, 6]):.3f} deg")
+    print(
+        f"gap {gap:3} s: moved {np.median(g[:, 2]):4.1f} m, turned"
+        f" {np.median(g[:, 3]):5.1f} deg (median); inliers median"
+        f" {np.median(g[:, 5]):5.0f}, fewest {g[:, 5].min():5.0f}; rotation error"
+        f" median {np.median(g[:, 6]):.3f} deg"
+    )
 fail = R_[:, 5] < 100
-print(f"failed pairs: {fail.sum()} of {len(R_)}, turned {np.sort(R_[fail, 3]).round(0).tolist()} deg")
+print(
+    f"failed pairs: {fail.sum()} of {len(R_)}, turned"
+    f" {np.sort(R_[fail, 3]).round(0).tolist()} deg"
+)
 bad = (R_[:, 3] < 30) & (R_[:, 6] >= 0.5)
-print(f"pairs turned < 30 deg: {np.sum(R_[:, 3] < 30)}, of which rotation error >= 0.5 deg: {bad.sum()}",
-      [f"{r[0]:.0f} s into the walk, gap {r[1]} s, turned {r[3]:.1f} deg, {r[5]:.0f} inliers, error {r[6]:.2f} deg" for r in R_[bad]])
-print(f"prediction 'every pair under 30 deg of turn within 0.5 deg': {'held' if bad.sum() == 0 else 'FAILED'}")
-print(f"prediction 'failures only above 60 deg of turn': {'held' if np.all(R_[fail, 3] > 60) else 'FAILED'}")
+print(
+    f"pairs turned < 30 deg: {np.sum(R_[:, 3] < 30)}, of which rotation error >= 0.5"
+    f" deg: {bad.sum()}",
+    [
+        f"{r[0]:.0f} s into the walk, gap {r[1]} s, turned {r[3]:.1f} deg, {r[5]:.0f}"
+        f" inliers, error {r[6]:.2f} deg"
+        for r in R_[bad]
+    ],
+)
+print(
+    "prediction 'every pair under 30 deg of turn within 0.5 deg':"
+    f" {'held' if bad.sum() == 0 else 'FAILED'}"
+)
+print(
+    "prediction 'failures only above 60 deg of turn':"
+    f" {'held' if np.all(R_[fail, 3] > 60) else 'FAILED'}"
+)
 ```
 1. `cam_pose` gives world-from-camera; `inv(W2) @ W1` is camera 2 from camera 1, the convention of COLMAP's `cam2_from_cam1`
 
@@ -139,10 +236,16 @@ print(f"prediction 'failures only above 60 deg of turn': {'held' if np.all(R_[fa
 #| label: fig-ch33-eng-gap
 #| fig-cap: "Verified two-view inliers between cam0 images against how far the walker turned between them, eight places along the walk, five time gaps each. Grey line: 100 inliers."
 fig, ax = plt.subplots(figsize=(7, 3.4))
-for gap, col in zip((0.5, 1, 2, 4, 8), ("#257de0", "#00b894", "#f47230", "#4a4741", "#c0392b")):
-    g = R_[R_[:, 1] == gap]; ax.scatter(g[:, 3], np.maximum(g[:, 5], 1), s=18, c=col, label=f"{gap} s")
-ax.axhline(100, c="#999", lw=0.8); ax.set_yscale("log")
-ax.set(xlabel="rotation between the two images (deg)", ylabel="verified inliers"); ax.legend(title="gap"); plt.show()
+for gap, col in zip(
+    (0.5, 1, 2, 4, 8), ("#257de0", "#00b894", "#f47230", "#4a4741", "#c0392b")
+):
+    g = R_[R_[:, 1] == gap]
+    ax.scatter(g[:, 3], np.maximum(g[:, 5], 1), s=18, c=col, label=f"{gap} s")
+ax.axhline(100, c="#999", lw=0.8)
+ax.set_yscale("log")
+ax.set(xlabel="rotation between the two images (deg)", ylabel="verified inliers")
+ax.legend(title="gap")
+plt.show()
 ```
 
 Distance hardly matters. Over 8 s the walker moved a median 9.3 m and the median pair still kept 503 inliers. Turning is what breaks verification: the one pair of 40 that failed, with 23 inliers, had turned 106°. The first half of the prediction held. The second half failed: a pair 140 s into the walk, 4 s apart, turned only 8.5° and kept 2,155 inliers, yet its rotation came out 0.60° from the reference. This page did not test whether the estimate or the reference is wrong at that instant.
@@ -151,7 +254,7 @@ For a builder the consequence is a sampling rule. The lab's 2 s spacing is not w
 
 ## The pairing contract {#ch33-eng-pairing}
 
-An incremental pipeline is a chain of parts, and each part hands the next a piece of data with conventions attached. Most bugs in structure from motion live in those conventions, not in the algorithms, so it pays to write them down:
+An incremental pipeline is a chain of parts, and each part hands the next a piece of data with conventions attached. The faults this page finds live in those conventions, not in the algorithms, so it pays to write them down:
 
 ```{mermaid}
 flowchart LR
@@ -171,7 +274,9 @@ The window for this and the next sections is 20 s of the walk, 60 to 80 s from t
 def window(a, b):
     fr = []
     for t in np.arange(t0 + a, t0 + b, 0.5):
-        i0 = img.nearest(0, t); t_ = img.t[0][i0]; idx = [i0] + [img.nearest(c, t_) for c in (1, 2)]
+        i0 = img.nearest(0, t)
+        t_ = img.t[0][i0]
+        idx = [i0] + [img.nearest(c, t_) for c in (1, 2)]
         if all(abs(img.t[c][i] - t_) < 0.01 for c, i in enumerate(idx)):
             fr.append((float(t_), idx))
     return fr
@@ -180,26 +285,62 @@ def build(out, fr, quadratic=True, params=None, flip=False):
     sp = out / "sparse"
     if (sp / "0").exists():
         return {int(p.name): pycolmap.Reconstruction(p) for p in sorted(sp.iterdir())}
-    imdir = out / "images"; imdir.mkdir(parents=True, exist_ok=True); names = [[], [], []]
+    imdir = out / "images"
+    imdir.mkdir(parents=True, exist_ok=True)
+    names = [[], [], []]
     for k, (t, idx) in enumerate(fr):
         for c, i in enumerate(idx):
-            n = f"{k:05d}_c{c}.jpg"; names[c].append(n); raw = img.z.read(img.names[c][i])
-            if flip:                                                   # re-encoded at quality 95
-                b = io.BytesIO(); Image.open(io.BytesIO(raw)).transpose(Image.FLIP_TOP_BOTTOM).save(b, "JPEG", quality=95); raw = b.getvalue()
+            n = f"{k:05d}_c{c}.jpg"
+            names[c].append(n)
+            raw = img.z.read(img.names[c][i])
+            # re-encoded at quality 95
+            if flip:
+                b = io.BytesIO()
+                Image.open(io.BytesIO(raw)).transpose(Image.FLIP_TOP_BOTTOM).save(
+                    b, "JPEG", quality=95
+                )
+                raw = b.getvalue()
             (imdir / n).write_bytes(raw)
     db = out / "database.db"
-    eo = pycolmap.FeatureExtractionOptions(); eo.sift.max_num_features = 8192; eo.num_threads = S.THREADS
+    eo = pycolmap.FeatureExtractionOptions()
+    eo.sift.max_num_features = 8192
+    eo.num_threads = S.THREADS
     for c in range(3):
-        p = params[c] if params else [S.CAMS[c].fx, S.CAMS[c].fy, S.CAMS[c].cx, S.CAMS[c].cy, *S.CAMS[c].k]
-        ro_ = pycolmap.ImageReaderOptions(); ro_.camera_model = "OPENCV_FISHEYE"; ro_.camera_params = ",".join(str(v) for v in p)
-        pycolmap.extract_features(db, imdir, image_names=names[c], camera_mode=pycolmap.CameraMode.SINGLE,
-                                  reader_options=ro_, extraction_options=eo, device=pycolmap.Device.cpu)
-    mo = pycolmap.FeatureMatchingOptions(); mo.num_threads = S.THREADS
-    po = pycolmap.SequentialPairingOptions(); po.overlap = 15; po.quadratic_overlap = quadratic; po.loop_detection = False
-    pycolmap.match_sequential(db, matching_options=mo, pairing_options=po, device=pycolmap.Device.cpu)
-    io_ = pycolmap.IncrementalPipelineOptions(); io_.num_threads = S.THREADS; io_.random_seed = 33
-    io_.ba_refine_focal_length = False; io_.ba_refine_principal_point = False; io_.ba_refine_extra_params = False
-    io_.mapper.abs_pose_refine_focal_length = False; io_.mapper.abs_pose_refine_extra_params = False; io_.mapper.random_seed = 33
+        p = (
+            params[c]
+            if params
+            else [S.CAMS[c].fx, S.CAMS[c].fy, S.CAMS[c].cx, S.CAMS[c].cy, *S.CAMS[c].k]
+        )
+        ro_ = pycolmap.ImageReaderOptions()
+        ro_.camera_model = "OPENCV_FISHEYE"
+        ro_.camera_params = ",".join(str(v) for v in p)
+        pycolmap.extract_features(
+            db,
+            imdir,
+            image_names=names[c],
+            camera_mode=pycolmap.CameraMode.SINGLE,
+            reader_options=ro_,
+            extraction_options=eo,
+            device=pycolmap.Device.cpu,
+        )
+    mo = pycolmap.FeatureMatchingOptions()
+    mo.num_threads = S.THREADS
+    po = pycolmap.SequentialPairingOptions()
+    po.overlap = 15
+    po.quadratic_overlap = quadratic
+    po.loop_detection = False
+    pycolmap.match_sequential(
+        db, matching_options=mo, pairing_options=po, device=pycolmap.Device.cpu
+    )
+    io_ = pycolmap.IncrementalPipelineOptions()
+    io_.num_threads = S.THREADS
+    io_.random_seed = 33
+    io_.ba_refine_focal_length = False
+    io_.ba_refine_principal_point = False
+    io_.ba_refine_extra_params = False
+    io_.mapper.abs_pose_refine_focal_length = False
+    io_.mapper.abs_pose_refine_extra_params = False
+    io_.mapper.random_seed = 33
     sp.mkdir(exist_ok=True)
     return pycolmap.incremental_mapping(db, imdir, sp, io_)
 
@@ -208,18 +349,33 @@ models_q = build(OUT / "w60-quadratic", fr20, quadratic=True)
 print(f"{len(fr20)} frames, {3 * len(fr20)} images")
 
 def pairs_of(dbpath, quadratic):
-    db = pycolmap.Database.open(dbpath); names = {im.image_id: im.name for im in db.read_all_images()}
-    po = pycolmap.SequentialPairingOptions(); po.overlap = 15; po.quadratic_overlap = quadratic
-    P = [(names[a], names[b]) for a, b in pycolmap.SequentialPairGenerator(po, db).all_pairs()]; db.close()
+    db = pycolmap.Database.open(dbpath)
+    names = {im.image_id: im.name for im in db.read_all_images()}
+    po = pycolmap.SequentialPairingOptions()
+    po.overlap = 15
+    po.quadratic_overlap = quadratic
+    P = [
+        (names[a], names[b])
+        for a, b in pycolmap.SequentialPairGenerator(po, db).all_pairs()
+    ]
+    db.close()
     return P
 
 for q in (True, False):
     P = pairs_of(OUT / "w60-quadratic/database.db", q)
     same = sum(a[7] == b[7] for a, b in P)
-    print(f"quadratic_overlap={q}: {len(P):,} pairs, {same} of them between two images of the same camera")
+    print(
+        f"quadratic_overlap={q}: {len(P):,} pairs, {same} of them between two images of"
+        " the same camera"
+    )
 n = 3 * len(fr20)
-print("by hand, offsets 2^k for k < 15:", sum(max(0, n - 2 ** k) for k in range(15)), "pairs;",
-      "offsets divisible by 3:", [2 ** k for k in range(15) if 2 ** k % 3 == 0])
+print(
+    "by hand, offsets 2^k for k < 15:",
+    sum(max(0, n - 2**k) for k in range(15)),
+    "pairs;",
+    "offsets divisible by 3:",
+    [2**k for k in range(15) if 2**k % 3 == 0],
+)
 ```
 
 With `quadratic_overlap = True`, COLMAP 4.2.1 does not add quadratic steps to the 15 neighbours; it replaces them. Image $i$ is matched with images $i + 2^k$ for $k = 0, \dots, 14$, and the count by hand from that rule equals the generator's exactly. With three cameras interleaved by name, two images of the same camera are always a multiple of 3 apart, and no power of two is divisible by 3. So the lab never compares an image with an image of the same camera at another time. Every link through time goes through another camera: cam0 at frame $k$ with cam1 at frame $k + 1$, and so on. The docstring of the option says only "Whether to match images against their quadratic neighbors", so the behaviour was found by listing the pairs, not by reading.
@@ -230,12 +386,27 @@ What that does to a reconstruction was predicted before the linear build was fir
 models_l = build(OUT / "window-linear", fr20, quadratic=False)
 ev = {}
 for name, models in (("lab (quadratic)", models_q), ("linear", models_l)):
-    res, S2, S3, traj, pts, _ = S.evaluate(models, fr20, 3 * len(fr20), survey); ev[name] = (S2, traj)
+    res, S2, S3, traj, pts, _ = S.evaluate(models, fr20, 3 * len(fr20), survey)
+    ev[name] = (S2, traj)
     m = max(models.values(), key=lambda m: m.num_reg_images())
-    per_cam = [sum(1 for im in m.images.values() if im.has_pose and im.name.endswith(f"_c{c}.jpg")) for c in range(3)]
-    rig = ", ".join(f"{k} {v['rot_err_median']:.3f} deg" if v["frames"] else f"{k} no frame" for k, v in S2.items() if k != "PASS")
-    print(f"{name:16s} models {res['models']}, registered per camera {per_cam}, {pts['points']:,} points; "
-          f"ATE {traj['ate_m'] * 100:.2f} cm; rig {rig}; points median {pts['median_m'] * 100:.1f} cm from the survey")
+    per_cam = [
+        sum(
+            1
+            for im in m.images.values()
+            if im.has_pose and im.name.endswith(f"_c{c}.jpg")
+        )
+        for c in range(3)
+    ]
+    rig = ", ".join(
+        f"{k} {v['rot_err_median']:.3f} deg" if v["frames"] else f"{k} no frame"
+        for k, v in S2.items()
+        if k != "PASS"
+    )
+    print(
+        f"{name:16s} models {res['models']}, registered per camera {per_cam},"
+        f" {pts['points']:,} points; ATE {traj['ate_m'] * 100:.2f} cm; rig {rig};"
+        f" points median {pts['median_m'] * 100:.1f} cm from the survey"
+    )
 ```
 
 The prediction held. Linear pairing registered all 39 cam1 images, its cam0-cam1 rotation is 0.058° from the calibration, and its ATE is 0.89 cm against 0.72 cm for the lab's pairing. On this window the trajectory barely notices the pairing; what changes is the rest. One camera in three is missing from the lab-pairing model, without an error or a warning, and the model has 7,855 points against 69,801. The lab's own S2 check fails such a window ("no frame"), which is how the hands-on page first noticed a missing camera, but nothing in it points at the pairing.
@@ -249,45 +420,73 @@ Keypoints are the next contract. Where is pixel $(0, 0)$: at the centre of the f
 ```{python}
 def blob_keypoint(col, row):
     yy, xx = np.mgrid[0:480, 0:640]
-    g = np.round(40 + 180 * np.exp(-((xx - col) ** 2 + (yy - row) ** 2) / 32)).astype(np.uint8)
-    o = pycolmap.FeatureExtractionOptions(); o.sift.max_num_features = 100
-    kp, _ = pycolmap.FeatureExtractor.create(o, pycolmap.Device.cpu).extract_from_uint8_array(g)
+    g = np.round(40 + 180 * np.exp(-((xx - col) ** 2 + (yy - row) ** 2) / 32)).astype(
+        np.uint8
+    )
+    o = pycolmap.FeatureExtractionOptions()
+    o.sift.max_num_features = 100
+    kp, _ = pycolmap.FeatureExtractor.create(
+        o, pycolmap.Device.cpu
+    ).extract_from_uint8_array(g)
     k = min(kp, key=lambda k: (k.x - col) ** 2 + (k.y - row) ** 2)
     return k.x, k.y
 
 for col, row in ((300.0, 200.0), (300.75, 200.25)):
     x, y = blob_keypoint(col, row)
-    print(f"blob centred on array column {col}, row {row}: keypoint at x {x:.3f}, y {y:.3f}")
+    print(
+        f"blob centred on array column {col}, row {row}: keypoint at x {x:.3f}, y"
+        f" {y:.3f}"
+    )
 ```
 
-COLMAP puts the centre of the first pixel at 0.5: its pixel coordinates start at the corner. A calibration tool that puts integer coordinates at pixel centres produces a principal point that needs 0.5 px added before COLMAP sees it. The lab passes Kalibr's values unchanged. Which convention Kalibr's corner detector follows was not tested here, so this section measures what is at stake instead.
+COLMAP puts the centre of the first pixel at 0.5: its pixel coordinates start at the corner. A calibration tool that puts integer coordinates at pixel centres produces a principal point that needs 0.5 px added before COLMAP sees it. The lab passes Kalibr's values unchanged. Which convention Kalibr's corner detector follows was not tested here. COLMAP's documentation counts Kalibr among the tools that put integers at pixel centres, and asks for exactly this correction [@colmap-docs, FAQ], so the lab's unchanged values are probably half a pixel off. This section measures what is at stake.
 
 How much would half a pixel matter? A shift $\delta$ of the principal point turns every ray of a camera by about $\delta / f$, the same as rotating the camera. If each camera turned that way independently, the relative rotation between cam0 and cam$c$ would move by an amount you can compute from the calibration. The prediction, written before the bundle adjustment below was run: the measured change agrees with that hand calculation within 30 %. The measurement takes the linear model, moves all three principal points by $(+0.5, +0.5)$ px, re-runs COLMAP's bundle adjustment with the intrinsics fixed, and compares the relative rotations with a control adjustment that changed nothing.
 
 ```{python}
 rec_path = OUT / "window-linear/sparse/0"
+
 def adjust(rec, free_pp=False):
-    o = pycolmap.BundleAdjustmentOptions(); o.refine_focal_length = False; o.refine_principal_point = free_pp
-    o.refine_extra_params = False; o.print_summary = False
-    pycolmap.bundle_adjustment(rec, o); return rec
+    o = pycolmap.BundleAdjustmentOptions()
+    o.refine_focal_length = False
+    o.refine_principal_point = free_pp
+    o.refine_extra_params = False
+    o.print_summary = False
+    pycolmap.bundle_adjustment(rec, o)
+    return rec
 
 def shifted(d):
     r = pycolmap.Reconstruction(rec_path)
     for cid, c in r.cameras.items():
-        p = np.array(c.params); p[2:4] += d; c.params = p; r.cameras[cid] = c
+        p = np.array(c.params)
+        p[2:4] += d
+        c.params = p
+        r.cameras[cid] = c
     return r
 
 def relative(rec):
-    P = {(int(im.name[:5]), int(im.name[7])): im.cam_from_world().matrix()[:3, :3] for im in rec.images.values() if im.has_pose}
-    return {c: {k: P[(k, c)] @ P[(k, 0)].T for (k, cc) in P if cc == 0 and (k, c) in P} for c in (1, 2)}
+    P = {
+        (int(im.name[:5]), int(im.name[7])): im.cam_from_world().matrix()[:3, :3]
+        for im in rec.images.values()
+        if im.has_pose
+    }
+    return {
+        c: {k: P[k, c] @ P[k, 0].T for (k, cc) in P if cc == 0 and (k, c) in P}
+        for c in (1, 2)
+    }
 
-Rd = lambda c: Rotation.from_rotvec([0.5 / S.CAMS[c].fy, -0.5 / S.CAMS[c].fx, 0]).as_matrix()    # <1>
+Rd = lambda c: Rotation.from_rotvec(
+    [0.5 / S.CAMS[c].fy, -0.5 / S.CAMS[c].fx, 0]
+).as_matrix()  # <1>
 ctrl, half = relative(adjust(shifted(0.0))), relative(adjust(shifted(0.5)))
 for c in (1, 2):
     Rc = SP.T_CAM_LIDAR[c][:3, :3] @ SP.T_CAM_LIDAR[0][:3, :3].T
     pred = rot_err(Rc, Rd(c) @ Rc @ Rd(0).T)
     meas = np.median([rot_err(ctrl[c][k], half[c][k]) for k in ctrl[c]])
-    print(f"cam0->cam{c}: predicted change {pred:.4f} deg, measured {meas:.4f} deg ({meas / pred - 1:+.0%})")
+    print(
+        f"cam0->cam{c}: predicted change {pred:.4f} deg, measured {meas:.4f} deg"
+        f" ({meas / pred - 1:+.0%})"
+    )
 ```
 1. Raising $c_x$ by half a pixel moves every ray towards $-x$, a rotation about the camera's $y$ axis by $-0.5/f_x$; raising $c_y$ is a rotation about $x$ by $+0.5/f_y$
 
@@ -297,55 +496,80 @@ Can the images say which principal point is right? Two ways to ask, with the rul
 
 ```{python}
 for d in (-0.5, 0.0, 0.5, 1.0):
-    print(f"principal points shifted by {d:+.1f} px: mean reprojection error after adjustment {adjust(shifted(d)).compute_mean_reprojection_error():.5f} px")
-r0, rf = pycolmap.Reconstruction(rec_path), adjust(pycolmap.Reconstruction(rec_path), free_pp=True)
+    print(
+        f"principal points shifted by {d:+.1f} px: mean reprojection error after"
+        f" adjustment {adjust(shifted(d)).compute_mean_reprojection_error():.5f} px"
+    )
+r0, rf = pycolmap.Reconstruction(rec_path), adjust(
+    pycolmap.Reconstruction(rec_path), free_pp=True
+)
 for cid in sorted(rf.cameras):
-    print(f"camera {cid} ({rf.cameras[cid].params[2]:.1f}, {rf.cameras[cid].params[3]:.1f}): free adjustment moved it by "
-          f"{np.round(np.array(rf.cameras[cid].params[2:4]) - np.array(r0.cameras[cid].params[2:4]), 2).tolist()} px")
+    print(
+        f"camera {cid} ({rf.cameras[cid].params[2]:.1f},"
+        f" {rf.cameras[cid].params[3]:.1f}): free adjustment moved it by "
+        f"{np.round(np.array(rf.cameras[cid].params[2:4]) - np.array(r0.cameras[cid].params[2:4]), 2).tolist()} px"
+    )
 ```
 
 The reprojection error keeps falling through +1.0 px, and the whole range of shifts changes it by less than 0.005 px. The free adjustment moves cam0's principal point by (0.44, −0.77) px and the other two by 3 to 4 px. (COLMAP numbers the cameras in the order they were added, so camera 1 is cam0.) The rule's band is not met, so the images do not decide: on 20 s of the walk a free principal point wanders by pixels, and half a pixel is out of reach. Keeping the calibration fixed, as the lab does, is the right call; getting the convention right is then a matter of reading the calibration tool's documentation or testing it with a synthetic target, not of fitting.
 
 ## Normalisation, measured {#ch33-eng-normalise}
 
-Every textbook implementation of the eight-point algorithm normalises the pixel coordinates first, translating them to their centroid and scaling them to a mean distance of $\sqrt 2$ (Hartley 1997). The argument is conditioning: with raw pixels the design matrix mixes entries near $10^6$ with entries near 1, and its smallest singular vector, which is the answer, is computed badly. The lab works on unit bearings, which are already of order 1, so it never meets the issue. A pinhole pipeline would. To measure it on real data, the verified inliers of the 1 s pairs above, within 60° of the axis, are turned into the pixels of a pinhole camera with the same focal length, and the eight-point algorithm runs on all of them twice, raw and normalised.
+The usual form of the eight-point algorithm normalises the pixel coordinates first, moving their centroid to the origin and scaling them to a mean distance of $\sqrt 2$ from it [@hartley1997defense, sec. 5.1]. The argument is conditioning: with raw pixels the design matrix mixes entries near $10^6$ with entries near 1, and its smallest singular vector, which is the answer, is computed badly. The lab works on unit bearings, which are already of order 1, so it never meets the issue. A pinhole pipeline would. To measure it on real data, the verified inliers of the 1 s pairs above, within 60° of the axis, are turned into the pixels of a pinhole camera with the same focal length, and the eight-point algorithm runs on all of them twice, raw and normalised.
 
 The prediction, written after three exploratory pairs had shown no difference on two and a large one on the third: normalisation never makes the rotation worse by more than 0.02°, and improves it by more than 0.1° on at least one pair in four.
 
 ```{python}
-fp, cxp, cyp = 698.0, 720.0, 540.0; K = np.array([[fp, 0, cxp], [0, fp, cyp], [0, 0, 1]])
+fp, cxp, cyp = 698.0, 720.0, 540.0
+K = np.array([[fp, 0, cxp], [0, fp, cyp], [0, 0, 1]])
 
 def hartley(x):
-    c = x.mean(0); s = np.sqrt(2) / np.linalg.norm(x - c, axis=1).mean()
+    c = x.mean(0)
+    s = np.sqrt(2) / np.linalg.norm(x - c, axis=1).mean()
     return np.array([[s, 0, -s * c[0]], [0, s, -s * c[1]], [0, 0, 1]])
 
 def eight_point_F(x1, x2, normalise):
     T1, T2 = (hartley(x1), hartley(x2)) if normalise else (np.eye(3), np.eye(3))
     h1, h2 = np.c_[x1, np.ones(len(x1))] @ T1.T, np.c_[x2, np.ones(len(x2))] @ T2.T
     A = np.einsum("ni,nj->nij", h2, h1).reshape(len(x1), 9)
-    sv = np.linalg.svd(A, compute_uv=False); F = np.linalg.svd(A)[2][-1].reshape(3, 3)
-    U, s, Vt = np.linalg.svd(F); F = U @ np.diag([s[0], s[1], 0]) @ Vt                # <1>
+    sv = np.linalg.svd(A, compute_uv=False)
+    F = np.linalg.svd(A)[2][-1].reshape(3, 3)
+    U, s, Vt = np.linalg.svd(F)
+    F = U @ np.diag([s[0], s[1], 0]) @ Vt  # <1>
     return T2.T @ F @ T1, sv[0] / sv[-1]
 
 def sampson(F, x1, x2):
-    h1, h2 = np.c_[x1, np.ones(len(x1))], np.c_[x2, np.ones(len(x2))]; a, b = h1 @ F.T, h2 @ F
-    return np.abs(np.sum(h2 * a, 1)) / np.sqrt(a[:, 0] ** 2 + a[:, 1] ** 2 + b[:, 0] ** 2 + b[:, 1] ** 2)
+    h1, h2 = np.c_[x1, np.ones(len(x1))], np.c_[x2, np.ones(len(x2))]
+    a, b = h1 @ F.T, h2 @ F
+    return np.abs(np.sum(h2 * a, 1)) / np.sqrt(
+        a[:, 0] ** 2 + a[:, 1] ** 2 + b[:, 0] ** 2 + b[:, 1] ** 2
+    )
 
 gain = []
 for u1, u2, inl, Trel in pairs_1s:
     b1, b2 = cam.unproject(u1), cam.unproject(u2)
-    keep = inl & (b1[:, 2] > 0.5) & (b2[:, 2] > 0.5); B1, B2 = b1[keep], b2[keep]
-    x1 = B1[:, :2] / B1[:, 2:] * fp + [cxp, cyp]; x2 = B2[:, :2] / B2[:, 2:] * fp + [cxp, cyp]
+    keep = inl & (b1[:, 2] > 0.5) & (b2[:, 2] > 0.5)
+    B1, B2 = b1[keep], b2[keep]
+    x1 = B1[:, :2] / B1[:, 2:] * fp + [cxp, cyp]
+    x2 = B2[:, :2] / B2[:, 2:] * fp + [cxp, cyp]
     out = []
     for normalise in (False, True):
-        F, cond = eight_point_F(x1, x2, normalise); E = K.T @ F @ K
-        U, _, Vt = np.linalg.svd(E); R, _ = decompose_E(U @ np.diag([1.0, 1, 0]) @ Vt, B1, B2)
+        F, cond = eight_point_F(x1, x2, normalise)
+        E = K.T @ F @ K
+        U, _, Vt = np.linalg.svd(E)
+        R, _ = decompose_E(U @ np.diag([1.0, 1, 0]) @ Vt, B1, B2)
         out.append((rot_err(R, Trel[:3, :3]), np.median(sampson(F, x1, x2)), cond))
     gain.append(out[0][0] - out[1][0])
-    print(f"{len(x1):5d} inliers: raw {out[0][0]:.3f} deg (Sampson {out[0][1]:.2f} px, cond {out[0][2]:.0e}) | "
-          f"normalised {out[1][0]:.3f} deg (Sampson {out[1][1]:.2f} px, cond {out[1][2]:.0e})")
+    print(
+        f"{len(x1):5d} inliers: raw {out[0][0]:.3f} deg (Sampson {out[0][1]:.2f} px,"
+        f" cond {out[0][2]:.0e}) | normalised {out[1][0]:.3f} deg (Sampson"
+        f" {out[1][1]:.2f} px, cond {out[1][2]:.0e})"
+    )
 gain = np.array(gain)
-print(f"largest loss from normalising {-gain.min():.3f} deg; pairs improved by more than 0.1 deg: {np.sum(gain > 0.1)} of {len(gain)}")
+print(
+    f"largest loss from normalising {-gain.min():.3f} deg; pairs improved by more than"
+    f" 0.1 deg: {np.sum(gain > 0.1)} of {len(gain)}"
+)
 ```
 1. The rank-2 step of the fundamental matrix, done in whichever coordinates the fit was made in, then mapped back
 
@@ -353,29 +577,48 @@ Both halves of the prediction failed. Without normalisation the design matrix is
 
 ## Depth from a narrow angle {#ch33-eng-angle}
 
-A point triangulated from rays that meet at angle $\alpha$ has a depth uncertainty of about $d\,\sigma_\theta / \alpha$ along the ray, with $\sigma_\theta$ the angular error of one ray (Section 32.3). COLMAP drops points whose largest angle is below 1.5° (Schönberger and Frahm 2016; `filter_min_tri_angle`, read from the options below), and the question for a builder is what the survivors are worth. Prediction, written before the first run: points whose largest triangulation angle is below 2° lie a median more than twice as far from the survey as points above 10°, and no point is below 1.5°.
+A point triangulated from rays that meet at angle $\alpha$ has a depth uncertainty of about $d\,\sigma_\theta / \alpha$ along the ray, with $\sigma_\theta$ the angular error of one ray (Section 32.3). COLMAP drops points whose largest angle is too small [@schonberger2016structure, sec. 4.4], here below 1.5° (`filter_min_tri_angle`, read from the options below), and the question for a builder is what the survivors are worth. Prediction, written before the first run: points whose largest triangulation angle is below 2° lie a median more than twice as far from the survey as points above 10°, and no point is below 1.5°.
 
 ```{python}
-print("COLMAP's filter_min_tri_angle:", pycolmap.IncrementalPipelineOptions().mapper.filter_min_tri_angle, "deg")
+print(
+    "COLMAP's filter_min_tri_angle:",
+    pycolmap.IncrementalPipelineOptions().mapper.filter_min_tri_angle,
+    "deg",
+)
 rec = pycolmap.Reconstruction(rec_path)
 centre = {i: im.projection_center() for i, im in rec.images.items() if im.has_pose}
 byname = {im.name: im for im in rec.images.values()}
 ks = sorted(int(n[:5]) for n in byname if n.endswith("_c0.jpg") and byname[n].has_pose)
-Tb = np.array([np.vstack([byname[f"{k:05d}_c0.jpg"].cam_from_world().inverse().matrix(), [0, 0, 0, 1]]) @ S.T_CAM_BASE[0] for k in ks])
+Tb = np.array([
+    np.vstack(
+        [byname[f"{k:05d}_c0.jpg"].cam_from_world().inverse().matrix(), [0, 0, 0, 1]]
+    )
+    @ S.T_CAM_BASE[0]
+    for k in ks
+])
 traj, (s_, R_al, t_al) = S.ate(np.array([fr20[k][0] for k in ks]), Tb[:, :3, 3], True)
 X, ang, depth = [], [], []
 for p in rec.points3D.values():
-    C = np.array([centre[e.image_id] for e in p.track.elements]); r = p.xyz - C
+    C = np.array([centre[e.image_id] for e in p.track.elements])
+    r = p.xyz - C
     u = r / np.linalg.norm(r, axis=1, keepdims=True)
-    X.append(p.xyz); ang.append(np.degrees(np.arccos(np.clip(u @ u.T, -1, 1).min()))); depth.append(np.linalg.norm(r, axis=1).min())
+    X.append(p.xyz)
+    ang.append(np.degrees(np.arccos(np.clip(u @ u.T, -1, 1).min())))
+    depth.append(np.linalg.norm(r, axis=1).min())
 X, ang, depth = np.array(X), np.array(ang), s_ * np.array(depth)
-dist = survey.query(s_ * X @ R_al.T + t_al, distance_upper_bound=5.0)[0]                   # <1>
-print(f"{len(X):,} points; smallest largest-angle {ang.min():.4f} deg; below 1.5 deg: {np.sum(ang < 1.5)}")
+dist = survey.query(s_ * X @ R_al.T + t_al, distance_upper_bound=5.0)[0]  # <1>
+print(
+    f"{len(X):,} points; smallest largest-angle {ang.min():.4f} deg; below 1.5 deg:"
+    f" {np.sum(ang < 1.5)}"
+)
 for a, b in ((1.5, 2), (2, 5), (5, 10), (10, 20), (20, 180)):
     m = (ang >= a) & (ang < b)
-    print(f"{a:4}-{b:3} deg: {m.sum():6,} points, depth median {np.median(depth[m]):5.1f} m, "
-          f"expected depth error {np.median(depth[m] * np.radians(0.082) / np.radians(ang[m])) * 100:6.1f} cm, "
-          f"distance to the survey median {np.median(dist[m]) * 100:5.1f} cm")
+    print(
+        f"{a:4}-{b:3} deg: {m.sum():6,} points, depth median {np.median(depth[m]):5.1f}"
+        " m, expected depth error"
+        f" {np.median(depth[m] * np.radians(0.082) / np.radians(ang[m])) * 100:6.1f}"
+        f" cm, distance to the survey median {np.median(dist[m]) * 100:5.1f} cm"
+    )
 ```
 1. The same similarity as the trajectory score; the survey only measures
 
@@ -388,29 +631,48 @@ Each of these is a one-line slip that a developer makes when wiring a camera int
 Predictions, written before the first run: distortion left at zero registers but fails S2 or gives an ATE above 5 cm; images upside down register with a normal reprojection error below 1 px, fail S2, and give an ATE above 1 m; intrinsics of a half-resolution calibration register fewer than half the images or fail S2; the camera-to-base transform inverted in the scoring leaves S2 unchanged and moves the ATE by less than 5 cm.
 
 ```{python}
-fr10 = window(60, 70); P0 = [[c.fx, c.fy, c.cx, c.cy, *c.k] for c in S.CAMS]
-variants = {"as the lab": {}, "distortion left at zero": dict(params=[p[:4] + [0, 0, 0, 0] for p in P0]),
-            "images upside down": dict(flip=True)}
-folder = {"as the lab": "base", "distortion left at zero": "dist0", "images upside down": "flip"}
+fr10 = window(60, 70)
+P0 = [[c.fx, c.fy, c.cx, c.cy, *c.k] for c in S.CAMS]
+variants = {
+    "as the lab": {},
+    "distortion left at zero": dict(params=[p[:4] + [0, 0, 0, 0] for p in P0]),
+    "images upside down": dict(flip=True),
+}
+folder = {
+    "as the lab": "base",
+    "distortion left at zero": "dist0",
+    "images upside down": "flip",
+}
 
 def checks(models, T_cam_base=None):
     keep = S.T_CAM_BASE
     if T_cam_base is not None:
-        S.T_CAM_BASE = T_cam_base                                         # <1>
+        S.T_CAM_BASE = T_cam_base  # <1>
     try:
         res, S2, S3, traj, pts, _ = S.evaluate(models, fr10, 3 * len(fr10), survey)
     finally:
         S.T_CAM_BASE = keep
     m = max(models.values(), key=lambda m: m.num_reg_images())
-    rig = [f"{v['rot_err_median']:.2f}" if v["frames"] else "none" for k, v in S2.items() if k != "PASS"]
-    return (f"registered {m.num_reg_images()}/{3 * len(fr10)}, reprojection {m.compute_mean_reprojection_error():.2f} px, "
-            f"rig {' / '.join(rig)} deg, ATE {traj['ate_m'] * 100:.1f} cm, points {pts['median_m'] * 100:.0f} cm from the survey")
+    rig = [
+        f"{v['rot_err_median']:.2f}" if v["frames"] else "none"
+        for k, v in S2.items()
+        if k != "PASS"
+    ]
+    return (
+        f"registered {m.num_reg_images()}/{3 * len(fr10)}, reprojection"
+        f" {m.compute_mean_reprojection_error():.2f} px, rig {' / '.join(rig)} deg, ATE"
+        f" {traj['ate_m'] * 100:.1f} cm, points {pts['median_m'] * 100:.0f} cm from the"
+        " survey"
+    )
 
 for name, kw in variants.items():
     models = build(OUT / "mistakes" / folder[name], fr10, quadratic=False, **kw)
     print(f"{name:27s} {checks(models) if models else 'no model'}")
     if name == "as the lab":
-        print(f"{'T_cam_base inverted':27s} {checks(models, [np.linalg.inv(T) for T in S.T_CAM_BASE])}")
+        print(
+            f"{'T_cam_base inverted':27s}"
+            f" {checks(models, [np.linalg.inv(T) for T in S.T_CAM_BASE])}"
+        )
 ```
 1. The inverted transform is swapped into the lab's module only for this call and restored afterwards
 
@@ -429,40 +691,67 @@ def test_every_camera_meets_itself(quadratic):
     """Sequential pairing must compare each camera with itself across time."""
     P = pairs_of(OUT / "w60-quadratic/database.db", quadratic)
     for c in "012":
-        assert any(a[7] == c and b[7] == c for a, b in P), f"cam{c} is never matched with itself"
+        assert any(
+            a[7] == c and b[7] == c for a, b in P
+        ), f"cam{c} is never matched with itself"
 
 def test_keypoint_origin():
     x, y = blob_keypoint(300.0, 200.0)
     assert abs(x - 300.5) < 0.05 and abs(y - 200.5) < 0.05
 
 def test_umeyama_known_similarity():
-    rng = np.random.default_rng(3); P = rng.normal(size=(50, 3)); P[:, 2] *= 0.01               # nearly planar
-    R = Rotation.from_rotvec([0.3, -1.2, 2.0]).as_matrix(); Q = 1.7 * P @ R.T + [4, -2, 9]
+    # nearly planar
+    rng = np.random.default_rng(3)
+    P = rng.normal(size=(50, 3))
+    P[:, 2] *= 0.01
+    R = Rotation.from_rotvec([0.3, -1.2, 2.0]).as_matrix()
+    Q = 1.7 * P @ R.T + [4, -2, 9]
     s, Re, te = S.umeyama(P, Q, True)
     assert abs(s - 1.7) < 1e-12 and rot_err(Re, R) < 1e-9 and np.linalg.det(Re) > 0
-    s, Re, _ = S.umeyama(P * [1, 1, -1], Q, True)                                               # a mirror image
+    # a mirror image
+    s, Re, _ = S.umeyama(P * [1, 1, -1], Q, True)
     assert np.linalg.det(Re) > 0
 
 def test_fisheye_matches_colmap():
-    th = np.radians(np.linspace(0, 82, 50)); ph = np.linspace(0, 6, 50)
+    th = np.radians(np.linspace(0, 82, 50))
+    ph = np.linspace(0, 6, 50)
     Xc = np.c_[np.sin(th) * np.cos(ph), np.sin(th) * np.sin(ph), np.cos(th)]
     for c in range(3):
-        k = S.CAMS[c]; col = pycolmap.Camera(model="OPENCV_FISHEYE", width=1440, height=1080, params=[k.fx, k.fy, k.cx, k.cy, *k.k])
+        k = S.CAMS[c]
+        col = pycolmap.Camera(
+            model="OPENCV_FISHEYE",
+            width=1440,
+            height=1080,
+            params=[k.fx, k.fy, k.cx, k.cy, *k.k],
+        )
         assert np.abs(k.project(Xc) - col.img_from_cam(Xc)).max() < 1e-9
-        b = col.cam_from_img(k.project(Xc)); b = np.c_[b, np.ones(len(b))]; b /= np.linalg.norm(b, axis=1, keepdims=True)
+        b = col.cam_from_img(k.project(Xc))
+        b = np.c_[b, np.ones(len(b))]
+        b /= np.linalg.norm(b, axis=1, keepdims=True)
         assert np.abs(b - Xc).max() < 1e-9
 
 def test_extrinsic_convention():
-    t = np.array([fr20[k][0] for k in range(0, len(fr20), 4)]); Tw_base = SP.interp(ts_ref, T_ref, t)
-    Tw_cam = Tw_base @ np.linalg.inv(S.T_CAM_BASE[0])                                          # what a perfect SfM returns
+    t = np.array([fr20[k][0] for k in range(0, len(fr20), 4)])
+    Tw_base = SP.interp(ts_ref, T_ref, t)
+    # what a perfect SfM returns
+    Tw_cam = Tw_base @ np.linalg.inv(S.T_CAM_BASE[0])
     assert S.ate(t, (Tw_cam @ S.T_CAM_BASE[0])[:, :3, 3], True)[0]["ate_m"] < 1e-9
-    assert S.ate(t, (Tw_cam @ np.linalg.inv(S.T_CAM_BASE[0]))[:, :3, 3], True)[0]["ate_m"] > 1e-3
+    assert (
+        S.ate(t, (Tw_cam @ np.linalg.inv(S.T_CAM_BASE[0]))[:, :3, 3], True)[0]["ate_m"]
+        > 1e-3
+    )
 
-for test, args in ((test_every_camera_meets_itself, (False,)), (test_every_camera_meets_itself, (True,)),
-                   (test_keypoint_origin, ()), (test_umeyama_known_similarity, ()), (test_fisheye_matches_colmap, ()),
-                   (test_extrinsic_convention, ())):
+for test, args in (
+    (test_every_camera_meets_itself, (False,)),
+    (test_every_camera_meets_itself, (True,)),
+    (test_keypoint_origin, ()),
+    (test_umeyama_known_similarity, ()),
+    (test_fisheye_matches_colmap, ()),
+    (test_extrinsic_convention, ()),
+):
     try:
-        test(*args); print("passed:", test.__name__, *args)
+        test(*args)
+        print("passed:", test.__name__, *args)
     except AssertionError as e:
         print("FAILED:", test.__name__, *args, "-", e)
 ```
@@ -471,17 +760,24 @@ The first test fails on the lab's settings, and that failure is the reason to ke
 
 ## Your turn: a scale that does not need the reference {#ch33-eng-yourturn}
 
-The ATE above takes its scale from the reference trajectory: Umeyama's similarity (Umeyama 1991) is fitted to it. That is fine for scoring, and the only legitimate place to get it from when scoring; fitting the similarity to the survey would make the score part of the fit. A system in the field has no reference, but this one has a rig: cam0 and cam1 are 77.2 mm apart by calibration, cam0 and cam2 76.7 mm. Write `rig_scale`, which returns metres per model unit from the simultaneous centres of cam0 and one other camera in the linear model, and compare it with the scale of the similarity fit. Predict first: is the rig's scale within 2 % of the reference's, for both cameras?
+The ATE above takes its scale from the reference trajectory: the similarity of @umeyama1991least is fitted to it. That is fine for scoring, and the only legitimate place to get it from when scoring; fitting the similarity to the survey would make the score part of the fit. A system in the field has no reference, but this one has a rig: cam0 and cam1 are 77.2 mm apart by calibration, cam0 and cam2 76.7 mm. Write `rig_scale`, which returns metres per model unit from the simultaneous centres of cam0 and one other camera in the linear model, and compare it with the scale of the similarity fit. Predict first: is the rig's scale within 2 % of the reference's, for both cameras?
 
 ```python
 def rig_scale(rec, c):
     centres = {}
     for im in rec.images.values():
         if im.has_pose:
-            centres[(int(im.name[:5]), int(im.name[7]))] = ...       # gap 1: the camera centre in model units
-    d = [np.linalg.norm(centres[(k, c)] - centres[(k, 0)]) for (k, cc) in centres if cc == 0 and (k, c) in centres]
-    B = ...                                                          # gap 2: the calibrated baseline in metres
-    return ...                                                       # gap 3: metres per model unit
+            # gap 1: the camera centre in model units
+            centres[int(im.name[:5]), int(im.name[7])] = ...
+    d = [
+        np.linalg.norm(centres[k, c] - centres[k, 0])
+        for (k, cc) in centres
+        if cc == 0 and (k, c) in centres
+    ]
+    # gap 2: the calibrated baseline in metres
+    B = ...
+    # gap 3: metres per model unit
+    return ...
 ```
 
 ::: {.callout-note collapse="true"}
@@ -489,23 +785,29 @@ def rig_scale(rec, c):
 
 ```{python}
 def rig_scale(rec, c):
-    centres = {(int(im.name[:5]), int(im.name[7])): im.projection_center() for im in rec.images.values() if im.has_pose}
-    d = [np.linalg.norm(centres[(k, c)] - centres[(k, 0)]) for (k, cc) in centres if cc == 0 and (k, c) in centres]
+    centres = {
+        (int(im.name[:5]), int(im.name[7])): im.projection_center()
+        for im in rec.images.values()
+        if im.has_pose
+    }
+    d = [
+        np.linalg.norm(centres[k, c] - centres[k, 0])
+        for (k, cc) in centres
+        if cc == 0 and (k, c) in centres
+    ]
     B = np.linalg.norm((SP.T_CAM_LIDAR[c] @ np.linalg.inv(SP.T_CAM_LIDAR[0]))[:3, 3])
     return B / np.median(d), len(d)
 
 print(f"similarity fit to the reference trajectory: {s_:.4f} m per unit")
 for c in (1, 2):
     sr, n = rig_scale(rec, c)
-    print(f"rig scale from cam0-cam{c} over {n} frames: {sr:.4f} m per unit ({sr / s_ - 1:+.1%})")
+    print(
+        f"rig scale from cam0-cam{c} over {n} frames: {sr:.4f} m per unit"
+        f" ({sr / s_ - 1:+.1%})"
+    )
 ```
 
 The cam0-cam1 baseline gives a scale 0.6 % from the reference's; cam0-cam2 gives one 6.1 % off. If you predicted both within 2 %, the cam2 half failed. The images constrain a 77 mm baseline weakly, because rays from two centres that close meet at small angles (Section 33.6), and a scale 6 % too large means cam2's baseline came out 6 % short in this model, as it came out short in the lab (Section 33.5). A rig-aware bundle adjustment would hold the baseline fixed instead of estimating it, and then every frame would carry the scale; this pipeline treats the cameras independently and gets it from one camera pair at a time.
 
 :::
 
-## References for this page
-
-- Hartley, R. I. (1997). In defense of the eight-point algorithm. *IEEE Transactions on Pattern Analysis and Machine Intelligence* 19(6), 580–593. doi:10.1109/34.601246
-- Schönberger, J. L. and Frahm, J.-M. (2016). Structure-from-motion revisited. *2016 IEEE Conference on Computer Vision and Pattern Recognition (CVPR)*, 4104–4113. doi:10.1109/CVPR.2016.445
-- Umeyama, S. (1991). Least-squares estimation of transformation parameters between two point patterns. *IEEE Transactions on Pattern Analysis and Machine Intelligence* 13(4), 376–380. doi:10.1109/34.88573

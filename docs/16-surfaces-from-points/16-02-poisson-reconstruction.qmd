@@ -10,7 +10,7 @@ exec(open("../_setup.py").read())
 
 Suppose the walls you scanned enclose something solid. Then every place is either inside it or outside. Give inside the value $+\tfrac12$ and outside $-\tfrac12$. If you knew that function $X$ everywhere you would have the surface, watertight, as the place where it passes zero.
 
-You do not know $X$. You know something about its slope. Away from the walls $X$ is constant, so its slope is zero. At a wall it jumps, and the jump points along the wall's normal. A scan with normals is a list of places where $X$ jumps, and in which direction. Poisson reconstruction finds the function whose slope fits that list best.
+You do not know $X$. You know something about its slope. Away from the walls $X$ is constant, so its slope is zero. At a wall it jumps, and the jump points along the wall's normal. A scan with normals is a list of places where $X$ jumps, and in which direction. Poisson reconstruction finds the function whose slope fits that list best [@kazhdan2006poisson, sec. 1].
 
 ## In one dimension, by hand {#in-one-dimension}
 
@@ -24,13 +24,13 @@ Write $V$ for the field of wanted slopes. Choose $X$ to make
 
 $$E(X) = \int \lVert \nabla X - V \rVert^2 \, d\mathbf x \;+\; \alpha \sum_{k} X(\mathbf p_k)^2$$
 
-as small as possible. The first term wants the right slopes. The second wants the value zero at the points $\mathbf p_k$ themselves, because that is where the surface should be. It also removes the free constant. This is the screened version (Kazhdan and Hoppe, 2013).
+as small as possible. The first term wants the right slopes. The second wants the value zero at the points $\mathbf p_k$ themselves, because that is where the surface should be. It also removes the free constant. This is the screened version [@kazhdan2013screened, eq. 3], written without the weights of the points.
 
 On a grid it becomes algebra you know. Let $\mathbf x$ hold the values of all cells, $G$ the matrix that takes differences between neighbours, $\mathbf v$ the wanted differences, and $S$ the matrix that reads the value at each point. Then $E = \lVert G\mathbf x - \mathbf v\rVert^2 + \alpha\lVert S\mathbf x\rVert^2$ is an ordinary linear least-squares problem (Section 3.2), and its normal equations are
 
 $$(G^\top G + \alpha S^\top S)\,\mathbf x = G^\top \mathbf v .$$
 
-$G^\top$ applied to a field of slopes adds up what flows into a cell and out of it: minus the divergence. $G^\top G$ is minus the Laplacian. Without the second term the line reads $\Delta X = \nabla\!\cdot V$, which is Poisson's equation and the reason for the name.
+$G^\top$ applied to a field of slopes adds up what flows into a cell and out of it: minus the divergence. $G^\top G$ is minus the Laplacian. Without the second term the line reads $\Delta X = \nabla\!\cdot V$, which is Poisson's equation and the reason for the name [@kazhdan2006poisson, sec. 1].
 
 ## Write it in two dimensions {#write-it}
 
@@ -42,47 +42,81 @@ import matplotlib.pyplot as plt
 import scipy.sparse as sp
 from scipy.sparse.linalg import spsolve
 
-g = np.random.default_rng(2); n = 50
-walls = [(np.c_[g.uniform(0, 4, n), np.zeros(n)], (0, 1)), (np.c_[g.uniform(0, 4, n), np.full(n, 3.0)], (0, -1)),
-         (np.c_[np.zeros(n), g.uniform(0, 3, n)], (1, 0)), (np.c_[np.full(n, 4.0), g.uniform(0, 3, n)], (-1, 0))]
-P = np.concatenate([w for w, _ in walls]); N = np.concatenate([np.tile(np.array(m, float), (n, 1)) for _, m in walls])
+g = np.random.default_rng(2)
+n = 50
+walls = [
+    (np.c_[g.uniform(0, 4, n), np.zeros(n)], (0, 1)),
+    (np.c_[g.uniform(0, 4, n), np.full(n, 3.0)], (0, -1)),
+    (np.c_[np.zeros(n), g.uniform(0, 3, n)], (1, 0)),
+    (np.c_[np.full(n, 4.0), g.uniform(0, 3, n)], (-1, 0)),
+]
+P = np.concatenate([w for w, _ in walls])
+N = np.concatenate([np.tile(np.array(m, float), (n, 1)) for _, m in walls])
 P = P + g.normal(0, 0.01, P.shape)
-seen = ~((P[:, 0] > 3.9) & (P[:, 1] > 1.0) & (P[:, 1] < 2.2)); P, N = P[seen], N[seen]
+seen = ~((P[:, 0] > 3.9) & (P[:, 1] > 1.0) & (P[:, 1] < 2.2))
+P, N = P[seen], N[seen]
 
-h = 0.05; low = np.array([-1.0, -1.0]); shape = (120, 100)                  # 6 by 5 m of cells, 5 cm wide
-size = shape[0] * shape[1]; cell = np.arange(size).reshape(shape)
+# 6 by 5 m of cells, 5 cm wide
+h = 0.05
+low = np.array([-1.0, -1.0])
+shape = (120, 100)
+size = shape[0] * shape[1]
+cell = np.arange(size).reshape(shape)
 
 def differences(axis):
-    """The matrix that takes x to x[next along axis] - x[this], one row per pair of neighbours."""
-    a = np.take(cell, np.arange(shape[axis] - 1), axis).ravel(); b = np.take(cell, np.arange(1, shape[axis]), axis).ravel()
-    row = np.arange(len(a)); one = np.ones(len(a))
-    return sp.csr_matrix((np.r_[one, -one], (np.r_[row, row], np.r_[b, a])), (len(a), size)), a
+    """The matrix that takes x to x[next along axis] - x[this], one row per pair of
+    neighbours."""
+    a = np.take(cell, np.arange(shape[axis] - 1), axis).ravel()
+    b = np.take(cell, np.arange(1, shape[axis]), axis).ravel()
+    row = np.arange(len(a))
+    one = np.ones(len(a))
+    return (
+        sp.csr_matrix(
+            (np.r_[one, -one], (np.r_[row, row], np.r_[b, a])), (len(a), size)
+        ),
+        a,
+    )
 
 # by hand: three cells in a row with values 5, 7, 4 have the differences 2 and -3
-G3 = sp.csr_matrix(([1, -1, 1, -1], ([0, 0, 1, 1], [1, 0, 2, 1])), (2, 3)); print("differences of 5, 7, 4:", G3 @ np.array([5, 7, 4]))
+G3 = sp.csr_matrix(([1, -1, 1, -1], ([0, 0, 1, 1], [1, 0, 2, 1])), (2, 3))
+print("differences of 5, 7, 4:", G3 @ np.array([5, 7, 4]))
 ```
 
 Each point has to hand its jump to the cells around it. A wall point every 7 cm or so must add up to a total jump of 1 across the wall. So divide each normal by the length of wall it stands for, count how many points share a stretch, and spread the jump over a few cells, here with a small bell.
 
 ```{python}
-spacing = np.array([np.sort(np.linalg.norm(P - p, axis=1))[1:5].mean() / 1.25 for p in P])    # <1>
+spacing = np.array(
+    [np.sort(np.linalg.norm(P - p, axis=1))[1:5].mean() / 1.25 for p in P]
+)  # <1>
 width = 2 * h
 
 def wanted(axis, first):
-    """The slope each pair of neighbours should have, from the normals: the solid lies against the normal, so X falls along it."""
-    ij = np.stack(np.unravel_index(first, shape), 1).astype(float); ij[:, axis] += 0.5
-    at = low + (ij + 0.5) * h; v = np.zeros(len(first))
+    """The slope each pair of neighbours should have, from the normals: the solid lies
+    against the normal, so X falls along it."""
+    ij = np.stack(np.unravel_index(first, shape), 1).astype(float)
+    ij[:, axis] += 0.5
+    at = low + (ij + 0.5) * h
+    v = np.zeros(len(first))
     for p, m, s in zip(P, N, spacing):
         r2 = ((at - p) ** 2).sum(1)
-        v -= m[axis] * s * h * np.exp(-r2 / (2 * width ** 2)) / (2 * np.pi * width ** 2)      # the bell's integral is 1
+        # the bell's integral is 1
+        v -= m[axis] * s * h * np.exp(-r2 / (2 * width**2)) / (2 * np.pi * width**2)
     return v
 
 (Gx, ax_), (Gy, ay_) = differences(0), differences(1)
-G = sp.vstack([Gx, Gy]).tocsr(); v = np.r_[wanted(0, ax_), wanted(1, ay_)]
-across = v[:len(ax_)].reshape(119, 100)[:40, 30:70].sum(0)                    # through the left wall, summed over its thickness
-print(f"wanted jump through the left wall: {across.mean():+.2f} on average, {across.min():+.2f} to {across.max():+.2f}")
+G = sp.vstack([Gx, Gy]).tocsr()
+v = np.r_[wanted(0, ax_), wanted(1, ay_)]
+# through the left wall, summed over its thickness
+across = v[: len(ax_)].reshape(119, 100)[:40, 30:70].sum(0)
+print(
+    f"wanted jump through the left wall: {across.mean():+.2f} on average,"
+    f" {across.min():+.2f} to {across.max():+.2f}"
+)
 
-ij = np.floor((P - low) / h).astype(int); read = sp.csr_matrix((np.ones(len(P)), (np.arange(len(P)), cell[ij[:, 0], ij[:, 1]])), (len(P), size))
+ij = np.floor((P - low) / h).astype(int)
+read = sp.csr_matrix(
+    (np.ones(len(P)), (np.arange(len(P)), cell[ij[:, 0], ij[:, 1]])), (len(P), size)
+)
 
 def solve(alpha):
     A = G.T @ G + alpha * read.T @ read
@@ -90,8 +124,14 @@ def solve(alpha):
 
 X = solve(0.1)
 at = lambda x, y: X[int((x - low[0]) / h), int((y - low[1]) / h)]
-print(f"middle of the room {at(2, 1.5):+.2f}, behind the left wall {at(-0.4, 1.5):+.2f}, behind the gap {at(4.4, 1.6):+.2f}")
-print(f"{size:,} unknowns, {G.shape[0]:,} slopes, largest disagreement with a wanted slope {np.abs(G @ X.ravel() - v).max():.2f}")
+print(
+    f"middle of the room {at(2, 1.5):+.2f}, behind the left wall {at(-0.4, 1.5):+.2f},"
+    f" behind the gap {at(4.4, 1.6):+.2f}"
+)
+print(
+    f"{size:,} unknowns, {G.shape[0]:,} slopes, largest disagreement with a wanted"
+    f" slope {np.abs(G @ X.ravel() - v).max():.2f}"
+)
 ```
 1. On a line of points a distance $s$ apart, the four nearest neighbours are at $s, s, 2s, 2s$. For points at random places on the line their mean distance is about $1.25\,s$, which the printed jump of about 1 confirms
 
@@ -100,20 +140,47 @@ print(f"{size:,} unknowns, {G.shape[0]:,} slopes, largest disagreement with a wa
 #| fig-cap: "A room scanned from inside, with a stretch of the right wall never seen. Left: the solution, purple inside the solid and orange in the room, with its zero level as a black line. Middle: the same without the pull towards zero at the points. Right: only the parts of the level within 10 cm of a point."
 #| fig-alt: "Three panels with a rectangle of points. In the left panel a closed black line follows the points, rounds the corners and bulges outwards across the gap in the right wall. In the middle panel the bulge is larger. In the right panel the line is cut where there are no points."
 from scipy.spatial import cKDTree
+
 xs, ys = (low[k] + (np.arange(shape[k]) + 0.5) * h for k in (0, 1))
 fig, axs = plt.subplots(1, 3, figsize=(9, 3), sharey=True)
-free = solve(1e-9); free -= np.median(free[ij[:, 0], ij[:, 1]])                 # no pull: fix the free constant afterwards
-for ax, field, title in zip(axs, (X, free, X), ("screened", "not screened", "screened and trimmed")):
-    ax.pcolormesh(xs, ys, field.T, cmap="PuOr", vmin=-0.8, vmax=0.8, shading="nearest", rasterized=True)
-    ax.plot(*P.T, ".", c="#257de0", ms=2); ax.set(title=title, aspect="equal"); ax.grid(False)
-    lines = ax.contour(xs, ys, field.T, levels=[0], colors="k", linewidths=0 if "trim" in title else 1.2)
+# no pull: fix the free constant afterwards
+free = solve(1e-9)
+free -= np.median(free[ij[:, 0], ij[:, 1]])
+for ax, field, title in zip(
+    axs, (X, free, X), ("screened", "not screened", "screened and trimmed")
+):
+    ax.pcolormesh(
+        xs,
+        ys,
+        field.T,
+        cmap="PuOr",
+        vmin=-0.8,
+        vmax=0.8,
+        shading="nearest",
+        rasterized=True,
+    )
+    ax.plot(*P.T, ".", c="#257de0", ms=2)
+    ax.set(title=title, aspect="equal")
+    ax.grid(False)
+    lines = ax.contour(
+        xs,
+        ys,
+        field.T,
+        levels=[0],
+        colors="k",
+        linewidths=0 if "trim" in title else 1.2,
+    )
     level = np.concatenate([s for s in lines.allsegs[0]])
     d = cKDTree(P).query(level)[0]
-    print(f"{title:21s}: level 0 lies {1000 * np.median(cKDTree(level).query(P)[0]):4.1f} mm from the points (median), "
-          f"{np.mean(d > 0.10):.0%} of it more than 10 cm from any point")
+    print(
+        f"{title:21s}: level 0 lies {1000 * np.median(cKDTree(level).query(P)[0]):4.1f}"
+        f" mm from the points (median), {np.mean(d > 0.10):.0%} of it more than 10 cm"
+        " from any point"
+    )
     if "trim" in title:
         ax.plot(*level[d < 0.10].T, "k.", ms=1.5)
-plt.tight_layout(); plt.show()
+plt.tight_layout()
+plt.show()
 ```
 
 Look at three places in the left panel.
@@ -126,6 +193,6 @@ Behind the gap the value is 0.13, not a half: the solution is unsure there, and 
 
 ## On the map {#on-the-map}
 
-The lab uses Open3D's version, in three dimensions and on an octree instead of a grid, so that cells are small near points and large in empty space. Normals come from the 20 nearest voxels and point towards each voxel's mean sensor position. The depth of the octree is 10, cells of about 3 cm on a 29 m square.
+The lab uses the version in Open3D [@zhou2018open3d], in three dimensions and on an octree instead of a grid, so that cells are small near points and large in empty space. Normals come from the 20 nearest voxels and point towards each voxel's mean sensor position. The depth of the octree is 10, cells of about 3 cm on a 29 m square.
 
 A walk around a college does not sample a solid. It samples the inside faces of courtyards, the ground, and whatever stood near the path. Where nothing was seen Poisson still closes the surface, with smooth sheets over the sky and under the ground, for the same reason as in the gap above. The lab reports both meshes: `poisson` as solved, and `poisson_trim` without triangles that have a vertex more than 10 cm, two voxels, from every point.

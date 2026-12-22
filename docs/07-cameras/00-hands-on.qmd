@@ -29,7 +29,7 @@ from pathlib import Path
 
 ## Step 1. The equidistant model {#ch07-step-model}
 
-A pinhole camera puts a ray at angle $\theta$ from the optical axis at distance $f\tan\theta$ from the image centre, which goes to infinity at 90°. A fisheye puts it at $f\,\theta_d$ with
+A pinhole camera puts a ray at angle $\theta$ from the optical axis at distance $f\tan\theta$ from the image centre [@kannala2006generic, eq. 1], which goes to infinity at 90°. A fisheye puts it at $f\,\theta_d$ with [@opencv-fisheye]
 
 $$
 \theta_d = \theta\,(1 + k_1\theta^2 + k_2\theta^4 + k_3\theta^6 + k_4\theta^8),
@@ -39,7 +39,8 @@ so the image radius grows almost linearly with the angle. Write $\theta_d$ in ne
 
 ```{python}
 def theta_d(t, k):
-    t2 = t * t; k1, k2, k3, k4 = k
+    t2 = t * t
+    k1, k2, k3, k4 = k
     return t * (1 + t2 * (k1 + t2 * (k2 + t2 * (k3 + t2 * k4))))
 ```
 
@@ -52,17 +53,25 @@ from recon3d.camera import Fisheye
 from recon3d.spires import ROOT
 
 cam = Fisheye.from_yaml(ROOT / "calibration/cam0.yaml")
-print(f"f = ({cam.fx:.2f}, {cam.fy:.2f}) px, c = ({cam.cx:.2f}, {cam.cy:.2f}) px, "
-      f"image {cam.w} x {cam.h}")
+print(
+    f"f = ({cam.fx:.2f}, {cam.fy:.2f}) px, c = ({cam.cx:.2f}, {cam.cy:.2f}) px, "
+    f"image {cam.w} x {cam.h}"
+)
 print("k =", cam.k)
 th = np.radians(np.linspace(0, 100, 201))
-print("your theta_d equals the library's:", np.array_equal(theta_d(th, cam.k), cam.theta_d(th)))
+print(
+    "your theta_d equals the library's:",
+    np.array_equal(theta_d(th, cam.k), cam.theta_d(th)),
+)
 plt.plot(np.degrees(th), cam.fx * theta_d(th, cam.k), label="fisheye, f θ_d")
 tp = th[th < np.radians(75)]
 plt.plot(np.degrees(tp), cam.fx * np.tan(tp), label="pinhole, f tan θ")
 plt.axhline(np.hypot(cam.w, cam.h) / 2, ls=":", c="k")
-plt.xlabel("angle from the optical axis (deg)"); plt.ylabel("image radius (px)")
-plt.ylim(0, 1600); plt.legend(); plt.show()
+plt.xlabel("angle from the optical axis (deg)")
+plt.ylabel("image radius (px)")
+plt.ylim(0, 1600)
+plt.legend()
+plt.show()
 ```
 
 ## Step 2. Project and unproject {#ch07-step-roundtrip}
@@ -75,19 +84,22 @@ To unproject a pixel, undo the last step: $m = ((u - c_x)/f_x,\ (v - c_y)/f_y)$ 
 
 ```{python}
 def project(cam, P):
-    P = np.asarray(P, float); rho = np.hypot(P[:, 0], P[:, 1])
+    P = np.asarray(P, float)
+    rho = np.hypot(P[:, 0], P[:, 1])
     td = theta_d(np.arctan2(rho, P[:, 2]), cam.k)
-    s = np.where(rho > 0, td / np.where(rho > 0, rho, 1), 0.0)                          # <1>
+    s = np.where(rho > 0, td / np.where(rho > 0, rho, 1), 0.0)  # <1>
     return np.c_[cam.fx * s * P[:, 0] + cam.cx, cam.fy * s * P[:, 1] + cam.cy]
 
 def unproject(cam, uv, iters=20):
     uv = np.asarray(uv, float)
     mx, my = (uv[:, 0] - cam.cx) / cam.fx, (uv[:, 1] - cam.cy) / cam.fy
-    td = np.hypot(mx, my); t = td.copy(); k1, k2, k3, k4 = cam.k
+    td = np.hypot(mx, my)
+    t = td.copy()
+    k1, k2, k3, k4 = cam.k
     for _ in range(iters):
         t2 = t * t
         df = 1 + t2 * (3 * k1 + t2 * (5 * k2 + t2 * (7 * k3 + t2 * 9 * k4)))
-        t = t - (theta_d(t, cam.k) - td) / df                                            # <2>
+        t = t - (theta_d(t, cam.k) - td) / df  # <2>
     s = np.where(td > 0, np.sin(t) / np.where(td > 0, td, 1), 0.0)
     return np.c_[s * mx, s * my, np.cos(t)]
 ```
@@ -101,12 +113,20 @@ u, v = np.meshgrid(np.arange(0, cam.w, 10), np.arange(0, cam.h, 10))
 uv = np.c_[u.ravel(), v.ravel()].astype(float)
 rays = unproject(cam, uv)
 back = project(cam, rays)
-print(f"{len(uv)} pixels; rays unit length: {np.allclose(np.linalg.norm(rays, axis=1), 1)}")
+print(
+    f"{len(uv)} pixels; rays unit length:"
+    f" {np.allclose(np.linalg.norm(rays, axis=1), 1)}"
+)
 print(f"largest round-trip error: {np.abs(back - uv).max():.2e} px")
-print(f"against the library: rays differ by {np.abs(rays - cam.unproject(uv)).max():.1e}, "
-      f"pixels by {np.abs(back - cam.project(rays)).max():.1e} px")
+print(
+    f"against the library: rays differ by {np.abs(rays - cam.unproject(uv)).max():.1e},"
+    f" pixels by {np.abs(back - cam.project(rays)).max():.1e} px"
+)
 corner = unproject(cam, [[0, 0]])[0]
-print(f"the image corner sees a ray {np.degrees(np.arccos(corner[2])):.1f} deg off the axis")
+print(
+    f"the image corner sees a ray {np.degrees(np.arccos(corner[2])):.1f} deg off the"
+    " axis"
+)
 ```
 
 ## Step 3. Open an image and undistort it {#ch07-step-undistort}
@@ -124,23 +144,43 @@ from recon3d.spires import seq_dir
 z = zipfile.ZipFile(seq_dir("kb04") / "raw/images.zip")
 names = sorted(n for n in z.namelist() if n.startswith("cam0/") and n.endswith(".jpg"))
 name = names[len(names) // 2]
-im = np.asarray(Image.open(io.BytesIO(z.read(name))).convert("RGB"), dtype=np.float64) / 255
-print(f"{len(names)} images from camera 0; showing {name.split('/')[-1]}, shape {im.shape}")
+im = (
+    np.asarray(Image.open(io.BytesIO(z.read(name))).convert("RGB"), dtype=np.float64)
+    / 255
+)
+print(
+    f"{len(names)} images from camera 0; showing {name.split('/')[-1]}, shape"
+    f" {im.shape}"
+)
 
 def pinhole_map(cam, f, w, h):
     u, v = np.meshgrid(np.arange(w) - (w - 1) / 2, np.arange(h) - (h - 1) / 2)
-    return project(cam, np.c_[u.ravel() / f, v.ravel() / f, np.ones(u.size)]).reshape(h, w, 2)
+    return project(cam, np.c_[u.ravel() / f, v.ravel() / f, np.ones(u.size)]).reshape(
+        h, w, 2
+    )
 
-src = pinhole_map(cam, 500, 1000, 750)         # (750, 1000, 2) source pixel per target pixel
-print("your map equals the library's:", np.array_equal(src, cam.pinhole_map(500, 1000, 750)))
-pin = np.stack([ndimage.map_coordinates(im[..., ch], [src[..., 1], src[..., 0]], order=1)
-                for ch in range(3)], -1)
+# (750, 1000, 2) source pixel per target pixel
+src = pinhole_map(cam, 500, 1000, 750)
+print(
+    "your map equals the library's:",
+    np.array_equal(src, cam.pinhole_map(500, 1000, 750)),
+)
+pin = np.stack(
+    [
+        ndimage.map_coordinates(im[..., ch], [src[..., 1], src[..., 0]], order=1)
+        for ch in range(3)
+    ],
+    -1,
+)
 fig, ax = plt.subplots(1, 2, figsize=(11, 4))
-ax[0].imshow(im); ax[0].set_title("fisheye")
-ax[1].imshow(np.clip(pin, 0, 1)); ax[1].set_title("pinhole, f = 500 px")
+ax[0].imshow(im)
+ax[0].set_title("fisheye")
+ax[1].imshow(np.clip(pin, 0, 1))
+ax[1].set_title("pinhole, f = 500 px")
 for a in ax:
     a.axis("off")
-plt.tight_layout(); plt.show()
+plt.tight_layout()
+plt.show()
 ```
 
 A pinhole view keeps a narrower field: at 500 px over 1000 px width it covers $2\arctan(500/500) = 90°$ horizontally, while the fisheye image spans more than that.
@@ -151,7 +191,7 @@ A straight line in space projects to a great circle on the sphere of rays. So un
 
 ```{python}
 def circle_rms(r):
-    return float(np.linalg.svd(r, compute_uv=False)[2] / np.sqrt(len(r)))           # <1>
+    return float(np.linalg.svd(r, compute_uv=False)[2] / np.sqrt(len(r)))  # <1>
 
 def straight(cam, uv):
     return circle_rms(unproject(cam, uv)) * cam.fx
@@ -164,45 +204,69 @@ def raw_rms(uv):
 Two known answers before any real edge. The pixels of a 3D straight line, projected with your `project`, must score 0 with `straight` up to rounding, and they must score well above 0 with `raw_rms`, because the fisheye bends them. And rays tipped by a fixed angle $\alpha$ out of a plane through the origin lie on a small circle whose RMS sine distance from the plane is $\sin\alpha$, so `straight` must return $f\sin\alpha$:
 
 ```{python}
-X = np.array([-1.5, -0.4, 2.0]) + np.linspace(0, 1, 400)[:, None] * np.array([3.0, 0.5, 0.5])   # a 3 m segment, 2 m ahead
+# a 3 m segment, 2 m ahead
+X = np.array([-1.5, -0.4, 2.0]) + np.linspace(0, 1, 400)[:, None] * np.array(
+    [3.0, 0.5, 0.5]
+)
 uv_line = project(cam, X)
-print(f"3D line: straight {straight(cam, uv_line):.1e} px, raw_rms {raw_rms(uv_line):.1f} px")
-al = np.radians(0.1); ph = np.linspace(-0.6, 0.6, 400)
-r_tip = np.c_[np.sin(ph) * np.cos(al), np.full_like(ph, np.sin(al)), np.cos(ph) * np.cos(al)]   # 0.1 deg above the x-z plane
-print(f"rays 0.1 deg off a plane: straight {straight(cam, project(cam, r_tip)):.4f} px, "
-      f"f sin(0.1 deg) = {cam.fx * np.sin(al):.4f} px")
+print(
+    f"3D line: straight {straight(cam, uv_line):.1e} px, raw_rms"
+    f" {raw_rms(uv_line):.1f} px"
+)
+al = np.radians(0.1)
+ph = np.linspace(-0.6, 0.6, 400)
+# 0.1 deg above the x-z plane
+r_tip = np.c_[
+    np.sin(ph) * np.cos(al), np.full_like(ph, np.sin(al)), np.cos(ph) * np.cos(al)
+]
+print(
+    f"rays 0.1 deg off a plane: straight {straight(cam, project(cam, r_tip)):.4f} px, "
+    f"f sin(0.1 deg) = {cam.fx * np.sin(al):.4f} px"
+)
 ```
 
 The first holds: $3\times10^{-14}$ px for the line, against 1.9 px for the same pixels judged as a straight line in the image. The second prediction fails by a factor of 18, and the cause is the prediction, which this test shows. The best plane through the origin need not be the $x$-$z$ plane the rays were tipped from. On an arc of $\pm 34°$ a tilted plane passes closer to the small circle, and the SVD finds that plane. On the full circle no tilted plane does better, so there the RMS must be $\sin\alpha$ exactly. The rays are passed straight to `circle_rms`, because a full circle includes rays behind the camera, which have no pixel:
 
 ```{python}
 n_fit = np.linalg.svd(r_tip)[2][-1]
-print(f"best plane for the arc: normal tilted {np.degrees(np.arccos(abs(n_fit[1]))):.2f} deg from the y axis, "
-      f"RMS {circle_rms(r_tip) * cam.fx:.4f} px")
+print(
+    f"best plane for the arc: normal tilted {np.degrees(np.arccos(abs(n_fit[1]))):.2f}"
+    f" deg from the y axis, RMS {circle_rms(r_tip) * cam.fx:.4f} px"
+)
 ph = np.linspace(-np.pi, np.pi, 4000, endpoint=False)
-r_full = np.c_[np.sin(ph) * np.cos(al), np.full_like(ph, np.sin(al)), np.cos(ph) * np.cos(al)]
-print(f"full circle: RMS {circle_rms(r_full) * cam.fx:.4f} px, f sin(0.1 deg) = {cam.fx * np.sin(al):.4f} px")
+r_full = np.c_[
+    np.sin(ph) * np.cos(al), np.full_like(ph, np.sin(al)), np.cos(ph) * np.cos(al)
+]
+print(
+    f"full circle: RMS {circle_rms(r_full) * cam.fx:.4f} px, f sin(0.1 deg) ="
+    f" {cam.fx * np.sin(al):.4f} px"
+)
 ```
 
 So `straight` measures the distance from the best great circle, which on a short chain can absorb part of a real curvature. That matters for Step 6.
 
 Now the edges themselves. A chain is a set of connected edge pixels that, once undistorted, spans at least 150 px. Finding them takes four small steps, each one function.
 
-First, edge pixels. scikit-image's `canny` smooths the image with a Gaussian, takes the gradient, thins the edges to one pixel and links them by hysteresis. The parameters set here: `sigma=2.0` smooths over about 2 px, enough to suppress JPEG noise without merging neighbouring edges; `use_quantiles=True` makes the two thresholds fractions of the image's own gradient distribution, so that a dark and a bright image keep about the same share of pixels; `high_threshold=0.9` starts an edge only at pixels in the top 10 % of gradient magnitude, and `low_threshold=0.8` lets it continue through pixels in the top 20 %.
+First, edge pixels. scikit-image's `canny` [@vanderwalt2014scikit], after @canny1986computational, smooths the image with a Gaussian, takes the gradient, thins the edges to one pixel and links them by hysteresis. The parameters set here: `sigma=2.0` smooths over about 2 px, enough to suppress JPEG noise without merging neighbouring edges; `use_quantiles=True` makes the two thresholds fractions of the image's own gradient distribution, so that a dark and a bright image keep about the same share of pixels; `high_threshold=0.9` starts an edge only at pixels in the top 10 % of gradient magnitude, and `low_threshold=0.8` lets it continue through pixels in the top 20 %.
 
 ```{python}
 from skimage.feature import canny
 
 def edge_pixels(gray):
-    return canny(gray, sigma=2.0, low_threshold=0.8, high_threshold=0.9, use_quantiles=True)
+    return canny(
+        gray, sigma=2.0, low_threshold=0.8, high_threshold=0.9, use_quantiles=True
+    )
 ```
 
 Second, cut the edge map at junctions. Where two edges meet, a pixel has three or more edge neighbours, and a chain through it would mix two lines. Counting the neighbours of every pixel at once is a convolution with a 3 × 3 block of ones, minus the pixel itself:
 
 ```{python}
 def split_at_junctions(e):
-    nb = ndimage.convolve(e.astype(np.int8), np.ones((3, 3), np.int8), mode="constant") - e   # <1>
-    return e & (nb <= 2)                                                                       # <2>
+    nb = (
+        ndimage.convolve(e.astype(np.int8), np.ones((3, 3), np.int8), mode="constant")
+        - e
+    )  # <1>
+    return e & (nb <= 2)  # <2>
 ```
 1. `int8` holds counts up to 9 without overflow and keeps the convolution cheap; `mode="constant"` treats pixels beyond the border as empty
 2. A pixel inside a line has 2 neighbours, an end 1; anything more is a junction. All counts are taken on the original map, in one pass
@@ -213,13 +277,15 @@ Third, connected pieces, with diagonal neighbours counting as connected (`struct
 def pieces(e, min_px):
     lab, n = ndimage.label(e, structure=np.ones((3, 3)))
     out = []
-    for sl, i in zip(ndimage.find_objects(lab), range(1, n + 1)):                   # <1>
+    for sl, i in zip(ndimage.find_objects(lab), range(1, n + 1)):  # <1>
         r, c = np.nonzero(lab[sl] == i)
         if len(r) >= min_px:
-            out.append(np.c_[c + sl[1].start, r + sl[0].start].astype(float))       # <2>
+            out.append(np.c_[c + sl[1].start, r + sl[0].start].astype(float))  # <2>
     return out
 
-T_ = np.zeros((25, 25), bool); T_[5, 0:20] = True; T_[6:20, 10] = True
+T_ = np.zeros((25, 25), bool)
+T_[5, 0:20] = True
+T_[6:20, 10] = True
 print("piece sizes:", [len(q) for q in pieces(split_at_junctions(T_), 1)])
 ```
 1. `find_objects` gives the bounding box of each labelled piece, so each piece is searched only inside its own box
@@ -229,15 +295,26 @@ Fourth, the length, measured where it matters: in a pinhole view. The rays of th
 
 ```{python}
 def pinhole_extent(cam, uv):
-    r = unproject(cam, uv); a = r[:, :2] / r[:, 2:] * cam.fx
-    return float(np.linalg.svd(a - a.mean(0), compute_uv=False)[0] / np.sqrt(len(a)) * np.sqrt(12))
+    r = unproject(cam, uv)
+    a = r[:, :2] / r[:, 2:] * cam.fx
+    return float(
+        np.linalg.svd(a - a.mean(0), compute_uv=False)[0]
+        / np.sqrt(len(a))
+        * np.sqrt(12)
+    )
 
 def chains(gray, cam, min_px=80, min_len=150):
-    return [q for q in pieces(split_at_junctions(edge_pixels(gray)), min_px)
-            if pinhole_extent(cam, q) >= min_len]
+    return [
+        q
+        for q in pieces(split_at_junctions(edge_pixels(gray)), min_px)
+        if pinhole_extent(cam, q) >= min_len
+    ]
 
 xs = np.arange(151.0)
-print(f"extent of 151 evenly spaced points on a line: {np.linalg.svd(np.c_[xs, 0 * xs] - [75, 0], compute_uv=False)[0] / np.sqrt(151) * np.sqrt(12):.1f}")
+print(
+    "extent of 151 evenly spaced points on a line:"
+    f" {np.linalg.svd(np.c_[xs, 0 * xs] - [75, 0], compute_uv=False)[0] / np.sqrt(151) * np.sqrt(12):.1f}"
+)
 ```
 
 Run it on the image and check the chains, and your two scores, against the lab's:
@@ -250,26 +327,31 @@ from labs.ch07 import lines as L
 gray = im @ [0.299, 0.587, 0.114]
 ch = chains(gray, cam)
 ch_lab = L.chains(gray, cam)
-print(f"your chains: {len(ch)}, the lab's: {len(ch_lab)}; identical pixel lists: "
-      f"{len(ch) == len(ch_lab) and all(np.array_equal(p_, q_) for p_, q_ in zip(ch, ch_lab))}")
+print(
+    f"your chains: {len(ch)}, the lab's: {len(ch_lab)}; identical pixel lists: "
+    f"{len(ch) == len(ch_lab) and all(np.array_equal(p_, q_) for p_, q_ in zip(ch, ch_lab))}"
+)
 s_raw = np.array([raw_rms(q) for q in ch])
 s_cal = np.array([straight(cam, q) for q in ch])
-print(f"your scores against the lab's: largest difference "
-      f"{max(np.abs(s_raw - [L.raw_rms(q) for q in ch]).max(), np.abs(s_cal - [L.straight(cam, q) for q in ch]).max()):.1e} px")
+print(
+    "your scores against the lab's: largest difference "
+    f"{max(np.abs(s_raw - [L.raw_rms(q) for q in ch]).max(), np.abs(s_cal - [L.straight(cam, q) for q in ch]).max()):.1e} px"
+)
 print(f"median RMS off a straight line in the raw image: {np.median(s_raw):.2f} px")
 print(f"median RMS off a great circle with the calibration: {np.median(s_cal):.2f} px")
 plt.figure(figsize=(6, 4.5))
 plt.imshow(gray, cmap="gray")
 for q in ch:
     plt.plot(q[:, 0], q[:, 1], ".", ms=0.6)
-plt.axis("off"); plt.show()
+plt.axis("off")
+plt.show()
 ```
 
 The calibrated measure is smaller, and it does not fall to zero: not every edge in a college is a straight line in space (arches, tree branches, the curve of a lawn), and the Canny chain wanders by a pixel or so along a real edge.
 
 ## Step 5. Two calibrations of the same camera {#ch07-step-two}
 
-The dataset ships two independent estimates of each camera's intrinsics: Kalibr's, from a calibration target, and COLMAP's self-calibration from the sequence itself. COLMAP's are stored in `processed/colmap/transforms_colmap.json`, one entry per image under `frames`, each with its file name (which contains `_cam0`, `_cam1` or `_cam2`), the focal lengths `fl_x`, `fl_y`, the principal point `cx`, `cy`, the four coefficients `k1` to `k4` of the same equidistant model, and the image size `w`, `h`. Write the reader. It keeps the first entry of each camera, so it must also check that every other entry of that camera agrees, or the choice of "first" would matter:
+The dataset ships two independent estimates of each camera's intrinsics: Kalibr's, from a calibration target [@tao2025oxford, under "Calibration"], and COLMAP's self-calibration from the sequence itself [@schonberger2016structure]. COLMAP's are stored in `processed/colmap/transforms_colmap.json`, one entry per image under `frames`, each with its file name (which contains `_cam0`, `_cam1` or `_cam2`), the focal lengths `fl_x`, `fl_y`, the principal point `cx`, `cy`, the four coefficients `k1` to `k4` of the same equidistant model, and the image size `w`, `h`. Write the reader. It keeps the first entry of each camera, so it must also check that every other entry of that camera agrees, or the choice of "first" would matter:
 
 ```{python}
 import json
@@ -278,8 +360,19 @@ from pathlib import Path
 def colmap_cams(path):
     out, seen = {}, {}
     for f in json.loads(Path(path).read_text())["frames"]:
-        c = int(f["file_path"].split("_cam")[1][0])                                  # <1>
-        par = (f["fl_x"], f["fl_y"], f["cx"], f["cy"], f["k1"], f["k2"], f["k3"], f["k4"], f["w"], f["h"])
+        c = int(f["file_path"].split("_cam")[1][0])  # <1>
+        par = (
+            f["fl_x"],
+            f["fl_y"],
+            f["cx"],
+            f["cy"],
+            f["k1"],
+            f["k2"],
+            f["k3"],
+            f["k4"],
+            f["w"],
+            f["h"],
+        )
         seen.setdefault(c, set()).add(par)
         out.setdefault(c, Fisheye(*par[:4], list(par[4:8]), *par[8:]))
     return out, {c: len(v) for c, v in seen.items()}
@@ -293,19 +386,34 @@ Map every 20th pixel to a ray with Kalibr's model (your `unproject`) and back to
 #| fig-cap: "How far a pixel moves when its Kalibr ray is projected with COLMAP's model of camera 0 (left) and of camera 1 (right)."
 col, n_sets = colmap_cams(seq_dir("kb04") / "processed/colmap/transforms_colmap.json")
 col_lab = L.colmap_cams(seq_dir("kb04") / "processed/colmap/transforms_colmap.json")
-print("distinct parameter sets per camera:", n_sets, "| equal to the lab's reader:",
-      all(vars(col[c]).keys() == vars(col_lab[c]).keys() and all(np.array_equal(vars(col[c])[k_], vars(col_lab[c])[k_]) for k_ in vars(col[c])) for c in col_lab))
+print(
+    "distinct parameter sets per camera:",
+    n_sets,
+    "| equal to the lab's reader:",
+    all(
+        vars(col[c]).keys() == vars(col_lab[c]).keys()
+        and all(
+            np.array_equal(vars(col[c])[k_], vars(col_lab[c])[k_])
+            for k_ in vars(col[c])
+        )
+        for c in col_lab
+    ),
+)
 u, v = np.meshgrid(np.arange(0, 1440, 20), np.arange(0, 1080, 20))
 g = np.c_[u.ravel(), v.ravel()].astype(float)
 fig, axs = plt.subplots(1, 2, figsize=(10, 3.6))
 for c, ax in zip((0, 1), axs):
     k = Fisheye.from_yaml(ROOT / f"calibration/cam{c}.yaml")
     d = np.linalg.norm(col[c].project(unproject(k, g)) - g, axis=1)
-    print(f"cam{c}: 95th percentile {np.percentile(d, 95):.2f} px, max {d.max():.2f} px; "
-          f"principal points differ by ({col[c].cx - k.cx:+.1f}, {col[c].cy - k.cy:+.1f}) px")
+    print(
+        f"cam{c}: 95th percentile {np.percentile(d, 95):.2f} px, max {d.max():.2f} px;"
+        f" principal points differ by ({col[c].cx - k.cx:+.1f},"
+        f" {col[c].cy - k.cy:+.1f}) px"
+    )
     im_ = ax.imshow(d.reshape(u.shape), extent=(0, 1440, 1080, 0), vmin=0, vmax=8)
     ax.set_title(f"cam{c}")
-fig.colorbar(im_, ax=axs, label="px"); plt.show()
+fig.colorbar(im_, ax=axs, label="px")
+plt.show()
 ```
 
 The lab's check C2 asked for the 95th percentile within 3 px on every camera. It failed on cam1 (3.85 px) and cam2 (6.15 px) over the 30-image run. Swapping in Kalibr's principal point for COLMAP's, and keeping everything else of COLMAP's model, brings the three cameras to 0.55, 1.69 and 0.77 px. Most of the disagreement is where the two calibrations place the optical centre: cam2's differ by 5.7 px horizontally.
@@ -315,11 +423,16 @@ The lab's check C2 asked for the 95th percentile within 3 px on every camera. It
 Could you calibrate $k_1$ by choosing the value that makes the chains of Step 4 straightest? Find out what is at stake. Change $k_1$ by 0.01 and measure two things: how far a ray at 60° from the axis moves in the image, and how much the median straightness of the chains changes. Predict first: the first is $f\,\Delta k_1\,\theta^3$ by hand. Is the second as large?
 
 ```python
-cam2 = cam.with_k(cam.k + [0.01, 0, 0, 0])            # the same camera with k1 + 0.01
+cam2 = cam.with_k(cam.k + [0.01, 0, 0, 0])  # the same camera with k1 + 0.01
 ray = np.array([[np.sin(np.radians(60)), 0, np.cos(np.radians(60))]])
-moved = ...                                           # gap 1: pixel distance between the two projections of ray
-s_cal2 = ...                                          # gap 2: straightness of every chain under cam2
-print(f"ray at 60 deg moves {moved:.2f} px; median straightness {np.median(s_cal):.3f} -> {np.median(s_cal2):.3f} px")
+# gap 1: pixel distance between the two projections of ray
+moved = ...
+# gap 2: straightness of every chain under cam2
+s_cal2 = ...
+print(
+    f"ray at 60 deg moves {moved:.2f} px; median straightness {np.median(s_cal):.3f} ->"
+    f" {np.median(s_cal2):.3f} px"
+)
 ```
 
 ::: {.callout-note collapse="true"}
@@ -332,10 +445,17 @@ moved = np.linalg.norm(project(cam2, ray) - project(cam, ray))
 s_cal2 = np.array([straight(cam2, q) for q in ch])
 print(f"hand calculation: f dk1 theta^3 = {cam.fx * 0.01 * np.radians(60) ** 3:.2f} px")
 print(f"ray at 60 deg moves {moved:.2f} px")
-print(f"straightness change per chain: median {np.median(s_cal2 - s_cal):+.4f} px, "
-      f"largest {np.abs(s_cal2 - s_cal).max():.4f} px over {len(ch)} chains")
-print("chain angles from the axis (deg, median of each):",
-      [round(float(np.degrees(np.median(np.arccos(unproject(cam, q)[:, 2])))), 1) for q in ch])
+print(
+    f"straightness change per chain: median {np.median(s_cal2 - s_cal):+.4f} px, "
+    f"largest {np.abs(s_cal2 - s_cal).max():.4f} px over {len(ch)} chains"
+)
+print(
+    "chain angles from the axis (deg, median of each):",
+    [
+        round(float(np.degrees(np.median(np.arccos(unproject(cam, q)[:, 2])))), 1)
+        for q in ch
+    ],
+)
 ```
 
 A change of 0.01 in $k_1$ moves a ray at 60° by 8.02 px, as the hand calculation says. The chains' straightness hardly notices: the median chain changes by +0.0001 px and none by more than 0.0037 px, while the chains already sit 0.45 px off a great circle. These seven chains lie between 13.7° and 56.7° from the axis, so none reaches the edge of the image where $k_1$ matters most. The lab found the same on 300 synthetic straight lines (see the end of this page), and withdrew its $k_1$ check C1 for that reason. Why the score is so insensitive was not separated here; one candidate to test is that a small change of $k_1$ moves the points of a short chain almost uniformly, which a great-circle fit absorbs.

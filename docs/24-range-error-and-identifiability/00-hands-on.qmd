@@ -53,8 +53,12 @@ sw = SP.Sweeps("kb04")
 Ps, Os, Ss = [], [], []
 for i in range(3000, 3100):
     pp, t, r = returns(sw[i])
-    w = world(pp, t, ts, T, "point"); oo = (SP.interp(ts, T, t) @ SP.T_BASE_LIDAR)[:, :3, 3]
-    ok = np.isfinite(w[:, 0]); Ps.append(w[ok]); Os.append(oo[ok]); Ss.append(np.full(ok.sum(), i))
+    w = world(pp, t, ts, T, "point")
+    oo = (SP.interp(ts, T, t) @ SP.T_BASE_LIDAR)[:, :3, 3]
+    ok = np.isfinite(w[:, 0])
+    Ps.append(w[ok])
+    Os.append(oo[ok])
+    Ss.append(np.full(ok.sum(), i))
 P, O, Sw = np.concatenate(Ps), np.concatenate(Os), np.concatenate(Ss)
 print(f"{len(P):,} returns")
 ```
@@ -64,30 +68,57 @@ A patch is a 0.5 m voxel whose returns lie on a plane. Group the returns by voxe
 ```{python}
 def find_patches(P, vox=0.5, minpts=50, thick=0.015, spread=0.10):
     k = np.floor(P / vox).astype(np.int64)
-    key = (k[:, 0] * 1_000_003 + k[:, 1]) * 1_000_003 + k[:, 2]             # <1>
-    _, inv, cnt = np.unique(key, return_inverse=True, return_counts=True); inv = inv.ravel(); nv = len(cnt)
+    key = (k[:, 0] * 1_000_003 + k[:, 1]) * 1_000_003 + k[:, 2]  # <1>
+    _, inv, cnt = np.unique(key, return_inverse=True, return_counts=True)
+    inv = inv.ravel()
+    nv = len(cnt)
     ctr = np.stack([np.bincount(inv, P[:, a], nv) for a in range(3)], 1) / cnt[:, None]
     Q = P - ctr[inv]
-    C = np.stack([np.stack([np.bincount(inv, Q[:, a] * Q[:, b], nv) for b in range(3)], 1) for a in range(3)], 1) / cnt[:, None, None]
-    lam, vec = np.linalg.eigh(C)                                             # <2>
-    ok = (cnt >= minpts) & (np.sqrt(np.maximum(lam[:, 0], 0)) < thick) & (np.sqrt(np.maximum(lam[:, 1], 0)) > spread)
-    pid = np.full(nv, -1); pid[ok] = np.arange(ok.sum())
-    return pid[inv], vec[ok][:, :, 0], ctr[ok]                               # <3>
+    C = (
+        np.stack(
+            [
+                np.stack([np.bincount(inv, Q[:, a] * Q[:, b], nv) for b in range(3)], 1)
+                for a in range(3)
+            ],
+            1,
+        )
+        / cnt[:, None, None]
+    )
+    lam, vec = np.linalg.eigh(C)  # <2>
+    ok = (
+        (cnt >= minpts)
+        & (np.sqrt(np.maximum(lam[:, 0], 0)) < thick)
+        & (np.sqrt(np.maximum(lam[:, 1], 0)) > spread)
+    )
+    pid = np.full(nv, -1)
+    pid[ok] = np.arange(ok.sum())
+    return pid[inv], vec[ok][:, :, 0], ctr[ok]  # <3>
 
 rt = np.random.default_rng(0)
 xy = rt.uniform(0.05, 0.45, (200, 2))
-flat = np.c_[xy, 0.25 + 0.1 * xy[:, 0] + rt.normal(0, 0.002, 200)]          # the plane z = 0.25 + 0.1 x, 2 mm noise
-blob = rt.uniform(0.55, 0.95, (200, 3))                                      # 200 points filling the next voxel
+# the plane z = 0.25 + 0.1 x, 2 mm noise
+flat = np.c_[xy, 0.25 + 0.1 * xy[:, 0] + rt.normal(0, 0.002, 200)]
+# 200 points filling the next voxel
+blob = rt.uniform(0.55, 0.95, (200, 3))
 pt, nt, ct = find_patches(np.r_[flat, blob])
-print(f"tiny test: {pt.max() + 1} patch; normal {np.round(nt[0] * np.sign(nt[0, 2]), 4)} "
-      f"(by hand {np.round(np.array([-0.1, 0, 1]) / np.hypot(0.1, 1), 4)}); blob points on a patch: {(pt[200:] >= 0).sum()}")
+print(
+    f"tiny test: {pt.max() + 1} patch; normal {np.round(nt[0] * np.sign(nt[0, 2]), 4)}"
+    f" (by hand {np.round(np.array([-0.1, 0, 1]) / np.hypot(0.1, 1), 4)}); blob points"
+    f" on a patch: {(pt[200:] >= 0).sum()}"
+)
 
 pid_y, n_y, c_y = find_patches(P)
 pid, n, c, vs = RE.patches(P)
 dots = np.abs((n_y * n).sum(1))
-print(f"your patches: {pid_y.max() + 1:,}; the lab's: {vs['planar']:,} of {vs['voxels']:,} voxels")
-print(f"same patch for {np.sum(pid_y == pid):,} of {len(P):,} returns; normals parallel to 1e-9 in {np.sum(dots > 1 - 1e-9):,} of {len(n):,}; "
-      f"largest centre difference {np.abs(c_y - c).max():.1e} m")
+print(
+    f"your patches: {pid_y.max() + 1:,}; the lab's: {vs['planar']:,} of"
+    f" {vs['voxels']:,} voxels"
+)
+print(
+    f"same patch for {np.sum(pid_y == pid):,} of {len(P):,} returns; normals parallel"
+    f" to 1e-9 in {np.sum(dots > 1 - 1e-9):,} of {len(n):,}; largest centre difference"
+    f" {np.abs(c_y - c).max():.1e} m"
+)
 on = pid >= 0
 print(f"returns on patches: {on.sum():,} ({on.mean():.0%})")
 ```
@@ -107,16 +138,27 @@ def build_design(P, O, pid, n, c):
     nn, cc = n[pid], c[pid]
     nu = (nn * u).sum(1)
     y = (nn * (P - cc)).sum(1)
-    rp = (nn * (cc - O)).sum(1) / nu                                         # <1>
+    rp = (nn * (cc - O)).sum(1) / nu  # <1>
     return y, np.stack([nu * rp, nu, nu * (1 / np.abs(nu) - 1)], 1), nu
 
-yt, Xt, nut = build_design(np.array([[0.0, 0.0, -0.01]]), np.array([[0.0, 0.0, 2.0]]), np.array([0]),
-                           np.array([[0.0, 0.0, 1.0]]), np.array([[0.0, 0.0, 0.0]]))
-print(f"one beam straight down onto z = 0, ending 1 cm below it: y {yt[0]:+.3f}, columns {Xt[0]}, cosine {nut[0]:+.1f}")
+yt, Xt, nut = build_design(
+    np.array([[0.0, 0.0, -0.01]]),
+    np.array([[0.0, 0.0, 2.0]]),
+    np.array([0]),
+    np.array([[0.0, 0.0, 1.0]]),
+    np.array([[0.0, 0.0, 0.0]]),
+)
+print(
+    f"one beam straight down onto z = 0, ending 1 cm below it: y {yt[0]:+.3f}, columns"
+    f" {Xt[0]}, cosine {nut[0]:+.1f}"
+)
 
 y, X, nu = build_design(P[on], O[on], pid[on], n, c)
 y_lab, X_lab, _, _ = RE.design(P[on], O[on], pid[on], n, c)
-print(f"largest difference from the lab's design: y {np.abs(y - y_lab).max():.1e} m, X {np.abs(X - X_lab).max():.1e}")
+print(
+    f"largest difference from the lab's design: y {np.abs(y - y_lab).max():.1e} m, X"
+    f" {np.abs(X - X_lab).max():.1e}"
+)
 ```
 1. Where the beam meets the fitted plane. It carries no range noise of its own
 
@@ -126,21 +168,35 @@ The free offset $h_s$ of each patch is removed by subtracting, within each group
 
 ```{python}
 def center(v, g):
-    ng = g.max() + 1; cnt = np.bincount(g, minlength=ng)
+    ng = g.max() + 1
+    cnt = np.bincount(g, minlength=ng)
     if v.ndim == 1:
         return v - (np.bincount(g, v, ng) / cnt)[g]
     return np.stack([center(v[:, j], g) for j in range(v.shape[1])], 1)
 
-print("center([1, 2, 3, 10, 20], groups [0, 0, 0, 1, 1]) =", center(np.array([1.0, 2, 3, 10, 20]), np.array([0, 0, 0, 1, 1])))
+print(
+    "center([1, 2, 3, 10, 20], groups [0, 0, 0, 1, 1]) =",
+    center(np.array([1.0, 2, 3, 10, 20]), np.array([0, 0, 0, 1, 1])),
+)
 
 use = np.abs(nu) >= 0.17
 y, X, nu, pp = y[use], X[use], nu[use], pid[on][use]
-gs = np.unique(pp * 2 + (nu > 0), return_inverse=True)[1].ravel()          # one group per patch and side
+# one group per patch and side
+gs = np.unique(pp * 2 + (nu > 0), return_inverse=True)[1].ravel()
 yc, Xc = center(y, gs), center(X, gs)
-print(f"{len(y):,} returns in {gs.max() + 1:,} groups; largest difference from the lab's centring {np.abs(Xc - RE.center(X, gs, gs.max() + 1)).max():.1e}")
-sv = np.linalg.svd(Xc / np.linalg.norm(Xc, axis=0), compute_uv=False)        # <1>
-print("singular values of the scaled design (kappa, b, c):", np.array2string(sv, precision=3))
-print(f"largest |b column + c column| after centring: {np.abs(Xc[:, 1] + Xc[:, 2]).max():.1e}")
+print(
+    f"{len(y):,} returns in {gs.max() + 1:,} groups; largest difference from the lab's"
+    f" centring {np.abs(Xc - RE.center(X, gs, gs.max() + 1)).max():.1e}"
+)
+sv = np.linalg.svd(Xc / np.linalg.norm(Xc, axis=0), compute_uv=False)  # <1>
+print(
+    "singular values of the scaled design (kappa, b, c):",
+    np.array2string(sv, precision=3),
+)
+print(
+    "largest |b column + c column| after centring:"
+    f" {np.abs(Xc[:, 1] + Xc[:, 2]).max():.1e}"
+)
 ```
 1. Each column is scaled to unit length first, so that the singular values compare directions, not units
 
@@ -168,16 +224,20 @@ rng = np.random.default_rng(24)
 Pu, Ou = P[on][use], O[on][use]
 u = (Pu - Ou) / np.linalg.norm(Pu - Ou, axis=1)[:, None]
 nn, cc = n[pp], c[pp]
-rp = (nn * (cc - Ou)).sum(1) / (nn * u).sum(1)             # range to the plane along this beam
+# range to the plane along this beam
+rp = (nn * (cc - Ou)).sum(1) / (nn * u).sum(1)
 kappa, b = -0.002, 0.01
 rho_meas = rp * (1 + kappa) + b + rng.normal(0, 0.015, len(rp))
 ysyn = (nn * (Ou + rho_meas[:, None] * u - cc)).sum(1)
 for name, reg in (("measured range", rho_meas), ("range to the plane", rp)):
     beta = ls_fit(ysyn, np.stack([nu * reg, nu], 1), gs)
-    print(f"{name:19s}: kappa {beta[0]:+.5f}, b {beta[1] * 100:+.3f} cm   truth -0.00200, +1.000 cm")
+    print(
+        f"{name:19s}: kappa {beta[0]:+.5f}, b {beta[1] * 100:+.3f} cm   truth -0.00200,"
+        " +1.000 cm"
+    )
 ```
 
-With the measured range the fit returns $\kappa = -0.00181$ instead of $-0.00200$. The noise sits in both $y$ and the regressor, with the same sign and the same factor $\nu$. The bias is therefore positive whatever the sign of $\kappa$: it pulls the slope upwards, not towards zero as noise in the regressor alone would. This is the errors-in-variables bias of Section 24.3. The lab's first smoke run fell into it, and its cause test `labs/ch24/diag_eiv.py` predicted the size of the bias before measuring it (Section 24.3). With the range to the plane, $\kappa = -0.00202$ and $b = 1.004$ cm come back.
+With the measured range the fit returns $\kappa = -0.00181$ instead of $-0.00200$. The noise sits in both $y$ and the regressor, with the same sign and the same factor $\nu$. The bias is therefore positive whatever the sign of $\kappa$: it pulls the slope upwards, not towards zero as noise in the regressor alone would. This is the bias of Section 24.3, from measurement error in a regressor [@fuller1987measurement, sec. 1.1.1]. The lab's first smoke run fell into it, and its cause test `labs/ch24/diag_eiv.py` predicted the size of the bias before measuring it (Section 24.3). With the range to the plane, $\kappa = -0.00202$ and $b = 1.004$ cm come back.
 
 ## Step 5. The real fit {#ch24-step-real}
 
@@ -185,32 +245,41 @@ Now the real residuals, with the range to the plane. The lab's `RE.fit` adds a s
 
 ```{python}
 beta = ls_fit(y, X[:, :2], gs)
-beta_lab, se, sig, cond, _ = RE.fit(y, X[:, :2], gs, gs.max() + 1, 100, np.random.default_rng(2400))
-print(f"yours: kappa {beta[0]:+.6f}, b - c {beta[1] * 100:+.4f} cm; the lab's: {beta_lab[0]:+.6f}, {beta_lab[1] * 100:+.4f} cm")
-print(f"kappa {beta_lab[0]:+.4f} (se {se[0]:.4f}); b - c {beta_lab[1] * 100:+.2f} cm (se {se[1] * 100:.2f}); "
-      f"residual {sig * 100:.2f} cm; condition number {cond:.2f}")
+beta_lab, se, sig, cond, _ = RE.fit(
+    y, X[:, :2], gs, gs.max() + 1, 100, np.random.default_rng(2400)
+)
+print(
+    f"yours: kappa {beta[0]:+.6f}, b - c {beta[1] * 100:+.4f} cm; the lab's:"
+    f" {beta_lab[0]:+.6f}, {beta_lab[1] * 100:+.4f} cm"
+)
+print(
+    f"kappa {beta_lab[0]:+.4f} (se {se[0]:.4f}); b - c {beta_lab[1] * 100:+.2f} cm (se"
+    f" {se[1] * 100:.2f}); residual {sig * 100:.2f} cm; condition number {cond:.2f}"
+)
 ```
 
 Your fit and the lab's agree to every printed digit: $\kappa = -0.0015$ and $b - c = 4.78$ cm on these 100 sweeps, with a residual of 1.03 cm.
 
 ## Step 6. Your turn: a standard error from resampling patches {#ch24-step-boot}
 
-Returns on one patch share its plane, so they are not independent, and the textbook standard error of least squares would be too small. Resample whole groups instead: draw as many groups as there are, with replacement, refit, repeat 100 times, and take the standard deviation of the fits. Refitting is cheap if each group's normal equations are summed once: $A_g = \sum_{i \in g} \mathbf x_i \mathbf x_i^\top$ and $\mathbf b_g = \sum_{i \in g} \mathbf x_i y_i$ (centred), so a resample solves $\big(\sum_{g \in s} A_g\big)\boldsymbol\beta = \sum_{g \in s} \mathbf b_g$.
+Returns on one patch share its plane, so they are not independent, and the textbook standard error of least squares would be too small. Resample whole groups instead, a bootstrap [@efron1993introduction] over patches: draw as many groups as there are, with replacement, refit, repeat 100 times, and take the standard deviation of the fits. Refitting is cheap if each group's normal equations are summed once: $A_g = \sum_{i \in g} \mathbf x_i \mathbf x_i^\top$ and $\mathbf b_g = \sum_{i \in g} \mathbf x_i y_i$ (centred), so a resample solves $\big(\sum_{g \in s} A_g\big)\boldsymbol\beta = \sum_{g \in s} \mathbf b_g$.
 
 Predict first: will the standard error of $b - c$ be larger or smaller than 1 mm?
 
 ```python
 Xc2, ng = Xc[:, :2], gs.max() + 1
-A = np.zeros((ng, 2, 2)); bv = np.zeros((ng, 2))
+A = np.zeros((ng, 2, 2))
+bv = np.zeros((ng, 2))
 for i in range(2):
-    bv[:, i] = ...                                    # gap 1: per-group sum of x_i * y
+    bv[:, i] = ...  # gap 1: per-group sum of x_i * y
     for j in range(2):
         A[:, i, j] = np.bincount(gs, Xc2[:, i] * Xc2[:, j], ng)
 rng = np.random.default_rng(2400)
 draws = []
 for _ in range(100):
     s = rng.integers(0, ng, ng)
-    draws.append(...)                                 # gap 2: solve the resampled normal equations
+    # gap 2: solve the resampled normal equations
+    draws.append(...)
 print(np.std(draws, axis=0, ddof=1))
 ```
 
@@ -219,7 +288,8 @@ print(np.std(draws, axis=0, ddof=1))
 
 ```{python}
 Xc2, ng = Xc[:, :2], gs.max() + 1
-A = np.zeros((ng, 2, 2)); bv = np.zeros((ng, 2))
+A = np.zeros((ng, 2, 2))
+bv = np.zeros((ng, 2))
 for i in range(2):
     bv[:, i] = np.bincount(gs, Xc2[:, i] * yc, ng)
     for j in range(2):
@@ -230,10 +300,16 @@ for _ in range(100):
     s = rng.integers(0, ng, ng)
     draws.append(np.linalg.solve(A[s].sum(0), bv[s].sum(0)))
 se_y = np.std(draws, axis=0, ddof=1)
-print(f"your se: kappa {se_y[0]:.5f}, b - c {se_y[1] * 100:.3f} cm; the lab's: {se[0]:.5f}, {se[1] * 100:.3f} cm")
+print(
+    f"your se: kappa {se_y[0]:.5f}, b - c {se_y[1] * 100:.3f} cm; the lab's:"
+    f" {se[0]:.5f}, {se[1] * 100:.3f} cm"
+)
 res = yc - Xc2 @ beta
-naive = np.sqrt(np.diag(np.linalg.inv(Xc2.T @ Xc2)) * np.mean(res ** 2))
-print(f"textbook se, every return independent: kappa {naive[0]:.6f}, b - c {naive[1] * 100:.4f} cm")
+naive = np.sqrt(np.diag(np.linalg.inv(Xc2.T @ Xc2)) * np.mean(res**2))
+print(
+    f"textbook se, every return independent: kappa {naive[0]:.6f}, b - c"
+    f" {naive[1] * 100:.4f} cm"
+)
 ```
 
 Your bootstrap gives the lab's standard errors, 0.00005 for $\kappa$ and 0.062 cm for $b - c$, because it draws the same resamples from the same seed. Both are well under 1 mm. The textbook standard errors, which treat each of the 1.2 million returns as independent, are three to seven times smaller (0.0085 cm against 0.062 cm for $b - c$). The resampling is what makes the standard error honest about returns that share a plane.
@@ -264,28 +340,39 @@ Write it for a random sample of 100,000 returns, small enough for a dense least-
 
 ```{python}
 def pose_inflation(Xc, P, O, sw, pp, n, g, i, free=slice(0, 6)):
-    sid = np.unique(sw[i], return_inverse=True)[1].ravel(); ns = sid.max() + 1
-    nn = n[pp[i]]; r = P[i] - O[i]
+    sid = np.unique(sw[i], return_inverse=True)[1].ravel()
+    ns = sid.max() + 1
+    nn = n[pp[i]]
+    r = P[i] - O[i]
     J = np.zeros((len(i), 6 * ns))
     rows = np.arange(len(i))[:, None]
-    J[rows, sid[:, None] * 6 + np.arange(6)] = np.c_[nn, np.cross(r, nn)]          # <1>
-    J = J.reshape(len(i), ns, 6)[:, :, free].reshape(len(i), -1)                    # free: which of the six
+    J[rows, sid[:, None] * 6 + np.arange(6)] = np.c_[nn, np.cross(r, nn)]  # <1>
+    # free: which of the six
+    J = J.reshape(len(i), ns, 6)[:, :, free].reshape(len(i), -1)
     gi = np.unique(g[i], return_inverse=True)[1].ravel()
-    Jt, Xt = center(J, gi), center(Xc[i], gi)                                       # <2>
-    gamma = np.linalg.lstsq(Jt, Xt, rcond=None)[0]                                  # <3>
+    Jt, Xt = center(J, gi), center(Xc[i], gi)  # <2>
+    gamma = np.linalg.lstsq(Jt, Xt, rcond=None)[0]  # <3>
     res = Xt - Jt @ gamma
-    return (Xt ** 2).sum(0) / (res ** 2).sum(0), ns
+    return (Xt**2).sum(0) / (res**2).sum(0), ns
 
-i_s = np.sort(np.random.default_rng(7).choice(len(y), 100_000, replace=False))     # <4>
+i_s = np.sort(np.random.default_rng(7).choice(len(y), 100_000, replace=False))  # <4>
 Pu, Ou, Su = P[on][use], O[on][use], Sw[on][use]
 vif, ns = pose_inflation(Xc[:, :2], Pu, Ou, Su, pp, n, gs, i_s)
-vif_lab, m_lab, ns_lab = RE.inflation(Xc[:, :2], Pu, Ou, Su, pp, n, np.random.default_rng(7), 100_000, gs)
-print(f"{ns} sweeps, {len(i_s):,} returns: variance inflation kappa {vif[0]:.0f}x, b - c {vif[1]:.2f}x")
-print(f"the lab's inflation on the same sample: kappa {vif_lab[0]:.0f}x, b - c {vif_lab[1]:.2f}x; "
-      f"largest relative difference {np.max(np.abs(np.array(vif_lab) / vif - 1)):.1e}")
+vif_lab, m_lab, ns_lab = RE.inflation(
+    Xc[:, :2], Pu, Ou, Su, pp, n, np.random.default_rng(7), 100_000, gs
+)
+print(
+    f"{ns} sweeps, {len(i_s):,} returns: variance inflation kappa {vif[0]:.0f}x, b - c"
+    f" {vif[1]:.2f}x"
+)
+print(
+    f"the lab's inflation on the same sample: kappa {vif_lab[0]:.0f}x, b - c"
+    f" {vif_lab[1]:.2f}x; largest relative difference"
+    f" {np.max(np.abs(np.array(vif_lab) / vif - 1)):.1e}"
+)
 ```
 1. Each row gets $\mathbf n$ (translation) and $\mathbf r\times\mathbf n$ (rotation) in its own sweep's six columns; the other sweeps' columns stay 0
-2. Centring within each patch and side removes the patch offsets from every column at once, the same step as before the fit (Frisch-Waugh-Lovell)
+2. Centring within each patch and side removes the patch offsets from every column at once, the same step as before the fit, by the theorem of @frisch1933partial that @lovell1963seasonal extended
 3. The pose columns are rank-deficient: a translation of every sweep at once is absorbed by the patch offsets. `lstsq` solves through the SVD and returns the projection anyway; the residual is the same for any solution
 4. The same seed as the lab's call below, so both use the same 100,000 returns
 
@@ -294,7 +381,11 @@ Your inflation and the lab's agree to $3 \times 10^{-12}$ on the same sample. Fr
 Which of the six does it, the translation or the rotation? Free three at a time:
 
 ```{python}
-for name, free in (("translation only", slice(0, 3)), ("rotation only", slice(3, 6)), ("both", slice(0, 6))):
+for name, free in (
+    ("translation only", slice(0, 3)),
+    ("rotation only", slice(3, 6)),
+    ("both", slice(0, 6)),
+):
     v, _ = pose_inflation(Xc[:, :2], Pu, Ou, Su, pp, n, gs, i_s, free)
     print(f"{name:17s} variance of kappa x {v[0]:9.2f}, of b - c x {v[1]:.2f}")
 ```
@@ -311,12 +402,26 @@ The patch's free offset absorbs the first term, and moving the sweep by $-\kappa
 
 ```{python}
 import json
+
 r = json.loads(Path("results/ch24/rangeerr/full/rangeerr.json").read_text())
-print(f"region: {r['C2']['on_patches'] / 1e6:.1f} million returns on {r['patches']['planar']:,} patches; three-term rank {r['three_term_design']['rank']}")
-print(f"kappa {r['kappa']:+.4f} (se {r['se']['kappa']:.4f}); b - c {r['b_minus_c_m'] * 100:.2f} cm (se {r['se']['b_minus_c_m'] * 100:.2f})")
-print(f"checks: C1 {r['C1']['PASS']}, C1b {r['C1b']['PASS']}, C1c {r['C1c']['PASS']}, C2 {r['C2']['PASS']}")
+print(
+    f"region: {r['C2']['on_patches'] / 1e6:.1f} million returns on"
+    f" {r['patches']['planar']:,} patches; three-term rank"
+    f" {r['three_term_design']['rank']}"
+)
+print(
+    f"kappa {r['kappa']:+.4f} (se {r['se']['kappa']:.4f}); b - c"
+    f" {r['b_minus_c_m'] * 100:.2f} cm (se {r['se']['b_minus_c_m'] * 100:.2f})"
+)
+print(
+    f"checks: C1 {r['C1']['PASS']}, C1b {r['C1b']['PASS']}, C1c {r['C1c']['PASS']}, C2"
+    f" {r['C2']['PASS']}"
+)
 f = r["inflation_free_poses"]
-print(f"variance inflation with free poses ({f['returns']:,} returns, {f['sweeps']:,} sweeps): kappa {f['kappa']:.0f}x, b - c {f['b_minus_c']:.1f}x")
+print(
+    f"variance inflation with free poses ({f['returns']:,} returns, {f['sweeps']:,}"
+    f" sweeps): kappa {f['kappa']:.0f}x, b - c {f['b_minus_c']:.1f}x"
+)
 ```
 
 On Chapter 20's 50 m region the lab measured $\kappa = 0.0010$ (se 0.0004) and $b - c = 3.66$ cm (se 0.03 cm). Its synthetic known answers C1b and C1c came back within their criteria, and C1, written for three terms before the rank was known, is recorded as failed. On these 100 sweeps the fit gave $\kappa = -0.0015$ and $b - c = 4.78$ cm. The two fits disagree by many times their standard errors, so the estimate depends on which part of the walk it is fitted to: something the model leaves out varies along the walk. Pose error is one candidate; this page does not test it, and the next paragraph shows why it would be hard to separate.

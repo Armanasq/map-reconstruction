@@ -8,7 +8,7 @@ subtitle: "Chapter 33 · Structure from motion"
 exec(open("../_setup.py").read())
 ```
 
-This page reconstructs twenty seconds of the walk, about 120 fisheye images from the three cameras, with COLMAP, and then measures the result three ways: against the reference trajectory, against the calibrated rig, and against the survey. You write the alignment that scores a trajectory and check it against a published number; the choice of frames; the wrapper that drives COLMAP, with every option it sets and why; the evaluation; and the step that adds one image to a reconstruction (a pose from 2D-3D pairs, refined on reprojection error), checked against COLMAP's own result. Each function is compared with the lab's version in `labs/ch33/sfm.py`. The [engineering page of this chapter](01-building-the-reconstruction.qmd) goes further into the contracts the wrapper depends on; this page links to it rather than repeat it. Every output was printed by the cell above it on the course machine.
+This page reconstructs twenty seconds of the walk, about 120 fisheye images from the three cameras, with COLMAP [@schonberger2016structure], and then measures the result three ways: against the reference trajectory, against the calibrated rig, and against the survey. You write the alignment that scores a trajectory and check it against a published number; the choice of frames; the wrapper that drives COLMAP, with every option it sets and why; the evaluation; and the step that adds one image to a reconstruction (a pose from 2D-3D pairs, refined on reprojection error), checked against COLMAP's own result. Each function is compared with the lab's version in `labs/ch33/sfm.py`. The [engineering page of this chapter](01-building-the-reconstruction.qmd) goes further into the contracts the wrapper depends on; this page links to it rather than repeat it. Every output was printed by the cell above it on the course machine.
 
 ```{mermaid}
 flowchart LR
@@ -31,7 +31,7 @@ from pathlib import Path
 
 ## Step 1. Write the alignment, and reproduce a published number with it {#ch33-step-s1}
 
-A trajectory estimate lives in its own frame, and COLMAP's also in its own unit. Before comparing positions with the reference, find the rotation $R$, translation $\mathbf t$ and, when the unit is arbitrary, scale $s$ that bring them closest: minimise $\sum_k \lVert \mathbf g_k - (sR\mathbf p_k + \mathbf t)\rVert^2$. Umeyama (1991) gives the minimum in closed form from the SVD of the cross-covariance $\Sigma = \frac1n\sum_k (\mathbf g_k - \bar{\mathbf g})(\mathbf p_k - \bar{\mathbf p})^\top = UDV^\top$:
+A trajectory estimate lives in its own frame, and COLMAP's also in its own unit. Before comparing positions with the reference, find the rotation $R$, translation $\mathbf t$ and, when the unit is arbitrary, scale $s$ that bring them closest: minimise $\sum_k \lVert \mathbf g_k - (sR\mathbf p_k + \mathbf t)\rVert^2$. @umeyama1991least [eqs. 38 to 43] gives the minimum in closed form from the SVD of the cross-covariance $\Sigma = \frac1n\sum_k (\mathbf g_k - \bar{\mathbf g})(\mathbf p_k - \bar{\mathbf p})^\top = UDV^\top$:
 
 $$R = U S V^\top, \qquad s = \frac{\operatorname{tr}(DS)}{\frac1n\sum_k\lVert\mathbf p_k - \bar{\mathbf p}\rVert^2}, \qquad \mathbf t = \bar{\mathbf g} - sR\bar{\mathbf p},$$
 
@@ -43,11 +43,12 @@ from recon3d import spires as SP
 from pathlib import Path
 
 def umeyama(src, dst, with_scale):
-    ms, md = src.mean(0), dst.mean(0); X, Y = src - ms, dst - md
-    U, D, Vt = np.linalg.svd(Y.T @ X / len(src))                          # <1>
+    ms, md = src.mean(0), dst.mean(0)
+    X, Y = src - ms, dst - md
+    U, D, Vt = np.linalg.svd(Y.T @ X / len(src))  # <1>
     Sg = np.eye(3)
     if np.linalg.det(U) * np.linalg.det(Vt) < 0:
-        Sg[2, 2] = -1                                                      # <2>
+        Sg[2, 2] = -1  # <2>
     R = U @ Sg @ Vt
     s = np.trace(np.diag(D) @ Sg) / X.var(0).sum() if with_scale else 1.0  # <3>
     return s, R, md - s * R @ ms
@@ -55,10 +56,11 @@ def umeyama(src, dst, with_scale):
 ts_ref, T_ref = SP.tum(SP.seq_dir("kb04") / "processed/trajectory/gt-tum.txt")
 
 def ate(t, P, with_scale):
-    G = SP.interp(ts_ref, T_ref, t)[:, :3, 3]; ok = np.isfinite(G[:, 0])  # <4>
+    G = SP.interp(ts_ref, T_ref, t)[:, :3, 3]
+    ok = np.isfinite(G[:, 0])  # <4>
     s, R, tt = umeyama(P[ok], G[ok], with_scale)
     e = G[ok] - (s * P[ok] @ R.T + tt)
-    return float(np.sqrt((e ** 2).sum(1).mean())), int(ok.sum()), s
+    return float(np.sqrt((e**2).sum(1).mean())), int(ok.sum()), s
 ```
 1. `Y.T @ X / n` is $\Sigma$, reference positions against estimated ones
 2. A cross-covariance can make the best orthogonal matrix a reflection; flipping the sign of the last singular direction gives the best rotation instead
@@ -69,26 +71,35 @@ The known answer is a made-up trajectory moved by a similarity you choose: scale
 
 ```{python}
 from scipy.spatial.transform import Rotation
+
 rng = np.random.default_rng(33)
 p_toy = rng.normal(size=(50, 3)) * [10, 5, 1]
 R_toy = Rotation.from_rotvec(np.radians(40) * np.array([1, 2, 2]) / 3).as_matrix()
 g_toy = 2.0 * p_toy @ R_toy.T + [3, -1, 0.5]
 s_, R_, t_ = umeyama(p_toy, g_toy, True)
-print(f"scale {s_:.12f}, rotation error {np.abs(R_ - R_toy).max():.1e}, translation {np.round(t_, 9)}")
-print(f"without scale: s = {umeyama(p_toy, g_toy, False)[0]}, the best rigid fit leaves "
-      f"{np.sqrt(((g_toy - (p_toy @ umeyama(p_toy, g_toy, False)[1].T + umeyama(p_toy, g_toy, False)[2])) ** 2).sum(1).mean()):.2f} m RMS")
+print(
+    f"scale {s_:.12f}, rotation error {np.abs(R_ - R_toy).max():.1e}, translation"
+    f" {np.round(t_, 9)}"
+)
+print(
+    f"without scale: s = {umeyama(p_toy, g_toy, False)[0]}, the best rigid fit leaves"
+    f" {np.sqrt(((g_toy - (p_toy @ umeyama(p_toy, g_toy, False)[1].T + umeyama(p_toy, g_toy, False)[2])) ** 2).sum(1).mean()):.2f}"
+    " m RMS"
+)
 ```
 
 The scale comes back as 2 to twelve decimals, the rotation to $4\times10^{-16}$ and the shift exactly. Forced to keep scale 1, the best rigid fit leaves 9.99 m RMS: on a trajectory in an arbitrary unit, leaving out the scale is not a small error.
 
-Now, before scoring your own reconstruction, score one whose result is published. The dataset ships the COLMAP trajectory its authors evaluated, and their paper gives its error on this sequence as 0.07 m (Tao et al. 2025, Table 3). The paper aligns with a rigid transform, so `ate` is called without scale:
+Now, before scoring your own reconstruction, score one whose result is published. The dataset ships the COLMAP trajectory its authors evaluated, and their paper gives its error on this sequence as 0.07 m [@tao2025oxford, Table 3]. The paper aligns with a rigid transform (p. 849), so `ate` is called without scale:
 
 ```{python}
 tc, Tc = SP.tum(SP.seq_dir("kb04") / "processed/trajectory/colmap-tum.txt")
 a, n, _ = ate(tc, Tc[:, :3, 3], False)
 s1, _ = S.ate(tc, Tc[:, :3, 3], False)
 print(f"dataset COLMAP trajectory: ATE {a:.4f} m over {n} poses (published: 0.07 m)")
-print(f"yours vs the lab's ate: {abs(a - s1['ate_m']):.1e} m, poses {n} vs {s1['poses']}")
+print(
+    f"yours vs the lab's ate: {abs(a - s1['ate_m']):.1e} m, poses {n} vs {s1['poses']}"
+)
 ```
 
 Your `ate` gives 0.0703 m over 725 poses, the published 0.07 m, and the lab's `ate` gives the same to the last bit. If this number had come out at 0.5 m, the fault would be in the scoring code, the time stamps or the frames, and no reconstruction of your own could be judged with it.
@@ -103,17 +114,21 @@ from labs.ch32.mvg import Images
 def frames(img, t_from, t_to, step):
     out = []
     for t in np.arange(t_from, t_to, step):
-        i0 = img.nearest(0, t); t0_ = img.t[0][i0]
-        idx = [i0] + [img.nearest(c, t0_) for c in (1, 2)]                   # <1>
+        i0 = img.nearest(0, t)
+        t0_ = img.t[0][i0]
+        idx = [i0] + [img.nearest(c, t0_) for c in (1, 2)]  # <1>
         if all(abs(img.t[c][i] - t0_) < 0.01 for c, i in enumerate(idx)):
             out.append((float(t0_), idx))
     return out
 
 img = Images()
 t0 = img.t[0][0]
-fr = [f for f in frames(img, t0 + 30, t0 + 90, 0.5) if f[0] < t0 + 50]                # <2>
+fr = [f for f in frames(img, t0 + 30, t0 + 90, 0.5) if f[0] < t0 + 50]  # <2>
 fr_lab = [f for f in S.frames(img, True) if f[0] < t0 + 50]
-print(f"{len(fr)} frames, {3 * len(fr)} images, from {fr[0][0] - t0:.1f} s to {fr[-1][0] - t0:.1f} s; same as the lab's: {fr == fr_lab}")
+print(
+    f"{len(fr)} frames, {3 * len(fr)} images, from {fr[0][0] - t0:.1f} s to"
+    f" {fr[-1][0] - t0:.1f} s; same as the lab's: {fr == fr_lab}"
+)
 ```
 1. The other two cameras are matched to cam0's image time, not to $t$, so that the 10 ms test compares images with each other
 2. The lab's smoke window, 30 to 90 s at 2 Hz, cut where the image time passes 50 s. Cutting the list of requested times at 50 s instead loses the last frame: the image nearest the request at 50.0 s was taken just before 50.0 s
@@ -126,32 +141,46 @@ The walker covers about 1.2 m/s. Over twenty seconds, how many images will COLMA
 
 ## Step 3. Write the COLMAP wrapper {#ch33-step-run}
 
-The course does not reimplement SIFT, matching or incremental mapping: COLMAP does them, through pycolmap. The wrapper is yours. It has four stages, and every option below is set for a reason.
+The course does not reimplement SIFT [@lowe2004distinctive], matching or incremental mapping: COLMAP does them, through pycolmap. The wrapper is yours. It has four stages, and every option below is set for a reason.
 
 ```{python}
 import pycolmap, tempfile
 from recon3d.camera import Fisheye
+
 CAMS = [Fisheye.from_yaml(SP.ROOT / f"calibration/cam{c}.yaml") for c in range(3)]
 
 def write_images(imdir, img, fr):
     names = [[], [], []]
     for k, (t, idx) in enumerate(fr):
         for c, i in enumerate(idx):
-            n = f"{k:05d}_c{c}.jpg"; names[c].append(n)                           # <1>
-            (imdir / n).write_bytes(img.z.read(img.names[c][i]))                 # <2>
+            n = f"{k:05d}_c{c}.jpg"
+            names[c].append(n)  # <1>
+            (imdir / n).write_bytes(img.z.read(img.names[c][i]))  # <2>
     return names
 
 def extract(db, imdir, names, threads=10):
-    eo = pycolmap.FeatureExtractionOptions(); eo.sift.max_num_features = 8192; eo.num_threads = threads   # <3>
+    eo = pycolmap.FeatureExtractionOptions()
+    eo.sift.max_num_features = 8192
+    eo.num_threads = threads  # <3>
     for c in range(3):
-        ro = pycolmap.ImageReaderOptions(); ro.camera_model = "OPENCV_FISHEYE"                     # <4>
-        ro.camera_params = ",".join(str(v) for v in [CAMS[c].fx, CAMS[c].fy, CAMS[c].cx, CAMS[c].cy, *CAMS[c].k])
-        pycolmap.extract_features(db, imdir, image_names=names[c], camera_mode=pycolmap.CameraMode.SINGLE,   # <5>
-                                  reader_options=ro, extraction_options=eo, device=pycolmap.Device.cpu)
+        ro = pycolmap.ImageReaderOptions()
+        ro.camera_model = "OPENCV_FISHEYE"  # <4>
+        ro.camera_params = ",".join(
+            str(v) for v in [CAMS[c].fx, CAMS[c].fy, CAMS[c].cx, CAMS[c].cy, *CAMS[c].k]
+        )
+        pycolmap.extract_features(
+            db,
+            imdir,
+            image_names=names[c],
+            camera_mode=pycolmap.CameraMode.SINGLE,  # <5>
+            reader_options=ro,
+            extraction_options=eo,
+            device=pycolmap.Device.cpu,
+        )
 ```
 1. Names sort as `00000_c0, 00000_c1, 00000_c2, 00001_c0, ...`: the three cameras of an instant sit next to each other in name order, which is the order the sequential matcher walks
 2. The JPEG bytes are copied, not decoded and re-encoded, so COLMAP sees exactly the camera's file
-3. Up to 8,192 SIFT features per image (COLMAP's default), on ten threads
+3. Up to 8,192 SIFT features per image [COLMAP's default, @colmap-docs, `sift.h`], on ten threads
 4. `OPENCV_FISHEYE` is the equidistant model of Chapter 7, and the parameters are Kalibr's, in COLMAP's order $f_x, f_y, c_x, c_y, k_1..k_4$. Without them COLMAP would guess a focal length from the image size and start from a model that is not a fisheye
 5. One extraction call per camera with `CameraMode.SINGLE`: all images of one camera share one set of intrinsics, and the three cameras get three
 
@@ -159,25 +188,38 @@ Matching is sequential: COLMAP walks the images in name order and matches each w
 
 ```{python}
 def match(db, threads=10):
-    mo = pycolmap.FeatureMatchingOptions(); mo.num_threads = threads
+    mo = pycolmap.FeatureMatchingOptions()
+    mo.num_threads = threads
     po = pycolmap.SequentialPairingOptions()
-    po.overlap = 15; po.quadratic_overlap = True                                 # <1>
-    po.loop_detection = False                                                    # <2>
-    pycolmap.match_sequential(db, matching_options=mo, pairing_options=po, device=pycolmap.Device.cpu)
+    po.overlap = 15
+    po.quadratic_overlap = True  # <1>
+    po.loop_detection = False  # <2>
+    pycolmap.match_sequential(
+        db, matching_options=mo, pairing_options=po, device=pycolmap.Device.cpu
+    )
     return po
 
 def mapper(db, imdir, sp, threads=10, seed=33):
-    io_ = pycolmap.IncrementalPipelineOptions(); io_.num_threads = threads
-    io_.random_seed = seed; io_.mapper.random_seed = seed                        # <3>
-    io_.ba_refine_focal_length = False; io_.ba_refine_principal_point = False; io_.ba_refine_extra_params = False   # <4>
-    io_.mapper.abs_pose_refine_focal_length = False; io_.mapper.abs_pose_refine_extra_params = False
-    return pycolmap.incremental_mapping(db, imdir, sp, io_)                     # <5>
+    io_ = pycolmap.IncrementalPipelineOptions()
+    io_.num_threads = threads
+    io_.random_seed = seed
+    io_.mapper.random_seed = seed  # <3>
+    io_.ba_refine_focal_length = False
+    io_.ba_refine_principal_point = False
+    io_.ba_refine_extra_params = False  # <4>
+    io_.mapper.abs_pose_refine_focal_length = False
+    io_.mapper.abs_pose_refine_extra_params = False
+    return pycolmap.incremental_mapping(db, imdir, sp, io_)  # <5>
 
 def build(out, img, fr):
-    imdir = out / "images"; imdir.mkdir(parents=True); db = out / "database.db"   # <6>
-    names = write_images(imdir, img, fr); extract(db, imdir, names)
+    imdir = out / "images"
+    imdir.mkdir(parents=True)
+    db = out / "database.db"  # <6>
+    names = write_images(imdir, img, fr)
+    extract(db, imdir, names)
     po = match(db)
-    sp = out / "sparse"; sp.mkdir()
+    sp = out / "sparse"
+    sp.mkdir()
     return mapper(db, imdir, sp), po
 ```
 1. The lab's pairing, kept for comparison; read the paragraph above before reusing it
@@ -191,17 +233,30 @@ Before the long run, test the pairing contract on its own: the pairs COLMAP's ge
 
 ```{python}
 def pairs_of(db, po):
-    d = pycolmap.Database.open(db); names = {im.image_id: im.name for im in d.read_all_images()}
-    P = [(names[a], names[b]) for a, b in pycolmap.SequentialPairGenerator(po, d).all_pairs()]; d.close()
+    d = pycolmap.Database.open(db)
+    names = {im.image_id: im.name for im in d.read_all_images()}
+    P = [
+        (names[a], names[b])
+        for a, b in pycolmap.SequentialPairGenerator(po, d).all_pairs()
+    ]
+    d.close()
     return P
 
 Path("runs/ch33").mkdir(parents=True, exist_ok=True)
-probe = Path(tempfile.mkdtemp(prefix="pairs-", dir="runs/ch33")); (probe / "images").mkdir()
-nm = write_images(probe / "images", img, fr); extract(probe / "database.db", probe / "images", nm)
-po = pycolmap.SequentialPairingOptions(); po.overlap = 15; po.quadratic_overlap = True; po.loop_detection = False
-P = pairs_of(probe / "database.db", po); n = 3 * len(fr)
-print(f"{len(P):,} pairs listed, {sum(max(0, n - 2 ** k) for k in range(15)):,} by hand; "
-      f"{sum(a[7] == b[7] for a, b in P)} between two images of the same camera")
+probe = Path(tempfile.mkdtemp(prefix="pairs-", dir="runs/ch33"))
+(probe / "images").mkdir()
+nm = write_images(probe / "images", img, fr)
+extract(probe / "database.db", probe / "images", nm)
+po = pycolmap.SequentialPairingOptions()
+po.overlap = 15
+po.quadratic_overlap = True
+po.loop_detection = False
+P = pairs_of(probe / "database.db", po)
+n = 3 * len(fr)
+print(
+    f"{len(P):,} pairs listed, {sum(max(0, n - 2 ** k) for k in range(15)):,} by hand; "
+    f"{sum(a[7] == b[7] for a, b in P)} between two images of the same camera"
+)
 ```
 
 COLMAP lists 734 pairs, the hand sum's count, and none of them joins two images of the same camera. The names sort frame by frame, `_c0`, `_c1`, `_c2`, so two images of one camera are a multiple of 3 apart in the list, and no power of 2 is a multiple of 3.
@@ -210,15 +265,20 @@ Now the reconstruction, in a new folder under `runs/ch33`:
 
 ```{python}
 import time
+
 out = Path(tempfile.mkdtemp(prefix="hands-on-", dir="runs/ch33"))
 t = time.time()
 models, _ = build(out, img, fr)
-print(f"{time.time() - t:.0f} s; models (index, registered images):",
-      [(int(k), int(m.num_reg_images())) for k, m in models.items()])
+print(
+    f"{time.time() - t:.0f} s; models (index, registered images):",
+    [(int(k), int(m.num_reg_images())) for k, m in models.items()],
+)
 m = max(models.values(), key=lambda m: m.num_reg_images())
 print(f"largest model: {m.num_reg_images()} images, {len(m.points3D)} points")
 for c in range(3):
-    n = sum(1 for im in m.images.values() if im.has_pose and im.name.endswith(f"_c{c}.jpg"))
+    n = sum(
+        1 for im in m.images.values() if im.has_pose and im.name.endswith(f"_c{c}.jpg")
+    )
     print(f"cam{c}: {n} of {len(fr)} images registered")
 ```
 
@@ -238,8 +298,11 @@ The points: moved by the same similarity, each sparse point's distance to the ne
 from scipy.spatial import cKDTree
 from recon3d.pcd import read_pcd, xyz
 
-def rot_err(Ra, Rb):                                      # angle between two rotations, deg (Chapter 32)
-    return float(np.degrees(np.linalg.norm(Rotation.from_matrix(Ra.T @ Rb).as_rotvec())))
+# angle between two rotations, deg (Chapter 32)
+def rot_err(Ra, Rb):
+    return float(
+        np.degrees(np.linalg.norm(Rotation.from_matrix(Ra.T @ Rb).as_rotvec()))
+    )
 
 T_CAM_BASE = [Tcl @ np.linalg.inv(SP.T_BASE_LIDAR) for Tcl in SP.T_CAM_LIDAR]
 
@@ -247,26 +310,44 @@ def poses(model):
     out = {}
     for im in model.images.values():
         if im.has_pose:
-            cf = im.cam_from_world; cf = cf() if callable(cf) else cf                       # <1>
-            out[(int(im.name[:5]), int(im.name[7]))] = np.linalg.inv(np.vstack([cf.matrix(), [0, 0, 0, 1]]))   # <2>
+            cf = im.cam_from_world
+            cf = cf() if callable(cf) else cf  # <1>
+            out[int(im.name[:5]), int(im.name[7])] = np.linalg.inv(
+                np.vstack([cf.matrix(), [0, 0, 0, 1]])
+            )  # <2>
     return out
 
 def evaluate(model, fr, tree):
-    W = poses(model); ks = sorted(k for (k, c) in W if c == 0)
-    t = np.array([fr[k][0] for k in ks]); Pb = np.array([(W[(k, 0)] @ T_CAM_BASE[0])[:3, 3] for k in ks])
-    G = SP.interp(ts_ref, T_ref, t)[:, :3, 3]; ok = np.isfinite(G[:, 0])
+    W = poses(model)
+    ks = sorted(k for (k, c) in W if c == 0)
+    t = np.array([fr[k][0] for k in ks])
+    Pb = np.array([(W[k, 0] @ T_CAM_BASE[0])[:3, 3] for k in ks])
+    G = SP.interp(ts_ref, T_ref, t)[:, :3, 3]
+    ok = np.isfinite(G[:, 0])
     s, R, tt = umeyama(Pb[ok], G[ok], True)
-    e = G[ok] - (s * Pb[ok] @ R.T + tt); traj = dict(ate_m=np.sqrt((e ** 2).sum(1).mean()), poses=int(ok.sum()), scale=s)
+    e = G[ok] - (s * Pb[ok] @ R.T + tt)
+    traj = dict(ate_m=np.sqrt((e**2).sum(1).mean()), poses=int(ok.sum()), scale=s)
     rig = {}
     for c in (1, 2):
-        Rc = SP.T_CAM_LIDAR[c][:3, :3] @ SP.T_CAM_LIDAR[0][:3, :3].T                       # <3>
+        Rc = SP.T_CAM_LIDAR[c][:3, :3] @ SP.T_CAM_LIDAR[0][:3, :3].T  # <3>
         both = [k for k in ks if (k, c) in W]
-        er = [rot_err(np.linalg.inv(W[(k, c)])[:3, :3] @ W[(k, 0)][:3, :3], Rc) for k in both]
-        bl = [s * np.linalg.norm(W[(k, c)][:3, 3] - W[(k, 0)][:3, 3]) for k in both]
-        rig[c] = dict(frames=len(both), rot_err_median=np.median(er) if er else None, baseline_mm_median=1e3 * np.median(bl) if bl else None)
+        er = [
+            rot_err(np.linalg.inv(W[k, c])[:3, :3] @ W[k, 0][:3, :3], Rc) for k in both
+        ]
+        bl = [s * np.linalg.norm(W[k, c][:3, 3] - W[k, 0][:3, 3]) for k in both]
+        rig[c] = dict(
+            frames=len(both),
+            rot_err_median=np.median(er) if er else None,
+            baseline_mm_median=1e3 * np.median(bl) if bl else None,
+        )
     X = np.array([p.xyz for p in model.points3D.values()])
-    d = tree.query(s * X @ R.T + tt, distance_upper_bound=5.0)[0]                          # <4>
-    pts = dict(points=len(X), median_m=np.median(d), within_5cm=np.mean(d < 0.05), within_10cm=np.mean(d < 0.10))
+    d = tree.query(s * X @ R.T + tt, distance_upper_bound=5.0)[0]  # <4>
+    pts = dict(
+        points=len(X),
+        median_m=np.median(d),
+        within_5cm=np.mean(d < 0.05),
+        within_10cm=np.mean(d < 0.10),
+    )
     return traj, rig, pts, (s, R, tt, t, Pb)
 ```
 1. `cam_from_world` is a property in some pycolmap versions and a method in others; this line accepts both
@@ -277,17 +358,33 @@ def evaluate(model, fr, tree):
 ```{python}
 tree = cKDTree(xyz(read_pcd(SP.tls_path("kb04"))).astype(np.float64))
 traj, rig, pts, (s_al, R_al, t_al, t_k, Pb) = evaluate(m, fr, tree)
-res_lab, S2_lab, S3_lab, traj_lab, pts_lab, _ = S.evaluate(models, fr, 3 * len(fr), tree)
-print(f"trajectory: ATE {traj['ate_m'] * 100:.1f} cm over {traj['poses']} poses, scale {traj['scale']:.3f}"
-      f"   (lab: {traj_lab['ate_m'] * 100:.1f} cm, {traj_lab['poses']} poses, {traj_lab['scale']:.3f})")
+res_lab, S2_lab, S3_lab, traj_lab, pts_lab, _ = S.evaluate(
+    models, fr, 3 * len(fr), tree
+)
+print(
+    f"trajectory: ATE {traj['ate_m'] * 100:.1f} cm over {traj['poses']} poses, scale"
+    f" {traj['scale']:.3f}   (lab: {traj_lab['ate_m'] * 100:.1f} cm,"
+    f" {traj_lab['poses']} poses, {traj_lab['scale']:.3f})"
+)
 for c, v in rig.items():
     if v["frames"] == 0:
-        print(f"cam0-cam{c}: no frame has both cameras registered   (lab: {S2_lab[f'cam0-cam{c}']['frames']} frames)")
+        print(
+            f"cam0-cam{c}: no frame has both cameras registered   (lab:"
+            f" {S2_lab[f'cam0-cam{c}']['frames']} frames)"
+        )
     else:
-        print(f"cam0-cam{c}: rotation {v['rot_err_median']:.3f} deg from calibration over {v['frames']} frames; baseline {v['baseline_mm_median']:.1f} mm"
-              f"   (lab: {S2_lab[f'cam0-cam{c}']['rot_err_median']:.3f} deg, {S2_lab[f'cam0-cam{c}']['baseline_mm_median']:.1f} mm)")
-print(f"points: median {pts['median_m'] * 100:.1f} cm from the survey, {pts['within_5cm']:.0%} within 5 cm, {pts['within_10cm']:.0%} within 10 cm"
-      f"   (lab: {pts_lab['median_m'] * 100:.1f} cm, {pts_lab['within_5cm']:.0%}, {pts_lab['within_10cm']:.0%})")
+        print(
+            f"cam0-cam{c}: rotation {v['rot_err_median']:.3f} deg from calibration over"
+            f" {v['frames']} frames; baseline {v['baseline_mm_median']:.1f} mm   (lab:"
+            f" {S2_lab[f'cam0-cam{c}']['rot_err_median']:.3f} deg,"
+            f" {S2_lab[f'cam0-cam{c}']['baseline_mm_median']:.1f} mm)"
+        )
+print(
+    f"points: median {pts['median_m'] * 100:.1f} cm from the survey,"
+    f" {pts['within_5cm']:.0%} within 5 cm, {pts['within_10cm']:.0%} within 10 cm  "
+    f" (lab: {pts_lab['median_m'] * 100:.1f} cm, {pts_lab['within_5cm']:.0%},"
+    f" {pts_lab['within_10cm']:.0%})"
+)
 print(f"the lab's check S2 on this model: {S2_lab['PASS']}")
 ```
 
@@ -298,27 +395,46 @@ After alignment the 41 cam0 positions are 1.7 cm (RMS) from the reference. The s
 ```{python}
 #| label: fig-ch33-hands-traj
 #| fig-cap: "The reconstruction's cam0 positions after alignment (dots) on the reference trajectory (line), seen from above."
-G = SP.interp(ts_ref, T_ref, t_k)[:, :3, 3]; P = s_al * Pb @ R_al.T + t_al
+G = SP.interp(ts_ref, T_ref, t_k)[:, :3, 3]
+P = s_al * Pb @ R_al.T + t_al
 plt.plot(G[:, 0], G[:, 1], c="k", lw=1, label="reference")
 plt.scatter(P[:, 0], P[:, 1], s=12, label="COLMAP, aligned")
-plt.axis("equal"); plt.xlabel("x (m)"); plt.ylabel("y (m)"); plt.legend(); plt.show()
+plt.axis("equal")
+plt.xlabel("x (m)")
+plt.ylabel("y (m)")
+plt.legend()
+plt.show()
 ```
 
 ## Step 6. Write one registration step {#ch33-step-register}
 
-Incremental SfM grows a model one image at a time. Each new image is placed from the 3D points it sees that the model already holds: 2D-3D pairs, a pose from them, and a refinement. Do that here for one cam0 image in the middle of the model, from the pairs the finished model records for it, and compare with the pose COLMAP gave it.
+Incremental SfM grows a model one image at a time [@schonberger2016structure, sec. 2.2]. Each new image is placed from the 3D points it sees that the model already holds: 2D-3D pairs, a pose from them, and a refinement. Do that here for one cam0 image in the middle of the model, from the pairs the finished model records for it, and compare with the pose COLMAP gave it.
 
 Plumbing first: the image, its pairs, and COLMAP's pose for it. Your projection must be COLMAP's, so check that the course's fisheye model (`CAMS`, the Kalibr calibration your wrapper gave COLMAP) projects like COLMAP's camera.
 
 ```{python}
-ims = sorted((im for im in m.images.values() if im.has_pose and im.name.endswith("_c0.jpg")), key=lambda im: im.name)
-im = ims[len(ims) // 2]; cam = CAMS[0]
-obs = [(p.xy, m.points3D[p.point3D_id].xyz, p.point3D_id) for p in im.points2D if p.has_point3D()]
-uv = np.array([o[0] for o in obs]); X3 = np.array([o[1] for o in obs])
-cf = im.cam_from_world; cf = cf() if callable(cf) else cf; T_col = np.vstack([cf.matrix(), [0, 0, 0, 1]])
+ims = sorted(
+    (im for im in m.images.values() if im.has_pose and im.name.endswith("_c0.jpg")),
+    key=lambda im: im.name,
+)
+im = ims[len(ims) // 2]
+cam = CAMS[0]
+obs = [
+    (p.xy, m.points3D[p.point3D_id].xyz, p.point3D_id)
+    for p in im.points2D
+    if p.has_point3D()
+]
+uv = np.array([o[0] for o in obs])
+X3 = np.array([o[1] for o in obs])
+cf = im.cam_from_world
+cf = cf() if callable(cf) else cf
+T_col = np.vstack([cf.matrix(), [0, 0, 0, 1]])
 Xc = X3 @ T_col[:3, :3].T + T_col[:3, 3]
 print(f"{im.name}: {len(uv)} 2D-3D pairs")
-print(f"course projection vs COLMAP's camera: max {np.abs(cam.project(Xc) - m.cameras[im.camera_id].img_from_cam(Xc)).max():.1e} px")
+print(
+    "course projection vs COLMAP's camera: max"
+    f" {np.abs(cam.project(Xc) - m.cameras[im.camera_id].img_from_cam(Xc)).max():.1e} px"
+)
 ```
 
 A first pose comes from a linear solve, as in Chapter 32: every pair gives $\mathbf b \times (P\tilde{\mathbf X}) = 0$ for the 3 by 4 matrix $P = [R\,|\,\mathbf t]$, with $\mathbf b$ the pixel's bearing. That is linear in the twelve entries of $P$; the null vector of the stacked rows is $P$ up to scale, and its left 3 by 3 block is made a rotation afterwards.
@@ -328,12 +444,18 @@ def skew(v):
     return np.array([[0, -v[2], v[1]], [v[2], 0, -v[0]], [-v[1], v[0], 0]])
 
 def pnp_linear(X, b):
-    A = np.vstack([np.kron(skew(bi), np.r_[xi, 1.0][None]) for xi, bi in zip(X, b)])   # <1>
+    A = np.vstack(
+        [np.kron(skew(bi), np.r_[xi, 1.0][None]) for xi, bi in zip(X, b)]
+    )  # <1>
     P = np.linalg.svd(A)[2][-1].reshape(3, 4)
-    U, sv, Vt = np.linalg.svd(P[:, :3]); R = U @ Vt; sc = sv.mean()                    # <2>
+    U, sv, Vt = np.linalg.svd(P[:, :3])
+    R = U @ Vt
+    sc = sv.mean()  # <2>
     if np.linalg.det(R) < 0:
-        R, sc = -R, -sc                                                                 # <3>
-    T = np.eye(4); T[:3, :3] = R; T[:3, 3] = P[:, 3] / sc
+        R, sc = -R, -sc  # <3>
+    T = np.eye(4)
+    T[:3, :3] = R
+    T[:3, 3] = P[:, 3] / sc
     return T
 
 T_lin = pnp_linear(X3, cam.unproject(uv))
@@ -348,20 +470,28 @@ The linear solve minimises an algebraic quantity. COLMAP minimises the reproject
 from scipy.spatial.transform import Rotation
 
 def reproj(T):
-    return (cam.project(X3 @ T[:3, :3].T + T[:3, 3]) - uv).ravel()       # <1>
+    return (cam.project(X3 @ T[:3, :3].T + T[:3, 3]) - uv).ravel()  # <1>
 
 def nudge(T, x):
-    D = np.eye(4); D[:3, :3] = Rotation.from_rotvec(x[:3]).as_matrix(); D[:3, 3] = x[3:]
+    D = np.eye(4)
+    D[:3, :3] = Rotation.from_rotvec(x[:3]).as_matrix()
+    D[:3, 3] = x[3:]
     return D @ T
 
 T_rf = T_lin.copy()
 for it in range(6):
-    r0 = reproj(T_rf); J = np.zeros((len(r0), 6))
+    r0 = reproj(T_rf)
+    J = np.zeros((len(r0), 6))
     for k in range(6):
-        d = np.zeros(6); d[k] = 1e-6
+        d = np.zeros(6)
+        d[k] = 1e-6
         J[:, k] = (reproj(nudge(T_rf, d)) - reproj(nudge(T_rf, -d))) / 2e-6
-    x = np.linalg.lstsq(J, -r0, rcond=None)[0]; T_rf = nudge(T_rf, x)  # <2>
-    print(f"iteration {it}: RMS reprojection error {np.sqrt(np.mean(r0 ** 2)):.6f} px, largest step {np.abs(x).max():.1e}")
+    x = np.linalg.lstsq(J, -r0, rcond=None)[0]
+    T_rf = nudge(T_rf, x)  # <2>
+    print(
+        f"iteration {it}: RMS reprojection error {np.sqrt(np.mean(r0 ** 2)):.6f} px,"
+        f" largest step {np.abs(x).max():.1e}"
+    )
 ```
 1. Two numbers per pair, the pixel differences in $u$ and $v$, so the residual has twice as many entries as there are pairs
 2. `lstsq` solves $J\boldsymbol\delta \approx -\mathbf r$ in the least-squares sense, the same as the normal equations $J^\top J\boldsymbol\delta = -J^\top\mathbf r$
@@ -371,9 +501,16 @@ Compare both poses with COLMAP's. Positions are in the model's unit; the alignme
 ```{python}
 centre = lambda T: -T[:3, :3].T @ T[:3, 3]
 for name, T in (("linear", T_lin), ("refined", T_rf)):
-    print(f"{name:8s}: {rot_err(T[:3, :3], T_col[:3, :3]):.1e} deg and "
-          f"{np.linalg.norm(centre(T) - centre(T_col)) * traj['scale'] * 1000:.1e} mm from COLMAP's pose")
-print(f"RMS reprojection error at your refined pose {np.sqrt(np.mean(reproj(T_rf) ** 2)):.10f} px, at COLMAP's {np.sqrt(np.mean(reproj(T_col) ** 2)):.10f} px")
+    print(
+        f"{name:8s}: {rot_err(T[:3, :3], T_col[:3, :3]):.1e} deg and"
+        f" {np.linalg.norm(centre(T) - centre(T_col)) * traj['scale'] * 1000:.1e} mm"
+        " from COLMAP's pose"
+    )
+print(
+    "RMS reprojection error at your refined pose"
+    f" {np.sqrt(np.mean(reproj(T_rf) ** 2)):.10f} px, at COLMAP's"
+    f" {np.sqrt(np.mean(reproj(T_col) ** 2)):.10f} px"
+)
 ```
 
 The linear solve lands 0.032° and 13 mm from COLMAP's pose. Gauss–Newton brings it to $1.2\times10^{-9}$° and $1.7\times10^{-7}$ mm (the RMS error stops changing after the second iteration), and the RMS reprojection error at your pose equals COLMAP's to the ten decimals printed. With the 3D points held where COLMAP's final bundle adjustment left them, the pose that minimises the reprojection error is the pose COLMAP gave this image: your registration step and COLMAP's agree on this real image.
@@ -386,10 +523,12 @@ Predict first: how many of the pairs survive, and does the pose move by more tha
 
 ```python
 prev = next(x for x in ims if x.name == f"{int(im.name[:5]) - 1:05d}_c0.jpg")
-seen_prev = ...                                   # gap 1: the set of point3D ids that prev observes
+# gap 1: the set of point3D ids that prev observes
+seen_prev = ...
 keep = np.array([o[2] in seen_prev for o in obs])
 T_k = pnp_linear(X3[keep], cam.unproject(uv[keep]))
-# gap 2: refine T_k by Gauss-Newton on the kept pairs only, then compare with COLMAP's pose
+# gap 2: refine T_k by Gauss-Newton on the kept pairs only, then compare with COLMAP's
+# pose
 ```
 
 ::: {.callout-note collapse="true"}
@@ -403,13 +542,19 @@ Xk, uvk = X3[keep], uv[keep]
 rk = lambda T: (cam.project(Xk @ T[:3, :3].T + T[:3, 3]) - uvk).ravel()
 T_k = pnp_linear(Xk, cam.unproject(uvk))
 for it in range(6):
-    r0 = rk(T_k); J = np.zeros((len(r0), 6))
+    r0 = rk(T_k)
+    J = np.zeros((len(r0), 6))
     for k in range(6):
-        d = np.zeros(6); d[k] = 1e-6; J[:, k] = (rk(nudge(T_k, d)) - rk(nudge(T_k, -d))) / 2e-6
+        d = np.zeros(6)
+        d[k] = 1e-6
+        J[:, k] = (rk(nudge(T_k, d)) - rk(nudge(T_k, -d))) / 2e-6
     T_k = nudge(T_k, np.linalg.lstsq(J, -r0, rcond=None)[0])
 print(f"{keep.sum()} of {len(keep)} pairs have a point that {prev.name} also sees")
-print(f"refined from those: {rot_err(T_k[:3, :3], T_col[:3, :3]):.4f} deg and "
-      f"{np.linalg.norm(centre(T_k) - centre(T_col)) * traj['scale'] * 1000:.2f} mm from COLMAP's pose")
+print(
+    f"refined from those: {rot_err(T_k[:3, :3], T_col[:3, :3]):.4f} deg and"
+    f" {np.linalg.norm(centre(T_k) - centre(T_col)) * traj['scale'] * 1000:.2f} mm from"
+    " COLMAP's pose"
+)
 ```
 
 Only 744 of the 1,406 pairs have a point that the previous cam0 image also sees, about half. The pose refined from them lands 0.0122° and 1.16 mm from COLMAP's: half the pairs move the pose by about a millimetre. The points here are the finished model's, already adjusted with this image in it. When COLMAP really added the image, its points were earlier, less adjusted estimates; how far its first pose was from the final one, this page did not measure.

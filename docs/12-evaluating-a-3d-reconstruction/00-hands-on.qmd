@@ -8,7 +8,7 @@ subtitle: "Chapter 12 · Evaluating a 3D reconstruction"
 exec(open("../_setup.py").read())
 ```
 
-A score is only useful if you know what moves it. This page computes the dataset's own metrics for a small map, checks them by hand and against the dataset's evaluation code, then moves the map by known amounts and changes the reference region to see how each number responds. Every output was printed by the cell above it on the course machine.
+A score is only useful if you know what moves it. This page computes the dataset's own metrics [@tao2025oxford, sec. 6.2] for a small map, checks them by hand and against the dataset's evaluation code, then moves the map by known amounts and changes the reference region to see how each number responds. Every output was printed by the cell above it on the course machine.
 
 ```{mermaid}
 flowchart LR
@@ -30,7 +30,7 @@ from pathlib import Path
 
 ## Step 1. The metrics on six points {#ch12-step-hand}
 
-Two sets: a reconstruction $\mathcal R$ and a reference $\mathcal G$. For each point of one set, take the distance to the nearest point of the other. Accuracy is the mean distance from $\mathcal R$ to $\mathcal G$, completeness the mean from $\mathcal G$ to $\mathcal R$. Precision at $\tau$ is the share of $\mathcal R$ closer than $\tau$ to $\mathcal G$; recall the share of $\mathcal G$ closer than $\tau$ to $\mathcal R$; F is their harmonic mean.
+Two sets: a reconstruction $\mathcal R$ and a reference $\mathcal G$. For each point of one set, take the distance to the nearest point of the other. Accuracy is the mean distance from $\mathcal R$ to $\mathcal G$, completeness the mean from $\mathcal G$ to $\mathcal R$, two measures of the DTU benchmark [@aanaes2016large]. Precision at $\tau$ is the share of $\mathcal R$ closer than $\tau$ to $\mathcal G$; recall the share of $\mathcal G$ closer than $\tau$ to $\mathcal R$; F is their harmonic mean, as in Tanks and Temples [@knapitsch2017tanks, eqs. 3 to 7].
 
 On a line: $\mathcal R = \{0, 1, 5\}$ and $\mathcal G = \{0.02, 1.1, 2\}$ (metres). By hand, with $\tau = 0.2$:
 
@@ -45,29 +45,33 @@ On a line: $\mathcal R = \{0, 1, 5\}$ and $\mathcal G = \{0.02, 1.1, 2\}$ (metre
 
 So precision is 2/3, recall 2/3, F 2/3, accuracy $(0.02+0.1+3)/3 = 1.04$ and completeness $(0.02+0.1+1)/3 = 0.3733$.
 
-Now write the two functions every later chapter uses. The nearest-neighbour search is a k-d tree (SciPy's `cKDTree`); everything else is counting.
+Now write the two functions every later chapter uses. The nearest-neighbour search is a k-d tree [@bentley1975multidimensional], SciPy's `cKDTree` [@virtanen2020scipy]; everything else is counting.
 
 ```{python}
 from scipy.spatial import cKDTree
 
 def nearest(a, b):
-    return cKDTree(b).query(a, workers=-1)[0]                 # <1>
+    return cKDTree(b).query(a, workers=-1)[0]  # <1>
 
 def score(d_acc, d_cmp, taus=(0.03, 0.05, 0.1, 0.2)):
     out = dict(accuracy=d_acc.mean(), completeness=d_cmp.mean(), at={})
     for t in taus:
-        p, r = (d_acc < t).mean(), (d_cmp < t).mean()         # <2>
-        out["at"][t] = dict(precision=p, recall=r, f=0.0 if p + r == 0 else 2 * p * r / (p + r))   # <3>
+        p, r = (d_acc < t).mean(), (d_cmp < t).mean()  # <2>
+        out["at"][t] = dict(
+            precision=p, recall=r, f=0.0 if p + r == 0 else 2 * p * r / (p + r)
+        )  # <3>
     return out
 
 R = np.array([[0, 0, 0], [1, 0, 0], [5, 0, 0]], float)
 G = np.array([[0.02, 0, 0], [1.1, 0, 0], [2, 0, 0]], float)
 s = score(nearest(R, G), nearest(G, R), taus=(0.2,))
-print(f"accuracy {s['accuracy']:.4f}, completeness {s['completeness']:.4f}, at 0.2:",
-      {k: round(float(v), 4) for k, v in s["at"][0.2].items()})
+print(
+    f"accuracy {s['accuracy']:.4f}, completeness {s['completeness']:.4f}, at 0.2:",
+    {k: round(float(v), 4) for k, v in s["at"][0.2].items()},
+)
 ```
 1. The tree is built on `b`, the set searched; `query` returns (distances, indices), and only the distances are needed.
-2. Strictly less than $\tau$, as the dataset's evaluation code does. A point exactly at $\tau$ does not count.
+2. Strictly less than $\tau$, as the dataset's evaluation code does [@spires-tools]. A point exactly at $\tau$ does not count.
 3. The harmonic mean is undefined when both shares are zero; F is then 0.
 
 The printed values are the hand calculation's.
@@ -76,7 +80,7 @@ Note what the example already shows. The one stray reconstruction point at 5 m d
 
 ## Step 2. A small map {#ch12-step-map}
 
-Thirty sweeps from the middle of the walk, every 10th from sweep 3000 to 3290, de-skewed with the reference trajectory, then the official preprocessing: crop to the survey's bounding box and keep one point per 1 cm voxel (Open3D's `voxel_down_sample`).
+Thirty sweeps from the middle of the walk, every 10th from sweep 3000 to 3290, de-skewed with the reference trajectory, then the official preprocessing: crop to the survey's bounding box and keep one point per 1 cm voxel, with the `voxel_down_sample` of Open3D [@zhou2018open3d].
 
 ```{python}
 import open3d as o3d
@@ -86,13 +90,18 @@ from recon3d.pcd import read_pcd, xyz
 ts, T = SP.tum(SP.seq_dir("kb04") / "processed/trajectory/gt-tum.txt")
 sw = SP.Sweeps("kb04")
 idx = range(3000, 3300, 10)
-M = np.concatenate([SP.deskew(sw[i][~SP.dual_duplicate_mask(sw[i])], ts, T)["p"] for i in idx])
+M = np.concatenate(
+    [SP.deskew(sw[i][~SP.dual_duplicate_mask(sw[i])], ts, T)["p"] for i in idx]
+)
 tls = read_pcd(SP.tls_path("kb04"))
 Gall = xyz(tls)
 pc = o3d.geometry.PointCloud(o3d.utility.Vector3dVector(M))
 box = o3d.geometry.AxisAlignedBoundingBox(Gall.min(0), Gall.max(0))
 X = np.asarray(pc.crop(box).voxel_down_sample(voxel_size=0.01).points)
-print(f"{len(M):,} returns from {len(idx)} sweeps -> {len(X):,} points after crop and 1 cm voxels")
+print(
+    f"{len(M):,} returns from {len(idx)} sweeps -> {len(X):,} points after crop and 1"
+    " cm voxels"
+)
 print(f"survey: {len(Gall):,} points")
 ```
 
@@ -103,19 +112,24 @@ The reference for recall matters, so start with the survey near the map: survey 
 ```{python}
 lo, hi = X.min(0) - 1, X.max(0) + 1
 Gm = Gall[np.all((Gall >= lo) & (Gall <= hi), 1)]
-d_acc = nearest(X, Gall)           # map -> whole survey
-d_cmp = nearest(Gm, X)             # survey near the map -> map
+d_acc = nearest(X, Gall)  # map -> whole survey
+d_cmp = nearest(Gm, X)  # survey near the map -> map
 s = score(d_acc, d_cmp)
 print(f"survey points in the map's box: {len(Gm):,}")
-print(f"accuracy {s['accuracy'] * 100:.2f} cm, completeness {s['completeness'] * 100:.2f} cm")
+print(
+    f"accuracy {s['accuracy'] * 100:.2f} cm, completeness"
+    f" {s['completeness'] * 100:.2f} cm"
+)
 for t, v in s["at"].items():
-    print(f"tau = {t * 100:4.0f} cm: precision {v['precision']:.3f}, "
-          f"recall {v['recall']:.3f}, F {v['f']:.3f}")
+    print(
+        f"tau = {t * 100:4.0f} cm: precision {v['precision']:.3f}, "
+        f"recall {v['recall']:.3f}, F {v['f']:.3f}"
+    )
 ```
 
 ## Step 4. Agree with the course's and the dataset's code {#ch12-step-official}
 
-Your `nearest` and `score` against two other implementations on the same map: the course's `recon3d.metrics`, and the dataset's own evaluation in `oxspires_tools/eval.py`, loaded from a clone of its repository (commit b456e1e):
+Your `nearest` and `score` against two other implementations on the same map: the course's `recon3d.metrics`, and the dataset's own evaluation in `oxspires_tools/eval.py`, loaded from a clone of its repository [@spires-tools] at commit b456e1e:
 
 ```{python}
 import importlib.util, os
@@ -123,21 +137,42 @@ from pathlib import Path
 from recon3d import metrics
 
 repo = Path(os.environ.get("OXSPIRES_REPO", Path.home() / "oxford_spires_dataset"))
-spec = importlib.util.spec_from_file_location("oxspires_eval", repo / "oxspires_tools/eval.py")
-ev = importlib.util.module_from_spec(spec); spec.loader.exec_module(ev)
+spec = importlib.util.spec_from_file_location(
+    "oxspires_eval", repo / "oxspires_tools/eval.py"
+)
+ev = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(ev)
 lab = metrics.scores(metrics.distances(X, Gall), metrics.distances(Gm, X))
-worst_lab = max(abs(s["accuracy"] - lab["accuracy"]), abs(s["completeness"] - lab["completeness"]))
+worst_lab = max(
+    abs(s["accuracy"] - lab["accuracy"]), abs(s["completeness"] - lab["completeness"])
+)
 worst = 0.0
 for t in (0.03, 0.05, 0.1, 0.2):
-    off = ev.get_recon_metrics_from_dist(d_acc, d_cmp, precision_threshold=t, recall_threshold=t)
+    off = ev.get_recon_metrics_from_dist(
+        d_acc, d_cmp, precision_threshold=t, recall_threshold=t
+    )
     ours, l = s["at"][t], lab["at"][str(t)]
-    worst = max(worst, abs(off["precision"] - ours["precision"]), abs(off["recall"] - ours["recall"]),
-                abs(off["f1_score"] - ours["f"]))
-    worst_lab = max(worst_lab, abs(l["precision"] - ours["precision"]), abs(l["recall"] - ours["recall"]),
-                    abs(l["f_score"] - ours["f"]))
+    worst = max(
+        worst,
+        abs(off["precision"] - ours["precision"]),
+        abs(off["recall"] - ours["recall"]),
+        abs(off["f1_score"] - ours["f"]),
+    )
+    worst_lab = max(
+        worst_lab,
+        abs(l["precision"] - ours["precision"]),
+        abs(l["recall"] - ours["recall"]),
+        abs(l["f_score"] - ours["f"]),
+    )
 print("official keys:", sorted(off))
-print(f"your score vs recon3d.metrics: largest difference {worst_lab:.1e} over accuracy, completeness and 4 thresholds")
-print(f"your score vs the dataset's eval.py: largest difference {worst:.1e} over precision, recall and F at 4 thresholds")
+print(
+    f"your score vs recon3d.metrics: largest difference {worst_lab:.1e} over accuracy,"
+    " completeness and 4 thresholds"
+)
+print(
+    f"your score vs the dataset's eval.py: largest difference {worst:.1e} over"
+    " precision, recall and F at 4 thresholds"
+)
 ```
 
 ## Step 5. Move the map by a known amount {#ch12-step-shift}
@@ -160,11 +195,19 @@ shifts = [0, 0.01, 0.02, 0.05, 0.10, 0.20]
 P5, P10 = [], []
 for d in shifts:
     dist = tree.query(Xs + [d, 0, 0], workers=-1)[0]
-    P5.append((dist < 0.05).mean()); P10.append((dist < 0.10).mean())
-    print(f"shift {d * 100:4.0f} cm: precision at 5 cm {P5[-1]:.3f}, at 10 cm {P10[-1]:.3f}")
+    P5.append((dist < 0.05).mean())
+    P10.append((dist < 0.10).mean())
+    print(
+        f"shift {d * 100:4.0f} cm: precision at 5 cm {P5[-1]:.3f}, at 10 cm"
+        f" {P10[-1]:.3f}"
+    )
 plt.plot(np.array(shifts) * 100, P5, "o-", label="precision at 5 cm")
 plt.plot(np.array(shifts) * 100, P10, "o-", label="precision at 10 cm")
-plt.xlabel("shift along x (cm)"); plt.ylabel("precision"); plt.ylim(0, 1); plt.legend(); plt.show()
+plt.xlabel("shift along x (cm)")
+plt.ylabel("precision")
+plt.ylim(0, 1)
+plt.legend()
+plt.show()
 ```
 
 A 5 cm error of the whole map costs much less than "half the points beyond 5 cm", because only surfaces facing the direction of the error move away from the survey. Step 7 asks you to predict that from the survey's local planes.
@@ -175,9 +218,14 @@ The survey covers the whole college. A map from 30 sweeps sees a small part of i
 
 ```{python}
 path = T[:, :3, 3]
-near_path = cKDTree(path[:, :2]).query(Gall[:, :2], distance_upper_bound=15, workers=-1)[0] < 15
-for name, ref in (("whole survey", Gall), ("survey in the map's box", Gm),
-                  ("survey within 15 m of the whole walk", Gall[near_path])):
+near_path = (
+    cKDTree(path[:, :2]).query(Gall[:, :2], distance_upper_bound=15, workers=-1)[0] < 15
+)
+for name, ref in (
+    ("whole survey", Gall),
+    ("survey in the map's box", Gm),
+    ("survey within 15 m of the whole walk", Gall[near_path]),
+):
     r = (nearest(ref, X) < 0.05).mean()
     print(f"{name:38s} {len(ref):>12,} points, recall at 5 cm {r:.3f}")
 ```
@@ -197,12 +245,17 @@ sp = Xs[:200_000]
 d0, j = tree.query(sp, workers=-1)
 _, nb = tree.query(Gall[j], k=20, workers=-1)
 P = Gall[nb] - Gall[nb].mean(1, keepdims=True)
-n = ...                                          # gap 1: eigenvector of the smallest eigenvalue of P^T P
-sg = np.einsum("ni,ni->n", n, sp - Gall[j]); g2 = np.maximum(d0 ** 2 - sg ** 2, 0)
+# gap 1: eigenvector of the smallest eigenvalue of P^T P
+n = ...
+sg = np.einsum("ni,ni->n", n, sp - Gall[j])
+g2 = np.maximum(d0**2 - sg**2, 0)
 for d in (0.05, 0.10):
-    pred = ...                                   # gap 2: the formula above
+    pred = ...  # gap 2: the formula above
     meas = tree.query(sp + [d, 0, 0], workers=-1)[0]
-    print(f"shift {d * 100:.0f} cm: precision at 5 cm measured {(meas < 0.05).mean():.3f}, predicted {(pred < 0.05).mean():.3f}")
+    print(
+        f"shift {d * 100:.0f} cm: precision at 5 cm measured"
+        f" {(meas < 0.05).mean():.3f}, predicted {(pred < 0.05).mean():.3f}"
+    )
 ```
 
 ::: {.callout-note collapse="true"}
@@ -214,11 +267,15 @@ d0, j = tree.query(sp, workers=-1)
 _, nb = tree.query(Gall[j], k=20, workers=-1)
 P = Gall[nb] - Gall[nb].mean(1, keepdims=True)
 n = np.linalg.eigh(np.einsum("nki,nkj->nij", P, P))[1][:, :, 0]
-sg = np.einsum("ni,ni->n", n, sp - Gall[j]); g2 = np.maximum(d0 ** 2 - sg ** 2, 0)
+sg = np.einsum("ni,ni->n", n, sp - Gall[j])
+g2 = np.maximum(d0**2 - sg**2, 0)
 for d in (0.05, 0.10):
     pred = np.sqrt((sg + d * n[:, 0]) ** 2 + g2)
     meas = tree.query(sp + [d, 0, 0], workers=-1)[0]
-    print(f"shift {d * 100:.0f} cm: precision at 5 cm measured {(meas < 0.05).mean():.3f}, predicted {(pred < 0.05).mean():.3f}")
+    print(
+        f"shift {d * 100:.0f} cm: precision at 5 cm measured"
+        f" {(meas < 0.05).mean():.3f}, predicted {(pred < 0.05).mean():.3f}"
+    )
 ```
 
 The plane model predicts precision too low: 0.820 against 0.833 measured after a 5 cm shift, and 0.677 against 0.709 after 10 cm, a gap of 0.032. That is more than the lab's check G1 allows (0.02), and it fails the same way on the lab's own sample. The lab's cause test (`labs/ch12/diag_g1.py`) found most of the gap on points whose survey neighbourhood is not planar, where a single normal does not describe how the distance changes; on planar neighbourhoods the prediction is much closer. Your output is that failed check, reproduced.

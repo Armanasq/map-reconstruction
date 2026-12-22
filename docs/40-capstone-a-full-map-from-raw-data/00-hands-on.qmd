@@ -31,7 +31,7 @@ from pathlib import Path
 
 ## Step 1. Load the three trajectories {#ch40-step-load}
 
-Plumbing: the reference, the odometry's trajectory and the loop-closed one, all as TUM files (time, position, quaternion). Nothing here is the method.
+Plumbing: the reference, the odometry's trajectory and the loop-closed one, all as TUM files (time, position, quaternion) [@sturm2012benchmark, sec. V]. Nothing here is the method.
 
 ```{python}
 from recon3d import spires as SP
@@ -40,34 +40,41 @@ import json
 ref_t, ref_T = SP.tum(SP.seq_dir("oq01") / "processed/trajectory/gt-tum.txt")
 odo_t, odo_T = SP.tum("results/ch40/oq01/lio/full/lio-tum.txt")
 gnc_t, gnc_T = SP.tum("results/ch40/oq01/loops/gnc-tum.txt")
-print(f"reference {len(ref_t):,} poses over {ref_t[-1] - ref_t[0]:.0f} s; odometry {len(odo_t):,}; loop closure {len(gnc_t):,}")
+print(
+    f"reference {len(ref_t):,} poses over {ref_t[-1] - ref_t[0]:.0f} s; odometry"
+    f" {len(odo_t):,}; loop closure {len(gnc_t):,}"
+)
 ```
 
 ## Step 2. Write the trajectory score {#ch40-step-ate}
 
-The estimate and the reference live in different frames: the odometry starts wherever the sensor was switched on. To compare them, find the one rotation $R$ and translation $\mathbf t$ that bring the estimated positions $\mathbf p_i$ closest to the reference positions $\mathbf q_i$ taken at the same times, and report what is left:
+The estimate and the reference live in different frames: the odometry starts wherever the sensor was switched on. To compare them, find the one rotation $R$ and translation $\mathbf t$ that bring the estimated positions $\mathbf p_i$ closest to the reference positions $\mathbf q_i$ taken at the same times, and report what is left, the absolute trajectory error [@sturm2012benchmark, eq. 5]:
 
 $$\text{ATE} = \sqrt{\tfrac1n \textstyle\sum_i \lVert R\mathbf p_i + \mathbf t - \mathbf q_i\rVert^2}.$$
 
-The best $R$ and $\mathbf t$ have a closed form (Umeyama 1991): centre both point sets, take the SVD of their cross-covariance, and guard against a reflection.
+The best $R$ and $\mathbf t$ have a closed form [@umeyama1991least, eqs. 40-43]: centre both point sets, take the SVD of their cross-covariance, and guard against a reflection.
 
 ```{python}
 def reference_at(t):
-    q = np.column_stack([np.interp(t, ref_t, ref_T[:, k, 3], left=np.nan, right=np.nan) for k in range(3)])   # <1>
+    q = np.column_stack([
+        np.interp(t, ref_t, ref_T[:, k, 3], left=np.nan, right=np.nan) for k in range(3)
+    ])  # <1>
     return q
 
 def rigid_fit(P, Q):
     mp, mq = P.mean(0), Q.mean(0)
-    U, _, Vt = np.linalg.svd((Q - mq).T @ (P - mp))                  # <2>
-    D = np.diag([1, 1, np.sign(np.linalg.det(U @ Vt))])               # <3>
+    U, _, Vt = np.linalg.svd((Q - mq).T @ (P - mp))  # <2>
+    D = np.diag([1, 1, np.sign(np.linalg.det(U @ Vt))])  # <3>
     R = U @ D @ Vt
     return R, mq - R @ mp
 
 def ate(t, T):
-    Q = reference_at(t); ok = np.isfinite(Q[:, 0])                    # <4>
-    P = T[ok, :3, 3]; R, tt = rigid_fit(P, Q[ok])
+    Q = reference_at(t)
+    ok = np.isfinite(Q[:, 0])  # <4>
+    P = T[ok, :3, 3]
+    R, tt = rigid_fit(P, Q[ok])
     e = np.linalg.norm(P @ R.T + tt - Q[ok], axis=1)
-    return np.sqrt(np.mean(e ** 2)), e, t[ok]
+    return np.sqrt(np.mean(e**2)), e, t[ok]
 ```
 1. Positions are interpolated linearly between reference poses; times outside the reference get NaN
 2. The cross-covariance $\sum (\mathbf q_i - \bar{\mathbf q})(\mathbf p_i - \bar{\mathbf p})^\top$; its SVD gives the rotation
@@ -78,10 +85,19 @@ Now score both stages and compare with the capstone's record of the same traject
 
 ```{python}
 cap = json.loads(Path("results/ch40/capstone/capstone.json").read_text())["oq01"]
-for name, (t, T), key in (("odometry", (odo_t, odo_T), "odometry"), ("loop closure", (gnc_t, gnc_T), "loop_closure")):
+for name, (t, T), key in (
+    ("odometry", (odo_t, odo_T), "odometry"),
+    ("loop closure", (gnc_t, gnc_T), "loop_closure"),
+):
     a, e, te = ate(t, T)
-    print(f"{name:13s} your ATE {a:.4f} m, the capstone's {cap['stages'][key]['ate_m']:.4f} m, over {len(e):,} poses")
-print(f"odometry error as a share of the {cap['path_m']:.0f} m path: {cap['ate_pct_of_path']['odometry']:.3f} %")
+    print(
+        f"{name:13s} your ATE {a:.4f} m, the capstone's"
+        f" {cap['stages'][key]['ate_m']:.4f} m, over {len(e):,} poses"
+    )
+print(
+    f"odometry error as a share of the {cap['path_m']:.0f} m path:"
+    f" {cap['ate_pct_of_path']['odometry']:.3f} %"
+)
 ```
 
 Your score and the capstone's agree to the fourth decimal: 1.4183 m for the odometry, 0.1573 m after loop closure, over the same 2,893 poses. Loop closure removes nine tenths of the error.
@@ -91,14 +107,29 @@ Your score and the capstone's agree to the fourth decimal: 1.4183 m for the odom
 ```{python}
 #| label: fig-ch40-hands-error
 #| fig-cap: "Position error after one rigid alignment, along the walk at Observatory Quarter: odometry alone and after loop closure."
-for name, (t, T), c in (("odometry", (odo_t, odo_T), "#e45756"), ("loop closure", (gnc_t, gnc_T), "#4c78a8")):
-    a, e, te = ate(t, T); plt.plot(te - ref_t[0], e, lw=1.4, c=c, label=f"{name} (ATE {a:.2f} m)")
-plt.xlabel("time since the reference starts (s)"); plt.ylabel("position error (m)"); plt.legend(); plt.show()
-a, e, te = ate(odo_t, odo_T); mid = (te - ref_t[0] > 100) & (te - ref_t[0] < 160)
-print(f"odometry error: {e[0]:.2f} m at the start, {e[-1]:.2f} m at the end, at most {e[mid].max():.2f} m between 100 and 160 s")
+for name, (t, T), c in (
+    ("odometry", (odo_t, odo_T), "#e45756"),
+    ("loop closure", (gnc_t, gnc_T), "#4c78a8"),
+):
+    a, e, te = ate(t, T)
+    plt.plot(te - ref_t[0], e, lw=1.4, c=c, label=f"{name} (ATE {a:.2f} m)")
+plt.xlabel("time since the reference starts (s)")
+plt.ylabel("position error (m)")
+plt.legend()
+plt.show()
+a, e, te = ate(odo_t, odo_T)
+mid = (te - ref_t[0] > 100) & (te - ref_t[0] < 160)
+print(
+    f"odometry error: {e[0]:.2f} m at the start, {e[-1]:.2f} m at the end, at most"
+    f" {e[mid].max():.2f} m between 100 and 160 s"
+)
 print(f"loop closure error: at most {ate(gnc_t, gnc_T)[1].max():.2f} m")
 smoke = json.loads(Path("results/ch40/oq01/lio/smoke/lio_lio.json").read_text())
-sc = smoke["lio"]["score"]; print(f"smoke run, first {sc['poses']} poses ({sc['path_m']:.0f} m) aligned on their own: ATE {sc['ate_m']:.3f} m")
+sc = smoke["lio"]["score"]
+print(
+    f"smoke run, first {sc['poses']} poses ({sc['path_m']:.0f} m) aligned on their own:"
+    f" ATE {sc['ate_m']:.3f} m"
+)
 ```
 
 The odometry's error is largest at the two ends of the walk, 3.60 m at the start and 1.98 m at the end, and at most 0.23 m between 100 and 160 s. That shape comes from the scoring as much as from the odometry: one rigid alignment fits the whole walk at once, so a trajectory that drifts is matched best in its middle and worst at its ends. The smoke run, which scored only its first 600 poses (83 m) with an alignment of its own, reported 0.287 m. After loop closure the error is at most 0.34 m anywhere.
@@ -113,27 +144,41 @@ from scipy.spatial.transform import Rotation
 from labs.ch28 import odom as O
 
 sw = SP.Sweeps("oq01")
-k = odo_t < odo_t[0] + 60.0                                                    # <1>
-ts = odo_t[k]; sid = np.searchsorted(sw.t, ts, "right") - 1                    # <2>
+k = odo_t < odo_t[0] + 60.0  # <1>
+ts = odo_t[k]
+sid = np.searchsorted(sw.t, ts, "right") - 1  # <2>
 G = SP.interp(ref_t, ref_T, ts)
-lidar = {"reference": G @ SP.T_BASE_LIDAR, "odometry": odo_T[k] @ SP.T_BASE_LIDAR,
-         "loop_closure": gnc_T[k] @ SP.T_BASE_LIDAR}                            # <3>
+lidar = {
+    "reference": G @ SP.T_BASE_LIDAR,
+    "odometry": odo_T[k] @ SP.T_BASE_LIDAR,
+    "loop_closure": gnc_T[k] @ SP.T_BASE_LIDAR,
+}  # <3>
 
 def map_points(Xs, ts, every=5):
     pts = []
     for i in range(1, len(ts), every):
         p, tau = O.sweep_points(sw[sid[i]])
         D1 = np.linalg.inv(Xs[i - 1]) @ Xs[i]
-        xi = np.r_[Rotation.from_matrix(D1[:3, :3]).as_rotvec(), D1[:3, 3]] / (ts[i] - ts[i - 1])
-        pts.append(O.deskew(p, tau, float(np.median(tau)), xi) @ Xs[i][:3, :3].T + Xs[i][:3, 3])
-    R, t = rigid_fit(O.to_base(Xs)[:, :3, 3], reference_at(ts))                 # <4>
+        xi = np.r_[Rotation.from_matrix(D1[:3, :3]).as_rotvec(), D1[:3, 3]] / (
+            ts[i] - ts[i - 1]
+        )
+        pts.append(
+            O.deskew(p, tau, float(np.median(tau)), xi) @ Xs[i][:3, :3].T + Xs[i][:3, 3]
+        )
+    R, t = rigid_fit(O.to_base(Xs)[:, :3, 3], reference_at(ts))  # <4>
     return O.voxel_down(np.vstack(pts) @ R.T + t, 0.1)
 
 maps = {st: map_points(X, ts) for st, X in lidar.items()}
-print(f"{len(ts)} poses over {ts[-1] - ts[0]:.1f} s; map points:", {st: f"{len(M):,}" for st, M in maps.items()})
+print(
+    f"{len(ts)} poses over {ts[-1] - ts[0]:.1f} s; map points:",
+    {st: f"{len(M):,}" for st, M in maps.items()},
+)
 R0, t0_ = rigid_fit(G[:, :3, 3], reference_at(ts))
-print(f"known answer, the reference aligned to itself: rotation {np.degrees(np.arccos(np.clip((np.trace(R0) - 1) / 2, -1, 1))):.1e} deg, "
-      f"translation {np.linalg.norm(t0_):.1e} m")
+print(
+    "known answer, the reference aligned to itself: rotation"
+    f" {np.degrees(np.arccos(np.clip((np.trace(R0) - 1) / 2, -1, 1))):.1e} deg,"
+    f" translation {np.linalg.norm(t0_):.1e} m"
+)
 ```
 1. The first 60 s, 601 poses. The full capstone uses all 2,893
 2. The sweep that starts last at or before each pose time, as in the capstone
@@ -146,32 +191,50 @@ The survey has 122 million points, and the scores use distances only up to 1 m (
 from recon3d.pcd import read_pcd, xyz
 
 def cell_keys(p, size=1.0):
-    c = np.floor(p / size).astype(np.int64) + 2 ** 20
-    return (c[:, 0] << 42) | (c[:, 1] << 21) | c[:, 2]                         # <1>
+    c = np.floor(p / size).astype(np.int64) + 2**20
+    return (c[:, 0] << 42) | (c[:, 1] << 21) | c[:, 2]  # <1>
 
 occ = np.unique(np.concatenate([cell_keys(M) for M in maps.values()]))
 c = np.stack(np.unravel_index(np.arange(27), (3, 3, 3)), 1) - 1
-nbr = np.unique((occ[:, None] + ((c[:, 0] << 42) + (c[:, 1] << 21) + c[:, 2])[None]).ravel())   # <2>
-P = G[:, :3, 3]; lo, hi = P.min(0) - 15, P.max(0) + 15
-a = read_pcd(SP.tls_path("oq01")); keep = []
+nbr = np.unique(
+    (occ[:, None] + ((c[:, 0] << 42) + (c[:, 1] << 21) + c[:, 2])[None]).ravel()
+)  # <2>
+P = G[:, :3, 3]
+lo, hi = P.min(0) - 15, P.max(0) + 15
+a = read_pcd(SP.tls_path("oq01"))
+keep = []
 for j in range(0, len(a), 10_000_000):
-    q = xyz(a[j:j + 10_000_000]).astype(np.float64)
+    q = xyz(a[j : j + 10_000_000]).astype(np.float64)
     keep.append(q[np.isin(cell_keys(q), nbr) | np.all((q >= lo) & (q <= hi), axis=1)])
-survey = np.vstack(keep); del keep
-near = O.voxel_down(survey[cKDTree(P).query(survey, distance_upper_bound=15.0, workers=-1)[0] < 15.0], 0.1)   # <3>
-print(f"survey {len(a):,} points, {len(survey):,} kept; within 15 m of the slice's path, 0.1 m voxels: {len(near):,}")
+survey = np.vstack(keep)
+del keep
+near = O.voxel_down(
+    survey[cKDTree(P).query(survey, distance_upper_bound=15.0, workers=-1)[0] < 15.0],
+    0.1,
+)  # <3>
+print(
+    f"survey {len(a):,} points, {len(survey):,} kept; within 15 m of the slice's path,"
+    f" 0.1 m voxels: {len(near):,}"
+)
 
 def map_scores(M, t_survey, near, taus=(0.05, 0.1)):
     d_acc = t_survey.query(M, workers=-1, distance_upper_bound=1.0)[0]
     d_cmp = cKDTree(M).query(near, workers=-1, distance_upper_bound=1.0)[0]
-    return {f"{m}_{tau}": float(np.mean(d < tau)) for tau in taus for m, d in (("precision", d_acc), ("recall", d_cmp))}
+    return {
+        f"{m}_{tau}": float(np.mean(d < tau))
+        for tau in taus
+        for m, d in (("precision", d_acc), ("recall", d_cmp))
+    }
 
 t_survey = cKDTree(survey)
 slice_stages = {st: map_scores(M, t_survey, near) for st, M in maps.items()}
 for st, v in slice_stages.items():
     full = cap["stages"][st]
-    print(f"{st:13s} slice: precision at 10 cm {v['precision_0.1']:.3f}, recall {v['recall_0.1']:.3f}   "
-          f"whole walk: {full['precision_0.1']:.3f}, {full['recall_0.1']:.3f}")
+    print(
+        f"{st:13s} slice: precision at 10 cm {v['precision_0.1']:.3f}, recall"
+        f" {v['recall_0.1']:.3f}   whole walk: {full['precision_0.1']:.3f},"
+        f" {full['recall_0.1']:.3f}"
+    )
 ```
 1. One 64-bit key per cell, 21 bits per axis, the packing of the [Chapter 39 page](../39-mapping-a-whole-site/00-hands-on.qmd#ch39-step-maps)
 2. Adding a packed offset to a packed key moves each axis on its own as long as no axis leaves its 21 bits, which holds for a site a few hundred metres across
@@ -181,9 +244,16 @@ Cross-check one stage against the lab's map scoring of Chapter 30, given the sam
 
 ```{python}
 from labs.ch30 import loops as LP
+
 lab = LP.map_scores(sw, sid, ts, lidar["odometry"], (ref_t, ref_T), survey, near)
-print("odometry, yours vs the lab's:", {m: f"{slice_stages['odometry'][m]:.6f} / {lab[m]:.6f}" for m in slice_stages["odometry"]},
-      f"points {len(maps['odometry']):,} / {lab['points']:,}")
+print(
+    "odometry, yours vs the lab's:",
+    {
+        m: f"{slice_stages['odometry'][m]:.6f} / {lab[m]:.6f}"
+        for m in slice_stages["odometry"]
+    },
+    f"points {len(maps['odometry']):,} / {lab['points']:,}",
+)
 ```
 
 The reference poses aligned to themselves give a rotation of 0 and a shift of $4.5\times10^{-14}$ m, the identity the capstone's K1 asks for. Your map of the odometry is the lab's to the point, 1,039,630 points, with the same four scores to six decimals. Of the survey's 122 million points, 74.7 million survive the reading rule, and the slice's path has 821,944 survey voxels within 15 m.
@@ -198,16 +268,26 @@ The map from each stage is scored against the survey (Chapter 12): precision is 
 def stage_losses(stages, order=("reference", "odometry", "loop_closure")):
     out = {}
     for a, b in zip(order[:-1], order[1:]):
-        out[f"{a}->{b}"] = {m: stages[b][m] - stages[a][m] for m in stages[a] if m.startswith(("precision", "recall"))}
+        out[f"{a}->{b}"] = {
+            m: stages[b][m] - stages[a][m]
+            for m in stages[a]
+            if m.startswith(("precision", "recall"))
+        }
     return out
 
 mine = stage_losses(cap["stages"])
 same = all(abs(mine[k][m] - cap["loss"][k][m]) < 1e-15 for k in mine for m in mine[k])
 print("your losses equal the capstone's:", same)
 for k, v in mine.items():
-    print(f"{k:26s} precision at 10 cm {v['precision_0.1']:+.3f}, recall at 10 cm {v['recall_0.1']:+.3f}")
+    print(
+        f"{k:26s} precision at 10 cm {v['precision_0.1']:+.3f}, recall at 10 cm"
+        f" {v['recall_0.1']:+.3f}"
+    )
 for k, v in stage_losses(slice_stages).items():
-    print(f"{k:26s} on the 60 s slice: precision at 10 cm {v['precision_0.1']:+.3f}, recall at 10 cm {v['recall_0.1']:+.3f}")
+    print(
+        f"{k:26s} on the 60 s slice: precision at 10 cm {v['precision_0.1']:+.3f},"
+        f" recall at 10 cm {v['recall_0.1']:+.3f}"
+    )
 ```
 
 Your losses equal the capstone's. The odometry costs the map 0.417 of its precision at 10 cm, and loop closure gives back 0.227 of it, leaving a loss of about 0.19 against the map built with the reference poses. On the 60 s slice the same function gives a loss of 0.467 for the odometry and a gain of 0.159 from loop closure: the same direction at both stages, with a smaller gain on the slice.
@@ -217,11 +297,12 @@ Your losses equal the capstone's. The odometry costs the map 0.417 of its precis
 Load Keble 04's odometry (`results/ch29/full/lio-tum.txt`) and its loop-closed trajectory (`results/ch30/full/lio/gnc-tum.txt`), score both with your `ate`, and compute the losses from `capstone.json`. Predict first: Keble's walk is twice as long. Will its odometry error, as a share of the path, be larger or smaller than Observatory Quarter's?
 
 ```python
-ref_t, ref_T = SP.tum(SP.seq_dir("kb04") / "processed/trajectory/gt-tum.txt")   # reference_at reads these names
+# reference_at reads these names
+ref_t, ref_T = SP.tum(SP.seq_dir("kb04") / "processed/trajectory/gt-tum.txt")
 for name, f in (("odometry", ...), ("loop closure", ...)):
     t, T = SP.tum(f)
     a, e, te = ate(t, T)
-    path = ...                     # length of the reference path over the same times
+    path = ...  # length of the reference path over the same times
     print(f"{name}: ATE {a:.3f} m, {100 * a / path:.3f} % of {path:.0f} m")
 print(stage_losses(...))
 ```
@@ -231,14 +312,21 @@ print(stage_losses(...))
 
 ```{python}
 ref_t, ref_T = SP.tum(SP.seq_dir("kb04") / "processed/trajectory/gt-tum.txt")
-for name, f in (("odometry", "results/ch29/full/lio-tum.txt"), ("loop closure", "results/ch30/full/lio/gnc-tum.txt")):
+for name, f in (
+    ("odometry", "results/ch29/full/lio-tum.txt"),
+    ("loop closure", "results/ch30/full/lio/gnc-tum.txt"),
+):
     t, T = SP.tum(f)
     a, e, te = ate(t, T)
-    Q = reference_at(te); path = np.linalg.norm(np.diff(Q, axis=0), axis=1).sum()
+    Q = reference_at(te)
+    path = np.linalg.norm(np.diff(Q, axis=0), axis=1).sum()
     print(f"{name:13s} ATE {a:.3f} m, {100 * a / path:.3f} % of {path:.0f} m")
 kb = json.loads(Path("results/ch40/capstone/capstone.json").read_text())["kb04"]
 for k, v in stage_losses(kb["stages"]).items():
-    print(f"{k:26s} precision at 10 cm {v['precision_0.1']:+.3f}, recall at 10 cm {v['recall_0.1']:+.3f}")
+    print(
+        f"{k:26s} precision at 10 cm {v['precision_0.1']:+.3f}, recall at 10 cm"
+        f" {v['recall_0.1']:+.3f}"
+    )
 ```
 
 Keble's odometry error is 0.045 % of its 782 m path, against 0.358 % at Observatory Quarter: eight times smaller as a share, although the walk is twice as long. Loop closure gives back less of the map there (0.081 of precision at 10 cm against 0.227), because there was less to give back. Why the odometry did so much better at Keble was not tested.
@@ -248,11 +336,16 @@ Keble's odometry error is 0.045 % of its 782 m path, against 0.358 % at Observat
 
 ```{python}
 r = json.loads(Path("results/ch40/capstone/capstone.json").read_text())
-print("checks:", {k: r[k]["K1"]["PASS"] for k in ("kb04", "oq01")}, "K2", r["K2"]["PASS"])
+print(
+    "checks:", {k: r[k]["K1"]["PASS"] for k in ("kb04", "oq01")}, "K2", r["K2"]["PASS"]
+)
 print(f"{'':28s} {'Keble 04':>10s} {'Obs. Quarter':>13s}")
 for st in ("reference", "odometry", "loop_closure"):
     for m in ("precision_0.1", "recall_0.1"):
-        print(f"{st + ' ' + m:28s} {r['kb04']['stages'][st][m]:10.3f} {r['oq01']['stages'][st][m]:13.3f}")
+        print(
+            f"{st + ' ' + m:28s} {r['kb04']['stages'][st][m]:10.3f}"
+            f" {r['oq01']['stages'][st][m]:13.3f}"
+        )
 ```
 
 ## Predict before you run

@@ -8,7 +8,7 @@ subtitle: "Chapter 16 · Surfaces from points"
 exec(open("../_setup.py").read())
 ```
 
-A mesh is useful only if it is at least as accurate as the points it came from. This page builds a 5 cm point map of one courtyard corner, writes three surface methods for it (Poisson, ball pivoting, and a visibility method that uses the sensor's rays), and scores each against the survey with the points themselves as the control. Poisson and ball pivoting are Open3D's: you write the wrapper and set each parameter. The visibility method is the chapter's own, and you write all of it, one function at a time, each checked on a scene whose answer is known before it touches the real map. Every output was printed by the cell above it on the course machine. The [engineering page](01-normals-and-the-solver.qmd) goes deeper into normals, the Poisson solver and the trim; this page does not repeat it.
+A mesh is useful only if it is at least as accurate as the points it came from. This page builds a 5 cm point map of one courtyard corner, writes three surface methods for it (Poisson, ball pivoting, and a visibility method that uses the sensor's rays), and scores each against the survey with the points themselves as the control. Poisson and ball pivoting are run through Open3D [@zhou2018open3d]: you write the wrapper and set each parameter. The visibility method is the chapter's own, and you write all of it, one function at a time, each checked on a scene whose answer is known before it touches the real map. Every output was printed by the cell above it on the course machine. The [engineering page](01-normals-and-the-solver.qmd) goes deeper into normals, the Poisson solver and the trim; this page does not repeat it.
 
 ```{mermaid}
 flowchart LR
@@ -45,7 +45,9 @@ for i in idx:
     p, t, r = returns(sw[i])
     w = world(p, t, ts, T, "point")
     o = (SP.interp(ts, T, t) @ SP.T_BASE_LIDAR)[:, :3, 3]
-    ok = np.isfinite(w[:, 0]); W.append(w[ok]); Org.append(o[ok])
+    ok = np.isfinite(w[:, 0])
+    W.append(w[ok])
+    Org.append(o[ok])
 W, Org = np.concatenate(W), np.concatenate(Org)
 c = SP.interp(ts, T, [sw.t[3100]])[0][:3, 3]
 sq = np.all(np.abs(W[:, :2] - c[:2]) < 10, 1)
@@ -63,7 +65,7 @@ print(f"{len(W):,} returns in the square -> {len(P):,} voxels of 5 cm")
 
 `oriented_normals(P, O, k)` takes the voxel points `P` (n × 3, metres) and their mean sensor origins `O` (n × 3) and returns one unit normal per point (n × 3), turned towards the sensor. It needs at least `k` points.
 
-A surface's normal at a point is the direction in which its neighbours spread least. Take the $k = 20$ nearest voxels (the point among them), centre them on their mean $\bar{\mathbf q}$, and form the 3 × 3 scatter matrix
+A surface's normal at a point is the direction in which its neighbours spread least [@hoppe1992surface, sec. 3.2]. Take the $k = 20$ nearest voxels (the point among them), centre them on their mean $\bar{\mathbf q}$, and form the 3 × 3 scatter matrix
 
 $$C = \sum_{j=1}^{k} (\mathbf q_j - \bar{\mathbf q})(\mathbf q_j - \bar{\mathbf q})^\top .$$
 
@@ -84,11 +86,16 @@ def normals_loop(P, O, k=20):
     return N
 
 rng = np.random.default_rng(16)
-xy = rng.uniform(-1, 1, (500, 2)); Pt = np.c_[xy, 0.5 * xy[:, 0]]
-Ot = Pt + [0, 0, 5]                                                  # each point seen from 5 m above
+xy = rng.uniform(-1, 1, (500, 2))
+Pt = np.c_[xy, 0.5 * xy[:, 0]]
+# each point seen from 5 m above
+Ot = Pt + [0, 0, 5]
 n_true = np.array([-0.5, 0, 1]) / np.sqrt(1.25)
 Nt = normals_loop(Pt, Ot)
-print(f"largest angle to the hand-known normal: {np.degrees(np.arccos(np.clip(Nt @ n_true, -1, 1))).max():.2e} deg")
+print(
+    "largest angle to the hand-known normal:"
+    f" {np.degrees(np.arccos(np.clip(Nt @ n_true, -1, 1))).max():.2e} deg"
+)
 ```
 
 The loop is exact on the plane but makes one Python call per point; the map has half a million. The real version does all points at once:
@@ -96,13 +103,16 @@ The loop is exact on the plane but makes one Python call per point; the map has 
 ```{python}
 def oriented_normals(P, O, k=20):
     _, nb = cKDTree(P).query(P, k=k, workers=-1)
-    Q = P[nb] - P[nb].mean(1, keepdims=True)                  # <1>
-    C = np.einsum("nki,nkj->nij", Q, Q)                       # <2>
-    N = np.linalg.eigh(C)[1][:, :, 0]                         # <3>
-    N[np.einsum("ij,ij->i", N, O - P) < 0] *= -1              # <4>
+    Q = P[nb] - P[nb].mean(1, keepdims=True)  # <1>
+    C = np.einsum("nki,nkj->nij", Q, Q)  # <2>
+    N = np.linalg.eigh(C)[1][:, :, 0]  # <3>
+    N[np.einsum("ij,ij->i", N, O - P) < 0] *= -1  # <4>
     return N
 
-print(f"loop and vectorised on the plane: largest difference {np.abs(oriented_normals(Pt, Ot) - Nt).max():.1e}")
+print(
+    "loop and vectorised on the plane: largest difference"
+    f" {np.abs(oriented_normals(Pt, Ot) - Nt).max():.1e}"
+)
 ```
 1. `P[nb]` has shape (points, 20, 3): each point's neighbourhood, centred on its own mean
 2. One scatter matrix per point, all at once: the sum over `k` of outer products
@@ -117,9 +127,14 @@ from labs.ch16 import surfaces as M
 N = oriented_normals(P, O)
 N_lab = np.asarray(M.normals(P, O).normals)
 cos = np.einsum("ij,ij->i", N, N_lab)
-print(f"normals facing their sensor: {np.mean(np.einsum('ij,ij->i', N, O - P) > 0):.4f}")
-print(f"your normals and the lab's: within 0.1 deg on {(cos > np.cos(np.radians(0.1))).sum():,} of {len(N):,} voxels; "
-      f"opposite signs on {(cos < 0).sum():,}; smallest cosine {cos.min():.6f}")
+print(
+    f"normals facing their sensor: {np.mean(np.einsum('ij,ij->i', N, O - P) > 0):.4f}"
+)
+print(
+    "your normals and the lab's: within 0.1 deg on"
+    f" {(cos > np.cos(np.radians(0.1))).sum():,} of {len(N):,} voxels; opposite signs"
+    f" on {(cos < 0).sum():,}; smallest cosine {cos.min():.6f}"
+)
 ```
 
 Every one of the 506,218 normals agrees with the lab's to within 0.1°, with the same sign, and every one faces its sensor. The smallest cosine prints as 1.000000: on this square the two computations agree everywhere.
@@ -130,14 +145,17 @@ The step that is easy to leave out is the flip. Without it, the sign of each nor
 _, nb = cKDTree(P).query(P, k=20, workers=-1)
 Q = P[nb] - P[nb].mean(1, keepdims=True)
 N_raw = np.linalg.eigh(np.einsum("nki,nkj->nij", Q, Q))[1][:, :, 0]
-print(f"unflipped normals facing their sensor: {np.mean(np.einsum('ij,ij->i', N_raw, O - P) > 0):.3f}")
+print(
+    "unflipped normals facing their sensor:"
+    f" {np.mean(np.einsum('ij,ij->i', N_raw, O - P) > 0):.3f}"
+)
 ```
 
 A quarter of the unflipped normals face away from their sensor. Poisson would read each of them as a solid on the wrong side of the wall. The [engineering page](01-normals-and-the-solver.qmd#ch16-eng-mistakes) shows what that does to the mesh.
 
 ## Step 3. Write the Poisson wrapper {#ch16-step-poisson}
 
-Poisson reconstruction (Kazhdan and Hoppe 2013) finds an indicator function, 1 inside the solid and 0 outside, whose gradient matches the normals, and returns a level set of it as a triangle mesh. The course does not reimplement the solver; Open3D wraps the authors' code. What you write is the wrapper, and the wrapper is where every decision sits.
+Poisson reconstruction [@kazhdan2006poisson, sec. 1] finds an indicator function, 1 inside the solid and 0 outside, whose gradient matches the normals, and returns a level set of it as a triangle mesh. The version used here is the screened one [@kazhdan2013screened]. The course does not reimplement the solver; Open3D wraps the authors' code [@open3d-docs]. What you write is the wrapper, and the wrapper is where every decision sits.
 
 `poisson(P, N, depth)` takes points and oriented normals (n × 3 each) and returns vertices `V` (m × 3) and triangles `F` (t × 3 vertex indices).
 
@@ -147,19 +165,21 @@ import open3d as o3d
 def to_o3d(P, N):
     pc = o3d.geometry.PointCloud()
     pc.points = o3d.utility.Vector3dVector(P)
-    pc.normals = o3d.utility.Vector3dVector(N)                # <1>
+    pc.normals = o3d.utility.Vector3dVector(N)  # <1>
     return pc
 
 def poisson(P, N, depth=10):
     mesh, density = o3d.geometry.TriangleMesh.create_from_point_cloud_poisson(
-        to_o3d(P, N), depth=depth,                            # <2>
-        scale=1.1,                                            # <3>
-        linear_fit=False,                                     # <4>
-        n_threads=1)                                          # <5>
+        to_o3d(P, N),
+        depth=depth,  # <2>
+        scale=1.1,  # <3>
+        linear_fit=False,  # <4>
+        n_threads=1,
+    )  # <5>
     return np.asarray(mesh.vertices), np.asarray(mesh.triangles)
 ```
 1. Poisson refuses a cloud without normals; it uses them as given and never flips them, which is why Step 2 had to
-2. The octree's finest level: at depth $d$ the reconstruction cube is cut into at most $2^d$ cells along each edge. Depth 10 on this square gives cells of about 3.3 cm (printed below), finer than the 5 cm voxels, so the solver does not blur the input further
+2. The octree's finest level: at depth $d$ the reconstruction cube is cut into at most $2^d$ cells along each edge [@open3d-docs]. Depth 10 on this square gives cells of about 3.3 cm (printed below), finer than the 5 cm voxels, so the solver does not blur the input further
 3. The reconstruction cube is 1.1 times the diameter of the points' bounding cube, so the surface is not clipped at its edges
 4. Open3D's default, the lab's choice: iso-vertices placed by the solver's own rule rather than linear interpolation
 5. The lab fixes one thread. Whether more threads change the mesh is not tested on this page
@@ -167,12 +187,16 @@ def poisson(P, N, depth=10):
 Before the map, a shape whose surface is known: a sphere of radius 1 m, 20,000 points with 2 mm noise and exact outward normals. The mesh vertices should sit at radius 1 m to within a few millimetres.
 
 ```{python}
-u = rng.normal(size=(20000, 3)); u /= np.linalg.norm(u, axis=1, keepdims=True)
+u = rng.normal(size=(20000, 3))
+u /= np.linalg.norm(u, axis=1, keepdims=True)
 Ps = u * (1 + rng.normal(0, 0.002, (len(u), 1)))
 Vs, Fs = poisson(Ps, u, depth=8)
 err = np.abs(np.linalg.norm(Vs, axis=1) - 1)
-print(f"sphere: {len(Fs):,} triangles; vertex distance from the sphere: median {np.median(err) * 1000:.1f} mm, "
-      f"95th percentile {np.percentile(err, 95) * 1000:.1f} mm")
+print(
+    f"sphere: {len(Fs):,} triangles; vertex distance from the sphere: median"
+    f" {np.median(err) * 1000:.1f} mm, 95th percentile"
+    f" {np.percentile(err, 95) * 1000:.1f} mm"
+)
 ```
 
 On the map, the cell size follows from depth 10 and the square's bounding cube. Run your wrapper with your normals, then the lab's `M.poisson`, which recomputes its normals with Open3D:
@@ -181,14 +205,28 @@ On the map, the cell size follows from depth 10 and the square's bounding cube. 
 import time
 
 side = 1.1 * (P.max(0) - P.min(0)).max()
-print(f"bounding cube {side:.1f} m -> finest cell {side / 2 ** 10 * 100:.1f} cm at depth 10")
-t0 = time.perf_counter(); V_p, F_p = poisson(P, N); dt = time.perf_counter() - t0
+print(
+    f"bounding cube {side:.1f} m -> finest cell {side / 2 ** 10 * 100:.1f} cm at"
+    " depth 10"
+)
+t0 = time.perf_counter()
+V_p, F_p = poisson(P, N)
+dt = time.perf_counter() - t0
 V_l, F_l = M.poisson(P, O)
 d = cKDTree(V_l).query(V_p, workers=-1)[0]
-print(f"yours: {len(V_p):,} vertices, {len(F_p):,} triangles ({dt:.0f} s); the lab's: {len(V_l):,}, {len(F_l):,}")
-print(f"each of your vertices to the nearest of the lab's: median {np.median(d) * 1000:.3f} mm, largest {d.max() * 1000:.2f} mm")
+print(
+    f"yours: {len(V_p):,} vertices, {len(F_p):,} triangles ({dt:.0f} s); the lab's:"
+    f" {len(V_l):,}, {len(F_l):,}"
+)
+print(
+    "each of your vertices to the nearest of the lab's: median"
+    f" {np.median(d) * 1000:.3f} mm, largest {d.max() * 1000:.2f} mm"
+)
 V_x, F_x = poisson(P, N_lab)
-print(f"your wrapper fed the lab's normals: same vertices {np.array_equal(V_x, V_l)}, same triangles {np.array_equal(F_x, F_l)}")
+print(
+    f"your wrapper fed the lab's normals: same vertices {np.array_equal(V_x, V_l)},"
+    f" same triangles {np.array_equal(F_x, F_l)}"
+)
 ```
 
 Your mesh and the lab's are not identical: they differ by a few vertices, and one of yours lies 34 mm from any of the lab's, although the median distance is zero. The last line separates the two possible sources. Fed the lab's normals, which Open3D computed and differ from yours only by rounding, your wrapper reproduces the lab's mesh exactly, vertex for vertex and triangle for triangle, so the wrapper is right and the solver turns rounding-level differences in the normals into a few moved vertices. The rest of the page uses your mesh.
@@ -197,27 +235,32 @@ Then the trim. Poisson always closes the surface, so it invents surface where th
 
 ```{python}
 def trim(V, F, P, d=0.10):
-    far = cKDTree(P).query(V, workers=-1)[0] > d          # <1>
-    return V, F[~far[F].any(1)]                            # <2>
+    far = cKDTree(P).query(V, workers=-1)[0] > d  # <1>
+    return V, F[~far[F].any(1)]  # <2>
 
 V3 = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0], [5, 5, 0]], float)
 F3 = np.array([[0, 1, 2], [1, 2, 3]])
-print("tiny case keeps", trim(V3, F3, V3[:3])[1].tolist(), "(hand answer: only [0, 1, 2])")
+print(
+    "tiny case keeps", trim(V3, F3, V3[:3])[1].tolist(), "(hand answer: only [0, 1, 2])"
+)
 F_pt = trim(V_p, F_p, P)[1]
-print(f"real square: {len(F_pt):,} of {len(F_p):,} triangles kept; equal to the lab's trim of your mesh: "
-      f"{np.array_equal(F_pt, M.trim(V_p, F_p, P)[1])}")
+print(
+    f"real square: {len(F_pt):,} of {len(F_p):,} triangles kept; equal to the lab's"
+    f" trim of your mesh: {np.array_equal(F_pt, M.trim(V_p, F_p, P)[1])}"
+)
 ```
 1. One distance per vertex, not per triangle: a vertex is shared by about six triangles, so this is the cheap way round
 2. `far[F]` is a (t × 3) table of booleans, one per corner; a triangle goes if any corner is far
 
 ## Step 4. Write the ball-pivoting wrapper {#ch16-step-bpa}
 
-Ball pivoting (Bernardini et al. 1999) rolls a ball of radius $\rho$ over the points and adds a triangle wherever the ball rests on three of them without containing another. It invents nothing and leaves a hole wherever the ball falls through. The normals decide on which side of the points the ball rolls.
+Ball pivoting [@bernardini1999ball, sec. III] rolls a ball of radius $\rho$ over the points and adds a triangle wherever the ball rests on three of them without containing another. It invents nothing and leaves a hole wherever the ball falls through. The normals decide on which side of the points the ball rolls.
 
 ```{python}
 def bpa(P, N, radii=(0.05, 0.10, 0.20)):
     mesh = o3d.geometry.TriangleMesh.create_from_point_cloud_ball_pivoting(
-        to_o3d(P, N), o3d.utility.DoubleVector(list(radii)))       # <1>
+        to_o3d(P, N), o3d.utility.DoubleVector(list(radii))
+    )  # <1>
     return np.asarray(mesh.vertices), np.asarray(mesh.triangles)
 ```
 1. The radii are rolled in turn, smallest first; each larger ball fills holes the smaller one fell through. 5 cm is one voxel, so the smallest ball can rest on neighbouring voxels; 10 and 20 cm bridge gaps of two and four voxels
@@ -226,26 +269,35 @@ On the sphere, every vertex is an input point, so the known answer is coverage: 
 
 ```{python}
 Vb, Fb = bpa(Ps, u)
-ref = rng.normal(size=(10000, 3)); ref /= np.linalg.norm(ref, axis=1, keepdims=True)
+ref = rng.normal(size=(10000, 3))
+ref /= np.linalg.norm(ref, axis=1, keepdims=True)
 
 def sample_mesh(V, F, rng, s=0.02):
     a, b, c = V[F[:, 0]], V[F[:, 1]], V[F[:, 2]]
-    area = 0.5 * np.linalg.norm(np.cross(b - a, c - a), axis=1)        # <1>
-    n = np.floor(area / s ** 2 + rng.random(len(F))).astype(np.int64)
-    t = np.repeat(np.arange(len(F)), n)                                # <2>
+    area = 0.5 * np.linalg.norm(np.cross(b - a, c - a), axis=1)  # <1>
+    n = np.floor(area / s**2 + rng.random(len(F))).astype(np.int64)
+    t = np.repeat(np.arange(len(F)), n)  # <2>
     r1, r2 = rng.random(len(t)), rng.random(len(t))
-    f = r1 + r2 > 1; r1[f], r2[f] = 1 - r1[f], 1 - r2[f]               # <3>
+    f = r1 + r2 > 1
+    r1[f], r2[f] = 1 - r1[f], 1 - r2[f]  # <3>
     return a[t] + r1[:, None] * (b[t] - a[t]) + r2[:, None] * (c[t] - a[t])
 
 cover = np.mean(cKDTree(sample_mesh(Vb, Fb, rng, s=0.001)).query(ref)[0] < 0.005)
 print(f"sphere: {len(Fb):,} triangles, covering {cover:.1%} of the sphere within 5 mm")
-t0 = time.perf_counter(); V_b, F_b = bpa(P, N); dt = time.perf_counter() - t0
+t0 = time.perf_counter()
+V_b, F_b = bpa(P, N)
+dt = time.perf_counter() - t0
 V_bl, F_bl = M.bpa(P, O)
-def same_triangles(F1, F2):
-    return len(F1) == len(F2) and np.array_equal(np.unique(np.sort(F1, 1), axis=0), np.unique(np.sort(F2, 1), axis=0))
 
-print(f"real square: yours {len(F_b):,} triangles ({dt:.0f} s), the lab's {len(F_bl):,}; "
-      f"same set of triangles: {same_triangles(F_b, F_bl)}")
+def same_triangles(F1, F2):
+    return len(F1) == len(F2) and np.array_equal(
+        np.unique(np.sort(F1, 1), axis=0), np.unique(np.sort(F2, 1), axis=0)
+    )
+
+print(
+    f"real square: yours {len(F_b):,} triangles ({dt:.0f} s), the lab's {len(F_bl):,}; "
+    f"same set of triangles: {same_triangles(F_b, F_bl)}"
+)
 ```
 1. Half the length of the cross product of two edges
 2. The triangle index of every sample: triangle `i` repeated `n[i]` times
@@ -255,7 +307,7 @@ The cell also wrote the mesh sampler, `sample_mesh`, needed to measure coverage;
 
 ## Step 5. Write the visibility method {#ch16-step-visibility}
 
-The third method uses the one fact the other two ignore: a beam from the sensor to a point crossed empty space ([Section 16.4](16-04-visibility-from-delaunay-tetrahedra.qmd)). The points are joined into Delaunay tetrahedra; each tetrahedron is labelled outside (empty) or inside (full) by a minimum cut; the surface is the set of faces between an outside and an inside tetrahedron. You write it in five functions:
+The third method uses the one fact the other two ignore: a beam from the sensor to a point crossed empty space ([Section 16.4](16-04-visibility-from-delaunay-tetrahedra.qmd)). The points are joined into Delaunay tetrahedra; each tetrahedron is labelled outside (empty) or inside (full) by a minimum cut; the surface is the set of faces between an outside and an inside tetrahedron. The scheme is that of @labatut2009robust [sec. 2]. You write it in five functions:
 
 ```{mermaid}
 flowchart LR
@@ -275,30 +327,41 @@ A Delaunay triangulation only fills the convex hull of its points. Behind the ou
 ```{python}
 def box_points(lo, hi, pad=1.0, step=1.0):
     lo, hi = lo - pad, hi + pad
-    g = [np.linspace(lo[k], hi[k], max(int(np.ceil((hi[k] - lo[k]) / step)), 1) + 1) for k in range(3)]
-    B = np.array(np.meshgrid(*g, indexing="ij")).reshape(3, -1).T           # <1>
-    return B[np.any(np.isclose(B, lo) | np.isclose(B, hi), 1)]               # <2>
+    g = [
+        np.linspace(lo[k], hi[k], max(int(np.ceil((hi[k] - lo[k]) / step)), 1) + 1)
+        for k in range(3)
+    ]
+    B = np.array(np.meshgrid(*g, indexing="ij")).reshape(3, -1).T  # <1>
+    return B[np.any(np.isclose(B, lo) | np.isclose(B, hi), 1)]  # <2>
 
-print(len(box_points(np.zeros(3), np.ones(3))), "points on the box (hand answer: 4^3 - 2^3 = 56)")
+print(
+    len(box_points(np.zeros(3), np.ones(3))),
+    "points on the box (hand answer: 4^3 - 2^3 = 56)",
+)
 ```
 1. Every grid point of the box, inside included
 2. Keep a grid point if any of its coordinates sits on a face. The box from −1 to 2 has 4 grid values per axis, 64 points, of which the 2 × 2 × 2 interior ones go
 
 ### 5b. Delaunay tetrahedra, and how neighbours are stored
 
-`scipy.spatial.Delaunay` returns `simplices` (m × 4 point indices) and `neighbors` (m × 4): `neighbors[i, j]` is the tetrahedron that shares the face of `i` opposite its vertex `j`, or −1 on the hull. Both later steps depend on that convention, so check it, and check the volumes on a shape whose answer you know: the eight corners of a unit cube, slightly jittered, fill a volume of 1.
+`scipy.spatial.Delaunay` [@scipy-docs] returns `simplices` (m × 4 point indices) and `neighbors` (m × 4): `neighbors[i, j]` is the tetrahedron that shares the face of `i` opposite its vertex `j`, or −1 on the hull. Both later steps depend on that convention, so check it, and check the volumes on a shape whose answer you know: the eight corners of a unit cube, slightly jittered, fill a volume of 1.
 
 ```{python}
 from scipy.spatial import Delaunay
 
-cube = np.array(np.meshgrid([0, 1], [0, 1], [0, 1], indexing="ij")).reshape(3, -1).T + rng.normal(0, 1e-3, (8, 3))
+cube = np.array(np.meshgrid([0, 1], [0, 1], [0, 1], indexing="ij")).reshape(
+    3, -1
+).T + rng.normal(0, 1e-3, (8, 3))
 Dc = Delaunay(cube)
 vol = np.abs(np.linalg.det(cube[Dc.simplices[:, 1:]] - cube[Dc.simplices[:, :1]])) / 6
 print(f"{len(Dc.simplices)} tetrahedra, total volume {vol.sum():.4f}")
-i, j = np.argwhere(Dc.neighbors >= 0)[0]; nb_ = Dc.neighbors[i, j]
+i, j = np.argwhere(Dc.neighbors >= 0)[0]
+nb_ = Dc.neighbors[i, j]
 face = set(np.delete(Dc.simplices[i], j))
-print(f"tetrahedron {i}'s face opposite vertex {j}: {sorted(map(int, face))}; its neighbour {nb_} holds all three: "
-      f"{face <= set(Dc.simplices[nb_])}")
+print(
+    f"tetrahedron {i}'s face opposite vertex {j}: {sorted(map(int, face))}; its"
+    f" neighbour {nb_} holds all three: {face <= set(Dc.simplices[nb_])}"
+)
 ```
 
 ### 5c. Evidence from the rays
@@ -311,7 +374,7 @@ Each voxel casts one ray, from its mean sensor origin $\mathbf o$ to its point $
 | `snk[t]` | the tetrahedron containing $\mathbf p + 0.05\,\mathbf u$ | $w$ | just behind the point: full |
 | facet $(a, b)$ | consecutive samples in neighbouring tetrahedra $a \ne b$ | $w$ | the beam crossed this face, so the surface should not |
 
-The step must be finer than the tetrahedra, or a ray jumps over some it crossed (Jancosek and Pajdla 2014, Eq. 1, count every one). The lab uses a fifth of the voxel size, 1 cm.
+The step must be finer than the tetrahedra, or a ray jumps over some it crossed; the free-space support of @jancosek2014exploiting [eq. 1] counts every one. The lab uses a fifth of the voxel size, 1 cm.
 
 The simplest version loops over rays and keeps the facet weights in a dictionary:
 
@@ -319,16 +382,21 @@ The simplest version loops over rays and keeps the facet weights in a dictionary
 TRUNC, BEHIND = 1.0, 0.05
 
 def ray_evidence_loop(D, P, O, w, step):
-    m = len(D.simplices); src = np.zeros(m, np.int64); snk = np.zeros(m, np.int64); facet = {}
+    m = len(D.simplices)
+    src = np.zeros(m, np.int64)
+    snk = np.zeros(m, np.int64)
+    facet = {}
     s = np.arange(step, TRUNC + 1e-9, step)
     for i in range(len(O)):
-        L = np.linalg.norm(P[i] - O[i]); u = (P[i] - O[i]) / L
+        L = np.linalg.norm(P[i] - O[i])
+        u = (P[i] - O[i]) / L
         tt = D.find_simplex(P[i] - np.minimum(s, L - 1e-3)[:, None] * u)
         for t in set(tt[tt >= 0].tolist()):
             src[t] += w[i]
         for a, b in zip(tt[:-1], tt[1:]):
             if a >= 0 and b >= 0 and a != b and b in D.neighbors[a]:
-                key = (min(a, b), max(a, b)); facet[key] = facet.get(key, 0) + w[i]
+                key = (min(a, b), max(a, b))
+                facet[key] = facet.get(key, 0) + w[i]
         tb = D.find_simplex(P[i] + BEHIND * u)
         if tb >= 0:
             snk[tb] += w[i]
@@ -343,28 +411,37 @@ def sum_by_key(k, w):
     return u, np.bincount(inv, w, len(u)).astype(np.int64)
 
 def ray_evidence(D, P, O, w, step, chunk=20000):
-    T, Nb = D.simplices, D.neighbors; m = len(T); n0 = len(O)
-    src = np.zeros(m, np.int64); snk = np.zeros(m, np.int64)
+    T, Nb = D.simplices, D.neighbors
+    m = len(T)
+    n0 = len(O)
+    src = np.zeros(m, np.int64)
+    snk = np.zeros(m, np.int64)
     fk, fw = np.zeros(0, np.int64), np.zeros(0, np.int64)
-    u = P[:n0] - O; L = np.linalg.norm(u, axis=1); u = u / L[:, None]
+    u = P[:n0] - O
+    L = np.linalg.norm(u, axis=1)
+    u = u / L[:, None]
     s = np.arange(step, TRUNC + 1e-9, step)
-    for c in range(0, n0, chunk):                                                  # <1>
+    for c in range(0, n0, chunk):  # <1>
         sl = slice(c, min(c + chunk, n0))
-        ss = np.minimum(s[None, :], L[sl, None] - 1e-3)                            # <2>
+        ss = np.minimum(s[None, :], L[sl, None] - 1e-3)  # <2>
         Q = P[sl, None, :] - ss[..., None] * u[sl, None, :]
-        tt = D.find_simplex(Q.reshape(-1, 3)).reshape(len(ss), len(s))             # <3>
-        ray = np.repeat(np.arange(c, sl.stop), len(s)); v = tt.ravel(); ok = v >= 0
-        key = np.unique(ray[ok] * m + v[ok])                                       # <4>
+        tt = D.find_simplex(Q.reshape(-1, 3)).reshape(len(ss), len(s))  # <3>
+        ray = np.repeat(np.arange(c, sl.stop), len(s))
+        v = tt.ravel()
+        ok = v >= 0
+        key = np.unique(ray[ok] * m + v[ok])  # <4>
         src += np.bincount(key % m, w[key // m], minlength=m).astype(np.int64)
         a, b = tt[:, :-1].ravel(), tt[:, 1:].ravel()
         wk = w[np.repeat(np.arange(c, sl.stop), len(s) - 1)]
         keep = (a >= 0) & (b >= 0) & (a != b)
         a, b, wk = a[keep], b[keep], wk[keep]
-        adj = (Nb[a] == b[:, None]).any(1); a, b, wk = a[adj], b[adj], wk[adj]     # <5>
-        k2 = np.minimum(a, b).astype(np.int64) * m + np.maximum(a, b)              # <6>
-        fk, fw = sum_by_key(np.r_[fk, k2], np.r_[fw, wk])                          # <7>
-        tb = D.find_simplex(P[sl] + BEHIND * u[sl]); g = tb >= 0
-        np.add.at(snk, tb[g], w[sl][g])                                            # <8>
+        adj = (Nb[a] == b[:, None]).any(1)
+        a, b, wk = a[adj], b[adj], wk[adj]  # <5>
+        k2 = np.minimum(a, b).astype(np.int64) * m + np.maximum(a, b)  # <6>
+        fk, fw = sum_by_key(np.r_[fk, k2], np.r_[fw, wk])  # <7>
+        tb = D.find_simplex(P[sl] + BEHIND * u[sl])
+        g = tb >= 0
+        np.add.at(snk, tb[g], w[sl][g])  # <8>
     return src, snk, fk, fw
 ```
 1. Chunks bound the memory: one chunk holds 20,000 rays × 100 samples × 3 coordinates, 48 MB of floats
@@ -379,23 +456,33 @@ def ray_evidence(D, P, O, w, step, chunk=20000):
 Test the two on a scene whose surface is known: a 1 m × 1 m wall at $x = 0$, points 2 cm apart with 2 mm noise, each seen once from a random point 2 m in front of it.
 
 ```{python}
-g1 = np.arange(0, 1.0001, 0.02); Yw, Zw = np.meshgrid(g1, g1)
+g1 = np.arange(0, 1.0001, 0.02)
+Yw, Zw = np.meshgrid(g1, g1)
 Pw = np.c_[rng.normal(0, 0.002, Yw.size), Yw.ravel(), Zw.ravel()]
-Ow = np.c_[np.full(len(Pw), -2.0), rng.uniform(0, 1, len(Pw)), rng.uniform(0, 1, len(Pw))]
+Ow = np.c_[
+    np.full(len(Pw), -2.0), rng.uniform(0, 1, len(Pw)), rng.uniform(0, 1, len(Pw))
+]
 ww = np.ones(len(Pw), np.int64)
 Dw = Delaunay(np.r_[Pw, box_points(Pw.min(0), Pw.max(0))])
 src_l, snk_l, fac_l = ray_evidence_loop(Dw, Dw.points, Ow, ww, 0.004)
 src_v, snk_v, fk_v, fw_v = ray_evidence(Dw, Dw.points, Ow, ww, 0.004)
-fk_l = np.array([a * len(Dw.simplices) + b for a, b in sorted(fac_l)]); fw_l = np.array([fac_l[k] for k in sorted(fac_l)])
+fk_l = np.array([a * len(Dw.simplices) + b for a, b in sorted(fac_l)])
+fw_l = np.array([fac_l[k] for k in sorted(fac_l)])
 print(f"{len(Pw):,} wall points, {len(Dw.simplices):,} tetrahedra")
-print(f"loop vs vectorised: source equal {np.array_equal(src_l, src_v)}, sink equal {np.array_equal(snk_l, snk_v)}, "
-      f"facets equal {np.array_equal(fk_l, fk_v) and np.array_equal(fw_l, fw_v)} ({len(fk_v):,} facets crossed)")
+print(
+    f"loop vs vectorised: source equal {np.array_equal(src_l, src_v)}, sink equal"
+    f" {np.array_equal(snk_l, snk_v)}, facets equal"
+    f" {np.array_equal(fk_l, fk_v) and np.array_equal(fw_l, fw_v)} ({len(fk_v):,}"
+    " facets crossed)"
+)
 ```
 
 The mistake the lab once made is in note 6. `D.simplices` holds 32-bit integers, and a key built from them before the cast is computed in 32 bits, where it wraps round without a warning once it passes $2^{31}$. The square's triangulation is large enough for that:
 
 ```{python}
-a32 = np.array([400_000, 2_500_000], np.int32); b32 = a32 + 1; m_big = 3_000_000
+a32 = np.array([400_000, 2_500_000], np.int32)
+b32 = a32 + 1
+m_big = 3_000_000
 print("32-bit keys:", (a32 * m_big + b32).tolist())
 print("64-bit keys:", (a32.astype(np.int64) * m_big + b32).tolist())
 ```
@@ -404,7 +491,7 @@ With 32-bit keys, different facets share a key and their weights are summed toge
 
 ### 5d. The minimum cut
 
-The tetrahedra become the nodes of a graph, with two extra nodes: a source S (outside) and a sink T (inside). Edges from S carry `src`, edges to T carry `snk`, and each pair of neighbouring tetrahedra is joined both ways with the facet's ray weight plus a constant 1, the smoothness cost that keeps the surface from fraying. A minimum s-t cut splits the nodes into an S side and a T side with the least total capacity on the cut edges. By the max-flow min-cut theorem, after the maximum flow is pushed, the S side is the set of nodes still reachable from S along edges with capacity left.
+The tetrahedra become the nodes of a graph, with two extra nodes: a source S (outside) and a sink T (inside). Edges from S carry `src`, edges to T carry `snk`, and each pair of neighbouring tetrahedra is joined both ways with the facet's ray weight plus a constant 1, the smoothness cost that keeps the surface from fraying. A minimum s-t cut splits the nodes into an S side and a T side with the least total capacity on the cut edges. By the max-flow min-cut theorem [@ford1956maximal, thm. 1], after the maximum flow is pushed, the S side is the set of nodes still reachable from S along edges with capacity left.
 
 Write that on a graph small enough to cut by hand. S→a 3, S→b 2, a→T 2, b→T 3, a→b 1: cutting {S} costs 5, cutting {S, a} costs 2 + 2 + 1 = 5, cutting {S, b} costs 3 + 3 = 6, cutting everything into T costs 5. The minimum is 5.
 
@@ -414,15 +501,25 @@ from scipy.sparse.csgraph import breadth_first_order, maximum_flow
 
 def source_side(C, s, t):
     F = maximum_flow(C, s, t, method="dinic").flow
-    R = (C - F).tocsr(); R.data[R.data < 0] = 0; R.eliminate_zeros()                 # <1>
+    R = (C - F).tocsr()
+    R.data[R.data < 0] = 0
+    R.eliminate_zeros()  # <1>
     side = np.zeros(C.shape[0], bool)
-    side[breadth_first_order(R, s, directed=True, return_predecessors=False)] = True  # <2>
+    side[breadth_first_order(R, s, directed=True, return_predecessors=False)] = (
+        True  # <2>
+    )
     return side, int(F[s].sum())
 
 # nodes: a 0, b 1, S 2, T 3
-Ct = coo_matrix((np.array([3, 2, 2, 3, 1], np.int32), ([2, 2, 0, 1, 0], [0, 1, 3, 3, 1])), shape=(4, 4)).tocsr()
+Ct = coo_matrix(
+    (np.array([3, 2, 2, 3, 1], np.int32), ([2, 2, 0, 1, 0], [0, 1, 3, 3, 1])),
+    shape=(4, 4),
+).tocsr()
 side, flow = source_side(Ct, 2, 3)
-print(f"maximum flow {flow} (hand answer 5); S side: {[n for n, k in zip('abST', side) if k]}")
+print(
+    f"maximum flow {flow} (hand answer 5); S side:"
+    f" {[n for n, k in zip('abST', side) if k]}"
+)
 ```
 1. The residual capacity of every edge: what is left forwards, and on reverse edges the flow that could be pushed back
 2. Every node reachable from S in the residual graph is on the S side, here outside
@@ -433,36 +530,45 @@ Three cuts tie at 5 here, {S}, {S, a} and {S, a, b}; the residual search returns
 SMOOTH = 1
 
 def outside_labels(Nb, src, snk, fk, fw):
-    m = len(Nb); i, j = np.nonzero(Nb >= 0); a, b = i, Nb[i, j]
-    a, b = a[a < b], b[a < b]                                                          # <1>
+    m = len(Nb)
+    i, j = np.nonzero(Nb >= 0)
+    a, b = i, Nb[i, j]
+    a, b = a[a < b], b[a < b]  # <1>
     q = a.astype(np.int64) * m + b
     pos = np.minimum(np.searchsorted(fk, q), max(len(fk) - 1, 0))
-    cap = (np.where(fk[pos] == q, fw[pos], 0) if len(fk) else np.zeros(len(q), np.int64)) + SMOOTH  # <2>
-    S_, T_ = m, m + 1; z = np.nonzero(src)[0]; y = np.nonzero(snk)[0]
-    rows = np.r_[a, b, np.full(len(z), S_), y]; cols = np.r_[b, a, z, np.full(len(y), T_)]
-    data = np.r_[cap, cap, src[z], snk[y]].astype(np.int32)                            # <3>
-    C = coo_matrix((data, (rows, cols)), shape=(m + 2, m + 2)).tocsr(); C.sum_duplicates()
+    cap = (
+        np.where(fk[pos] == q, fw[pos], 0) if len(fk) else np.zeros(len(q), np.int64)
+    ) + SMOOTH  # <2>
+    S_, T_ = m, m + 1
+    z = np.nonzero(src)[0]
+    y = np.nonzero(snk)[0]
+    rows = np.r_[a, b, np.full(len(z), S_), y]
+    cols = np.r_[b, a, z, np.full(len(y), T_)]
+    data = np.r_[cap, cap, src[z], snk[y]].astype(np.int32)  # <3>
+    C = coo_matrix((data, (rows, cols)), shape=(m + 2, m + 2)).tocsr()
+    C.sum_duplicates()
     return source_side(C, S_, T_)[0][:m]
 ```
 1. Each facet once
 2. A facet that no ray crossed costs only the smoothness constant
-3. SciPy's maximum flow takes 32-bit integer capacities; the weights here are return counts, far below $2^{31}$
+3. SciPy's maximum flow [@virtanen2020scipy] takes 32-bit integer capacities; the weights here are return counts, far below $2^{31}$
 
 ### 5e. The faces between outside and inside
 
 A face belongs to the surface when its tetrahedron is inside and the neighbour across it is outside. The face of tetrahedron `i` opposite vertex `j` is its other three vertices; faces touching a box point are dropped.
 
 ```{python}
-OPP = np.array([[1, 2, 3], [0, 2, 3], [0, 1, 3], [0, 1, 2]])                         # <1>
+OPP = np.array([[1, 2, 3], [0, 2, 3], [0, 1, 3], [0, 1, 2]])  # <1>
 
 def boundary_faces(T, Nb, outside, n0):
     i, j = np.nonzero(Nb >= 0)
-    cut = ~outside[i] & outside[Nb[i, j]]                                              # <2>
+    cut = ~outside[i] & outside[Nb[i, j]]  # <2>
     F = T[i[cut, None], OPP[j[cut]]]
-    return F[(F < n0).all(1)]                                                          # <3>
+    return F[(F < n0).all(1)]  # <3>
 
 def visibility(P, O, w=None, step=0.01):
-    n0 = len(P); w = np.ones(n0, np.int64) if w is None else np.asarray(w, np.int64)
+    n0 = len(P)
+    w = np.ones(n0, np.int64) if w is None else np.asarray(w, np.int64)
     D = Delaunay(np.r_[P, box_points(P.min(0), P.max(0))])
     src, snk, fk, fw = ray_evidence(D, D.points, O, w, step)
     outside = outside_labels(D.neighbors, src, snk, fk, fw)
@@ -480,11 +586,16 @@ def mesh_area(V, F):
     return 0.5 * np.linalg.norm(np.cross(b - a, c - a), axis=1).sum()
 
 Vw, Fw = visibility(Pw, Ow, ww, step=0.004)
-print(f"wall: {len(Fw):,} triangles, area {mesh_area(Vw, Fw):.3f} m^2 (hand answer 1.000), "
-      f"largest |x| of a vertex {np.abs(Vw[np.unique(Fw), 0]).max() * 1000:.1f} mm; "
-      f"uses {len(np.unique(Fw)):,} of {len(Pw):,} points")
+print(
+    f"wall: {len(Fw):,} triangles, area {mesh_area(Vw, Fw):.3f} m^2 (hand answer"
+    f" 1.000), largest |x| of a vertex {np.abs(Vw[np.unique(Fw), 0]).max() * 1000:.1f}"
+    f" mm; uses {len(np.unique(Fw)):,} of {len(Pw):,} points"
+)
 Fw_lab = M.visibility(Pw, Ow, ww, spacing=0.02)[1]
-print(f"the lab's visibility on the wall: same triangles in the same order {np.array_equal(Fw, Fw_lab)}")
+print(
+    "the lab's visibility on the wall: same triangles in the same order"
+    f" {np.array_equal(Fw, Fw_lab)}"
+)
 ```
 
 The area is right and the sheet lies within 9 mm of the wall, but it uses only 516 of the 2,601 points: the cut passes through large triangles that skip most of them. A cut that pays 1 per facet is cheaper through few large facets than many small ones. That is a hypothesis, and the cell below tests it by setting the smoothness cost to zero, so that only ray evidence decides:
@@ -492,7 +603,10 @@ The area is right and the sheet lies within 9 mm of the wall, but it uses only 5
 ```{python}
 SMOOTH = 0
 Vw0, Fw0 = visibility(Pw, Ow, ww, step=0.004)
-print(f"smoothness 0: {len(Fw0):,} triangles, area {mesh_area(Vw0, Fw0):.3f} m^2, uses {len(np.unique(Fw0)):,} points")
+print(
+    f"smoothness 0: {len(Fw0):,} triangles, area {mesh_area(Vw0, Fw0):.3f} m^2, uses"
+    f" {len(np.unique(Fw0)):,} points"
+)
 SMOOTH = 1
 ```
 
@@ -501,10 +615,15 @@ Without the smoothness cost the cut uses 1,589 points, three times as many, so t
 Now the map. Each voxel's ray carries its return count `n` from Step 1, and the step is 1 cm. Run yours, then the lab's on the same input:
 
 ```{python}
-t0 = time.perf_counter(); V_v, F_v = visibility(P, O, n, step=0.01); dt = time.perf_counter() - t0
+t0 = time.perf_counter()
+V_v, F_v = visibility(P, O, n, step=0.01)
+dt = time.perf_counter() - t0
 F_vl = M.visibility(P, O, n)[1]
 same = np.array_equal(F_v, F_vl)
-print(f"yours: {len(F_v):,} triangles ({dt:.0f} s); the lab's: {len(F_vl):,}; same triangles in the same order: {same}")
+print(
+    f"yours: {len(F_v):,} triangles ({dt:.0f} s); the lab's: {len(F_vl):,}; same"
+    f" triangles in the same order: {same}"
+)
 ```
 
 ## Step 6. Sample each mesh, then score {#ch16-step-score}
@@ -512,12 +631,21 @@ print(f"yours: {len(F_v):,} triangles ({dt:.0f} s); the lab's: {len(F_vl):,}; sa
 A mesh is scored like a point set once it is turned into one: points spread evenly over its triangles, about one per 2 cm × 2 cm of area. `sample_mesh` (written in Step 4) gives a triangle of area $A$ exactly $\lfloor A / s^2 + u \rfloor$ points with $u$ uniform in $[0, 1)$, which is $A / s^2$ on average (stochastic rounding). A uniform point in the triangle $(\mathbf a, \mathbf b, \mathbf c)$ is $\mathbf a + r_1(\mathbf b - \mathbf a) + r_2(\mathbf c - \mathbf a)$ with $r_1, r_2$ uniform, folded back when $r_1 + r_2 > 1$. Check it on one triangle whose area you know, then against the lab's sampler with the same seed:
 
 ```{python}
-Vt = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0]], float); Ft = np.array([[0, 1, 2]])
+Vt = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0]], float)
+Ft = np.array([[0, 1, 2]])
 X = sample_mesh(Vt, Ft, np.random.default_rng(1))
-print(f"triangle of area 0.5 m^2: {len(X):,} samples (hand answer 0.5 / 0.02^2 = 1,250), all inside: "
-      f"{bool(np.all((X[:, 0] >= 0) & (X[:, 1] >= 0) & (X[:, :2].sum(1) <= 1)))}")
-mine, lab = sample_mesh(V_p, F_pt, np.random.default_rng(16)), M.sample(V_p, F_pt, np.random.default_rng(16))
-print(f"your sampler and the lab's: {len(mine):,} and {len(lab):,} samples, identical: {np.array_equal(mine, lab)}")
+print(
+    f"triangle of area 0.5 m^2: {len(X):,} samples (hand answer 0.5 / 0.02^2 = 1,250),"
+    " all inside:"
+    f" {bool(np.all((X[:, 0] >= 0) & (X[:, 1] >= 0) & (X[:, :2].sum(1) <= 1)))}"
+)
+mine, lab = sample_mesh(V_p, F_pt, np.random.default_rng(16)), M.sample(
+    V_p, F_pt, np.random.default_rng(16)
+)
+print(
+    f"your sampler and the lab's: {len(mine):,} and {len(lab):,} samples, identical:"
+    f" {np.array_equal(mine, lab)}"
+)
 ```
 
 Then score each set: precision against the survey at 5 cm, recall against the survey in the square. The survey is read here, to score, and nowhere above. The control is the 5 cm points themselves. A surface that does not beat its own input has added nothing but shape:
@@ -525,9 +653,18 @@ Then score each set: precision against the survey at 5 cm, recall against the su
 ```{python}
 from recon3d.pcd import read_pcd, xyz
 
-meshes = {"poisson": (V_p, F_p), "poisson_trim": (V_p, F_pt), "bpa": (V_b, F_b), "visibility": (V_v, F_v)}
+meshes = {
+    "poisson": (V_p, F_p),
+    "poisson_trim": (V_p, F_pt),
+    "bpa": (V_b, F_b),
+    "visibility": (V_v, F_v),
+}
 G = xyz(read_pcd(SP.tls_path("kb04")))
-Gs = G[np.all(np.abs(G[:, :2] - c[:2]) < 10, 1) & (G[:, 2] > P[:, 2].min() - 1) & (G[:, 2] < P[:, 2].max() + 1)]
+Gs = G[
+    np.all(np.abs(G[:, :2] - c[:2]) < 10, 1)
+    & (G[:, 2] > P[:, 2].min() - 1)
+    & (G[:, 2] < P[:, 2].max() + 1)
+]
 tg = cKDTree(G)
 rng = np.random.default_rng(16)
 sets = {"points (control)": P}
@@ -552,7 +689,8 @@ for ax, k in zip(axs, ("points (control)", "poisson", "bpa", "visibility")):
     ax.scatter(*(Gs[band(Gs)][::5, :2] - c[:2]).T, s=0.1, c="#bbb")
     ax.scatter(*(X[band(X), :2] - c[:2]).T, s=0.2, c="#257de0")
     ax.set(aspect="equal", title=k, xlim=(-10, 10), ylim=(-10, 10))
-plt.tight_layout(); plt.show()
+plt.tight_layout()
+plt.show()
 ```
 
 Untrimmed Poisson scores 0.409 in precision: it closes the surface across open courtyard and sky, and every invented triangle is sampled. Trimmed at 10 cm from the points, the same mesh reaches 0.866 against the control's 0.847, with recall unchanged at 0.830. Ball pivoting (0.815, 0.776) and the visibility method (0.678, 0.772) lose both precision and recall on this corner. This is one square; Section 16.5 gives the paired differences over the whole walk.
@@ -564,11 +702,15 @@ The lab trims Poisson's triangles with a vertex more than 10 cm from any voxel. 
 ```python
 V, F = meshes["poisson"]
 for d in (0.05, 0.10, 0.20, 0.40):
-    Ft = ...                                       # gap 1: your trim at distance d
+    Ft = ...  # gap 1: your trim at distance d
     X = sample_mesh(V, Ft, np.random.default_rng(16))
-    prec = ...                                     # gap 2: precision at 5 cm against the survey
+    # gap 2: precision at 5 cm against the survey
+    prec = ...
     rec = np.mean(cKDTree(X).query(Gs, workers=-1)[0] < 0.05)
-    print(f"trim {d * 100:3.0f} cm: {len(Ft):8,} triangles, precision {prec:.3f}, recall {rec:.3f}")
+    print(
+        f"trim {d * 100:3.0f} cm: {len(Ft):8,} triangles, precision {prec:.3f}, recall"
+        f" {rec:.3f}"
+    )
 ```
 
 ::: {.callout-note collapse="true"}
@@ -581,7 +723,10 @@ for d in (0.05, 0.10, 0.20, 0.40):
     X = sample_mesh(V, Ft, np.random.default_rng(16))
     prec = np.mean(tg.query(X, workers=-1)[0] < 0.05)
     rec = np.mean(cKDTree(X).query(Gs, workers=-1)[0] < 0.05)
-    print(f"trim {d * 100:3.0f} cm: {len(Ft):8,} triangles, precision {prec:.3f}, recall {rec:.3f}")
+    print(
+        f"trim {d * 100:3.0f} cm: {len(Ft):8,} triangles, precision {prec:.3f}, recall"
+        f" {rec:.3f}"
+    )
 ```
 
 Precision moves more: from 0.897 at 5 cm to 0.801 at 40 cm, while recall rises only from 0.805 to 0.840, and most of that rise comes before 20 cm. Each step outwards adds triangles that Poisson placed farther from any return, so the trim distance is a direct trade of invented surface for coverage. On this square the 10 cm the lab uses is the last distance at which the mesh is more precise than its points (0.865 against 0.847). How the lab chose 10 cm is not tested on this page; the [engineering page](01-normals-and-the-solver.qmd#ch16-eng-trim) chooses a trim without the survey.
@@ -604,8 +749,3 @@ python -m labs.ch16.diag_points runs/ch16/diag/diag_points.json
 
 The full run meshes every tile of the walk with the same functions; its largest worker process peaked at 14.2 GB (the run record's `peak_largest_child_bytes`), so the lab schedules tiles against a memory budget. Section 16.5 gives each surface's paired difference from the control, and the lab's docstring the history of its check M3.
 
-## References for this page
-
-- Bernardini, F., Mittleman, J., Rushmeier, H., Silva, C. and Taubin, G. (1999). The ball-pivoting algorithm for surface reconstruction. IEEE Transactions on Visualization and Computer Graphics 5(4), 349–359. <https://doi.org/10.1109/2945.817351>
-- Jancosek, M. and Pajdla, T. (2014). Exploiting visibility information in surface reconstruction to preserve weakly supported surfaces. International Scholarly Research Notices 2014, 798595. <https://doi.org/10.1155/2014/798595>
-- Kazhdan, M. and Hoppe, H. (2013). Screened Poisson surface reconstruction. ACM Transactions on Graphics 32(3), 29. <https://doi.org/10.1145/2487228.2487237>

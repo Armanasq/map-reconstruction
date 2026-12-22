@@ -34,11 +34,16 @@ sw = SP.Sweeps("kb04")
 Pw, Ow, Sid = [], [], []
 for i in range(3000, 3100):
     pp, t, r = returns(sw[i])
-    w = world(pp, t, ts, T, "point"); oo = (SP.interp(ts, T, t) @ SP.T_BASE_LIDAR)[:, :3, 3]
-    ok = np.isfinite(w[:, 0]); Pw.append(w[ok]); Ow.append(oo[ok]); Sid.append(np.full(ok.sum(), i))
+    w = world(pp, t, ts, T, "point")
+    oo = (SP.interp(ts, T, t) @ SP.T_BASE_LIDAR)[:, :3, 3]
+    ok = np.isfinite(w[:, 0])
+    Pw.append(w[ok])
+    Ow.append(oo[ok])
+    Sid.append(np.full(ok.sum(), i))
 Pw, Ow, Sid = np.concatenate(Pw), np.concatenate(Ow), np.concatenate(Sid)
 c = SP.interp(ts, T, [sw.t[3050]])[0][:3, 3]
-lo_k = np.floor((c[:2] - 5) / F.V).astype(np.int64) // 20 * 20; hi_k = lo_k + 200    # <1>
+lo_k = np.floor((c[:2] - 5) / F.V).astype(np.int64) // 20 * 20
+hi_k = lo_k + 200  # <1>
 m = np.all((Pw[:, :2] >= lo_k * F.V - F.HALO) & (Pw[:, :2] < hi_k * F.V + F.HALO), 1)
 O, P, I = Ow[m], Pw[m], Sid[m]
 print(f"{len(P):,} returns end within the square or its 0.4 m halo")
@@ -48,16 +53,28 @@ print(f"{len(P):,} returns end within the square or its 0.4 m halo")
 `F.mesh` does not mesh cube by cube over the square it is given. It cuts the field into blocks of 20 × 20 × 20 voxels, aligned to multiples of 20 in the global key, and meshes the blocks whose lowest corner lies inside the square. A square whose corner is not a multiple of 20 is therefore meshed from the next multiple of 20 on, and on the far side it ends where the fused voxels end. The hands-on page found this when its own mesh disagreed with the lab's ([Step 5](00-hands-on.qmd#ch18-step-real)). An earlier version of this page used that unaligned square; on it the lab's mesh leaves strips unmeshed:
 
 ```{python}
-lo_old = np.floor((c[:2] - 5) / F.V).astype(np.int64); hi_old = lo_old + 200
-m_old = np.all((Pw[:, :2] >= lo_old * F.V - F.HALO) & (Pw[:, :2] < hi_old * F.V + F.HALO), 1)
+lo_old = np.floor((c[:2] - 5) / F.V).astype(np.int64)
+hi_old = lo_old + 200
+m_old = np.all(
+    (Pw[:, :2] >= lo_old * F.V - F.HALO) & (Pw[:, :2] < hi_old * F.V + F.HALO), 1
+)
 k_o, D_o, W_o, _ = F.fuse(Ow[m_old], Pw[m_old], "proj", lo_old - 1, hi_old + 1)
 V_o, F_o = F.mesh(k_o, D_o, W_o, lo_old, hi_old)
 c_o = V_o[F_o].astype(np.float64).mean(1) / F.V
-print(f"old square: keys x {lo_old[0]}..{hi_old[0]}, y {lo_old[1]}..{hi_old[1]} (remainder after dividing by 20: {(lo_old % 20).tolist()}); "
-      f"meshed: x {np.floor(c_o[:, 0].min()):.0f}..{np.ceil(c_o[:, 0].max()):.0f}, y {np.floor(c_o[:, 1].min()):.0f}..{np.ceil(c_o[:, 1].max()):.0f}")
-lo_b = -(-lo_old // 20) * 20                                   # where the first block the lab meshes starts
-print(f"first block meshed starts at {lo_b.tolist()}: unmeshed strips {(lo_b[0] - lo_old[0]) * F.V:.2f} m wide along x "
-      f"and {(lo_b[1] - lo_old[1]) * F.V:.2f} m along y, {200 * (lo_b - lo_old).sum() - np.prod(lo_b - lo_old):,} of 40,000 columns")
+print(
+    f"old square: keys x {lo_old[0]}..{hi_old[0]}, y {lo_old[1]}..{hi_old[1]}"
+    f" (remainder after dividing by 20: {(lo_old % 20).tolist()}); meshed: x"
+    f" {np.floor(c_o[:, 0].min()):.0f}..{np.ceil(c_o[:, 0].max()):.0f}, y"
+    f" {np.floor(c_o[:, 1].min()):.0f}..{np.ceil(c_o[:, 1].max()):.0f}"
+)
+# where the first block the lab meshes starts
+lo_b = -(-lo_old // 20) * 20
+print(
+    f"first block meshed starts at {lo_b.tolist()}: unmeshed strips"
+    f" {(lo_b[0] - lo_old[0]) * F.V:.2f} m wide along x and"
+    f" {(lo_b[1] - lo_old[1]) * F.V:.2f} m along y,"
+    f" {200 * (lo_b - lo_old).sum() - np.prod(lo_b - lo_old):,} of 40,000 columns"
+)
 ```
 
 The strips are 0.55 m and 0.10 m wide, 2,578 of the square's 40,000 columns, and every mesh number on the earlier version of this page left them out. So this page moves the square onto the block grid, where `F.mesh` meshes all of it. The full lab is not affected, since its 25 m tiles are 500 voxels wide and start at multiples of 500. The plane and plate experiments below use the square from voxel $-40$ to $40$, already on the grid.
@@ -71,12 +88,18 @@ k, d, r = F.updates(O, P, "proj")
 per_return = len(d) / len(P)
 lab = json.loads(Path("results/ch18/fusion/full/fusion.json").read_text())
 n_ret, n_vox = lab["A1"]["returns_read"], lab["voxels"]["proj"]
-box = np.array([500, 450, 60]) / 0.05                     # a box around the survey, in 5 cm voxels
+# a box around the survey, in 5 cm voxels
+box = np.array([500, 450, 60]) / 0.05
 print(f"updates per return on the square: {per_return:.2f}")
-print(f"whole walk: {n_ret:,} returns -> about {n_ret * per_return / 1e9:.1f} billion updates")
+print(
+    f"whole walk: {n_ret:,} returns -> about {n_ret * per_return / 1e9:.1f} billion"
+    " updates"
+)
 print(f"voxels the full run actually updated: {n_vox:,}")
-print(f"a dense grid over a 500 x 450 x 60 m box: {box.prod() / 1e9:.1f} billion voxels, "
-      f"{box.prod() * 16 / 1e9:,.0f} GB at 8 bytes for D and 8 for W")
+print(
+    f"a dense grid over a 500 x 450 x 60 m box: {box.prod() / 1e9:.1f} billion voxels, "
+    f"{box.prod() * 16 / 1e9:,.0f} GB at 8 bytes for D and 8 for W"
+)
 print(f"share of that grid ever touched: {n_vox / box.prod():.2%}")
 ```
 
@@ -106,10 +129,15 @@ The contract between `updates` and `accumulate` also fixes the memory a chunk of
 
 ```{python}
 bytes_per_update = 3 * 8 + 8 + 8
-chunk = 500_000                                            # F.fuse's default
-print(f"{chunk:,} returns x {per_return:.1f} updates x {bytes_per_update} B = "
-      f"{chunk * per_return * bytes_per_update / 1e9:.2f} GB per chunk before the traversal's temporaries")
-print(f"the whole walk in one chunk: {n_ret * per_return * bytes_per_update / 1e9:.0f} GB")
+chunk = 500_000  # F.fuse's default
+print(
+    f"{chunk:,} returns x {per_return:.1f} updates x {bytes_per_update} B ="
+    f" {chunk * per_return * bytes_per_update / 1e9:.2f} GB per chunk before the"
+    " traversal's temporaries"
+)
+print(
+    f"the whole walk in one chunk: {n_ret * per_return * bytes_per_update / 1e9:.0f} GB"
+)
 ```
 
 That is why `F.fuse` walks the returns in chunks of 500,000 and merges partial sums as it goes. A chunk of the whole walk at once would need about 81 GB.
@@ -121,30 +149,41 @@ Four ways to turn the square's updates into a mean and a count per voxel. Each i
 ```{python}
 key = A.pack(k)
 
-def acc_sort(key, d):                                       # what the lab does
-    u, inv = np.unique(key, return_inverse=True)            # <1>
+def acc_sort(key, d):  # what the lab does
+    u, inv = np.unique(key, return_inverse=True)  # <1>
     W = np.bincount(inv, minlength=len(u))
     return u, np.bincount(inv, d, len(u)) / W, W
 
 def acc_dense(k, d):
-    lo = k.min(0); shape = k.max(0) - lo + 1                # <2>
-    idx = np.ravel_multi_index((k - lo).T, shape); n = int(np.prod(shape))
-    W = np.bincount(idx, minlength=n); S = np.bincount(idx, d, n)
+    lo = k.min(0)
+    shape = k.max(0) - lo + 1  # <2>
+    idx = np.ravel_multi_index((k - lo).T, shape)
+    n = int(np.prod(shape))
+    W = np.bincount(idx, minlength=n)
+    S = np.bincount(idx, d, n)
     nz = np.nonzero(W)[0]
     return nz, S[nz] / W[nz], W[nz], n
 
-def acc_dict(key, d):                                       # <3>
+def acc_dict(key, d):  # <3>
     S, W = {}, {}
     for kk, dd in zip(key.tolist(), d.tolist()):
-        S[kk] = S.get(kk, 0.0) + dd; W[kk] = W.get(kk, 0) + 1
+        S[kk] = S.get(kk, 0.0) + dd
+        W[kk] = W.get(kk, 0) + 1
     return S, W
 
-for name, f, args in (("sorted keys", acc_sort, (key, d)), ("dense box", acc_dense, (k, d)),
-                      ("Python dict", acc_dict, (key, d))):
-    t0 = time.perf_counter(); out = f(*args); dt = time.perf_counter() - t0
-    print(f"{name:12s} {dt:6.2f} s  ({dt / len(d) * 1e9:5.0f} ns per update, "
-          f"{dt / len(d) * n_ret * per_return / 60:5.0f} min for the walk's updates)"
-          + (f"  dense cells allocated: {out[3]:,}" if name == "dense box" else ""))
+for name, f, args in (
+    ("sorted keys", acc_sort, (key, d)),
+    ("dense box", acc_dense, (k, d)),
+    ("Python dict", acc_dict, (key, d)),
+):
+    t0 = time.perf_counter()
+    out = f(*args)
+    dt = time.perf_counter() - t0
+    print(
+        f"{name:12s} {dt:6.2f} s  ({dt / len(d) * 1e9:5.0f} ns per update, "
+        f"{dt / len(d) * n_ret * per_return / 60:5.0f} min for the walk's updates)"
+        + (f"  dense cells allocated: {out[3]:,}" if name == "dense box" else "")
+    )
 u, D, W = acc_sort(key, d)
 print(f"{len(d):,} updates into {len(u):,} voxels")
 ```
@@ -152,7 +191,7 @@ print(f"{len(d):,} updates into {len(u):,} voxels")
 2. A dense array over the bounding box of the keys. Cost $O(m)$ plus the size of the box, which is where it breaks
 3. A hash map. Constant expected time per update, but every update is a trip through the interpreter
 
-On this square the dense box is fastest, because the box is small: about 11.3 million cells, 91 MB of sums. Over the site it would be the 1.7 TB of the first section. The dictionary is the right data structure in the wrong language: a hash map is what production systems use (voxel hashing, Nießner et al. 2013; OpenVDB's tree, Section 18.7), but in Python each update costs hundreds of nanoseconds or more of interpreter work, tens of minutes for the walk's updates before anything else happens, several times what the vectorised stores take. The printed times move with the machine's load; on the runs of this page the dictionary has been about ten times slower than the dense box or more.
+On this square the dense box is fastest, because the box is small: about 11.3 million cells, 91 MB of sums. Over the site it would be the 1.7 TB of the first section. The dictionary is the right data structure in the wrong language: a hash map is what compiled systems use, as a table of voxel blocks [@niessner2013real, sec. 4] or at the root of OpenVDB's tree [@museth2013vdb, sec. 2] described in Section 18.7, but in Python each update costs hundreds of nanoseconds or more of interpreter work, tens of minutes for the walk's updates before anything else happens, several times what the vectorised stores take. The printed times move with the machine's load; on the runs of this page the dictionary has been about ten times slower than the dense box or more.
 
 The lab chose sorted keys for reasons the timing does not show. The output comes out sorted, which the meshing needs to find each block's voxels. Partial results merge by concatenating and accumulating again, which is how `F.fuse` combines its chunks and how the tiles could be combined. And the memory is proportional to the updates of one chunk, not to the volume. A compiled hash map would beat it on speed; nothing in this course needed that speed badly enough to leave NumPy.
 
@@ -162,9 +201,18 @@ A voxel key is $\lfloor x / v \rfloor$. Writing it as `(x / v).astype(int)` look
 
 ```{python}
 x = np.array([-0.012, -0.004, 0.004, 0.012])
-print("floor:", np.floor(x / 0.05).astype(int).tolist(), "  truncation:", (x / 0.05).astype(int).tolist())
-kf = np.floor(P / F.V).astype(np.int64); kt = (P / F.V).astype(np.int64)
-print(f"returns of the square whose key differs between the two: {np.any(kf != kt, 1).sum():,} of {len(P):,}")
+print(
+    "floor:",
+    np.floor(x / 0.05).astype(int).tolist(),
+    "  truncation:",
+    (x / 0.05).astype(int).tolist(),
+)
+kf = np.floor(P / F.V).astype(np.int64)
+kt = (P / F.V).astype(np.int64)
+print(
+    "returns of the square whose key differs between the two:"
+    f" {np.any(kf != kt, 1).sum():,} of {len(P):,}"
+)
 print(f"returns with at least one negative coordinate: {np.mean(np.any(P < 0, 1)):.0%}")
 ```
 
@@ -186,25 +234,44 @@ Before optimising, measure. Each stage of fusing the square, timed alone:
 
 ```{python}
 prof = {}
-t0 = time.perf_counter(); rho = np.linalg.norm(P - O, axis=1); uu = (P - O) / rho[:, None]
-a, b = P - F.TRUNC * uu, P + F.TRUNC * uu; prof["ray geometry"] = time.perf_counter() - t0
-t0 = time.perf_counter(); kk, rr = ray_keys(a, b, F.V); prof["voxel traversal"] = time.perf_counter() - t0
-kk = np.r_[kk, np.floor(b / F.V).astype(np.int64)]; rr = np.r_[rr, np.arange(len(P))]
-t0 = time.perf_counter(); cc = (kk + 0.5) * F.V; dd = rho[rr] - np.einsum("ij,ij->i", cc - O[rr], uu[rr])
-keep = dd > -F.TRUNC; dd = np.minimum(dd[keep], F.TRUNC); kk = kk[keep]; prof["distances"] = time.perf_counter() - t0
-t0 = time.perf_counter(); kp = A.pack(kk); prof["packing"] = time.perf_counter() - t0
-t0 = time.perf_counter(); uq, Dq, Wq = acc_sort(kp, dd); prof["accumulation"] = time.perf_counter() - t0
-t0 = time.perf_counter(); Vt, Ft = F.mesh(uq, Dq, Wq, lo_k, hi_k); prof["meshing"] = time.perf_counter() - t0
+t0 = time.perf_counter()
+rho = np.linalg.norm(P - O, axis=1)
+uu = (P - O) / rho[:, None]
+a, b = P - F.TRUNC * uu, P + F.TRUNC * uu
+prof["ray geometry"] = time.perf_counter() - t0
+t0 = time.perf_counter()
+kk, rr = ray_keys(a, b, F.V)
+prof["voxel traversal"] = time.perf_counter() - t0
+kk = np.r_[kk, np.floor(b / F.V).astype(np.int64)]
+rr = np.r_[rr, np.arange(len(P))]
+t0 = time.perf_counter()
+cc = (kk + 0.5) * F.V
+dd = rho[rr] - np.einsum("ij,ij->i", cc - O[rr], uu[rr])
+keep = dd > -F.TRUNC
+dd = np.minimum(dd[keep], F.TRUNC)
+kk = kk[keep]
+prof["distances"] = time.perf_counter() - t0
+t0 = time.perf_counter()
+kp = A.pack(kk)
+prof["packing"] = time.perf_counter() - t0
+t0 = time.perf_counter()
+uq, Dq, Wq = acc_sort(kp, dd)
+prof["accumulation"] = time.perf_counter() - t0
+t0 = time.perf_counter()
+Vt, Ft = F.mesh(uq, Dq, Wq, lo_k, hi_k)
+prof["meshing"] = time.perf_counter() - t0
 total = sum(prof.values())
 for s, v in prof.items():
     print(f"{s:16s} {v:5.2f} s  {v / total:4.0%}")
-print(f"{'total':16s} {total:5.2f} s for {len(P):,} returns; the whole walk at this rate: "
-      f"{total / len(P) * n_ret / 3600:.1f} h on one core")
+print(
+    f"{'total':16s} {total:5.2f} s for {len(P):,} returns; the whole walk at this rate:"
+    f" {total / len(P) * n_ret / 3600:.1f} h on one core"
+)
 ```
 
 The traversal dominates, at about half the time. It is written as a vectorised loop over steps: each pass advances every unfinished ray by one voxel, so the loop runs as many times as the longest ray has voxels, and every pass reallocates the arrays of the rays still walking. Accumulation (the sort, about a quarter) and the distance step (about a fifth) come next, the distances mostly gathers (`O[rr]`, `uu[rr]`) that copy one row per update. Meshing, which looks like the heavy part of the algorithm, is a few percent.
 
-So effort spent on the meshing would be wasted. The traversal has two exits. One is to compile it (Numba, as Chapter 23 did for its E-step), keeping the exact Amanatides and Woo walk. The other is to replace it with fixed steps along the ray, sampling the segment every $v/2$, which is simpler and vectorises fully but can skip a voxel whose corner the ray clips and visit others twice. That second one changes the answer, so it would need its own known-answer test against the exact walk before any comparison used it. The lab kept the exact walk, and the measured cost above is the price.
+So effort spent on the meshing would be wasted. The traversal has two exits. One is to compile it with Numba [@lam2015numba], as Chapter 23 did for its E-step, keeping the exact walk of @amanatides1987fast. The other is to replace it with fixed steps along the ray, sampling the segment every $v/2$, which is simpler and vectorises fully but can skip a voxel whose corner the ray clips and visit others twice. That second one changes the answer, so it would need its own known-answer test against the exact walk before any comparison used it. The lab kept the exact walk, and the measured cost above is the price.
 
 ## Numbers that drift {#ch18-eng-float}
 
@@ -212,10 +279,14 @@ The lab stores sums in float64. Is that needed? On the square the largest count 
 
 ```{python}
 inv = np.unique(key, return_inverse=True)[1]
-S32 = np.zeros(len(u), np.float32); np.add.at(S32, inv, d.astype(np.float32))
+S32 = np.zeros(len(u), np.float32)
+np.add.at(S32, inv, d.astype(np.float32))
 err = np.abs(S32 / W.astype(np.float32) - D)
 print(f"most updates per voxel: {W.max()}, median {np.median(W):.0f}")
-print(f"float32 sums: largest error in D {err.max():.1e} m, sign of D changed in {(np.sign(S32) != np.sign(D)).sum()} voxels")
+print(
+    f"float32 sums: largest error in D {err.max():.1e} m, sign of D changed in"
+    f" {(np.sign(S32) != np.sign(D)).sum()} voxels"
+)
 ```
 
 A handheld walk passes most surfaces once. A sensor that stands still does not: a mapping robot parked for a minute at 10 Hz, or a static scanner, puts a voxel in front of it into thousands of rays. Here is what one voxel whose true mean is 0.1 m sees after $n$ equal updates:
@@ -223,14 +294,17 @@ A handheld walk passes most surfaces once. A sensor that stands still does not: 
 ```{python}
 for n in (10**4, 10**6, 10**7):
     x = np.full(n, 0.1, np.float32)
-    sequential = np.cumsum(x, dtype=np.float32)[-1] / np.float32(n)   # <1>
-    pairwise = np.sum(x, dtype=np.float32) / np.float32(n)            # <2>
-    print(f"n = {n:>10,}: sequential float32 mean {float(sequential):.6f}, pairwise float32 {float(pairwise):.6f}")
+    sequential = np.cumsum(x, dtype=np.float32)[-1] / np.float32(n)  # <1>
+    pairwise = np.sum(x, dtype=np.float32) / np.float32(n)  # <2>
+    print(
+        f"n = {n:>10,}: sequential float32 mean {float(sequential):.6f}, pairwise"
+        f" float32 {float(pairwise):.6f}"
+    )
 ```
 1. One running sum, as a streaming fusion keeps it: each new update is added to a sum that is already large
-2. NumPy's `sum` adds in a tree, so partial sums stay of similar size
+2. NumPy's `sum` adds in a tree [@numpy-docs, under `numpy.sum`], so partial sums stay of similar size
 
-At ten million updates the sequential float32 mean is 9 % off; the pairwise one is not. The cause is not float32 as such but adding a small number to a large one: once the sum is near $10^6$, the spacing of float32 numbers there is 0.0625, and each 0.1 is rounded to a multiple of it (Goldberg 1991, Higham 1993). A streaming fusion cannot sum pairwise, because the updates arrive one sweep at a time. It can keep the sum in float64, or store the mean and update it as $D \leftarrow D + (d - D)/W$, which keeps the stored number at the scale of the distances. KinectFusion caps the weight instead (Newcombe et al. 2011), which also lets the surface follow a scene that changes.
+At ten million updates the sequential float32 mean is 9 % off; the pairwise one is not. The cause is not float32 as such but adding a small number to a large one: once the sum is near $10^6$, the spacing of float32 numbers there is 0.0625, and each 0.1 is rounded to a multiple of it [@goldberg1991what, "Errors in Summation"]. @higham1993accuracy compares this with other orders of adding. A streaming fusion cannot sum pairwise, because the updates arrive one sweep at a time. It can keep the sum in float64, or store the mean and update it as $D \leftarrow D + (d - D)/W$, which keeps the stored number at the scale of the distances. KinectFusion caps the weight instead [@newcombe2011kinectfusion, eq. 13], which also lets the surface follow a scene that changes.
 
 Chapter 21 met the other side of this: its check K2 failed at $7.5 \times 10^{-9}$ m because the distances themselves were stored in float32, half a unit in the last place at 0.15 m.
 
@@ -242,27 +316,43 @@ Each of these is a one-character change to `updates`. Run the plane of T2 throug
 from labs.ch17.carve import ray_keys
 
 def fuse_variant(o, p, variant):
-    rho = np.linalg.norm(p - o, axis=1); uu = (p - o) / rho[:, None]
+    rho = np.linalg.norm(p - o, axis=1)
+    uu = (p - o) / rho[:, None]
     a, b = p - F.TRUNC * uu, p + F.TRUNC * uu
-    kk, rr = ray_keys(a, b, F.V); kk = np.r_[kk, np.floor(b / F.V).astype(np.int64)]; rr = np.r_[rr, np.arange(len(p))]
+    kk, rr = ray_keys(a, b, F.V)
+    kk = np.r_[kk, np.floor(b / F.V).astype(np.int64)]
+    rr = np.r_[rr, np.arange(len(p))]
     cc = (kk + (0.0 if variant == "corner, not centre" else 0.5)) * F.V
     dd = rho[rr] - np.einsum("ij,ij->i", cc - o[rr], uu[rr])
     if variant == "keys by truncation":
-        kk = np.trunc(cc / F.V).astype(np.int64)            # the store's key from the centre, truncated towards zero
+        # the store's key from the centre, truncated towards zero
+        kk = np.trunc(cc / F.V).astype(np.int64)
     if variant == "clip behind, not drop":
-        keep = np.ones(len(dd), bool); dd = np.clip(dd, -F.TRUNC, F.TRUNC)
+        keep = np.ones(len(dd), bool)
+        dd = np.clip(dd, -F.TRUNC, F.TRUNC)
     else:
-        keep = dd > -F.TRUNC; dd = np.minimum(dd, F.TRUNC)
+        keep = dd > -F.TRUNC
+        dd = np.minimum(dd, F.TRUNC)
     return acc_sort(A.pack(kk[keep]), dd[keep])
 
-rng = np.random.default_rng(1); o_pl, p_pl = F.plane(rng)
+rng = np.random.default_rng(1)
+o_pl, p_pl = F.plane(rng)
 lo, hi = np.array([-40, -40]), np.array([40, 40])
-for variant in ("as in the lab", "corner, not centre", "keys by truncation", "clip behind, not drop"):
-    kq, Dq, Wq = fuse_variant(o_pl, p_pl, variant); Vq, Fq = F.mesh(kq, Dq, Wq, lo, hi)
-    v = Vq[np.unique(Fq)]; v = v[np.all(np.abs(v[:, :2]) < 1.5, 1)]
+for variant in (
+    "as in the lab",
+    "corner, not centre",
+    "keys by truncation",
+    "clip behind, not drop",
+):
+    kq, Dq, Wq = fuse_variant(o_pl, p_pl, variant)
+    Vq, Fq = F.mesh(kq, Dq, Wq, lo, hi)
+    v = Vq[np.unique(Fq)]
+    v = v[np.all(np.abs(v[:, :2]) < 1.5, 1)]
     err = np.median(np.abs(v[:, 2] - 0.013)) * 1000
-    print(f"{variant:22s} median height {np.median(v[:, 2]) * 1000:6.2f} mm (true 13.00), "
-          f"T2's measure {err:5.2f} mm: {'pass' if err <= 2 else 'FAIL'}")
+    print(
+        f"{variant:22s} median height {np.median(v[:, 2]) * 1000:6.2f} mm (true 13.00),"
+        f" T2's measure {err:5.2f} mm: {'pass' if err <= 2 else 'FAIL'}"
+    )
 ```
 
 Taking the voxel's corner instead of its centre moves the surface by 14.5 mm, and T2 fails it. Computing the store's keys by truncation puts the median 20 mm too high, and T2 fails it as well. Clipping the distances behind the surface instead of dropping them changes nothing at all here, because nothing lies behind a plane seen from one side. T2 cannot see that mistake. It needs a test where something lies behind a surface, which is the next experiment.
@@ -276,34 +366,59 @@ A wall, a door, a hedge seen from both sides. The truncation band of one side re
 #| fig-cap: "A plate seen from 3 m above and 3 m below, 1 cm range noise, 5 cm voxels, 15 cm truncation. Median height error of the mesh vertices on each face, against the plate's thickness. Solid: the lab's rule (drop updates more than 15 cm behind the surface); dashed: clipping them instead. The grey band is ±1 cm."
 def plate(t, rng, n=320_000):
     zt, zb = 0.013 + t / 2, 0.013 - t / 2
-    o1 = np.c_[rng.uniform(-2, 2, (n, 2)), np.full(n, 3.0)]; p1 = np.c_[rng.uniform(-2, 2, (n, 2)), np.full(n, zt)]
-    o2 = np.c_[rng.uniform(-2, 2, (n, 2)), np.full(n, -3.0)]; p2 = np.c_[rng.uniform(-2, 2, (n, 2)), np.full(n, zb)]
-    o, p = np.r_[o1, o2], np.r_[p1, p2]; u_ = (p - o) / np.linalg.norm(p - o, axis=1)[:, None]
+    o1 = np.c_[rng.uniform(-2, 2, (n, 2)), np.full(n, 3.0)]
+    p1 = np.c_[rng.uniform(-2, 2, (n, 2)), np.full(n, zt)]
+    o2 = np.c_[rng.uniform(-2, 2, (n, 2)), np.full(n, -3.0)]
+    p2 = np.c_[rng.uniform(-2, 2, (n, 2)), np.full(n, zb)]
+    o, p = np.r_[o1, o2], np.r_[p1, p2]
+    u_ = (p - o) / np.linalg.norm(p - o, axis=1)[:, None]
     return o, p + u_ * rng.normal(0, 0.01, (len(p), 1)), zt, zb
 
-rng = np.random.default_rng(7); thick = (0.02, 0.05, 0.10, 0.15, 0.20, 0.30); res = {}
+rng = np.random.default_rng(7)
+thick = (0.02, 0.05, 0.10, 0.15, 0.20, 0.30)
+res = {}
 for t in thick:
     o_, p_, zt, zb = plate(t, rng)
     for variant in ("as in the lab", "clip behind, not drop"):
-        kq, Dq, Wq = fuse_variant(o_, p_, variant); Vq, Fq = F.mesh(kq, Dq, Wq, lo, hi)
-        z = Vq[np.unique(Fq)]; z = z[np.all(np.abs(z[:, :2]) < 1.5, 1), 2]
+        kq, Dq, Wq = fuse_variant(o_, p_, variant)
+        Vq, Fq = F.mesh(kq, Dq, Wq, lo, hi)
+        z = Vq[np.unique(Fq)]
+        z = z[np.all(np.abs(z[:, :2]) < 1.5, 1), 2]
         res[t, variant] = (np.median(z[z > 0.013]) - zt, np.median(z[z <= 0.013]) - zb)
     top, bot = res[t, "as in the lab"]
-    print(f"{t * 100:3.0f} cm plate: top face {top * 1000:+6.1f} mm, bottom face {bot * 1000:+6.1f} mm, "
-          f"apparent thickness {(t + top - bot) * 100:5.1f} cm; clipping instead: "
-          f"{res[t, 'clip behind, not drop'][0] * 1000:+6.1f}, {res[t, 'clip behind, not drop'][1] * 1000:+6.1f} mm")
+    print(
+        f"{t * 100:3.0f} cm plate: top face {top * 1000:+6.1f} mm, bottom face"
+        f" {bot * 1000:+6.1f} mm, apparent thickness {(t + top - bot) * 100:5.1f} cm;"
+        f" clipping instead: {res[t, 'clip behind, not drop'][0] * 1000:+6.1f},"
+        f" {res[t, 'clip behind, not drop'][1] * 1000:+6.1f} mm"
+    )
 fig, ax = plt.subplots(figsize=(7, 3.4))
 ax.axhspan(-10, 10, color="#e4e0d8", zorder=0)
 for j, face, col in ((0, "top face", "#257de0"), (1, "bottom face", "#f47230")):
-    ax.plot([t * 100 for t in thick], [res[t, "as in the lab"][j] * 1000 for t in thick], "-o", c=col, label=face)
-    ax.plot([t * 100 for t in thick], [res[t, "clip behind, not drop"][j] * 1000 for t in thick], "--", c=col, alpha=0.7)
-ax.axvline(15, c="#4a4741", lw=0.8); ax.text(15.5, 60, "truncation", fontsize=8)
-ax.set(xlabel="plate thickness (cm)", ylabel="median height error (mm)"); ax.legend(); plt.show()
+    ax.plot(
+        [t * 100 for t in thick],
+        [res[t, "as in the lab"][j] * 1000 for t in thick],
+        "-o",
+        c=col,
+        label=face,
+    )
+    ax.plot(
+        [t * 100 for t in thick],
+        [res[t, "clip behind, not drop"][j] * 1000 for t in thick],
+        "--",
+        c=col,
+        alpha=0.7,
+    )
+ax.axvline(15, c="#4a4741", lw=0.8)
+ax.text(15.5, 60, "truncation", fontsize=8)
+ax.set(xlabel="plate thickness (cm)", ylabel="median height error (mm)")
+ax.legend()
+plt.show()
 ```
 
 The prediction held at 20 and 30 cm and failed at 15 cm, where the top face is 10.3 mm off, just outside the 1 cm band. Below the truncation it fails badly, and in one direction: both faces move outwards. Every plate thinner than 20 cm comes out between 15.5 and 16.5 cm thick, so below the truncation the fused surface no longer measures the object at all. Clipping instead of dropping moves the faces further out below 20 cm, by 5 to 11 mm at 10 and 15 cm, which is the test the plane could not provide.
 
-The page did not test why the faces move outwards rather than inwards, so it does not offer a mechanism. What it shows is the boundary, and a design consequence: the truncation distance is not just a smoothing parameter. It sets the thinnest object the map can represent correctly from two sides, so it should be chosen from the scene as well as from the sensor noise. On Spires the walls are thicker than 15 cm, but railings, hedges and window frames are not.
+The page did not test why the faces move outwards rather than inwards, so it does not offer a mechanism. @curless1996volumetric [sec. 7] name thin surfaces, which their method thickens, among its limits. What this page shows is the boundary, and a design consequence: the truncation distance is not just a smoothing parameter. It sets the thinnest object the map can represent correctly from two sides, so it should be chosen from the scene as well as from the sensor noise. On Spires the walls are thicker than 15 cm, but railings, hedges and window frames are not.
 
 ## How trajectory error reaches the map {#ch18-eng-pose}
 
@@ -316,21 +431,32 @@ from recon3d.pcd import read_pcd, xyz
 from labs.ch16.surfaces import sample
 
 G = xyz(read_pcd(SP.tls_path("kb04")))
-in_sq = np.all((G[:, :2] >= lo_k * F.V) & (G[:, :2] < hi_k * F.V), 1) & (G[:, 2] < c[2] + 15)
-Gs = G[in_sq]; tg = cKDTree(Gs)
+in_sq = np.all((G[:, :2] >= lo_k * F.V) & (G[:, :2] < hi_k * F.V), 1) & (
+    G[:, 2] < c[2] + 15
+)
+Gs = G[in_sq]
+tg = cKDTree(Gs)
 for sig in (0.0, 0.01, 0.02, 0.05):
-    rng = np.random.default_rng(31); P2, O2 = P.copy(), O.copy()
+    rng = np.random.default_rng(31)
+    P2, O2 = P.copy(), O.copy()
     for s_ in (np.unique(I) if sig else []):
-        sel = I == s_; ctr = O[sel].mean(0)                                  # <1>
-        R = Rotation.from_rotvec(rng.normal(0, np.deg2rad(10 * sig), 3)).as_matrix(); tv = rng.normal(0, sig, 3)
-        P2[sel] = (P[sel] - ctr) @ R.T + ctr + tv; O2[sel] = (O[sel] - ctr) @ R.T + ctr + tv
+        sel = I == s_
+        ctr = O[sel].mean(0)  # <1>
+        R = Rotation.from_rotvec(rng.normal(0, np.deg2rad(10 * sig), 3)).as_matrix()
+        tv = rng.normal(0, sig, 3)
+        P2[sel] = (P[sel] - ctr) @ R.T + ctr + tv
+        O2[sel] = (O[sel] - ctr) @ R.T + ctr + tv
     kq, dq, _ = F.updates(O2, P2, "proj")
     kq, Dq, Wq = acc_sort(A.pack(kq), dq)
     Vq, Fq = F.mesh(kq, Dq, Wq, lo_k, hi_k)
-    s = sample(Vq, Fq, np.random.default_rng(18), spacing=0.02); dist = tg.query(s, workers=-1)[0]
+    s = sample(Vq, Fq, np.random.default_rng(18), spacing=0.02)
+    dist = tg.query(s, workers=-1)[0]
     rec = np.mean(cKDTree(s).query(Gs, workers=-1)[0] < 0.05)
-    print(f"pose error {sig * 100:.0f} cm, {10 * sig:.1f}°: median distance to survey {np.median(dist) * 1000:5.1f} mm, "
-          f"precision {np.mean(dist < 0.05):.3f}, recall {rec:.3f}, {len(Fq):,} triangles")
+    print(
+        f"pose error {sig * 100:.0f} cm, {10 * sig:.1f}°: median distance to survey"
+        f" {np.median(dist) * 1000:5.1f} mm, precision {np.mean(dist < 0.05):.3f},"
+        f" recall {rec:.3f}, {len(Fq):,} triangles"
+    )
 ```
 1. The whole sweep moves rigidly about the sensor's mean position during the sweep, as an error of one pose would move it
 
@@ -344,13 +470,17 @@ The checks of this page, written as the tests a repository would keep. Each one 
 
 ```{python}
 def test_vertical_ray_by_hand():
-    k_, d_, _ = F.updates(np.array([[0.01, 0.02, 1.0]]), np.array([[0.01, 0.02, 0.0]]), "proj")
+    k_, d_, _ = F.updates(
+        np.array([[0.01, 0.02, 1.0]]), np.array([[0.01, 0.02, 0.0]]), "proj"
+    )
     assert sorted(np.round(d_, 6)) == [-0.125, -0.075, -0.025, 0.025, 0.075, 0.125]
 
 def test_order_does_not_matter():
     perm = np.random.default_rng(0).permutation(len(d))
     u2, D2, W2 = acc_sort(key[perm], d[perm])
-    assert np.array_equal(u2, u) and np.array_equal(W2, W) and np.abs(D2 - D).max() < 1e-12
+    assert (
+        np.array_equal(u2, u) and np.array_equal(W2, W) and np.abs(D2 - D).max() < 1e-12
+    )
 
 def test_key_floor_and_range():
     assert np.floor(np.array([-0.012]) / 0.05).astype(int)[0] == -1
@@ -358,30 +488,41 @@ def test_key_floor_and_range():
     assert np.array_equal(A.unpack(A.pack(edge)), edge)
 
 def test_plane_height():
-    kq, Dq, Wq = fuse_variant(o_pl, p_pl, "as in the lab"); Vq, Fq = F.mesh(kq, Dq, Wq, lo, hi)
-    v = Vq[np.unique(Fq)]; v = v[np.all(np.abs(v[:, :2]) < 1.5, 1)]
+    kq, Dq, Wq = fuse_variant(o_pl, p_pl, "as in the lab")
+    Vq, Fq = F.mesh(kq, Dq, Wq, lo, hi)
+    v = Vq[np.unique(Fq)]
+    v = v[np.all(np.abs(v[:, :2]) < 1.5, 1)]
     assert abs(np.median(v[:, 2]) - 0.013) < 0.002
 
-for test in (test_vertical_ray_by_hand, test_order_does_not_matter, test_key_floor_and_range, test_plane_height):
-    test(); print("passed:", test.__name__)
+for test in (
+    test_vertical_ray_by_hand,
+    test_order_does_not_matter,
+    test_key_floor_and_range,
+    test_plane_height,
+):
+    test()
+    print("passed:", test.__name__)
 ```
 
 None of them would catch the thin-plate failure, because it is not a bug: the code does what TSDF fusion defines. That limit belongs in the documentation of the method, with the experiment that measured it.
 
 ## Your turn: a block store {#ch18-eng-yourturn}
 
-Production systems store voxels in blocks: OpenVDB's leaves hold $8^3$ voxels, voxel hashing uses blocks of the same size. A block key is $\lfloor k / 8 \rfloor$ and the voxel's place inside it is $k \bmod 8$. Write `acc_blocks`, which accumulates the updates per block in dense 512-entry arrays and returns the same `(keys, D, W)` as `acc_sort`. Predict first: on this square, how many of the allocated block entries will hold a voxel, and will it be faster or slower than sorting the keys?
+Compiled systems store voxels in blocks: OpenVDB's leaves typically hold $8^3$ voxels [@museth2013vdb, sec. 2], and voxel hashing uses blocks of the same size [@niessner2013real, sec. 4]. A block key is $\lfloor k / 8 \rfloor$ and the voxel's place inside it is $k \bmod 8$. Write `acc_blocks`, which accumulates the updates per block in dense 512-entry arrays and returns the same `(keys, D, W)` as `acc_sort`. Predict first: on this square, how many of the allocated block entries will hold a voxel, and will it be faster or slower than sorting the keys?
 
 ```python
 def acc_blocks(k, d, B=8):
-    bkey = A.pack(np.floor_divide(k, B))                  # one key per block
-    local = ...                                            # gap 1: 0..511, the voxel's place in its block
+    bkey = A.pack(np.floor_divide(k, B))  # one key per block
+    # gap 1: 0..511, the voxel's place in its block
+    local = ...
     ub, binv = np.unique(bkey, return_inverse=True)
     flat = binv * B**3 + local
     W = np.bincount(flat, minlength=len(ub) * B**3)
-    S = ...                                                # gap 2: the sums, same layout
+    # gap 2: the sums, same layout
+    S = ...
     nz = np.nonzero(W)[0]
-    kv = ...                                               # gap 3: rebuild each voxel's key from its block and place
+    # gap 3: rebuild each voxel's key from its block and place
+    kv = ...
     o = np.argsort(A.pack(kv))
     return A.pack(kv)[o], (S[nz] / W[nz])[o], W[nz][o], len(nz) / (len(ub) * B**3)
 ```
@@ -392,21 +533,29 @@ def acc_blocks(k, d, B=8):
 ```{python}
 def acc_blocks(k, d, B=8):
     bkey = A.pack(np.floor_divide(k, B))
-    loc = np.mod(k, B); local = (loc[:, 0] * B + loc[:, 1]) * B + loc[:, 2]
+    loc = np.mod(k, B)
+    local = (loc[:, 0] * B + loc[:, 1]) * B + loc[:, 2]
     ub, binv = np.unique(bkey, return_inverse=True)
     flat = binv * B**3 + local
     W = np.bincount(flat, minlength=len(ub) * B**3)
     S = np.bincount(flat, d, len(ub) * B**3)
     nz = np.nonzero(W)[0]
-    blk = A.unpack(ub)[nz // B**3]; l = nz % B**3
+    blk = A.unpack(ub)[nz // B**3]
+    l = nz % B**3
     kv = blk * B + np.c_[l // (B * B), (l // B) % B, l % B]
     o = np.argsort(A.pack(kv))
     return A.pack(kv)[o], (S[nz] / W[nz])[o], W[nz][o], len(nz) / (len(ub) * B**3)
 
-t0 = time.perf_counter(); ub_, Db_, Wb_, fill = acc_blocks(k, d); t_blocks = time.perf_counter() - t0
-t0 = time.perf_counter(); acc_sort(key, d); t_sort = time.perf_counter() - t0
-print(f"same voxels as acc_sort: {np.array_equal(ub_, u)}, same counts: {np.array_equal(Wb_, W)}, "
-      f"largest difference in D {np.abs(Db_ - D).max():.1e} m")
+t0 = time.perf_counter()
+ub_, Db_, Wb_, fill = acc_blocks(k, d)
+t_blocks = time.perf_counter() - t0
+t0 = time.perf_counter()
+acc_sort(key, d)
+t_sort = time.perf_counter() - t0
+print(
+    f"same voxels as acc_sort: {np.array_equal(ub_, u)}, same counts:"
+    f" {np.array_equal(Wb_, W)}, largest difference in D {np.abs(Db_ - D).max():.1e} m"
+)
 print(f"block entries holding a voxel: {fill:.1%}")
 print(f"blocks {t_blocks:.2f} s, sorted keys {t_sort:.2f} s")
 ```
@@ -417,8 +566,4 @@ In NumPy it has been slower than sorting the keys on every run of this page so f
 
 :::
 
-## References for this page
 
-- Nießner, M., Zollhöfer, M., Izadi, S. and Stamminger, M. (2013). Real-time 3D reconstruction at scale using voxel hashing. *ACM Transactions on Graphics* 32(6), article 169. doi:10.1145/2508363.2508374
-- Goldberg, D. (1991). What every computer scientist should know about floating-point arithmetic. *ACM Computing Surveys* 23(1), 5–48. doi:10.1145/103162.103163
-- Higham, N. J. (1993). The accuracy of floating point summation. *SIAM Journal on Scientific Computing* 14(4), 783–799. doi:10.1137/0914050

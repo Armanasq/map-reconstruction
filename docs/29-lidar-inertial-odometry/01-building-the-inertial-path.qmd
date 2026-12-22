@@ -8,7 +8,7 @@ subtitle: "Chapter 29 · LiDAR–inertial odometry"
 exec(open("../_setup.py").read())
 ```
 
-The hands-on page integrated the IMU samples between two sweeps, checked the sum against gtsam and ran the lab's estimator on a short stretch of the walk. This page is about the inertial half of that estimator as a piece of engineering: what it has to deliver over one sweep, in numbers; the derivatives an optimiser needs from it and how far they can be trusted; what a time stamp means to an integration rule; which mistakes the lab's checks would and would not see; how a small calibration error travels into the trajectory and the map; and how long the IMU can carry the state when the LiDAR has nothing to say. The graph around it, Gauss–Newton on poses, the gauge and sparsity, is the subject of [Chapter 30's engineering page](../30-loop-closure-and-pose-graph-optimisation/01-building-the-solver.qmd) and is not repeated here.
+The hands-on page integrated the IMU samples between two sweeps, checked the sum against gtsam [@dellaert2012factor] and ran the lab's estimator on a short stretch of the walk. This page is about the inertial half of that estimator as a piece of engineering: what it has to deliver over one sweep, in numbers; the derivatives an optimiser needs from it and how far they can be trusted; what a time stamp means to an integration rule; which mistakes the lab's checks would and would not see; how a small calibration error travels into the trajectory and the map; and how long the IMU can carry the state when the LiDAR has nothing to say. The graph around it, Gauss–Newton on poses, the gauge and sparsity, is the subject of [Chapter 30's engineering page](../30-loop-closure-and-pose-graph-optimisation/01-building-the-solver.qmd) and is not repeated here.
 
 Every experiment had its prediction written before it ran. The ones that failed are reported as failed.
 
@@ -30,16 +30,25 @@ from labs.ch29 import lio as L
 from labs.ch28 import odom as O
 from recon3d import spires as SP
 
-t, a, w = L.load_imu()                                                   # IMU frame: specific force, angular rate
-ts, T = SP.tum(SP.seq_dir("kb04") / "processed/trajectory/gt-tum.txt")   # reference: read only to check and score
-TI = T @ SP.T_BASE_IMU                                                   # the IMU's pose on the reference
+# IMU frame: specific force, angular rate
+t, a, w = L.load_imu()
+# reference: read only to check and score
+ts, T = SP.tum(SP.seq_dir("kb04") / "processed/trajectory/gt-tum.txt")
+# the IMU's pose on the reference
+TI = T @ SP.T_BASE_IMU
 sw = SP.Sweeps("kb04")
-ok = np.nonzero(np.isfinite(SP.interp(ts, T, sw.t)[:, 0, 0]))[0]        # sweeps the reference covers
-gn, an, gw, aw = L.imu_noise()                                           # calibration/imu.yaml
-ch8 = json.loads(Path("results/ch08/imu/full/imu.json").read_text())     # Chapter 8's measurements
+# sweeps the reference covers
+ok = np.nonzero(np.isfinite(SP.interp(ts, T, sw.t)[:, 0, 0]))[0]
+# calibration/imu.yaml
+gn, an, gw, aw = L.imu_noise()
+# Chapter 8's measurements
+ch8 = json.loads(Path("results/ch08/imu/full/imu.json").read_text())
 Exp = lambda v: Rotation.from_rotvec(v).as_matrix()
 angle = lambda R: np.degrees(Rotation.from_matrix(R).magnitude())
-print(f"{len(t):,} IMU samples over {t[-1] - t[0]:.1f} s; {len(sw):,} sweeps, {len(ok):,} inside the reference")
+print(
+    f"{len(t):,} IMU samples over {t[-1] - t[0]:.1f} s; {len(sw):,} sweeps, {len(ok):,}"
+    " inside the reference"
+)
 ```
 
 ## What one sweep asks of the IMU {#ch29-eng-budget}
@@ -48,13 +57,21 @@ An estimator with one state per sweep asks the IMU one question, 6,827 times: ho
 
 ```{python}
 d = np.diff(t)
-print(f"rate {1 / np.median(d):.2f} Hz; step min {d.min() * 1e3:.3f} ms, max {d.max() * 1e3:.3f} ms; "
-      f"repeated or backward stamps: {(d <= 0).sum()}")
-print("largest |angular rate| per axis (deg/s):", np.round(np.degrees(np.abs(w).max(0)), 1))
+print(
+    f"rate {1 / np.median(d):.2f} Hz; step min {d.min() * 1e3:.3f} ms, max"
+    f" {d.max() * 1e3:.3f} ms; repeated or backward stamps: {(d <= 0).sum()}"
+)
+print(
+    "largest |angular rate| per axis (deg/s):",
+    np.round(np.degrees(np.abs(w).max(0)), 1),
+)
 print("largest |specific force| per axis (m/s^2):", np.round(np.abs(a).max(0), 2))
 rate = np.degrees(np.linalg.norm(w, axis=1))
-print(f"|angular rate|: median {np.median(rate):.1f} deg/s, largest {rate.max():.1f} deg/s ({rate.max() / np.median(rate):.0f} times the median); "
-      f"per 2.5 ms sample that is {np.median(rate) * 0.0025:.3f} and {rate.max() * 0.0025:.2f} deg")
+print(
+    f"|angular rate|: median {np.median(rate):.1f} deg/s, largest {rate.max():.1f}"
+    f" deg/s ({rate.max() / np.median(rate):.0f} times the median); per 2.5 ms sample"
+    f" that is {np.median(rate) * 0.0025:.3f} and {rate.max() * 0.0025:.2f} deg"
+)
 ```
 
 The stream is clean: no repeated time stamps, no dropped samples, every step between 2.37 and 2.55 ms. The fastest turn, 192.9°/s, is 10 times the median rate, so whatever rule integrates the samples must be accurate at 0.48° per sample, not only at the typical 0.050°.
@@ -62,10 +79,11 @@ The stream is clean: no repeated time stamps, no dropped samples, every step bet
 Now the hand budget for one sweep, with the error sizes Chapter 8 measured on this walk:
 
 ```{python}
-h = 0.1                                                                  # one sweep
-b_g = np.linalg.norm(ch8["bias"]["gyro_mean"]); b_a = np.linalg.norm(ch8["bias"]["acc_mean"])
+h = 0.1  # one sweep
+b_g = np.linalg.norm(ch8["bias"]["gyro_mean"])
+b_a = np.linalg.norm(ch8["bias"]["acc_mean"])
 dv = ch8["motion"]["velocity_smoothed_vs_unsmoothed_median_m_s"]
-budget = {                                                               # <1>
+budget = {  # <1>
     "gyro white noise, angle": (np.degrees(gn * np.sqrt(h)), "deg"),
     "gyro bias, angle": (np.degrees(b_g * h), "deg"),
     "accel white noise, position": (an * h**1.5 / np.sqrt(3) * 1e3, "mm"),
@@ -73,8 +91,10 @@ budget = {                                                               # <1>
     "gyro bias through tilt, position": (9.81 * b_g * h**3 / 6 * 1e3, "mm"),
     "start velocity error, position": (dv * h * 1e3, "mm"),
 }
-print(f"Chapter 8: |gyro bias| {b_g:.4f} rad/s, |accel bias| {b_a:.3f} m/s^2, "
-      f"two differentiations of the reference disagree by {dv:.3f} m/s")
+print(
+    f"Chapter 8: |gyro bias| {b_g:.4f} rad/s, |accel bias| {b_a:.3f} m/s^2, "
+    f"two differentiations of the reference disagree by {dv:.3f} m/s"
+)
 for k, (v, u) in budget.items():
     print(f"  over {h} s  {k:34s} {v:8.4f} {u}")
 ```
@@ -89,43 +109,59 @@ G = np.array([0, 0, -9.81])
 
 def prop(R0, acc, gyr, dt, mistake=None):
     """World-frame integration from rest at the origin, orientation R0: final R, v, p."""
-    R = R0.copy(); v = np.zeros(3); p = np.zeros(3)
+    R = R0.copy()
+    v = np.zeros(3)
+    p = np.zeros(3)
     for a_k, w_k, d_ in zip(acc, gyr, dt):
         if mistake == "rotation first":
             R = R @ Exp(w_k * d_)
-        f = R @ a_k + G                                                  # <1>
+        f = R @ a_k + G  # <1>
         if mistake == "gravity sign":
             f = R @ a_k - G
         if mistake == "gravity in the start frame":
             f = R @ (a_k + R0.T @ G)
-        p = p + v * d_ + 0.5 * f * d_ * d_; v = v + f * d_
+        p = p + v * d_ + 0.5 * f * d_ * d_
+        v = v + f * d_
         if mistake != "rotation first":
             R = R @ Exp(w_k * d_)
     return R, v, p
 
 rng = np.random.default_rng(0)
 gap_ok = np.diff(ts) < 0.06
-starts = [c for c in rng.choice(len(ts) - 5, 600, replace=False) if gap_ok[c:c + 4].all()][:400]
+starts = [
+    c for c in rng.choice(len(ts) - 5, 600, replace=False) if gap_ok[c : c + 4].all()
+][:400]
 
 def second_diff(bias=np.zeros(3), shift=0.0, mistake=None):
-    """Position error at t2 of an integration whose start velocity is fitted to the reference at t1."""
+    """Position error at t2 of an integration whose start velocity is fitted to the
+    reference at t1."""
     e = []
     for c in starts:
-        t0_, t1_, t2_ = ts[c], ts[c + 2], ts[c + 4]                       # three reference poses, 0.1 s apart
+        # three reference poses, 0.1 s apart
+        t0_, t1_, t2_ = ts[c], ts[c + 2], ts[c + 4]
         D = []
         for te in (t1_, t2_):
             _, ac, gy, dt_ = L.samples(t, a, w, t0_ + shift, te + shift)
             D.append(prop(TI[c, :3, :3], ac - bias, gy, dt_, mistake)[2])
         x0, x1, x2 = TI[c, :3, 3], TI[c + 2, :3, 3], TI[c + 4, :3, 3]
         r = (t2_ - t0_) / (t1_ - t0_)
-        e.append(np.linalg.norm((x2 - x0) - r * (x1 - x0) - (D[1] - r * D[0])))   # <2>
+        e.append(np.linalg.norm((x2 - x0) - r * (x1 - x0) - (D[1] - r * D[0])))  # <2>
     return np.array(e)
 
 e2 = second_diff()
 e2b = second_diff(bias=np.array(ch8["bias"]["acc_mean"]))
-print(f"prediction for a constant bias of {b_a:.3f} m/s^2: {0.5 * b_a * 0.2 * 0.1 * 1e3:.2f} mm")
-print(f"measured, {len(e2)} starts: median {np.median(e2) * 1e3:.2f} mm, 90th percentile {np.percentile(e2, 90) * 1e3:.2f} mm")
-print(f"with Chapter 8's mean accelerometer bias removed: median {np.median(e2b) * 1e3:.2f} mm")
+print(
+    f"prediction for a constant bias of {b_a:.3f} m/s^2:"
+    f" {0.5 * b_a * 0.2 * 0.1 * 1e3:.2f} mm"
+)
+print(
+    f"measured, {len(e2)} starts: median {np.median(e2) * 1e3:.2f} mm, 90th percentile"
+    f" {np.percentile(e2, 90) * 1e3:.2f} mm"
+)
+print(
+    "with Chapter 8's mean accelerometer bias removed: median"
+    f" {np.median(e2b) * 1e3:.2f} mm"
+)
 ```
 1. Section 29.1's convention: the accelerometer reads $R^\top(\mathbf a - \mathbf g)$, so the acceleration is $R\tilde{\mathbf a} + \mathbf g$ with $\mathbf g = (0, 0, -9.81)$
 2. Position is linear in the start velocity, so fitting it to $x_1$ and reading the error at $x_2$ needs no velocity at all: the combination cancels it exactly
@@ -134,51 +170,70 @@ Both parts held. The median, 1.18 mm, is at the low end of the band, and removin
 
 ## Bias Jacobians, and how far first order goes {#ch29-eng-jac}
 
-An optimiser that changes the bias estimate needs to know how the preintegrated $\Delta R$, $\Delta\mathbf v$, $\Delta\mathbf p$ change with it. Integrating the samples again at every iteration would be exact and expensive; Forster et al. (2017) carry five $3\times3$ Jacobians alongside the sums instead and correct to first order. Here they are, written into the hands-on page's `preintegrate`. The test does not trust the algebra: it differentiates a re-integration numerically, which shares none of the Jacobian code.
+An optimiser that changes the bias estimate needs to know how the preintegrated $\Delta R$, $\Delta\mathbf v$, $\Delta\mathbf p$ change with it. Integrating the samples again at every iteration would be exact and expensive; @forster2017manifold [sec. VI.C] carry five $3\times3$ Jacobians alongside the sums instead and correct to first order. Here they are, written into the hands-on page's `preintegrate`. The test does not trust the algebra: it differentiates a re-integration numerically, which shares none of the Jacobian code.
 
 ```{python}
 def hat(x):
     return np.array([[0, -x[2], x[1]], [x[2], 0, -x[0]], [-x[1], x[0], 0]])
 
-def Jr(phi):                                                             # right Jacobian of SO(3)
-    th = np.linalg.norm(phi); K = hat(phi)
+# right Jacobian of SO(3)
+def Jr(phi):
+    th = np.linalg.norm(phi)
+    K = hat(phi)
     if th < 1e-8:
         return np.eye(3) - 0.5 * K
     return np.eye(3) - (1 - np.cos(th)) / th**2 * K + (th - np.sin(th)) / th**3 * K @ K
 
 def preint(acc, gyr, dt, ba=np.zeros(3), bg=np.zeros(3)):
-    R = np.eye(3); v = np.zeros(3); p = np.zeros(3)
+    R = np.eye(3)
+    v = np.zeros(3)
+    p = np.zeros(3)
     JR, Jvg, Jva, Jpg, Jpa = (np.zeros((3, 3)) for _ in range(5))
     for a_k, w_k, d_ in zip(acc, gyr, dt):
-        f = a_k - ba; A = R @ hat(f) @ JR                                # <1>
-        Jpa = Jpa + Jva * d_ - 0.5 * R * d_ * d_; Jpg = Jpg + Jvg * d_ - 0.5 * A * d_ * d_
-        Jva = Jva - R * d_;                        Jvg = Jvg - A * d_     # <2>
-        p = p + v * d_ + 0.5 * R @ f * d_ * d_; v = v + R @ f * d_
-        phi = (w_k - bg) * d_; Dr = Exp(phi)
-        JR = Dr.T @ JR - Jr(phi) * d_; R = R @ Dr                        # <3>
+        f = a_k - ba
+        A = R @ hat(f) @ JR  # <1>
+        Jpa = Jpa + Jva * d_ - 0.5 * R * d_ * d_
+        Jpg = Jpg + Jvg * d_ - 0.5 * A * d_ * d_
+        Jva = Jva - R * d_
+        Jvg = Jvg - A * d_  # <2>
+        p = p + v * d_ + 0.5 * R @ f * d_ * d_
+        v = v + R @ f * d_
+        phi = (w_k - bg) * d_
+        Dr = Exp(phi)
+        JR = Dr.T @ JR - Jr(phi) * d_
+        R = R @ Dr  # <3>
     return R, v, p, dict(R_bg=JR, v_bg=Jvg, v_ba=Jva, p_bg=Jpg, p_ba=Jpa)
 
 Log = lambda R: Rotation.from_matrix(R).as_rotvec()
-t0 = t[0] + 100.0                                                        # the hands-on page's interval
+# the hands-on page's interval
+t0 = t[0] + 100.0
 _, aa, ww, dt = L.samples(t, a, w, t0, t0 + 0.1)
 R0, v0, p0, J = preint(aa, ww, dt)
 eps, worst = 1e-6, {}
 for j in range(3):
-    e = np.zeros(3); e[j] = eps
+    e = np.zeros(3)
+    e[j] = eps
     for which in ("bg", "ba"):
-        Rp, vp, pp, _ = preint(aa, ww, dt, **{which: e}); Rm, vm, pm, _ = preint(aa, ww, dt, **{which: -e})
+        Rp, vp, pp, _ = preint(aa, ww, dt, **{which: e})
+        Rm, vm, pm, _ = preint(aa, ww, dt, **{which: -e})
         fd = {"v": (vp - vm) / (2 * eps), "p": (pp - pm) / (2 * eps)}
         if which == "bg":
-            fd["R"] = (Log(R0.T @ Rp) - Log(R0.T @ Rm)) / (2 * eps)      # <4>
+            fd["R"] = (Log(R0.T @ Rp) - Log(R0.T @ Rm)) / (2 * eps)  # <4>
         for q, col in fd.items():
             an_ = J[f"{q}_{which}"][:, j]
-            worst[f"{q}/{which}"] = max(worst.get(f"{q}/{which}", 0), np.linalg.norm(col - an_) / np.linalg.norm(an_))
-print("largest relative difference, analytic Jacobian vs central differences of a re-integration:")
+            worst[f"{q}/{which}"] = max(
+                worst.get(f"{q}/{which}", 0),
+                np.linalg.norm(col - an_) / np.linalg.norm(an_),
+            )
+print(
+    "largest relative difference, analytic Jacobian vs central differences of a"
+    " re-integration:"
+)
 print({k: f"{v:.1e}" for k, v in worst.items()})
 ```
 1. The rotation-bias Jacobian enters the velocity and position through the specific force turned by $\Delta R$: a change $\delta\mathbf b_g$ turns $\Delta R$ by $J_R\,\delta\mathbf b_g$, which moves $\Delta R\,\mathbf f$ by $-\Delta R\,[\mathbf f]_\times J_R\,\delta\mathbf b_g$
 2. Same order as the integration itself: position uses the velocity Jacobians before they are updated
-3. The recursion of Forster et al. (2017): the old Jacobian is carried through this step's rotation, and this step adds $-J_r(\boldsymbol\phi)\,\Delta t$, with $J_r$ the right Jacobian of SO(3)
+3. The recursion of @forster2017manifold: the old Jacobian is carried through this step's rotation, and this step adds $-J_r(\boldsymbol\phi)\,\Delta t$, with $J_r$ the right Jacobian of SO(3)
 4. A rotation difference is a rotation vector, $\operatorname{Log}(\Delta R_0^\top \Delta R)$, not a difference of matrices
 
 All five agree with the differences to $2.4\times10^{-7}$ or better. (Chapter 30's page makes the same point about its pose Jacobians: the analytic form is tested against something that does not share its derivation.)
@@ -186,33 +241,59 @@ All five agree with the differences to $2.4\times10^{-7}$ or better. (Chapter 30
 The question that matters for design is how far the first-order correction can be pushed. gtsam corrects to first order and never integrates again, so a factor whose bias estimate moves a long way from the one it was integrated with carries the remainder as an error. Prediction, written before the run: the remainder grows with the square of the bias change (log-log slope 2 within 0.2); over one sweep with a bias change of Chapter 8's full bias it stays below $10^{-6}$ rad; and gtsam's correction agrees with this page's to $10^{-8}$.
 
 ```{python}
-prm0 = gtsam.PreintegrationParams.MakeSharedU(0.0)                     # <1>
-for s_ in (prm0.setGyroscopeCovariance, prm0.setAccelerometerCovariance, prm0.setIntegrationCovariance):
+prm0 = gtsam.PreintegrationParams.MakeSharedU(0.0)  # <1>
+for s_ in (
+    prm0.setGyroscopeCovariance,
+    prm0.setAccelerometerCovariance,
+    prm0.setIntegrationCovariance,
+):
     s_(1e-8 * np.eye(3))
 
 def gtsam_first_order(acc, gyr, dt, dbg, dba):
     pim = gtsam.PreintegratedImuMeasurements(prm0, gtsam.imuBias.ConstantBias())
     for ai, wi, d_ in zip(acc, gyr, dt):
         pim.integrateMeasurement(ai, wi, d_)
-    s = pim.predict(gtsam.NavState(gtsam.Pose3(), np.zeros(3)), gtsam.imuBias.ConstantBias(dba, dbg))
+    s = pim.predict(
+        gtsam.NavState(gtsam.Pose3(), np.zeros(3)), gtsam.imuBias.ConstantBias(dba, dbg)
+    )
     return s.pose().rotation().matrix(), s.pose().translation()
 
-u = rng.normal(size=3); u /= np.linalg.norm(u)                           # one fixed direction of bias error
-print(f"{'interval':>8s} {'|d b_g|':>8s} | {'first order vs re-integration':^30s} | {'gtsam vs re-integration':^28s}")
+# one fixed direction of bias error
+u = rng.normal(size=3)
+u /= np.linalg.norm(u)
+print(
+    f"{'interval':>8s} {'|d b_g|':>8s} | {'first order vs re-integration':^30s} |"
+    f" {'gtsam vs re-integration':^28s}"
+)
 lim = {}
 for T_ in (0.1, 1.0, 5.0):
     _, aa_, ww_, dt_ = L.samples(t, a, w, t0, t0 + T_)
     R0_, v0_, p0_, J_ = preint(aa_, ww_, dt_)
     for mag in (0.001, b_g, 0.01, 0.03, 0.1):
         dbg = u * mag
-        Re, _, pe, _ = preint(aa_, ww_, dt_, bg=dbg)                     # the exact answer: integrate again
-        Rf = R0_ @ Exp(J_["R_bg"] @ dbg); pf = p0_ + J_["p_bg"] @ dbg   # first-order correction
+        # the exact answer: integrate again
+        Re, _, pe, _ = preint(aa_, ww_, dt_, bg=dbg)
+        # first-order correction
+        Rf = R0_ @ Exp(J_["R_bg"] @ dbg)
+        pf = p0_ + J_["p_bg"] @ dbg
         Rg, pg = gtsam_first_order(aa_, ww_, dt_, dbg, np.zeros(3))
-        lim[T_, mag] = (np.linalg.norm(Log(Re.T @ Rf)), np.linalg.norm(pe - pf), np.linalg.norm(Log(Re.T @ Rg)), np.linalg.norm(pe - pg))
-        print(f"{T_:6.1f} s {mag:8.4f} | {lim[T_, mag][0]:9.1e} rad {lim[T_, mag][1]:9.1e} m | {lim[T_, mag][2]:9.1e} rad {lim[T_, mag][3]:9.1e} m")
+        lim[T_, mag] = (
+            np.linalg.norm(Log(Re.T @ Rf)),
+            np.linalg.norm(pe - pf),
+            np.linalg.norm(Log(Re.T @ Rg)),
+            np.linalg.norm(pe - pg),
+        )
+        print(
+            f"{T_:6.1f} s {mag:8.4f} | {lim[T_, mag][0]:9.1e} rad"
+            f" {lim[T_, mag][1]:9.1e} m | {lim[T_, mag][2]:9.1e} rad"
+            f" {lim[T_, mag][3]:9.1e} m"
+        )
     m = np.array([0.001, b_g, 0.01, 0.03, 0.1])
     slope = np.polyfit(np.log(m), np.log([lim[T_, x][1] for x in m]), 1)[0]
-    print(f"         log-log slope of the position error against |d b_g| at {T_} s: {slope:.2f}")
+    print(
+        f"         log-log slope of the position error against |d b_g| at {T_} s:"
+        f" {slope:.2f}"
+    )
 ```
 1. Gravity zero and the start state at the origin, so `predict` returns the bias-corrected $\Delta R$, $\Delta\mathbf p$ themselves
 
@@ -222,16 +303,19 @@ The table is a design rule. With one state per sweep, as in the lab, the first-o
 
 ## Euler, midpoint, and what a time stamp means {#ch29-eng-time}
 
-Euler integration holds each sample's rate until the next sample arrives. A midpoint rule averages consecutive samples and is the textbook improvement: its error per step is of higher order. At 400 Hz both are fine as arithmetic. The question is which one agrees with the world, and the reference can answer it through check L1 (the gyroscope's rotation over each sweep interval against the reference's). Prediction, written before the run: if the two rules differ on real data, the difference is a shift of half a sample, 1.25 ms, because averaging $\omega_k$ with $\omega_{k+1}$ moves the rate the step uses half a sample later. Scanning a shift of the IMU time stamps should then find the midpoint rule's best agreement about 1.25 ms from Euler's, with the same minimum.
+Euler integration holds each sample's rate until the next sample arrives. A midpoint rule averages consecutive samples and is the textbook improvement [@sola2017quaternion, sec. 4.6.1]: its error per step is of higher order. At 400 Hz both are fine as arithmetic. The question is which one agrees with the world, and the reference can answer it through check L1 (the gyroscope's rotation over each sweep interval against the reference's). Prediction, written before the run: if the two rules differ on real data, the difference is a shift of half a sample, 1.25 ms, because averaging $\omega_k$ with $\omega_{k+1}$ moves the rate the step uses half a sample later. Scanning a shift of the IMU time stamps should then find the midpoint rule's best agreement about 1.25 ms from Euler's, with the same minimum.
 
 ```{python}
 R_LI = L.T_LIDAR_IMU[:3, :3]
-idx_l1 = ok[::10][:600]                                                  # 600 sweep intervals spread over the walk
+# 600 sweep intervals spread over the walk
+idx_l1 = ok[::10][:600]
 
 def gyro_rot(gyr, dt, midpoint=False):
     R = np.eye(3)
     for k in range(len(dt)):
-        w_k = 0.5 * (gyr[k] + gyr[k + 1]) if midpoint and k + 1 < len(dt) else gyr[k]   # <1>
+        w_k = (
+            0.5 * (gyr[k] + gyr[k + 1]) if midpoint and k + 1 < len(dt) else gyr[k]
+        )  # <1>
         R = R @ Exp(w_k * dt[k])
     return R
 
@@ -242,20 +326,39 @@ def l1(shift=0.0, midpoint=False, R_li=R_LI):
         if not np.isfinite(GL).all():
             continue
         _, _, gy, dt_ = L.samples(t, a, w, sw.t[i] + shift, sw.t[i + 1] + shift)
-        e.append(angle(((np.linalg.inv(GL[0]) @ GL[1])[:3, :3]).T @ gyro_rot(gy @ R_li.T, dt_, midpoint)))
+        e.append(
+            angle(
+                ((np.linalg.inv(GL[0]) @ GL[1])[:3, :3]).T
+                @ gyro_rot(gy @ R_li.T, dt_, midpoint)
+            )
+        )
     return np.median(e)
 
 shifts = np.arange(-6, 6.01, 0.5) * 1e-3
 scan = {mp: [l1(s, mp) for s in shifts] for mp in (False, True)}
 for mp in (False, True):
     k = int(np.argmin(scan[mp]))
-    print(f"{'midpoint' if mp else 'Euler':8s}: L1 median at zero shift {scan[mp][12]:.4f} deg; "
-          f"smallest {scan[mp][k]:.4f} deg at a shift of {shifts[k] * 1e3:+.1f} ms")
-print(f"difference of the two minima: {abs(min(scan[True]) - min(scan[False])):.4f} deg")
-print(f"Chapter 8's offset between the IMU clock and the reference: {ch8['time_offset_s'] * 1e3:+.1f} ms")
+    print(
+        f"{'midpoint' if mp else 'Euler':8s}: L1 median at zero shift"
+        f" {scan[mp][12]:.4f} deg; smallest {scan[mp][k]:.4f} deg at a shift of"
+        f" {shifts[k] * 1e3:+.1f} ms"
+    )
+print(
+    f"difference of the two minima: {abs(min(scan[True]) - min(scan[False])):.4f} deg"
+)
+print(
+    "Chapter 8's offset between the IMU clock and the reference:"
+    f" {ch8['time_offset_s'] * 1e3:+.1f} ms"
+)
 eu = np.array(scan[False])
-print(f"Euler, growth from 0 to +-2 ms: {(eu[16] - eu[12]) / 2:.3f} and {(eu[8] - eu[12]) / 2:.3f} deg per ms")
-print("Euler shifts (ms) whose median exceeds L1's 0.1 deg:", (shifts[eu > 0.1] * 1e3).tolist())
+print(
+    f"Euler, growth from 0 to +-2 ms: {(eu[16] - eu[12]) / 2:.3f} and"
+    f" {(eu[8] - eu[12]) / 2:.3f} deg per ms"
+)
+print(
+    "Euler shifts (ms) whose median exceeds L1's 0.1 deg:",
+    (shifts[eu > 0.1] * 1e3).tolist(),
+)
 ```
 1. The midpoint rule takes the mean of a sample and the next one as the rate over the step; Euler holds each sample's rate until the next sample
 
@@ -266,43 +369,80 @@ plt.figure(figsize=(7, 3.2))
 for mp, lab in ((False, "Euler"), (True, "midpoint")):
     plt.plot(shifts * 1e3, scan[mp], "-o", ms=3, label=lab)
 plt.axhline(0.1, c="#4a4741", lw=0.8)
-plt.xlabel("shift of the IMU time stamps (ms)"); plt.ylabel("median rotation error (deg)"); plt.legend(); plt.tight_layout(); plt.show()
+plt.xlabel("shift of the IMU time stamps (ms)")
+plt.ylabel("median rotation error (deg)")
+plt.legend()
+plt.tight_layout()
+plt.show()
 ```
 
 At zero shift the midpoint rule is worse than Euler, 0.057° against 0.042°, which is the opposite of what its order of accuracy promises. The prediction held within the 0.5 ms grid of the scan: the midpoint rule's best is at −1.0 ms, Euler's at 0, and the two minima differ by 0.0006°. Neither rule is more accurate here; they assume different meanings for a time stamp. Euler as written treats a stamp as the start of the interval the sample describes, and with that convention this IMU's clock agrees with the reference to the scan's resolution, as Chapter 8 found by cross-correlation (−1.0 ms, its resolution).
 
-The curve is also the system's sensitivity to time. Around the minimum the median error grows by 0.014 to 0.016° per millisecond of offset, a little less than the angle the median rate of 19.8°/s turns in a millisecond. L1's criterion of 0.1° is exceeded from −3.5 ms and from +4.0 ms outwards, so L1 would notice an offset of 4 ms and miss one of 3 ms. The design consequence: pick the integration rule and the time-stamp convention together, and estimate the time offset with the rule the estimator uses. A calibration tool that estimates the offset jointly with the extrinsic (Furgale et al. 2013) gives a number that belongs to its own convention.
+The curve is also the system's sensitivity to time. Around the minimum the median error grows by 0.014 to 0.016° per millisecond of offset, a little less than the angle the median rate of 19.8°/s turns in a millisecond. L1's criterion of 0.1° is exceeded from −3.5 ms and from +4.0 ms outwards, so L1 would notice an offset of 4 ms and miss one of 3 ms. The design consequence: pick the integration rule and the time-stamp convention together, and estimate the time offset with the rule the estimator uses. A calibration tool that estimates the offset jointly with the extrinsic [@furgale2013unified] gives a number that belongs to its own convention.
 
 ## Five mistakes and which test sees them {#ch29-eng-mistakes}
 
 Each mistake below is a one-line change that a developer makes, and each one was run through four tests: a still, tilted sensor must not move (physics); the world-frame prediction must match gtsam's on a real 0.1 s interval (a second implementation, gravity included); the second-difference test of the first section, with twice its prediction, 4.4 mm, as the criterion (the reference); and L1 (the reference, through the gyroscope and the extrinsic). A delayed clock is fed to every test, including gtsam, because a program with a wrong clock gives gtsam the same wrong samples. Prediction, written before the run: the sign of gravity fails rest, gtsam and the second difference; gravity in the start frame fails gtsam and perhaps the second difference; rotating before integrating fails gtsam; the inverted extrinsic and the 5 ms clock fail only L1.
 
 ```{python}
-def test_rest(m):                                                        # physics: a still sensor does not move
-    R0 = Rotation.from_euler("xy", [30, -20], degrees=True).as_matrix(); n = 400
-    _, _, p = prop(R0, np.tile(R0.T @ -G, (n, 1)), np.zeros((n, 3)), np.full(n, 1 / 400), m)
+# physics: a still sensor does not move
+def test_rest(m):
+    R0 = Rotation.from_euler("xy", [30, -20], degrees=True).as_matrix()
+    n = 400
+    _, _, p = prop(
+        R0, np.tile(R0.T @ -G, (n, 1)), np.zeros((n, 3)), np.full(n, 1 / 400), m
+    )
     return np.linalg.norm(p)
 
-def test_gtsam(m, shift):                                                # a second implementation, gravity included
+# a second implementation, gravity included
+def test_gtsam(m, shift):
     _, aa_, ww_, dt_ = L.samples(t, a, w, t0 + shift, t0 + 0.1 + shift)
     R0 = TI[np.searchsorted(ts, t0), :3, :3]
-    pim = gtsam.PreintegratedImuMeasurements(gtsam.PreintegrationParams.MakeSharedU(9.81), gtsam.imuBias.ConstantBias())
+    pim = gtsam.PreintegratedImuMeasurements(
+        gtsam.PreintegrationParams.MakeSharedU(9.81), gtsam.imuBias.ConstantBias()
+    )
     for ai, wi, d_ in zip(aa_, ww_, dt_):
         pim.integrateMeasurement(ai, wi, d_)
-    s = pim.predict(gtsam.NavState(gtsam.Pose3(gtsam.Rot3(R0), np.zeros(3)), np.zeros(3)), gtsam.imuBias.ConstantBias())
+    s = pim.predict(
+        gtsam.NavState(gtsam.Pose3(gtsam.Rot3(R0), np.zeros(3)), np.zeros(3)),
+        gtsam.imuBias.ConstantBias(),
+    )
     return np.linalg.norm(prop(R0, aa_, ww_, dt_, m)[2] - s.pose().translation())
 
-crit = 2 * 0.5 * b_a * 0.2 * 0.1                                         # <1>
+crit = 2 * 0.5 * b_a * 0.2 * 0.1  # <1>
 print(f"second-difference criterion: {crit * 1e3:.1f} mm")
-mistakes = {None: {}, "gravity sign": {}, "gravity in the start frame": {}, "rotation first": {},
-            "extrinsic inverted": {"R_li": R_LI.T}, "IMU clock 5 ms late": {"shift": 0.005}}
+mistakes = {
+    None: {},
+    "gravity sign": {},
+    "gravity in the start frame": {},
+    "rotation first": {},
+    "extrinsic inverted": {"R_li": R_LI.T},
+    "IMU clock 5 ms late": {"shift": 0.005},
+}
 print(f"{'mistake':28s} {'rest':>9s} {'gtsam':>9s} {'2nd difference':>15s} {'L1':>9s}")
 for m, kw in mistakes.items():
-    sh = kw.get("shift", 0.0); pm = m if m in ("gravity sign", "gravity in the start frame", "rotation first") else None
-    r = (test_rest(pm), test_gtsam(pm, sh), np.median(second_diff(shift=sh, mistake=pm)), l1(sh, R_li=kw.get("R_li", R_LI)))
-    flag = ["FAIL" if r[0] > 1e-9 else "pass", "FAIL" if r[1] > 1e-9 else "pass", "FAIL" if r[2] > crit else "pass", "FAIL" if r[3] > 0.1 else "pass"]
-    print(f"{str(m):28s} {flag[0]:>9s} {flag[1]:>9s} {flag[2]:>15s} {flag[3]:>9s}   "
-          f"({r[0]:.1e} m, {r[1]:.1e} m, {r[2] * 1e3:.2f} mm, {r[3]:.3f} deg)")
+    sh = kw.get("shift", 0.0)
+    pm = (
+        m
+        if m in ("gravity sign", "gravity in the start frame", "rotation first")
+        else None
+    )
+    r = (
+        test_rest(pm),
+        test_gtsam(pm, sh),
+        np.median(second_diff(shift=sh, mistake=pm)),
+        l1(sh, R_li=kw.get("R_li", R_LI)),
+    )
+    flag = [
+        "FAIL" if r[0] > 1e-9 else "pass",
+        "FAIL" if r[1] > 1e-9 else "pass",
+        "FAIL" if r[2] > crit else "pass",
+        "FAIL" if r[3] > 0.1 else "pass",
+    ]
+    print(
+        f"{str(m):28s} {flag[0]:>9s} {flag[1]:>9s} {flag[2]:>15s} {flag[3]:>9s}   "
+        f"({r[0]:.1e} m, {r[1]:.1e} m, {r[2] * 1e3:.2f} mm, {r[3]:.3f} deg)"
+    )
 ```
 1. The second-difference test's criterion: twice the prediction of the previous section for Chapter 8's accelerometer bias
 
@@ -316,27 +456,40 @@ The estimator trusts two calibrations it cannot see: the offset between the IMU 
 
 ```{python}
 ref = (ts, T)
-idx15 = list(range(ok[0] + 1000, ok[0] + 1150))                          # the hands-on page's 15 s
+# the hands-on page's 15 s
+idx15 = list(range(ok[0] + 1000, ok[0] + 1150))
 
 def lio_15s(imu):
     keep = []
     tl, Xl = L.run("lio", idx15, sw, imu, log=lambda *x, **y: None, keep=keep)
     return O.score(tl, O.to_base(Xl), ref)["ate_m"], L.sharpness(keep)["median_mm"]
 
-print(f"scale: {np.degrees(np.median(np.linalg.norm(w, axis=1))) * 0.005:.2f} deg turned in 5 ms at the median rate "
-      f"(LiDAR pose factor sigma {np.degrees(L.SIG_POSE[0]):.1f} deg); 1 deg of tilt puts {9.81 * np.sin(np.radians(1)):.2f} m/s^2 "
-      f"of gravity into the horizontal; Chapter 8's fitted rotation is {ch8['X1']['angle_deg']:.2f} deg from the calibration")
+print(
+    f"scale: {np.degrees(np.median(np.linalg.norm(w, axis=1))) * 0.005:.2f} deg turned"
+    " in 5 ms at the median rate (LiDAR pose factor sigma"
+    f" {np.degrees(L.SIG_POSE[0]):.1f} deg); 1 deg of tilt puts"
+    f" {9.81 * np.sin(np.radians(1)):.2f} m/s^2 of gravity into the horizontal; Chapter"
+    f" 8's fitted rotation is {ch8['X1']['angle_deg']:.2f} deg from the calibration"
+)
 sysres = {}
-Rx, Rz = Rotation.from_euler("x", 1, degrees=True).as_matrix(), Rotation.from_euler("z", 1, degrees=True).as_matrix()
-for name, imu in (("as calibrated", (t, a, w)),
-                  ("IMU clock +5 ms", (t + 0.005, a, w)), ("IMU clock +20 ms", (t + 0.020, a, w)),
-                  ("IMU clock -20 ms", (t - 0.020, a, w)),
-                  ("extrinsic 1 deg about IMU x", (t, a @ Rx.T, w @ Rx.T)),        # <1>
-                  ("extrinsic 1 deg about IMU z", (t, a @ Rz.T, w @ Rz.T))):
+Rx, Rz = (
+    Rotation.from_euler("x", 1, degrees=True).as_matrix(),
+    Rotation.from_euler("z", 1, degrees=True).as_matrix(),
+)
+for name, imu in (
+    ("as calibrated", (t, a, w)),
+    ("IMU clock +5 ms", (t + 0.005, a, w)),
+    ("IMU clock +20 ms", (t + 0.020, a, w)),
+    ("IMU clock -20 ms", (t - 0.020, a, w)),
+    ("extrinsic 1 deg about IMU x", (t, a @ Rx.T, w @ Rx.T)),  # <1>
+    ("extrinsic 1 deg about IMU z", (t, a @ Rz.T, w @ Rz.T)),
+):
     sysres[name] = lio_15s(imu)
     d_ = np.subtract(sysres[name], sysres["as calibrated"])
-    print(f"{name:30s} ATE {sysres[name][0] * 100:5.2f} cm   map thickness {sysres[name][1]:5.1f} mm   "
-          f"change {d_[0] * 100:+5.2f} cm, {d_[1]:+5.1f} mm")
+    print(
+        f"{name:30s} ATE {sysres[name][0] * 100:5.2f} cm   map thickness"
+        f" {sysres[name][1]:5.1f} mm   change {d_[0] * 100:+5.2f} cm, {d_[1]:+5.1f} mm"
+    )
 ```
 1. Turning every measurement by $R_e$ is the same as using an extrinsic that is wrong by $R_e$
 
@@ -345,10 +498,17 @@ The clock predictions held. A 5 ms offset is invisible in ATE and adds 1.6 mm of
 The extrinsic prediction failed on the map: 1° about $x$ adds 4.9 mm of thickness, against a predicted bound of 1 mm, and 0.9 cm of ATE, just inside its bound. The same error about $z$ does nothing measurable. The cause was tested with a rule written before the run: turn only the gyroscope, then only the accelerometer; the path whose run alone reproduces at least 80 % of the 4.9 mm is supported, and if neither reaches 50 % the result is undecided.
 
 ```{python}
-for name, imu in (("gyroscope only turned", (t, a, w @ Rx.T)), ("accelerometer only turned", (t, a @ Rx.T, w))):
+for name, imu in (
+    ("gyroscope only turned", (t, a, w @ Rx.T)),
+    ("accelerometer only turned", (t, a @ Rx.T, w)),
+):
     sysres[name] = lio_15s(imu)
-    print(f"{name:30s} ATE {sysres[name][0] * 100:5.2f} cm   map thickness {sysres[name][1]:5.1f} mm")
-base_th = sysres["as calibrated"][1]; full = sysres["extrinsic 1 deg about IMU x"][1] - base_th
+    print(
+        f"{name:30s} ATE {sysres[name][0] * 100:5.2f} cm   map thickness"
+        f" {sysres[name][1]:5.1f} mm"
+    )
+base_th = sysres["as calibrated"][1]
+full = sysres["extrinsic 1 deg about IMU x"][1] - base_th
 for name in ("gyroscope only turned", "accelerometer only turned"):
     print(f"{name}: {(sysres[name][1] - base_th) / full:.0%} of the thickness increase")
 ```
@@ -362,11 +522,12 @@ Chapter 8 fitted the rotation between gyroscope and reference and found it 0.91�
 The LiDAR goes blind in a featureless corridor, against a single wall, or when the sensor faces the sky. The IMU then integrates alone, starting from the graph's last estimate of velocity and biases, not from Chapter 8's start (velocity differentiated from the reference, biases averaged over the walk). The experiment drops the sweeps of a gap of 1 to 10 s from the same stretch of the walk, after 10 s of normal running, lets the lab's estimator integrate across it, and asks two things: how far the IMU's prediction across the gap is from the reference's motion, and whether the registration recovers, judged by the motion from the last sweep before the gap to 1 s after it (recovered if within 5 cm). Prediction, written before the run: prediction error 1 to 5 cm after 1 s, 3 to 15 cm after 2 s, 0.2 to 0.6 m after 5 s and 1 to 3 m after 10 s; recovery for gaps up to 2 s, none after 10 s, 5 s not predicted.
 
 ```{python}
-base = list(range(ok[0] + 1000, ok[0] + 1250))                           # 25 s; the gap starts after sweep 100
+# 25 s; the gap starts after sweep 100
+base = list(range(ok[0] + 1000, ok[0] + 1250))
 t_before = float(np.median(O.sweep_points(sw[base[99]])[1]))
 rec, _predict = [], L.LIO.predict
 
-def predict_and_record(self, imu, t1, t_end):                            # <1>
+def predict_and_record(self, imu, t1, t_end):  # <1>
     out = _predict(self, imu, t1, t_end)
     rec.append((self.t, self.nav.pose().matrix(), t1, out[1].pose().matrix()))
     return out
@@ -379,16 +540,23 @@ print(f"registration's correspondence radius (Chapter 28's MAXD): {O.MAXD} m")
 L.LIO.predict = predict_and_record
 try:
     for gap in (0, 1, 2, 5, 10):
-        idx = base[:100] + base[100 + 10 * gap:]; rec.clear()
+        idx = base[:100] + base[100 + 10 * gap :]
+        rec.clear()
         tl, Xl = L.run("lio", idx, sw, (t, a, w), log=lambda *x, **y: None)
         ta, Xa, tb, Xb = next(r for r in rec if abs(r[0] - t_before) < 1e-6)
         Rr = SP.interp(ts, T, [ta, tb]) @ SP.T_BASE_LIDAR
-        pred = rel_err(np.linalg.inv(Xa) @ Xb, np.linalg.inv(Rr[0]) @ Rr[1])          # <2>
-        k = int(np.searchsorted(tl, tb - 1e-6)); k2 = min(k + 10, len(tl) - 1)
+        pred = rel_err(np.linalg.inv(Xa) @ Xb, np.linalg.inv(Rr[0]) @ Rr[1])  # <2>
+        k = int(np.searchsorted(tl, tb - 1e-6))
+        k2 = min(k + 10, len(tl) - 1)
         Rr = SP.interp(ts, T, [tl[k - 1], tl[k2]]) @ SP.T_BASE_LIDAR
-        after = rel_err(np.linalg.inv(Xl[k - 1]) @ Xl[k2], np.linalg.inv(Rr[0]) @ Rr[1])  # <3>
-        print(f"gap {gap:2d} s: IMU prediction across the gap off by {pred[0] * 100:6.1f} cm, {pred[1]:5.2f} deg; "
-              f"1 s after the gap, registered: {after[0] * 100:6.1f} cm, {after[1]:5.2f} deg")
+        after = rel_err(
+            np.linalg.inv(Xl[k - 1]) @ Xl[k2], np.linalg.inv(Rr[0]) @ Rr[1]
+        )  # <3>
+        print(
+            f"gap {gap:2d} s: IMU prediction across the gap off by {pred[0] * 100:6.1f}"
+            f" cm, {pred[1]:5.2f} deg; 1 s after the gap, registered:"
+            f" {after[0] * 100:6.1f} cm, {after[1]:5.2f} deg"
+        )
 finally:
     L.LIO.predict = _predict
 ```
@@ -407,33 +575,52 @@ Section 29.6 states that the IMU removed the jumps that wrecked Chapter 28's odo
 The checks of this page as the tests a repository would keep. Each has an answer that does not come from the code under test: byte-level accounting of the stream, physics, a closed form, a re-integration, a second implementation, and the reference trajectory through an independent sensor chain.
 
 ```{python}
-def test_imu_stream():                                                   # accounting
+def test_imu_stream():  # accounting
     d = np.diff(t)
-    assert (d > 0).all() and abs(1 / np.median(d) - 400) < 1 and d.max() < 2 * np.median(d)
+    assert (
+        (d > 0).all() and abs(1 / np.median(d) - 400) < 1 and d.max() < 2 * np.median(d)
+    )
 
-def test_still_sensor_does_not_move():                                   # physics
+def test_still_sensor_does_not_move():  # physics
     assert test_rest(None) < 1e-9
 
-def test_constant_inputs_by_hand():                                      # closed form
-    n, T_ = 40, 0.1; wc = np.array([0.3, -0.2, 0.5]); fc = np.array([0.4, 0.1, -0.2])
+def test_constant_inputs_by_hand():  # closed form
+    n, T_ = 40, 0.1
+    wc = np.array([0.3, -0.2, 0.5])
+    fc = np.array([0.4, 0.1, -0.2])
     R, v, p, _ = preint(np.tile(fc, (n, 1)), np.zeros((n, 3)), np.full(n, T_ / n))
-    assert np.allclose(v, fc * T_, atol=1e-12) and np.allclose(p, 0.5 * fc * T_**2, atol=1e-12)
+    assert np.allclose(v, fc * T_, atol=1e-12) and np.allclose(
+        p, 0.5 * fc * T_**2, atol=1e-12
+    )
     R, _, _, _ = preint(np.zeros((n, 3)), np.tile(wc, (n, 1)), np.full(n, T_ / n))
     assert np.abs(R - Exp(wc * T_)).max() < 1e-12
 
-def test_bias_jacobians_by_differences():                                # re-integration
+# re-integration
+def test_bias_jacobians_by_differences():
     assert max(worst.values()) < 1e-5
 
-def test_world_prediction_matches_gtsam():                               # a second implementation
+# a second implementation
+def test_world_prediction_matches_gtsam():
     assert test_gtsam(None, 0.0) < 1e-9
 
-def test_gyro_clock_against_reference():                                 # the reference, an independent sensor chain
+# the reference, an independent sensor chain
+def test_gyro_clock_against_reference():
     assert abs(shifts[int(np.argmin(scan[False]))]) <= 0.001 and min(scan[False]) < 0.1
 
-print(f"L1 with the extrinsic as calibrated {l1():.4f} deg, turned 1 deg about IMU x {l1(R_li=R_LI @ Rx):.4f} deg")   # <1>
-for test in (test_imu_stream, test_still_sensor_does_not_move, test_constant_inputs_by_hand,
-             test_bias_jacobians_by_differences, test_world_prediction_matches_gtsam, test_gyro_clock_against_reference):
-    test(); print("passed:", test.__name__)
+print(
+    f"L1 with the extrinsic as calibrated {l1():.4f} deg, turned 1 deg about IMU x"
+    f" {l1(R_li=R_LI @ Rx):.4f} deg"
+)  # <1>
+for test in (
+    test_imu_stream,
+    test_still_sensor_does_not_move,
+    test_constant_inputs_by_hand,
+    test_bias_jacobians_by_differences,
+    test_world_prediction_matches_gtsam,
+    test_gyro_clock_against_reference,
+):
+    test()
+    print("passed:", test.__name__)
 ```
 1. Not a test: the size of L1's response to the extrinsic tilt of the previous section. Prediction, written before it first ran: less than 0.01°
 
@@ -441,22 +628,29 @@ Together they see every mistake of the table above. The still sensor and the com
 
 ## Your turn: is the extrinsic rotation right? {#ch29-eng-yourturn}
 
-The extrinsic rotation $R_{LI}$ maps a rotation vector seen by the gyroscope into the LiDAR frame: over the same interval, $\boldsymbol\phi_L = R_{LI}\,\boldsymbol\phi_I$. Given many pairs, $R_{LI}$ is the rotation that best maps one set of vectors onto the other, a problem with a closed-form solution by SVD (Kabsch 1976). Use Chapter 28's LiDAR-only odometry, which reads no IMU, over its first 240 s, before its jumps. Fill the gaps, fit the rotation, and compare it with the calibration.
+The extrinsic rotation $R_{LI}$ maps a rotation vector seen by the gyroscope into the LiDAR frame: over the same interval, $\boldsymbol\phi_L = R_{LI}\,\boldsymbol\phi_I$. Given many pairs, $R_{LI}$ is the rotation that best maps one set of vectors onto the other, a problem with a closed-form solution [@kabsch1976solution], here by SVD as in @arun1987least. Use Chapter 28's LiDAR-only odometry, which reads no IMU, over its first 240 s, before its jumps. Fill the gaps, fit the rotation, and compare it with the calibration.
 
 Predict first: will the fit come within 0.5° of the calibration? Chapter 8's fit against the reference trajectory came 0.91° away. And which axis of the rotation will be worst determined, given that a walker mostly turns about the vertical?
 
 ```python
-tc, Tc = SP.tum("results/ch28/full/cv-tum.txt")             # LiDAR-only odometry, base frame
-XL = Tc @ SP.T_BASE_LIDAR; first = tc < tc[0] + 240           # its good first 240 s
+# LiDAR-only odometry, base frame
+tc, Tc = SP.tum("results/ch28/full/cv-tum.txt")
+XL = Tc @ SP.T_BASE_LIDAR
+first = tc < tc[0] + 240  # its good first 240 s
 A_, B_ = [], []
 for i in np.nonzero(first)[0][:-1]:
-    RL = ...                                                  # gap 1: the LiDAR's rotation from sweep i to i+1
+    # gap 1: the LiDAR's rotation from sweep i to i+1
+    RL = ...
     _, _, gy, dt_ = L.samples(t, a, w, tc[i], tc[i + 1])
-    RI = gyro_rot(gy, dt_)                                    # the gyroscope's, in the IMU frame
-    A_.append(Log(RL)); B_.append(Log(RI))
+    # the gyroscope's, in the IMU frame
+    RI = gyro_rot(gy, dt_)
+    A_.append(Log(RL))
+    B_.append(Log(RI))
 A_, B_ = np.array(A_), np.array(B_)
-U, S, Vt = np.linalg.svd(...)                                 # gap 2: the 3 x 3 matrix whose SVD gives R with A = R B
-R_fit = ...                                                   # gap 3: from U and Vt, with det(R_fit) = +1
+# gap 2: the 3 x 3 matrix whose SVD gives R with A = R B
+U, S, Vt = np.linalg.svd(...)
+# gap 3: from U and Vt, with det(R_fit) = +1
+R_fit = ...
 print(f"fitted vs calibration: {angle(R_fit.T @ R_LI):.2f} deg")
 ```
 
@@ -464,7 +658,8 @@ print(f"fitted vs calibration: {angle(R_fit.T @ R_LI):.2f} deg")
 ## Solution and its output
 
 ```{python}
-def fit_rotation(A_, B_):                                                # Kabsch (1976): A = R B in least squares
+# Kabsch (1976): A = R B in least squares
+def fit_rotation(A_, B_):
     U, S, Vt = np.linalg.svd(A_.T @ B_)
     D = np.diag([1, 1, np.sign(np.linalg.det(U @ Vt))])
     return U @ D @ Vt
@@ -472,30 +667,54 @@ def fit_rotation(A_, B_):                                                # Kabsc
 def rotation_pairs(tk, XL):
     A_, B_ = [], []
     for i in range(len(tk) - 1):
-        if not np.isfinite(XL[i:i + 2]).all():
+        if not np.isfinite(XL[i : i + 2]).all():
             continue
         _, _, gy, dt_ = L.samples(t, a, w, tk[i], tk[i + 1])
-        A_.append(Log((np.linalg.inv(XL[i]) @ XL[i + 1])[:3, :3])); B_.append(Log(gyro_rot(gy, dt_)))
+        A_.append(Log((np.linalg.inv(XL[i]) @ XL[i + 1])[:3, :3]))
+        B_.append(Log(gyro_rot(gy, dt_)))
     return np.array(A_), np.array(B_)
 
 tc, Tc = SP.tum("results/ch28/full/cv-tum.txt")
 first = tc < tc[0] + 240
 A_cv, B_cv = rotation_pairs(tc[first], (Tc @ SP.T_BASE_LIDAR)[first])
-tk = np.asarray(sw.t); tk = tk[(tk >= ts[0]) & (tk < tc[0] + 240)]
-A_rf, B_rf = rotation_pairs(tk, SP.interp(ts, T, tk) @ SP.T_BASE_LIDAR)        # the reference, for comparison only
-for name, (A_, B_) in (("LiDAR-only odometry", (A_cv, B_cv)), ("reference", (A_rf, B_rf))):
+tk = np.asarray(sw.t)
+tk = tk[(tk >= ts[0]) & (tk < tc[0] + 240)]
+# the reference, for comparison only
+A_rf, B_rf = rotation_pairs(tk, SP.interp(ts, T, tk) @ SP.T_BASE_LIDAR)
+for name, (A_, B_) in (
+    ("LiDAR-only odometry", (A_cv, B_cv)),
+    ("reference", (A_rf, B_rf)),
+):
     R_fit = fit_rotation(A_, B_)
     d_ = Rotation.from_matrix(R_LI.T @ R_fit).as_rotvec()
-    print(f"{name:20s} {len(A_):,} pairs: fitted vs calibration {angle(R_LI.T @ R_fit):.2f} deg, "
-          f"as a rotation vector in the IMU frame {np.round(np.degrees(d_), 2)} deg")
-ev = np.linalg.eigvalsh(B_rf.T @ B_rf); axes = np.linalg.eigh(B_rf.T @ B_rf)[1]
-print("spread of the gyroscope's rotation vectors along their principal axes (deg):", np.round(np.degrees(np.sqrt(ev / len(B_rf))), 3))
+    print(
+        f"{name:20s} {len(A_):,} pairs: fitted vs calibration"
+        f" {angle(R_LI.T @ R_fit):.2f} deg, as a rotation vector in the IMU frame"
+        f" {np.round(np.degrees(d_), 2)} deg"
+    )
+ev = np.linalg.eigvalsh(B_rf.T @ B_rf)
+axes = np.linalg.eigh(B_rf.T @ B_rf)[1]
+print(
+    "spread of the gyroscope's rotation vectors along their principal axes (deg):",
+    np.round(np.degrees(np.sqrt(ev / len(B_rf))), 3),
+)
 print("IMU-frame z component of each principal axis:", np.round(np.abs(axes[2]), 2))
-blocks = np.array_split(np.arange(len(A_rf)), 24); brng = np.random.default_rng(29); zs = []      # <1>
+blocks = np.array_split(np.arange(len(A_rf)), 24)
+brng = np.random.default_rng(29)
+zs = []  # <1>
 for _ in range(200):
     pick = np.concatenate([blocks[j] for j in brng.integers(0, 24, 24)])
-    zs.append(np.degrees(Rotation.from_matrix(R_LI.T @ fit_rotation(A_rf[pick], B_rf[pick])).as_rotvec()))
-print("reference fit, block-bootstrap standard error per axis (deg):", np.round(np.std(zs, axis=0), 3))
+    zs.append(
+        np.degrees(
+            Rotation.from_matrix(
+                R_LI.T @ fit_rotation(A_rf[pick], B_rf[pick])
+            ).as_rotvec()
+        )
+    )
+print(
+    "reference fit, block-bootstrap standard error per axis (deg):",
+    np.round(np.std(zs, axis=0), 3),
+)
 ```
 1. 24 blocks of 10 s, resampled with replacement 200 times: the spread of the fit when the walk's stretches are reweighted
 
@@ -507,7 +726,3 @@ So two rotation sources, LiDAR-only odometry and the reference trajectory, agree
 
 :::
 
-## References for this page
-
-- Furgale, P., Rehder, J. and Siegwart, R. (2013). Unified temporal and spatial calibration for multi-sensor systems. *IEEE/RSJ International Conference on Intelligent Robots and Systems*, 1280–1286. doi:10.1109/IROS.2013.6696514
-- Kabsch, W. (1976). A solution for the best rotation to relate two sets of vectors. *Acta Crystallographica Section A* 32(5), 922–923. doi:10.1107/S0567739476001873

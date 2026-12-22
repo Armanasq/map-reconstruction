@@ -9,6 +9,11 @@ R3 every image loads, and no picture with a transparent background is dark on th
 R4 nothing makes the page scroll sideways
 R5 no script error
 R7 a table that starts narrow and widens later (a late font does that) can still be reached by keyboard
+G1 the article, the links at the page end and the footer have the same left and right edges, inside the window (320 to 2560 px)
+G2 the navigator starts its words on at most three edges, and shows the current page
+G3 code fits its box on a laptop: no line hides more than two characters
+G4 no markup of the source is printed as text ({.class}, :::, [@key])
+G5 the search opened on a phone or tablet lies inside the window
 R6 with --axe: no WCAG 2.2 A or AA violation that axe-core can find
 Exit status 1 if any check fails.
 """
@@ -68,6 +73,31 @@ WIDEN = """async () => { document.querySelectorAll('#narrow').forEach(e => e.rem
   return [...document.querySelectorAll('main table')].filter(x => x.scrollWidth > x.clientWidth + 1 && !x.hasAttribute('tabindex')).map(x => ['R7', 'a scrolling table without a tab stop']) }"""
 
 
+FRAME = r"""() => {
+  const out = [], vis = e => e && e.getClientRects().length && getComputedStyle(e).visibility !== 'hidden', W = document.documentElement.clientWidth;
+  const m = document.querySelector('main.content'), box = e => { const r = e.getBoundingClientRect(); return [Math.round(r.left), Math.round(r.right)]; };
+  if (!m || !document.getElementById('cn')) return out;
+  const s = getComputedStyle(m), a = [Math.round(m.getBoundingClientRect().left + parseFloat(s.paddingLeft)), Math.round(m.getBoundingClientRect().right - parseFloat(s.paddingRight))];
+  if (a[0] < 12 || a[1] > W - 12) out.push(['G1', `article ${a} touches the window (${W})`]);
+  for (const [n, q] of [['page links', '.page-navigation'], ['footer', '.nav-footer']]) { const e = document.querySelector(q); if (!vis(e)) continue; const b = box(e);
+    if (Math.abs(b[0] - a[0]) > 1 || Math.abs(b[1] - a[1]) > 1) out.push(['G1', `${n} ${b}, article ${a}, window ${W}`]); }
+  const nav = document.getElementById('cn');
+  if (vis(nav) && getComputedStyle(nav).position === 'fixed' && W >= 1180) {
+    const edges = new Set(), n = nav.getBoundingClientRect();
+    nav.querySelectorAll('a, summary, p').forEach(e => { if (!vis(e) || e.closest('#TOC ul ul')) return; const w = document.createTreeWalker(e, NodeFilter.SHOW_TEXT); let x;
+      while (x = w.nextNode()) if (x.data.trim() && !x.parentElement.closest('.visually-hidden, .cn-prog, .cn-n')) { const g = document.createRange(); g.selectNodeContents(x); const q = g.getClientRects()[0]; if (q) edges.add(Math.round((q.left - n.left) / 2)); break; } });
+    const list = [...edges].sort((x, y) => x - y).filter((x, i, l) => !i || x - l[i - 1] > 1); if (list.length > 3) out.push(['G2', `words start on ${list.length} edges: ${list.map(x => 2 * x)}`]);
+    const c = nav.querySelector('[aria-current]'); if (c && vis(c)) { const q = c.getBoundingClientRect(); if (q.top < n.top - 1 || q.bottom > n.bottom + 1) out.push(['G2', 'the current page is outside the navigator']); }
+  }
+  if (W >= 1300) m.querySelectorAll('pre.sourceCode').forEach(p => { const h = p.scrollWidth - p.clientWidth; if (h > 16) out.push(['G3', `${h} px hidden: ${p.textContent.split('\\n').sort((x, y) => y.length - x.length)[0].trim().slice(0, 80)}`]); });
+  const w = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT); let x;
+  while (x = w.nextNode()) { const e = x.parentElement; if (e.closest('pre, code, script, style, textarea, svg, .bench, mjx-container, noscript')) continue; const k = x.data.match(/\{\.[a-z][\w-]*\}|^:::+|\[-?@\w+|\{#[a-z]+-/); if (k) out.push(['G4', k[0] + ' in: ' + x.data.trim().slice(0, 80)]); }
+  return out;
+}""".replace("\\\\", "\\")
+SEARCH = """() => { const e = document.querySelector('.aa-DetachedContainer'), q = document.querySelector('.aa-DetachedContainer .aa-Panel'); if (!e) return [['G5', 'the search did not open']];
+  return [e, q].filter(Boolean).map(x => [x.className, x.getBoundingClientRect()]).filter(([n, r]) => r.left < -1 || r.right > innerWidth + 1).map(([n, r]) => ['G5', `${n.split(' ')[0]} from ${Math.round(r.left)} to ${Math.round(r.right)} in ${innerWidth} px`]); }"""
+
+
 def look(job):
     base, pages, axe = job
     from playwright.sync_api import sync_playwright
@@ -84,16 +114,29 @@ def look(job):
                     pg.goto(f"{base}/{u}", wait_until="load", timeout=60000); pg.wait_for_timeout(250)
                     if not pg.evaluate("t => document.body.classList.contains('quarto-' + t)", theme):
                         found.append((u, tag, "R0", "theme did not apply")) if pg.query_selector("main") else None
-                    found += [(u, tag, *x) for x in pg.evaluate(LOOK)]
+                    found += [(u, tag, *x) for x in pg.evaluate(LOOK) + pg.evaluate(FRAME)]
                     if axe:
                         pg.evaluate(axe); found += [(u, tag, *x) for x in pg.evaluate(AXE)]
                 except Exception as e:
                     found.append((u, tag, "R0", repr(e)[:200]))
+                if (theme, w) == ("light", 1366):
+                    for wide in (320, 768, 1199, 1201, 1280, 1920, 2560):
+                        pg.set_viewport_size({"width": wide, "height": 900}); pg.wait_for_timeout(60)
+                        found += [(u, f"light/{wide}", *x) for x in pg.evaluate(FRAME) if x[0] in ("G1", "G2")]
                 found += [(u, tag, "R5", x) for x in errs]; pg.close()
             cx.close()
         cx = b.new_context(viewport={"width": 390, "height": 844}); cx.add_init_script(NARROW)
         for u in [x for x in pages if x.startswith(("toc/", "08-")) or "the-lab" in x]:                    # the pages with the widest tables
             pg = cx.new_page(); pg.goto(f"{base}/{u}", wait_until="load", timeout=60000); found += [(u, "light/390", *x) for x in pg.evaluate(WIDEN)]; pg.close()
+        for u in [x for x in pages if x.startswith("18-") and "/18-03" in x]:
+            for wide in (320, 390, 768, 1000):
+                pg = cx.new_page(); pg.set_viewport_size({"width": wide, "height": 800}); pg.goto(f"{base}/{u}", wait_until="networkidle", timeout=60000)
+                try:
+                    pg.click(".aa-DetachedSearchButton", timeout=5000); pg.keyboard.type("truncation"); pg.wait_for_selector(".aa-Panel .aa-Item, .aa-DetachedContainer .aa-Item", timeout=20000); pg.wait_for_timeout(300)
+                    found += [(u, f"light/{wide}", *x) for x in pg.evaluate(SEARCH)]
+                except Exception as e:
+                    found.append((u, f"light/{wide}", "G5", repr(e)[:160]))
+                pg.close()
         b.close()
     return found
 
@@ -121,7 +164,8 @@ if __name__ == "__main__":
     if o.json:
         Path(o.json).write_text(json.dumps(found, indent=0))
     print(f"{len(pages)} pages, {len(VIEWS)} views each")
-    for r, what in [("R0", "page and theme load"), ("R1", "drawings are styled"), ("R2", "drawing contrast"), ("R3", "images"), ("R4", "no sideways scroll"), ("R5", "no script error"), ("R7", "late widening")] + ([("R6", "axe-core")] if axe else []):
+    for r, what in [("R0", "page and theme load"), ("R1", "drawings are styled"), ("R2", "drawing contrast"), ("R3", "images"), ("R4", "no sideways scroll"), ("R5", "no script error"), ("R7", "late widening"),
+                    ("G1", "one frame"), ("G2", "navigator edges"), ("G3", "code fits"), ("G4", "no source markup"), ("G5", "search on small screens")] + ([("R6", "axe-core")] if axe else []):
         f = [x for x in found if x[2] == r]; print(r, "FAIL" if f else "PASS", what, f"{len(f)} on {len({x[0] for x in f})} pages" if f else "")
         for x in sorted(set((x[0], x[1], x[3]) for x in f))[:12]: print("   ", *x)
     sys.exit(bool(found))

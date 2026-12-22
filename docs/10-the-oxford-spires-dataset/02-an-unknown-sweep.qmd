@@ -22,11 +22,11 @@ The method is always the same, and it is worth more than the answers:
 <link rel="stylesheet" href="../assets/bench/bench.css"><script src="../assets/bench/bench.js" defer></script>
 ```
 
-The sweep is number 3,000 of Keble College 04 from the Oxford Spires dataset (Tao et al. 2025), shared under its licence, CC BY-NC-SA 4.0.
+The sweep is number 3,000 of Keble College 04 from the Oxford Spires dataset [@tao2025oxford], shared under its licence, CC BY-NC-SA 4.0 [@spires-tools].
 
 ## The question one cloud cannot answer {#ch10-mirror}
 
-Swap left and right in the whole table. The ground stays below, distances stay the same, the walls stay straight. A mirrored cloud looks as good as a real one, and such mistakes are common: a sign flipped in a driver, a left-handed convention, two columns exchanged. Nothing in a single sweep gives it away.
+Swap left and right in the whole table. The ground stays below, distances stay the same, the walls stay straight. A mirrored cloud looks as good as a real one, and such a mistake is easy to make: a sign flipped in a driver, a left-handed convention, two columns exchanged. Nothing in a single sweep gives it away.
 
 A second sensor does. The recording also holds a gyroscope, which knows about turning and nothing about walls. When the sensor turns left, everything it sees must move to the right by the same angle. In a mirrored cloud it would move to the left.
 
@@ -44,24 +44,31 @@ How far did the view turn between two sweeps half a second apart? Take the laser
 from recon3d import spires as SP
 
 def skyline(sweep, lasers=range(28, 37)):
-    """Horizontal distance by direction, one row of 600 per laser; NaN where nothing came back."""
+    """Horizontal distance by direction, one row of 600 per laser; NaN where nothing
+    came back."""
     away = np.hypot(sweep["x"], sweep["y"]).astype(float)
-    where = (np.degrees(np.arctan2(sweep["y"], sweep["x"])) % 360 / 0.6).astype(int) % 600      # <1>
+    where = (np.degrees(np.arctan2(sweep["y"], sweep["x"])) % 360 / 0.6).astype(
+        int
+    ) % 600  # <1>
     out = np.full((len(lasers), 600), np.nan)
     for row, k in enumerate(lasers):
-        m = (sweep["ring"] == k) & (away > 1); out[row, where[m]] = away[m]
+        m = (sweep["ring"] == k) & (away > 1)
+        out[row, where[m]] = away[m]
     return out
 
 def view_turned(before, after, most=100):
     steps = np.arange(-most, most + 1)
-    misfit = [np.nanmedian(np.abs(np.roll(before, s, axis=1) - after)) for s in steps]          # <2>
+    misfit = [
+        np.nanmedian(np.abs(np.roll(before, s, axis=1) - after)) for s in steps
+    ]  # <2>
     return 0.6 * steps[np.argmin(misfit)]
 
 # a view we turn ourselves, by +12 degrees
-sweeps = SP.Sweeps("kb04"); test = skyline(sweeps[3000])
+sweeps = SP.Sweeps("kb04")
+test = skyline(sweeps[3000])
 print("turned by 12.0, found", view_turned(test, np.roll(test, 20, axis=1)))
 ```
-1. The laser head fires every 0.6°, so 600 cells fit one turn. `% 600` catches the one direction that rounds up to a full circle
+1. The laser head fires every 0.6° [@hesai2024qt64, sec. 1.4], so 600 cells fit one turn. `% 600` catches the one direction that rounds up to a full circle
 2. The median, not the mean: people walk through, and edges jump by metres. Half of the directions may be wrong before it moves
 
 Now 60 places along the walk, and the gyroscope's answer for the same half second. Its axes are not the LiDAR's. The calibration file says how they are related, and here we need only its third row, the turning about the vertical:
@@ -74,18 +81,37 @@ to_lidar = (np.linalg.inv(SP.T_BASE_LIDAR) @ SP.T_BASE_IMU)[:3, :3]
 print("IMU axes seen from the LiDAR:\n", to_lidar.round(2))
 
 fig, ax = plt.subplots(figsize=(5.2, 4.4))
-for key, colour, mark in (("kb04", "#257de0", "o"), ("kb03", "#d9541e", "x"), ("oq01", "#4a4741", "+")):
-    sweeps = SP.Sweeps(key); t, _, rate = SP.imu(key); about_up = rate @ to_lidar[2]; pairs = []
+for key, colour, mark in (
+    ("kb04", "#257de0", "o"),
+    ("kb03", "#d9541e", "x"),
+    ("oq01", "#4a4741", "+"),
+):
+    sweeps = SP.Sweeps(key)
+    t, _, rate = SP.imu(key)
+    about_up = rate @ to_lidar[2]
+    pairs = []
     for i in np.linspace(100, len(sweeps) - 100, 60).astype(int):
-        a, b = sweeps[i], sweeps[i + 5]; ta, tb = np.median(a["timestamp"]), np.median(b["timestamp"])
+        a, b = sweeps[i], sweeps[i + 5]
+        ta, tb = np.median(a["timestamp"]), np.median(b["timestamp"])
         sensor = np.degrees(about_up[(t >= ta) & (t < tb)].mean() * (tb - ta))
         pairs.append((sensor, view_turned(skyline(a), skyline(b))))
-    pairs = np.array(pairs); turning = np.abs(pairs[:, 0]) > 3
+    pairs = np.array(pairs)
+    turning = np.abs(pairs[:, 0]) > 3
     slope = np.polyfit(*pairs[turning].T, 1)[0]
-    print(f"{key}: {turning.sum()} of 60 places with a turn above 3 deg, slope {slope:+.3f}, correlation {np.corrcoef(pairs[turning].T)[0, 1]:+.3f}")
+    print(
+        f"{key}: {turning.sum()} of 60 places with a turn above 3 deg, slope"
+        f" {slope:+.3f}, correlation {np.corrcoef(pairs[turning].T)[0, 1]:+.3f}"
+    )
     ax.plot(*pairs.T, mark, ms=5, color=colour, label=key, mfc="none")
-lim = 45; ax.plot([-lim, lim], [lim, -lim], lw=1, color="#4a4741"); ax.plot([-lim, lim], [-lim, lim], ":", lw=1, color="#4a4741")
-ax.set_xlim(-lim, lim); ax.set_ylim(-lim, lim); ax.set_xlabel("sensor turned (deg, gyroscope)"); ax.set_ylabel("view turned (deg, LiDAR)"); ax.legend(); plt.show()
+lim = 45
+ax.plot([-lim, lim], [lim, -lim], lw=1, color="#4a4741")
+ax.plot([-lim, lim], [-lim, lim], ":", lw=1, color="#4a4741")
+ax.set_xlim(-lim, lim)
+ax.set_ylim(-lim, lim)
+ax.set_xlabel("sensor turned (deg, gyroscope)")
+ax.set_ylabel("view turned (deg, LiDAR)")
+ax.legend()
+plt.show()
 ```
 
 All three recordings lie on the falling line, with slopes of −0.97 to −1.00. The view moves against the sensor, so the cloud is right-handed: with $x$ forward and $z$ up, $y$ points to the left. That also settles the clockwise turning of the head from step 7.
@@ -103,24 +129,60 @@ A calibration file is a list of numbers that nobody can check by reading. Draw i
 inv = np.linalg.inv
 frames = {"base": np.eye(4), "LiDAR": SP.T_BASE_LIDAR, "IMU": SP.T_BASE_IMU}
 for k, T_cam_lidar in enumerate(SP.T_CAM_LIDAR):
-    frames[f"cam{k}"] = SP.T_BASE_LIDAR @ inv(T_cam_lidar)                 # base from LiDAR, times LiDAR from camera
+    # base from LiDAR, times LiDAR from camera
+    frames[f"cam{k}"] = SP.T_BASE_LIDAR @ inv(T_cam_lidar)
 
-compass = lambda v: ("forward" if v[0] > 0.9 else "back" if v[0] < -0.9 else "left" if v[1] > 0.9 else "right" if v[1] < -0.9 else "up" if v[2] > 0.9 else "down" if v[2] < -0.9 else "slanted")
+compass = lambda v: (
+    "forward"
+    if v[0] > 0.9
+    else (
+        "back"
+        if v[0] < -0.9
+        else (
+            "left"
+            if v[1] > 0.9
+            else (
+                "right"
+                if v[1] < -0.9
+                else "up" if v[2] > 0.9 else "down" if v[2] < -0.9 else "slanted"
+            )
+        )
+    )
+)
 for name, T in frames.items():
-    print(f"{name:6s} at {(T[:3, 3] * 100).round(1) + 0.0} cm; x points {compass(T[:3, 0]):8s} y {compass(T[:3, 1]):8s} z {compass(T[:3, 2])}")
+    print(
+        f"{name:6s} at {(T[:3, 3] * 100).round(1) + 0.0} cm; x points"
+        f" {compass(T[:3, 0]):8s} y {compass(T[:3, 1]):8s} z {compass(T[:3, 2])}"
+    )
 
 fig, axes = plt.subplots(1, 2, figsize=(9, 4.4))
-for ax, (h, v), names, flip in ((axes[0], (1, 0), ("left", "forward"), True), (axes[1], (0, 2), ("forward", "up"), False)):
+for ax, (h, v), names, flip in (
+    (axes[0], (1, 0), ("left", "forward"), True),
+    (axes[1], (0, 2), ("forward", "up"), False),
+):
     for name, T in frames.items():
         o = T[:3, 3] * 100
         for c, colour in enumerate(("#d33", "#2a2", "#26c")):
-            tip = o + 3 * T[:3, c]; ax.plot([o[h], tip[h]], [o[v], tip[v]], color=colour, lw=2)
-        shift = {"base": (6, -12), "cam2": (-30, 14), "cam1": (6, 14), "IMU": (-28, -12)}.get(name, (6, 5))
-        ax.plot(o[h], o[v], "o", ms=3, color="#161616"); ax.annotate(name, (o[h], o[v]), xytext=shift, textcoords="offset points", fontsize=8)
-    ax.set_aspect("equal"); ax.set_xlabel(f"{names[0]} (cm)"); ax.set_ylabel(f"{names[1]} (cm)")
+            tip = o + 3 * T[:3, c]
+            ax.plot([o[h], tip[h]], [o[v], tip[v]], color=colour, lw=2)
+        shift = {
+            "base": (6, -12),
+            "cam2": (-30, 14),
+            "cam1": (6, 14),
+            "IMU": (-28, -12),
+        }.get(name, (6, 5))
+        ax.plot(o[h], o[v], "o", ms=3, color="#161616")
+        ax.annotate(
+            name, (o[h], o[v]), xytext=shift, textcoords="offset points", fontsize=8
+        )
+    ax.set_aspect("equal")
+    ax.set_xlabel(f"{names[0]} (cm)")
+    ax.set_ylabel(f"{names[1]} (cm)")
     if flip:
-        ax.invert_xaxis()                                                    # seen from above with forward up, left is on the left
-plt.tight_layout(); plt.show()
+        # seen from above with forward up, left is on the left
+        ax.invert_xaxis()
+plt.tight_layout()
+plt.show()
 ```
 
 Now it can be checked by eye. The LiDAR sits 12.4 cm above the base, and the cameras look forward, left and right from a ring about 11 cm across. A surprise is in the drawing too: the LiDAR's red axis points backwards. Its $x$ axis looks at the person carrying it. A map made without this half turn would be drawn with every sweep facing the wrong way, and [Chapter 4](../04-rotations-and-frames/lab-wrong-frames-in-a-real-map.qmd) shows what that looks like. The IMU's $x$ axis points left. Cameras follow a convention of their own, $x$ right, $y$ down, $z$ along the view.
@@ -133,18 +195,43 @@ An investigation that lives in your head is lost by next week. Write it as a fun
 
 ```{python}
 def check_sweep(sweep):
-    P = np.c_[sweep["x"], sweep["y"], sweep["z"]].astype(float); r = np.linalg.norm(P, axis=1); far = r > 1
-    count, edge = np.histogram(P[far, 2], np.arange(-10, 10, 0.1)); t = sweep["timestamp"] - sweep["timestamp"].min()
-    rising = [np.median(P[sweep["ring"] == k, 2] / r[sweep["ring"] == k]) for k in np.unique(sweep["ring"])]
-    one = sweep["ring"] == 20; order = np.argsort(t[one])
-    speed = np.degrees(np.polyfit(t[one][order], np.unwrap(np.arctan2(P[one, 1], P[one, 0])[order]), 1)[0])
-    return {"64 channels at most": np.unique(sweep["ring"]).size <= 64 and sweep["ring"].max() <= 63, "within 60 m": r.max() <= 60,
-            "ground 1 to 2.5 m below": -2.5 < edge[count.argmax()] < -1, "channels rise": bool(np.all(np.diff(rising) > 0)),
-            "10 turns per second": abs(abs(speed) - 3600) < 72, "lasts 0.1 s": 0.095 < t.max() < 0.105}
+    P = np.c_[sweep["x"], sweep["y"], sweep["z"]].astype(float)
+    r = np.linalg.norm(P, axis=1)
+    far = r > 1
+    count, edge = np.histogram(P[far, 2], np.arange(-10, 10, 0.1))
+    t = sweep["timestamp"] - sweep["timestamp"].min()
+    rising = [
+        np.median(P[sweep["ring"] == k, 2] / r[sweep["ring"] == k])
+        for k in np.unique(sweep["ring"])
+    ]
+    one = sweep["ring"] == 20
+    order = np.argsort(t[one])
+    speed = np.degrees(
+        np.polyfit(
+            t[one][order], np.unwrap(np.arctan2(P[one, 1], P[one, 0])[order]), 1
+        )[0]
+    )
+    return {
+        "64 channels at most": (
+            np.unique(sweep["ring"]).size <= 64 and sweep["ring"].max() <= 63
+        ),
+        "within 60 m": r.max() <= 60,
+        "ground 1 to 2.5 m below": -2.5 < edge[count.argmax()] < -1,
+        "channels rise": bool(np.all(np.diff(rising) > 0)),
+        "10 turns per second": abs(abs(speed) - 3600) < 72,
+        "lasts 0.1 s": 0.095 < t.max() < 0.105,
+    }
 
 for key in ("kb04", "kb03", "oq01"):
-    sweeps = SP.Sweeps(key); results = [check_sweep(sweeps[i]) for i in np.linspace(0, len(sweeps) - 1, 100).astype(int)]
-    print(key, {name: sum(bool(q[name]) for q in results) for name in results[0]}, "of 100")
+    sweeps = SP.Sweeps(key)
+    results = [
+        check_sweep(sweeps[i]) for i in np.linspace(0, len(sweeps) - 1, 100).astype(int)
+    ]
+    print(
+        key,
+        {name: sum(bool(q[name]) for q in results) for name in results[0]},
+        "of 100",
+    )
 ```
 
 Four of the six statements hold for all 300 sweeps. Two do not, and a check that fails is a finding, not a nuisance.
@@ -153,17 +240,29 @@ The ground. A rig that leans smears a flat floor over many heights, since ten de
 
 ```{python}
 def ground_height(sweep, up):
-    P = np.c_[sweep["x"], sweep["y"], sweep["z"]].astype(float); P = P[np.linalg.norm(P, axis=1) > 1]
-    count, edge = np.histogram(P @ up, np.arange(-10, 10, 0.1)); return edge[count.argmax()]
+    P = np.c_[sweep["x"], sweep["y"], sweep["z"]].astype(float)
+    P = P[np.linalg.norm(P, axis=1) > 1]
+    count, edge = np.histogram(P @ up, np.arange(-10, 10, 0.1))
+    return edge[count.argmax()]
 
 for key in ("kb04", "kb03", "oq01"):
-    sweeps = SP.Sweeps(key); t, push, _ = SP.imu(key); asis = level = 0; still = []
+    sweeps = SP.Sweeps(key)
+    t, push, _ = SP.imu(key)
+    asis = level = 0
+    still = []
     for i in np.linspace(0, len(sweeps) - 1, 100).astype(int):
-        s = sweeps[i]; up = to_lidar @ push[np.abs(t - np.median(s["timestamp"])) < 0.5].mean(axis=0); up /= np.linalg.norm(up)
-        asis += -2.5 < ground_height(s, [0, 0, 1]) < -1; good = -2.5 < ground_height(s, up) < -1; level += good
+        s = sweeps[i]
+        up = to_lidar @ push[np.abs(t - np.median(s["timestamp"])) < 0.5].mean(axis=0)
+        up /= np.linalg.norm(up)
+        asis += -2.5 < ground_height(s, [0, 0, 1]) < -1
+        good = -2.5 < ground_height(s, up) < -1
+        level += good
         if not good:
             still.append(int(i))
-    print(f"{key}: ground found in {asis} of 100 sweeps as they are, {level} after levelling; still missing in {still}")
+    print(
+        f"{key}: ground found in {asis} of 100 sweeps as they are, {level} after"
+        f" levelling; still missing in {still}"
+    )
 ```
 
 It explains every failure on two recordings and few of those on Keble 03, where two stretches remain in which the fullest slice is somewhere else. What the walker passed there was not investigated. [Exercise 6](exercises.qmd) sends you to look.
@@ -177,7 +276,8 @@ The speed. A few sweeps give 3,680 to 3,720 degrees per second instead of 3,600.
 ```python
 x = np.loadtxt(SP.seq_dir("kb04") / "raw/imu.csv", delimiter=",", skiprows=1)
 # 1. one row per column: smallest, largest, median
-# 2. three columns c for which the length of (c1, c2, c3) should be about 9.81. Why that number, for someone who walks?
+# 2. three columns c for which the length of (c1, c2, c3) should be about 9.81. Why that
+# number, for someone who walks?
 ```
 
 ::: {.callout-note collapse="true"}
@@ -186,10 +286,22 @@ x = np.loadtxt(SP.seq_dir("kb04") / "raw/imu.csv", delimiter=",", skiprows=1)
 ```{python}
 x = np.loadtxt(SP.seq_dir("kb04") / "raw/imu.csv", delimiter=",", skiprows=1)
 for c in range(x.shape[1]):
-    print(f"column {c}: {x[:, c].min():18.4f} to {x[:, c].max():18.4f}, median {np.median(x[:, c]):18.4f}")
-print("seconds of column 0 between rows:", np.unique(np.diff(x[:, 0])), " column 1 in units of 1e-9 s:", x[:, 1].max() < 1e9)
+    print(
+        f"column {c}: {x[:, c].min():18.4f} to {x[:, c].max():18.4f}, median"
+        f" {np.median(x[:, c]):18.4f}"
+    )
+print(
+    "seconds of column 0 between rows:",
+    np.unique(np.diff(x[:, 0])),
+    " column 1 in units of 1e-9 s:",
+    x[:, 1].max() < 1e9,
+)
 for group in ((2, 3, 4), (5, 6, 7)):
-    size = np.linalg.norm(x[:, group], axis=1); print(f"length of columns {group}: median {np.median(size):.3f}, 5 % to 95 %: {np.percentile(size, 5):.2f} to {np.percentile(size, 95):.2f}")
+    size = np.linalg.norm(x[:, group], axis=1)
+    print(
+        f"length of columns {group}: median {np.median(size):.3f}, 5 % to 95 %:"
+        f" {np.percentile(size, 5):.2f} to {np.percentile(size, 95):.2f}"
+    )
 ```
 
 Column 0 is a clock again, but it only ever steps by whole seconds, and column 1 runs up to just below a billion: together, seconds and nanoseconds. Anyone who reads column 0 alone gets 400 rows with the same time.

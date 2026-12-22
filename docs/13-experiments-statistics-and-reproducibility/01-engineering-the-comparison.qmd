@@ -25,7 +25,7 @@ from pathlib import Path
 A comparison makes a claim about its own error rates. Written as requirements:
 
 - when two methods are equal, it declares a difference in 5 % of experiments, the rate the 1.96 in its rule promises
-- before anything is built, it says how large an effect it can see (the minimum detectable effect, Section 13.3), so a question it cannot answer is not asked
+- before anything is built, it says how large an effect it can see (the minimum detectable effect [@bloom2006core], Section 13.3), so a question it cannot answer is not asked
 - it gives the same verdict when rerun from the same commit and data, so any change in a verdict comes from the data or the method
 
 The size of the effects it has to separate comes from the course's own records. Chapter 20 compared four methods with its baseline on the same sweeps:
@@ -39,8 +39,10 @@ from scipy.stats import norm, chi2
 ch20 = json.loads(Path("results/ch20/obs/full/pairs.json").read_text())["pairs"]
 for name in ("every - real", "keyframes - real", "huber - real", "countfilter - real"):
     v = ch20[name]["precision"]
-    print(f"{name:20s} precision difference {v['diff']:+.5f}, paired SE {v['se']:.5f}, "
-          f"{abs(v['diff']) / v['se']:5.1f} SE")
+    print(
+        f"{name:20s} precision difference {v['diff']:+.5f}, paired SE {v['se']:.5f}, "
+        f"{abs(v['diff']) / v['se']:5.1f} SE"
+    )
 ```
 
 The effects run from three hundred-thousandths to more than a tenth, a factor of four thousand. Two of them are verdicts only because of their standard error: Huber's 0.1 SE is "no difference" and keeping every return's 4.5 SE is "a difference". If the true standard error were twice the reported one, the second would sit near the 1.96 line, and if it were half, effects of half the size would be called real. So the error bar needs a test of its own, against an answer it did not compute.
@@ -58,32 +60,58 @@ from labs.ch13.floor import build, blocks, boot
 
 ts, T = SP.tum(SP.seq_dir("kb04") / "processed/trajectory/gt-tum.txt")
 sw = SP.Sweeps("kb04")
-cov = np.nonzero(np.isfinite(SP.interp(ts, T, sw.t)[:, 0, 0]) & np.isfinite(SP.interp(ts, T, sw.t + 0.1)[:, 0, 0]))[0]
-G = xyz(read_pcd(SP.tls_path("kb04")))                      # the survey: used only to score
-near = cKDTree(SP.interp(ts, T, np.arange(ts[0], ts[-1], 0.5))[:, :3, 3]).query(G, distance_upper_bound=15, workers=-1)[0] < 15
-origin = G[near][:, :2].min(0); del near                    # the lab's block origin
+cov = np.nonzero(
+    np.isfinite(SP.interp(ts, T, sw.t)[:, 0, 0])
+    & np.isfinite(SP.interp(ts, T, sw.t + 0.1)[:, 0, 0])
+)[0]
+# the survey: used only to score
+G = xyz(read_pcd(SP.tls_path("kb04")))
+near = (
+    cKDTree(SP.interp(ts, T, np.arange(ts[0], ts[-1], 0.5))[:, :3, 3]).query(
+        G, distance_upper_bound=15, workers=-1
+    )[0]
+    < 15
+)
+origin = G[near][:, :2].min(0)
+del near  # the lab's block origin
 tree = cKDTree(G)
 lab = json.loads(Path("results/ch13/floor/full/floor.json").read_text())
 
 def cells(M):
-    d = tree.query(M, workers=-1, distance_upper_bound=0.12)[0]                  # <1>
+    d = tree.query(M, workers=-1, distance_upper_bound=0.12)[0]  # <1>
     d1 = tree.query(M + [0.01, 0, 0], workers=-1, distance_upper_bound=0.12)[0]  # <2>
     d2 = tree.query(M + [0.02, 0, 0], workers=-1, distance_upper_bound=0.12)[0]
     c = np.floor((M[:, :2] - origin) / 1.0).astype(np.int64)
-    u, inv = np.unique(c[:, 0] * 100_000 + c[:, 1], return_inverse=True)           # <3>
-    cols = dict(n=np.ones(len(M)), h3=d < 0.03, h5=d < 0.05, h10=d < 0.10, s1=d1 < 0.05, s2=d2 < 0.05)
-    return dict(key=u, **{k: np.bincount(inv, v.astype(float), len(u)) for k, v in cols.items()})
+    u, inv = np.unique(c[:, 0] * 100_000 + c[:, 1], return_inverse=True)  # <3>
+    cols = dict(
+        n=np.ones(len(M)),
+        h3=d < 0.03,
+        h5=d < 0.05,
+        h10=d < 0.10,
+        s1=d1 < 0.05,
+        s2=d2 < 0.05,
+    )
+    return dict(
+        key=u, **{k: np.bincount(inv, v.astype(float), len(u)) for k, v in cols.items()}
+    )
 
 maps, n_points = [], []
 for j in range(20):
-    M = build(cov[j::20], G)                                 # the lab's own map builder
-    maps.append(cells(M)); n_points.append(len(M))
+    M = build(cov[j::20], G)  # the lab's own map builder
+    maps.append(cells(M))
+    n_points.append(len(M))
     if j in (0, 10):
         p_j = maps[-1]["h5"].sum() / len(M)
-        print(f"offset {j:2d}: precision {p_j:.10f}, lab's map {'AB'[j // 10]}: "
-              f"{lab['AB'[j // 10]]['precision']:.10f}, difference {abs(p_j - lab['AB'[j // 10]]['precision']):.1e}")
-print(f"survey: {len(G):,} points; {len(maps)} maps of {min(n_points):,} to {max(n_points):,} points, "
-      f"{sum(len(m['key']) for m in maps):,} cell records in all")
+        print(
+            f"offset {j:2d}: precision {p_j:.10f}, lab's map {'AB'[j // 10]}:"
+            f" {lab['AB'[j // 10]]['precision']:.10f}, difference"
+            f" {abs(p_j - lab['AB'[j // 10]]['precision']):.1e}"
+        )
+print(
+    f"survey: {len(G):,} points; {len(maps)} maps of {min(n_points):,} to"
+    f" {max(n_points):,} points, {sum(len(m['key']) for m in maps):,} cell records"
+    " in all"
+)
 ```
 1. The bound stops the search at 12 cm; every share at a threshold up to 10 cm is unchanged (Chapter 12's engineering page measured that)
 2. The same map moved 1 cm and 2 cm along $x$: a method change whose true effect is known, used in the power section
@@ -94,7 +122,8 @@ Offsets 0 and 10 are the lab's maps A and B, and they reproduce its published pr
 The cut matters for the rest of the page. Two hundred million scored points become about 210,000 cell records, and the 1 m square nests inside every block size used below, so a block's hits and points are exact sums of its cells. The second known answer checks that the cut loses nothing: the lab's paired bootstrap for A − B, rerun from cell sums with the lab's seed, must give the lab's standard error.
 
 ```{python}
-def dec(key):                                               # cell key back to column and row
+# cell key back to column and row
+def dec(key):
     cx = np.floor((key + 50_000) / 100_000).astype(np.int64)
     return cx, key - cx * 100_000
 
@@ -107,18 +136,26 @@ def agg(m, side, col):
     return u, np.bincount(inv, m[col], len(u)), np.bincount(inv, m["n"], len(u))
 
 def paired(a, b, side, ca="h5", cb="h5", n=2000, seed=13):
-    """Paired block bootstrap of precision a[ca] - b[cb]: the lab's boot, from cell sums."""
-    ua, ha, na = agg(a, side, ca); ub, hb, nb = agg(b, side, cb)
-    u = np.union1d(ua, ub); ia, ib = np.searchsorted(u, ua), np.searchsorted(u, ub)
+    """Paired block bootstrap of precision a[ca] - b[cb]: the lab's boot, from cell
+    sums."""
+    ua, ha, na = agg(a, side, ca)
+    ub, hb, nb = agg(b, side, cb)
+    u = np.union1d(ua, ub)
+    ia, ib = np.searchsorted(u, ua), np.searchsorted(u, ub)
     H, N = np.zeros((2, len(u))), np.zeros((2, len(u)))
     H[0, ia], N[0, ia], H[1, ib], N[1, ib] = ha, na, hb, nb
-    W = np.random.default_rng(seed).multinomial(len(u), np.full(len(u), 1 / len(u)), size=n)
+    W = np.random.default_rng(seed).multinomial(
+        len(u), np.full(len(u), 1 / len(u)), size=n
+    )
     r = (W @ H.T) / (W @ N.T)
     return H[0].sum() / N[0].sum() - H[1].sum() / N[1].sum(), (r[:, 0] - r[:, 1]).std()
 
 d01, se01 = paired(maps[0], maps[10], 10)
-print(f"A - B from cells: {d01:+.6f}, SE {se01:.10f}; the lab's record: SE "
-      f"{lab['by_block']['10']['se_precision_diff']:.10f}, difference {abs(se01 - lab['by_block']['10']['se_precision_diff']):.1e}")
+print(
+    f"A - B from cells: {d01:+.6f}, SE {se01:.10f}; the lab's record: SE"
+    f" {lab['by_block']['10']['se_precision_diff']:.10f}, difference"
+    f" {abs(se01 - lab['by_block']['10']['se_precision_diff']):.1e}"
+)
 ```
 
 The standard errors agree exactly, so everything below is the lab's bootstrap applied to more data, not a different estimator.
@@ -129,30 +166,54 @@ Any two of the twenty maps are a null comparison: same method, disjoint sweeps, 
 
 ```{python}
 lo, hi = np.sqrt(chi2.ppf([0.025, 0.975], 9) / 9)
-print("prediction N2: with 10 m blocks at most 10 % of the 190 null pairs have |z| > 1.96, and the sd of z over "
-      f"the 10 independent pairs lies in [{lo:.2f}, {hi:.2f}]")
-print("prediction N3: treating points as independent, more than half of the null pairs have |z| > 1.96")
-print("prediction R1: sqrt(2) x the sd of precision over the 20 maps is within 30 % of the mean 10 m paired SE\n")
+print(
+    "prediction N2: with 10 m blocks at most 10 % of the 190 null pairs have |z| >"
+    f" 1.96, and the sd of z over the 10 independent pairs lies in [{lo:.2f}, {hi:.2f}]"
+)
+print(
+    "prediction N3: treating points as independent, more than half of the null pairs"
+    " have |z| > 1.96"
+)
+print(
+    "prediction R1: sqrt(2) x the sd of precision over the 20 maps is within 30 % of"
+    " the mean 10 m paired SE\n"
+)
 
 p = np.array([m["h5"].sum() / m["n"].sum() for m in maps])
-pairs = list(itertools.combinations(range(20), 2)); disjoint = [(j, j + 10) for j in range(10)]
-print(f"precision of the 20 maps: {p.min():.5f} to {p.max():.5f}, sd {p.std(ddof=1):.6f}")
-print(f"sd of a difference between two maps, from replication: {p.std(ddof=1) * np.sqrt(2):.6f}")
+pairs = list(itertools.combinations(range(20), 2))
+disjoint = [(j, j + 10) for j in range(10)]
+print(
+    f"precision of the 20 maps: {p.min():.5f} to {p.max():.5f}, sd {p.std(ddof=1):.6f}"
+)
+print(
+    "sd of a difference between two maps, from replication:"
+    f" {p.std(ddof=1) * np.sqrt(2):.6f}"
+)
 
 def naive_se(a, b):
     pa, pb = a["h5"].sum() / a["n"].sum(), b["h5"].sum() / b["n"].sum()
     return np.sqrt(pa * (1 - pa) / a["n"].sum() + pb * (1 - pb) / b["n"].sum())
 
 zn = np.array([(p[a] - p[b]) / naive_se(maps[a], maps[b]) for a, b in pairs])
-print(f"\npoints independent: |z| > 1.96 in {np.mean(np.abs(zn) > 1.96):.0%} of null pairs, sd of z {zn.std():.2f}")
+print(
+    f"\npoints independent: |z| > 1.96 in {np.mean(np.abs(zn) > 1.96):.0%} of null"
+    f" pairs, sd of z {zn.std():.2f}"
+)
 calib = {}
 for side in (5, 10, 20):
     r = np.array([paired(maps[a], maps[b], side) for a, b in pairs])
-    z = r[:, 0] / r[:, 1]; zd = np.array([z[pairs.index(q)] for q in disjoint])
+    z = r[:, 0] / r[:, 1]
+    zd = np.array([z[pairs.index(q)] for q in disjoint])
     calib[side] = (np.mean(np.abs(z) > 1.96), zd.std(ddof=1), r[:, 1].mean())
-    print(f"{side:2d} m blocks: |z| > 1.96 in {calib[side][0]:.1%} of null pairs, sd of z over the 10 independent "
-          f"pairs {calib[side][1]:.2f}, mean paired SE {calib[side][2]:.6f}")
-print(f"\nreplication sd / mean 10 m paired SE: {p.std(ddof=1) * np.sqrt(2) / calib[10][2]:.2f}")
+    print(
+        f"{side:2d} m blocks: |z| > 1.96 in {calib[side][0]:.1%} of null pairs, sd of z"
+        f" over the 10 independent pairs {calib[side][1]:.2f}, mean paired SE"
+        f" {calib[side][2]:.6f}"
+    )
+print(
+    "\nreplication sd / mean 10 m paired SE:"
+    f" {p.std(ddof=1) * np.sqrt(2) / calib[10][2]:.2f}"
+)
 ```
 
 N3 held, and by a wide margin: the binomial error bar calls more than two thirds of these equal maps different. N2 failed on its first half and R1 failed. With the lab's 10 m blocks, 16.8 % of null pairs cross 1.96 instead of 5 %, and the spread measured by replication is 1.45 times the bootstrap's mean standard error. The second half of N2 passed, narrowly: the ten independent pairs give a standard deviation of $z$ of 1.43 against an upper bound of 1.45. That is the lab section's warning made concrete. Ten pairs could not have caught a standard error that is too small by a factor of 1.45; twenty maps used as a whole, through their spread, could. Larger blocks move every measure the right way: 20 m blocks bring the standard deviation of $z$ to 1.16 and the false alarms to 10.5 %.
@@ -160,43 +221,68 @@ N3 held, and by a wide margin: the binomial error bar calls more than two thirds
 The replicates themselves deserve one check before they are trusted. Offsets $j$ and $j + 1$ use sweeps 0.1 s apart; if neighbouring offsets were more alike than distant ones, the twenty maps would not be twenty independent replicates and the 190 pairs would understate the noise, not overstate it:
 
 ```{python}
-gap = np.array([min(b - a, 20 - (b - a)) for a, b in pairs]); dd = np.array([p[a] - p[b] for a, b in pairs])
+gap = np.array([min(b - a, 20 - (b - a)) for a, b in pairs])
+dd = np.array([p[a] - p[b] for a, b in pairs])
 for g in (1, 2, 5, 10):
-    print(f"offsets {g:2d} apart: rms difference {np.sqrt(np.mean(dd[gap == g] ** 2)):.6f} over {(gap == g).sum()} pairs")
+    print(
+        f"offsets {g:2d} apart: rms difference"
+        f" {np.sqrt(np.mean(dd[gap == g] ** 2)):.6f} over {(gap == g).sum()} pairs"
+    )
 ```
 
 Maps 0.1 s apart differ as much as maps 1 s apart, so nothing here suggests that the replicates lean on each other. The failure is in the error bar.
 
 ## Why: correlation the correlogram hides {#ch13-eng-why}
 
-The block bootstrap assumes that what happens in one block is independent of what happens in the next. The natural first look is a correlogram: how alike are the precisions of two squares of ground as a function of their distance? For one map, and for the difference between two maps:
+The block bootstrap [@kunsch1989jackknife] assumes that what happens in one block is independent of what happens in the next. The natural first look is a correlogram: how alike are the precisions of two squares of ground as a function of their distance? For one map, and for the difference between two maps:
 
 ```{python}
 allk = np.unique(np.concatenate([m["key"] for m in maps]))
-Hc, Nc = np.zeros((len(allk), 20)), np.zeros((len(allk), 20))     # hits and points: 1 m cell x map
+# hits and points: 1 m cell x map
+Hc, Nc = np.zeros((len(allk), 20)), np.zeros((len(allk), 20))
 for j, m in enumerate(maps):
-    i = np.searchsorted(allk, m["key"]); Hc[i, j] = m["h5"]; Nc[i, j] = m["n"]
+    i = np.searchsorted(allk, m["key"])
+    Hc[i, j] = m["h5"]
+    Nc[i, j] = m["n"]
 ccx, ccy = dec(allk)
 
 def per_square(j, side=2):
-    k = np.floor_divide(ccx, side) * 100_000 + np.floor_divide(ccy, side); u, inv = np.unique(k, return_inverse=True)
+    k = np.floor_divide(ccx, side) * 100_000 + np.floor_divide(ccy, side)
+    u, inv = np.unique(k, return_inverse=True)
     return u, np.bincount(inv, Hc[:, j], len(u)), np.bincount(inv, Nc[:, j], len(u))
 
 def correlogram(u, e, w, side=2, maxlag=60, step=4):
-    ux, uy = dec(u); xy = np.c_[ux, uy] * side + side / 2
+    ux, uy = dec(u)
+    xy = np.c_[ux, uy] * side + side / 2
     pr = cKDTree(xy).query_pairs(maxlag, output_type="ndarray")
-    dist = np.linalg.norm(xy[pr[:, 0]] - xy[pr[:, 1]], axis=1); ok = dist < maxlag; pr, dist = pr[ok], dist[ok]
-    e = e - np.average(e, weights=w); v = np.average(e ** 2, weights=w)
-    idx = (dist // step).astype(int); ww = np.sqrt(w[pr[:, 0]] * w[pr[:, 1]])                  # <1>
+    dist = np.linalg.norm(xy[pr[:, 0]] - xy[pr[:, 1]], axis=1)
+    ok = dist < maxlag
+    pr, dist = pr[ok], dist[ok]
+    e = e - np.average(e, weights=w)
+    v = np.average(e**2, weights=w)
+    idx = (dist // step).astype(int)
+    ww = np.sqrt(w[pr[:, 0]] * w[pr[:, 1]])  # <1>
     nb = maxlag // step
-    return np.arange(nb) * step + step / 2, np.bincount(idx, e[pr[:, 0]] * e[pr[:, 1]] * ww, nb) / np.bincount(idx, ww, nb) / v
+    return (
+        np.arange(nb) * step + step / 2,
+        np.bincount(idx, e[pr[:, 0]] * e[pr[:, 1]] * ww, nb)
+        / np.bincount(idx, ww, nb)
+        / v,
+    )
 
-u, h, n = per_square(0); ok = n >= 50                                                       # <2>
+u, h, n = per_square(0)
+ok = n >= 50  # <2>
 lag, r_one = correlogram(u[ok], h[ok] / n[ok], n[ok])
 r_diff = []
 for a, b in disjoint:
-    u, ha, na = per_square(a); _, hb, nb_ = per_square(b); ok = (na >= 50) & (nb_ >= 50)
-    r_diff.append(correlogram(u[ok], ha[ok] / na[ok] - hb[ok] / nb_[ok], np.minimum(na[ok], nb_[ok]))[1])
+    u, ha, na = per_square(a)
+    _, hb, nb_ = per_square(b)
+    ok = (na >= 50) & (nb_ >= 50)
+    r_diff.append(
+        correlogram(
+            u[ok], ha[ok] / na[ok] - hb[ok] / nb_[ok], np.minimum(na[ok], nb_[ok])
+        )[1]
+    )
 r_diff = np.mean(r_diff, 0)
 print("lag (m)       ", " ".join(f"{x:5.0f}" for x in lag[:9]))
 print("one map       ", " ".join(f"{x:5.2f}" for x in r_one[:9]))
@@ -216,22 +302,36 @@ $$p_j - \bar p = \sum_c e_{cj}, \qquad e_{cj} = \frac{h_{cj} - \bar p\, n_{cj}}{
 which is exact algebra: the $e_{cj}$ of a map add up to its deviation. Group the cells into blocks of side $s$, and keep only the variance inside each block, dropping every covariance between blocks. That is $V_s$, the variance a block bootstrap with side $s$ can at best see. Its share of the total says how much of the replicate noise lives within $s$.
 
 ```{python}
-print("rule for H_long, written before running: if V_10 / V_total <= 0.75 and V_s rises towards V_total for larger "
-      "blocks, the noise is correlated beyond 10 m (supported); if V_10 / V_total >= 0.9, refuted")
-print("control: V_10 per map should match the lab bootstrap's own per-map variance, (10 m paired SE)^2 / 2, within 30 %\n")
-P_j = Hc.sum(0) / Nc.sum(0); pbar = P_j.mean()
+print(
+    "rule for H_long, written before running: if V_10 / V_total <= 0.75 and V_s rises"
+    " towards V_total for larger blocks, the noise is correlated beyond 10 m"
+    " (supported); if V_10 / V_total >= 0.9, refuted"
+)
+print(
+    "control: V_10 per map should match the lab bootstrap's own per-map variance, (10 m"
+    " paired SE)^2 / 2, within 30 %\n"
+)
+P_j = Hc.sum(0) / Nc.sum(0)
+pbar = P_j.mean()
 E = (Hc - pbar * Nc) / Nc.sum(0)
-print(f"identity: largest |sum_c e_cj - (p_j - pbar)| = {np.abs(E.sum(0) - (P_j - pbar)).max():.1e}")
+print(
+    "identity: largest |sum_c e_cj - (p_j - pbar)| ="
+    f" {np.abs(E.sum(0) - (P_j - pbar)).max():.1e}"
+)
 Et = E - E.mean(1, keepdims=True)
 V_total = np.sum(Et.sum(0) ** 2) / 19
 share = {}
 for s in (1, 2, 5, 10, 20, 40, 80):
-    k = np.floor_divide(ccx, s) * 100_000 + np.floor_divide(ccy, s); _, inv = np.unique(k, return_inverse=True)
-    S = np.zeros((inv.max() + 1, 20)); np.add.at(S, inv, Et)
-    share[s] = np.sum(S ** 2) / 19 / V_total
+    k = np.floor_divide(ccx, s) * 100_000 + np.floor_divide(ccy, s)
+    _, inv = np.unique(k, return_inverse=True)
+    S = np.zeros((inv.max() + 1, 20))
+    np.add.at(S, inv, Et)
+    share[s] = np.sum(S**2) / 19 / V_total
     print(f"blocks {s:2d} m: {inv.max() + 1:6,} blocks, V_s / V_total = {share[s]:.2f}")
-print(f"\nV_10 as a standard deviation per map {np.sqrt(share[10] * V_total):.6f}; "
-      f"the bootstrap's per map {calib[10][2] / np.sqrt(2):.6f}")
+print(
+    f"\nV_10 as a standard deviation per map {np.sqrt(share[10] * V_total):.6f}; "
+    f"the bootstrap's per map {calib[10][2] / np.sqrt(2):.6f}"
+)
 ```
 
 H_long is supported. Only half of the replicate variance lies within 10 m blocks; 20 m blocks hold 80 % and 40 m blocks all of it. The control passes, the two per-map values within 3 % of each other: inside its blocks, the lab's bootstrap measures the variance correctly. What it misses is the covariance between blocks, which it assumes to be zero, and $1/\sqrt{0.50} = 1.41$ is close to the 1.45 the replicates found. The test explains the size of the failure as well as its sign. The value above one at 80 m, from 11 blocks, means the most distant blocks covary slightly negatively in these twenty maps; whether that is more than the noise of twenty replicates was not tested.
@@ -241,12 +341,18 @@ H_long is supported. Only half of the replicate variance lies within 10 m blocks
 #| fig-cap: "Left: correlation between the precisions of two 2 m squares against their distance, for one map and for the difference between two maps (mean of the ten independent pairs). Right: share of the replicate variance of a map's precision that lies inside blocks of a given side, the most a block bootstrap of that side can see. The lab uses 10 m."
 fig, (a1, a2) = plt.subplots(1, 2, figsize=(8, 3.2))
 a1.axhline(0, c="#4a4741", lw=0.8)
-a1.plot(lag, r_one, "-o", ms=3, label="one map"); a1.plot(lag, r_diff, "-o", ms=3, label="A − B")
-a1.set(xlabel="distance between squares (m)", ylabel="correlation"); a1.legend()
-ss = sorted(share); a2.plot(ss, [share[s] for s in ss], "-o", ms=4, c="#00b894")
-a2.axvline(10, c="#4a4741", lw=0.8); a2.text(11, 0.1, "lab", fontsize=8)
-a2.set(xscale="log", xlabel="block side (m)", ylabel="V_s / V_total", ylim=(0, 1.15)); a2.set_xticks(ss, [str(s) for s in ss])
-plt.tight_layout(); plt.show()
+a1.plot(lag, r_one, "-o", ms=3, label="one map")
+a1.plot(lag, r_diff, "-o", ms=3, label="A − B")
+a1.set(xlabel="distance between squares (m)", ylabel="correlation")
+a1.legend()
+ss = sorted(share)
+a2.plot(ss, [share[s] for s in ss], "-o", ms=4, c="#00b894")
+a2.axvline(10, c="#4a4741", lw=0.8)
+a2.text(11, 0.1, "lab", fontsize=8)
+a2.set(xscale="log", xlabel="block side (m)", ylabel="V_s / V_total", ylim=(0, 1.15))
+a2.set_xticks(ss, [str(s) for s in ss])
+plt.tight_layout()
+plt.show()
 ```
 
 What carries the correlation out to 40 m was not tested. The maps share one trajectory, so a stretch of the walk whose poses are slightly off touches every map along tens of metres, and the sweeps of one offset see a given facade from a particular set of positions; either would do it. Neither was isolated here.
@@ -258,12 +364,18 @@ The cure has a cost. With 40 m blocks Keble College has 25 of them, and each sta
 Most comparisons in the course are not between two sweep subsets. They run two methods on the same sweeps, and the paired bootstrap is applied the same way. The shifted maps give such a comparison with a known answer: moving a map by 2 cm changes nothing but the geometry, on exactly the same points.
 
 ```{python}
-print("prediction S1: for a same-sweep comparison the 10 m paired SE is larger than the sd of the effect over the "
-      "20 maps, because resampling blocks also counts how the effect differs from block to block\n")
+print(
+    "prediction S1: for a same-sweep comparison the 10 m paired SE is larger than the"
+    " sd of the effect over the 20 maps, because resampling blocks also counts how the"
+    " effect differs from block to block\n"
+)
 for col, name in (("s1", "1 cm"), ("s2", "2 cm")):
     eff = np.array([paired(m, m, 10, col, "h5") for m in maps])
-    print(f"shift {name}: effect {eff[:, 0].mean():+.6f}, sd over the 20 maps {eff[:, 0].std(ddof=1):.6f}, "
-          f"mean 10 m paired SE {eff[:, 1].mean():.6f} ({eff[:, 1].mean() / eff[:, 0].std(ddof=1):.1f} times larger)")
+    print(
+        f"shift {name}: effect {eff[:, 0].mean():+.6f}, sd over the 20 maps"
+        f" {eff[:, 0].std(ddof=1):.6f}, mean 10 m paired SE {eff[:, 1].mean():.6f}"
+        f" ({eff[:, 1].mean() / eff[:, 0].std(ddof=1):.1f} times larger)"
+    )
 ```
 
 S1 held. For the 2 cm shift the effect varies by 0.00035 between sets of sweeps, and the bootstrap reports 0.0016, almost five times more. Here the bootstrap errs on the safe side, because it answers a different question. Resampling blocks treats the scene as a sample: a shift costs gravel little and a facade a lot, and a different site would have a different mix. The replicates hold the scene fixed and vary only the sweeps. "Would this effect hold on another walk of this college" and "would it hold on another place like it" are both legitimate, and a comparison has to say which one its error bar answers before the number means anything. The course's paired bootstrap answers the second for same-sweep comparisons, and the first, too narrowly, for disjoint-sweep ones.
@@ -277,10 +389,17 @@ mde_boot, mde_rep = 2.8 * calib[10][2], 2.8 * p.std(ddof=1) * np.sqrt(2)
 eff1 = np.mean([m["s1"].sum() / m["n"].sum() for m in maps]) - p.mean()
 eff2 = np.mean([m["s2"].sum() / m["n"].sum() for m in maps]) - p.mean()
 print(f"MDE, 10 m bootstrap: {mde_boot:.4f}; from replication: {mde_rep:.4f}")
-print(f"true effect of a 1 cm shift {eff1:+.5f}, of 2 cm {eff2:+.5f} (mean over the 20 maps)")
+print(
+    f"true effect of a 1 cm shift {eff1:+.5f}, of 2 cm {eff2:+.5f} (mean over the 20"
+    " maps)"
+)
 for e, name in ((eff1, "1 cm"), (eff2, "2 cm")):
-    print(f"power to detect the {name} shift between two disjoint maps: {norm.cdf(abs(e) / calib[10][2] - 1.96):.2f} "
-          f"with the bootstrap's sigma, {norm.cdf(abs(e) / (p.std(ddof=1) * np.sqrt(2)) - 1.96):.2f} with the replicates'")
+    print(
+        f"power to detect the {name} shift between two disjoint maps:"
+        f" {norm.cdf(abs(e) / calib[10][2] - 1.96):.2f} with the bootstrap's sigma,"
+        f" {norm.cdf(abs(e) / (p.std(ddof=1) * np.sqrt(2)) - 1.96):.2f} with the"
+        " replicates'"
+    )
 ```
 
 Suppose the question is "does a 1 cm systematic offset lower precision at 5 cm?", asked of two maps built from different sweeps, as in the lab's design. The answer is yes, by 0.00067. The MDE says the experiment cannot see it, whichever $\sigma_\Delta$ is used. Here is what happens when the experiment is run anyway, ten times, once per independent pair, with map B shifted:
@@ -292,43 +411,79 @@ fig, axs = plt.subplots(1, 2, figsize=(8, 3.0), sharey=False)
 for ax, (col, e, name) in zip(axs, (("s1", eff1, "1 cm"), ("s2", eff2, "2 cm"))):
     res = np.array([paired(maps[b], maps[a], 10, col, "h5") for a, b in disjoint])
     sig = res[:, 0] / res[:, 1] < -1.96
-    print(f"{name}: detected in {sig.sum()} of 10, wrong sign in {(res[:, 0] > 0).sum()} of 10, "
-          f"interval contains the true effect in {(np.abs(res[:, 0] - e) <= 1.96 * res[:, 1]).sum()} of 10; "
-          f"mean SE {res[:, 1].mean():.5f}, true effect / mean SE {abs(e) / res[:, 1].mean():.1f}")
-    ax.errorbar(range(10), res[:, 0] * 1000, yerr=1.96 * res[:, 1] * 1000, fmt="o", ms=4, capsize=2)
-    ax.axhline(e * 1000, ls="--", c="#f47230"); ax.axhline(0, c="#4a4741", lw=0.8)
-    ax.set(title=f"map moved {name}", xlabel="experiment (offset j)", ylabel="difference in precision (×1000)")
-plt.tight_layout(); plt.show()
+    print(
+        f"{name}: detected in {sig.sum()} of 10, wrong sign in {(res[:, 0] > 0).sum()}"
+        " of 10, interval contains the true effect in"
+        f" {(np.abs(res[:, 0] - e) <= 1.96 * res[:, 1]).sum()} of 10; mean SE"
+        f" {res[:, 1].mean():.5f}, true effect / mean SE"
+        f" {abs(e) / res[:, 1].mean():.1f}"
+    )
+    ax.errorbar(
+        range(10),
+        res[:, 0] * 1000,
+        yerr=1.96 * res[:, 1] * 1000,
+        fmt="o",
+        ms=4,
+        capsize=2,
+    )
+    ax.axhline(e * 1000, ls="--", c="#f47230")
+    ax.axhline(0, c="#4a4741", lw=0.8)
+    ax.set(
+        title=f"map moved {name}",
+        xlabel="experiment (offset j)",
+        ylabel="difference in precision (×1000)",
+    )
+plt.tight_layout()
+plt.show()
 ```
 
 The 1 cm experiment never reaches significance and gives the wrong sign in half of the runs, with every interval containing the true effect. Every one of them, reported alone, says "no detectable effect", and five of the ten point the wrong way, towards an offset that raises precision. The 2 cm experiment is detected every time. Its bars are wider than the 1 cm ones, because the shift's effect itself varies from block to block (the previous section), but its effect is 3.5 of its own mean standard errors against 0.8 for the 1 cm shift, and the power calculation said as much before the run. Nothing about the code differs between the two.
 
 ## Forking paths {#ch13-eng-forks}
 
-A comparison has choices: the threshold (3, 5 or 10 cm), the block size (5, 10 or 20 m), the metric. Making them after seeing the scores is the garden of forking paths (Gelman and Loken 2014): each analysis alone has its stated error rate, but taking whichever came out significant does not. Simmons et al. (2011) showed by simulation how far a few such choices inflate false positives in psychology; the null pairs allow the same measurement on this walk, where every "difference" between them is false:
+A comparison has choices: the threshold (3, 5 or 10 cm), the block size (5, 10 or 20 m), the metric. Making them after seeing the scores is the garden of forking paths [@gelman2014statistical]: even if only one analysis is run, its stated error rate no longer holds when other data would have led to another analysis. Running several and reporting the one that came out significant is worse. @simmons2011false showed by simulation how far flexibility of this kind inflates false positives in psychology; the null pairs allow the same measurement on this walk, where every "difference" between them is false:
 
 ```{python}
-print("prediction F1: on the 190 null pairs, 'any of the 9 analyses has |z| > 1.96' is at least twice as frequent "
-      "as the single analysis written in advance (5 cm, 10 m)\n")
+print(
+    "prediction F1: on the 190 null pairs, 'any of the 9 analyses has |z| > 1.96' is at"
+    " least twice as frequent as the single analysis written in advance (5 cm, 10 m)\n"
+)
 any9, single = [], []
 for a, b in pairs:
-    z = {(c, s): np.divide(*paired(maps[a], maps[b], s, c, c)) for c in ("h3", "h5", "h10") for s in (5, 10, 20)}
-    any9.append(max(abs(v) for v in z.values()) > 1.96); single.append(abs(z["h5", 10]) > 1.96)
-print(f"false alarms, the pre-written analysis: {np.mean(single):.1%}; best of nine: {np.mean(any9):.1%}")
+    z = {
+        (c, s): np.divide(*paired(maps[a], maps[b], s, c, c))
+        for c in ("h3", "h5", "h10")
+        for s in (5, 10, 20)
+    }
+    any9.append(max(abs(v) for v in z.values()) > 1.96)
+    single.append(abs(z["h5", 10]) > 1.96)
+print(
+    f"false alarms, the pre-written analysis: {np.mean(single):.1%}; best of nine:"
+    f" {np.mean(any9):.1%}"
+)
 ```
 
 The prediction held with room to spare: choosing among nine correlated analyses after the fact raises the false-alarm rate from 16.8 % (already too high, for the reason above) to 61.1 %. The nine are strongly correlated, since they share every point, and the rate still more than triples. Writing the threshold and block size into the lab before the first run is what keeps the comparison at the first number. It cannot fix the first number; only the calibration test above could show that it was wrong.
 
 ## Noise that is not in the data {#ch13-eng-threads}
 
-Two more sources move a verdict without any change in data or method. The bootstrap is random, and some libraries are not deterministic when they run on several threads. Chapter 16's engineering page found that Open3D's Poisson solver gives a different mesh on every eight-thread run, and left the size of the difference unmeasured. Both are measured here against the noise above:
+Two more sources move a verdict without any change in data or method. The bootstrap is random, and some libraries are not deterministic when they run on several threads. Chapter 16's engineering page found that the Poisson solver of Open3D [@zhou2018open3d] gives a different mesh on every eight-thread run, and left the size of the difference unmeasured. Both are measured here against the noise above:
 
 ```{python}
-print("prediction M1: the bootstrap SE from 2,000 draws varies over seeds by about 1/sqrt(2 x 2000) = 1.6 %")
-print("prediction M2: eight-thread Poisson runs on Chapter 16's square differ in precision and recall at 5 cm by an sd "
-      "under 0.0005, well below the paired SE of a comparison; one-thread runs are identical\n")
+print(
+    "prediction M1: the bootstrap SE from 2,000 draws varies over seeds by about"
+    " 1/sqrt(2 x 2000) = 1.6 %"
+)
+print(
+    "prediction M2: eight-thread Poisson runs on Chapter 16's square differ in"
+    " precision and recall at 5 cm by an sd under 0.0005, well below the paired SE of a"
+    " comparison; one-thread runs are identical\n"
+)
 se_seeds = [paired(maps[0], maps[10], 10, seed=s)[1] for s in range(20)]
-print(f"SE of A - B over 20 seeds: mean {np.mean(se_seeds):.6f}, sd {np.std(se_seeds, ddof=1) / np.mean(se_seeds):.1%} of it")
+print(
+    f"SE of A - B over 20 seeds: mean {np.mean(se_seeds):.6f}, sd"
+    f" {np.std(se_seeds, ddof=1) / np.mean(se_seeds):.1%} of it"
+)
 ```
 
 ```{python}
@@ -337,15 +492,33 @@ from labs.ch14.deskew import returns, world
 from labs.ch16 import surfaces as S16
 
 Wp, Op = [], []
-for i in range(3000, 3200):                                   # Chapter 16's square
-    pp, t, _ = returns(sw[i]); w = world(pp, t, ts, T, "point"); o = (SP.interp(ts, T, t) @ SP.T_BASE_LIDAR)[:, :3, 3]
-    ok = np.isfinite(w[:, 0]); Wp.append(w[ok]); Op.append(o[ok])
+for i in range(3000, 3200):  # Chapter 16's square
+    pp, t, _ = returns(sw[i])
+    w = world(pp, t, ts, T, "point")
+    o = (SP.interp(ts, T, t) @ SP.T_BASE_LIDAR)[:, :3, 3]
+    ok = np.isfinite(w[:, 0])
+    Wp.append(w[ok])
+    Op.append(o[ok])
 Wp, Op = np.concatenate(Wp), np.concatenate(Op)
-c = SP.interp(ts, T, [sw.t[3100]])[0][:3, 3]; sq = np.all(np.abs(Wp[:, :2] - c[:2]) < 10, 1)
-_, inv, cnt = np.unique(np.floor(Wp[sq] / 0.05).astype(np.int64), axis=0, return_inverse=True, return_counts=True)
-inv = inv.ravel(); vmean = lambda X: np.stack([np.bincount(inv, X[:, k]) for k in range(3)], 1) / cnt[:, None]
-P16, O16 = vmean(Wp[sq]), vmean(Op[sq]); del Wp, Op
-Gs = G[np.all(np.abs(G[:, :2] - c[:2]) < 10, 1) & (G[:, 2] > P16[:, 2].min() - 1) & (G[:, 2] < P16[:, 2].max() + 1)]
+c = SP.interp(ts, T, [sw.t[3100]])[0][:3, 3]
+sq = np.all(np.abs(Wp[:, :2] - c[:2]) < 10, 1)
+_, inv, cnt = np.unique(
+    np.floor(Wp[sq] / 0.05).astype(np.int64),
+    axis=0,
+    return_inverse=True,
+    return_counts=True,
+)
+inv = inv.ravel()
+vmean = (
+    lambda X: np.stack([np.bincount(inv, X[:, k]) for k in range(3)], 1) / cnt[:, None]
+)
+P16, O16 = vmean(Wp[sq]), vmean(Op[sq])
+del Wp, Op
+Gs = G[
+    np.all(np.abs(G[:, :2] - c[:2]) < 10, 1)
+    & (G[:, 2] > P16[:, 2].min() - 1)
+    & (G[:, 2] < P16[:, 2].max() + 1)
+]
 child = r'''
 import sys, io, numpy as np, open3d as o3d
 z = np.load(io.BytesIO(sys.stdin.buffer.read()))
@@ -353,19 +526,40 @@ pc = o3d.geometry.PointCloud(); pc.points = o3d.utility.Vector3dVector(z["P"]); 
 m, _ = o3d.geometry.TriangleMesh.create_from_point_cloud_poisson(pc, depth=10, scale=1.1, linear_fit=False, n_threads=int(sys.argv[1]))
 b = io.BytesIO(); np.savez(b, V=np.asarray(m.vertices), F=np.asarray(m.triangles)); sys.stdout.buffer.write(b.getvalue())
 '''
-buf = io.BytesIO(); np.savez(buf, P=P16, N=np.asarray(S16.normals(P16, O16).normals)); payload = buf.getvalue()
+buf = io.BytesIO()
+np.savez(buf, P=P16, N=np.asarray(S16.normals(P16, O16).normals))
+payload = buf.getvalue()
 
 def poisson_score(threads):
-    out = subprocess.run([sys.executable, "-c", child, str(threads)], input=payload, capture_output=True, check=True).stdout
-    z = np.load(io.BytesIO(out[out.index(b"PK"):]))            # <1>
-    V, F = S16.trim(z["V"], z["F"], P16); X = S16.sample(V, F, np.random.default_rng(16))
-    return np.mean(tree.query(X, workers=-1)[0] < 0.05), np.mean(cKDTree(X).query(Gs, workers=-1)[0] < 0.05)
+    out = subprocess.run(
+        [sys.executable, "-c", child, str(threads)],
+        input=payload,
+        capture_output=True,
+        check=True,
+    ).stdout
+    z = np.load(io.BytesIO(out[out.index(b"PK") :]))  # <1>
+    V, F = S16.trim(z["V"], z["F"], P16)
+    X = S16.sample(V, F, np.random.default_rng(16))
+    return np.mean(tree.query(X, workers=-1)[0] < 0.05), np.mean(
+        cKDTree(X).query(Gs, workers=-1)[0] < 0.05
+    )
 
-one = [poisson_score(1) for _ in range(2)]; eight = np.array([poisson_score(8) for _ in range(5)])
-print(f"one thread, twice: precision {one[0][0]:.6f} {one[1][0]:.6f}, recall {one[0][1]:.6f} {one[1][1]:.6f}")
-print(f"eight threads, five runs: precision {eight[:, 0].min():.6f} to {eight[:, 0].max():.6f} (sd {eight[:, 0].std(ddof=1):.6f}), "
-      f"recall {eight[:, 1].min():.6f} to {eight[:, 1].max():.6f} (sd {eight[:, 1].std(ddof=1):.6f})")
-print(f"for scale: replication sd of a difference between two maps {p.std(ddof=1) * np.sqrt(2):.6f}")
+one = [poisson_score(1) for _ in range(2)]
+eight = np.array([poisson_score(8) for _ in range(5)])
+print(
+    f"one thread, twice: precision {one[0][0]:.6f} {one[1][0]:.6f}, recall"
+    f" {one[0][1]:.6f} {one[1][1]:.6f}"
+)
+print(
+    f"eight threads, five runs: precision {eight[:, 0].min():.6f} to"
+    f" {eight[:, 0].max():.6f} (sd {eight[:, 0].std(ddof=1):.6f}), recall"
+    f" {eight[:, 1].min():.6f} to {eight[:, 1].max():.6f} (sd"
+    f" {eight[:, 1].std(ddof=1):.6f})"
+)
+print(
+    "for scale: replication sd of a difference between two maps"
+    f" {p.std(ddof=1) * np.sqrt(2):.6f}"
+)
 ```
 1. The child writes the mesh as an `.npz` archive to its standard output; the slice starts at the archive's signature in case the library printed anything first
 
@@ -376,12 +570,19 @@ Both predictions held. The seed moves the standard error by 1.6 %, which changes
 Section 13.7 lists what `run.json` records: the commit and whether the tree was dirty, the configuration, the hash of every input, the machine. A record is only as good as what is put in it. Two checks, on the records this repository publishes and on the lab of this chapter:
 
 ```{python}
-recs = {p_: json.loads(p_.read_text()) for p_ in sorted(Path("results").glob("**/run.json"))}
+recs = {
+    p_: json.loads(p_.read_text()) for p_ in sorted(Path("results").glob("**/run.json"))
+}
 dirty = sorted({p_.parts[1] for p_, r in recs.items() if r["code"]["dirty"]})
-print(f"{len(recs)} published run records; dirty: {sum(r['code']['dirty'] for r in recs.values())}, "
-      f"in {', '.join(dirty)}")
+print(
+    f"{len(recs)} published run records; dirty:"
+    f" {sum(r['code']['dirty'] for r in recs.values())}, in {', '.join(dirty)}"
+)
 print(f"records listing no input file: {sum(not r['inputs'] for r in recs.values())}")
-print("packages recorded:", sorted({k for r in recs.values() for k in r["machine"]["packages"]}))
+print(
+    "packages recorded:",
+    sorted({k for r in recs.values() for k in r["machine"]["packages"]}),
+)
 print("fields recorded:", sorted({k for r in recs.values() for k in r}))
 ```
 
@@ -405,8 +606,17 @@ ts, T = S.tum(S.seq_dir("kb04") / "processed/trajectory/gt-tum.txt"); sw = S.Swe
 sweeps([3000])                                                                                # as floor.build does
 print(json.dumps(sorted(seen)))
 '''
-opened = set(json.loads(subprocess.run([sys.executable, "-c", probe], capture_output=True, check=True, text=True).stdout))
-recorded = {Path(i["path"]).name for i in recs[Path("results/ch13/floor/full/run.json")]["inputs"]}
+opened = set(
+    json.loads(
+        subprocess.run(
+            [sys.executable, "-c", probe], capture_output=True, check=True, text=True
+        ).stdout
+    )
+)
+recorded = {
+    Path(i["path"]).name
+    for i in recs[Path("results/ch13/floor/full/run.json")]["inputs"]
+}
 print("data files the lab opens (without the survey):", sorted(opened))
 print("inputs in its run record:", sorted(recorded))
 print("opened but not recorded:", sorted(opened - recorded))
@@ -420,30 +630,41 @@ Each with an answer that does not come from the code under test. The first two a
 
 ```{python}
 def test_bootstrap_matches_the_variance_formula():
-    # equal blocks: the ratio of sums is the mean of block rates, whose bootstrap variance is var(rates, ddof=0) / m
-    rng = np.random.default_rng(4); m, k = 300, 40
-    rate = rng.uniform(0.6, 0.95, m); h = rng.random((m, k)) < rate[:, None]
+    # equal blocks: the ratio of sums is the mean of block rates, whose bootstrap
+    # variance is var(rates, ddof=0) / m
+    rng = np.random.default_rng(4)
+    m, k = 300, 40
+    rate = rng.uniform(0.6, 0.95, m)
+    h = rng.random((m, k)) < rate[:, None]
     (r,) = boot([np.repeat(np.arange(m), k)], [h.ravel()], 4000, rng)
     assert abs(r.std() / np.sqrt(h.mean(1).var() / m) - 1) < 0.05
 
 def test_cell_contributions_add_up():
     assert np.abs(E.sum(0) - (P_j - pbar)).max() < 1e-12
 
-def test_null_pairs_calibrate_the_bootstrap():                   # N2, second half
-    assert lo <= calib[10][1] <= hi, f"sd of z over 10 independent null pairs {calib[10][1]:.2f}, outside [{lo:.2f}, {hi:.2f}]"
+def test_null_pairs_calibrate_the_bootstrap():  # N2, second half
+    assert lo <= calib[10][1] <= hi, (
+        f"sd of z over 10 independent null pairs {calib[10][1]:.2f}, outside [{lo:.2f},"
+        f" {hi:.2f}]"
+    )
 
-def test_replication_matches_the_bootstrap():                     # R1
+def test_replication_matches_the_bootstrap():  # R1
     ratio = p.std(ddof=1) * np.sqrt(2) / calib[10][2]
     assert abs(ratio - 1) <= 0.3, f"replication sd / bootstrap SE = {ratio:.2f}"
 
 def test_run_record_names_every_input():
     assert opened <= recorded, f"not recorded: {sorted(opened - recorded)}"
 
-for test in (test_bootstrap_matches_the_variance_formula, test_cell_contributions_add_up,
-             test_null_pairs_calibrate_the_bootstrap, test_replication_matches_the_bootstrap,
-             test_run_record_names_every_input):
+for test in (
+    test_bootstrap_matches_the_variance_formula,
+    test_cell_contributions_add_up,
+    test_null_pairs_calibrate_the_bootstrap,
+    test_replication_matches_the_bootstrap,
+    test_run_record_names_every_input,
+):
     try:
-        test(); print("passed:", test.__name__)
+        test()
+        print("passed:", test.__name__)
     except AssertionError as err:
         print("FAILED:", test.__name__, "-", err)
 ```
@@ -452,20 +673,25 @@ The replication test is the one no unit test replaces. A bootstrap can pass ever
 
 ## Your turn: a second estimator {#ch13-eng-yourturn}
 
-The delete-one-block jackknife is another way to get a standard error from blocks: remove each block in turn, recompute the difference, and scale the spread of those $m$ values by $(m-1)/m$ under the square root. It shares the bootstrap's assumption of independent blocks and none of its random draws (Künsch 1989 treats both for dependent data). Write it for the paired difference and compare it with the bootstrap on the ten independent pairs, at 10 m and at 40 m. Predict first: at 10 m, will the jackknife agree with the bootstrap or with the replicates? At 40 m, with 25 blocks, will the standard deviation of $z$ come close to 1?
+The delete-one-block jackknife is another way to get a standard error from blocks: remove each block in turn, recompute the difference, and scale the spread of those $m$ values by $(m-1)/m$ under the square root. It shares the bootstrap's assumption of independent blocks and none of its random draws. @kunsch1989jackknife treats both for dependent data. Write it for the paired difference and compare it with the bootstrap on the ten independent pairs, at 10 m and at 40 m. Predict first: at 10 m, will the jackknife agree with the bootstrap or with the replicates? At 40 m, with 25 blocks, will the standard deviation of $z$ come close to 1?
 
 ```python
 def jackknife(a, b, side):
-    ua, ha, na = agg(a, side, "h5"); ub, hb, nb = agg(b, side, "h5")
-    u = np.union1d(ua, ub); H, N = np.zeros((2, len(u))), np.zeros((2, len(u)))
+    ua, ha, na = agg(a, side, "h5")
+    ub, hb, nb = agg(b, side, "h5")
+    u = np.union1d(ua, ub)
+    H, N = np.zeros((2, len(u))), np.zeros((2, len(u)))
     H[0, np.searchsorted(u, ua)], N[0, np.searchsorted(u, ua)] = ha, na
     H[1, np.searchsorted(u, ub)], N[1, np.searchsorted(u, ub)] = hb, nb
-    loo = ...                                  # gap 1: the difference with each block left out, one value per block
+    # gap 1: the difference with each block left out, one value per block
+    loo = ...
     m = len(u)
-    return H[0].sum() / N[0].sum() - H[1].sum() / N[1].sum(), ...   # gap 2: the jackknife standard error
+    # gap 2: the jackknife standard error
+    return H[0].sum() / N[0].sum() - H[1].sum() / N[1].sum(), ...
 
 for side in (10, 40):
-    ...                                        # gap 3: z for the ten independent pairs; print its sd and the mean SE
+    # gap 3: z for the ten independent pairs; print its sd and the mean SE
+    ...
 ```
 
 ::: {.callout-note collapse="true"}
@@ -473,20 +699,28 @@ for side in (10, 40):
 
 ```{python}
 def jackknife(a, b, side):
-    ua, ha, na = agg(a, side, "h5"); ub, hb, nb = agg(b, side, "h5")
-    u = np.union1d(ua, ub); H, N = np.zeros((2, len(u))), np.zeros((2, len(u)))
+    ua, ha, na = agg(a, side, "h5")
+    ub, hb, nb = agg(b, side, "h5")
+    u = np.union1d(ua, ub)
+    H, N = np.zeros((2, len(u))), np.zeros((2, len(u)))
     H[0, np.searchsorted(u, ua)], N[0, np.searchsorted(u, ua)] = ha, na
     H[1, np.searchsorted(u, ub)], N[1, np.searchsorted(u, ub)] = hb, nb
     th, tn = H.sum(1, keepdims=True), N.sum(1, keepdims=True)
     loo = ((th - H) / (tn - N))[0] - ((th - H) / (tn - N))[1]
     m = len(u)
-    return th[0, 0] / tn[0, 0] - th[1, 0] / tn[1, 0], np.sqrt((m - 1) / m * np.sum((loo - loo.mean()) ** 2))
+    return th[0, 0] / tn[0, 0] - th[1, 0] / tn[1, 0], np.sqrt(
+        (m - 1) / m * np.sum((loo - loo.mean()) ** 2)
+    )
 
 for side in (10, 40):
     jk = np.array([jackknife(maps[a], maps[b], side) for a, b in disjoint])
     bs = np.array([paired(maps[a], maps[b], side) for a, b in disjoint])
-    print(f"{side} m: mean SE jackknife {jk[:, 1].mean():.6f}, bootstrap {bs[:, 1].mean():.6f}; sd of z over the "
-          f"10 pairs: jackknife {np.std(jk[:, 0] / jk[:, 1], ddof=1):.2f}, bootstrap {np.std(bs[:, 0] / bs[:, 1], ddof=1):.2f}")
+    print(
+        f"{side} m: mean SE jackknife {jk[:, 1].mean():.6f}, bootstrap"
+        f" {bs[:, 1].mean():.6f}; sd of z over the 10 pairs: jackknife"
+        f" {np.std(jk[:, 0] / jk[:, 1], ddof=1):.2f}, bootstrap"
+        f" {np.std(bs[:, 0] / bs[:, 1], ddof=1):.2f}"
+    )
 print(f"replication sd of a difference: {p.std(ddof=1) * np.sqrt(2):.6f}")
 ```
 
@@ -496,8 +730,3 @@ At 40 m both mean standard errors rise to 93 and 97 % of the replication value, 
 
 :::
 
-## References for this page
-
-- Gelman, A. and Loken, E. (2014). The statistical crisis in science. *American Scientist* 102(6), 460. doi:10.1511/2014.111.460
-- Simmons, J. P., Nelson, L. D. and Simonsohn, U. (2011). False-positive psychology: undisclosed flexibility in data collection and analysis allows presenting anything as significant. *Psychological Science* 22(11), 1359–1366. doi:10.1177/0956797611417632
-- Künsch, H. R. (1989). The jackknife and the bootstrap for general stationary observations. *Annals of Statistics* 17(3), 1217–1241. doi:10.1214/aos/1176347265

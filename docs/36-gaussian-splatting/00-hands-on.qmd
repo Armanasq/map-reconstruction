@@ -8,7 +8,7 @@ subtitle: "Chapter 36 · Gaussian splatting"
 exec(open("../_setup.py").read())
 ```
 
-Training a splatting model needs a CUDA GPU and the gsplat library, which the course's main Python environment does not have. On this page you therefore do the arithmetic of one Gaussian by hand in NumPy, the same calculation as check G1, then write the projection of a general Gaussian and the compositing of several, check both against independent calculations, and then read the records and images of the lab's training run, made on one RTX 5070. The commands that produced them are at the end.
+Training a splatting model [@kerbl20233d] needs a CUDA GPU and the gsplat library [@ye2025gsplat], which the course's main Python environment does not have. On this page you therefore do the arithmetic of one Gaussian by hand in NumPy, the same calculation as check G1, then write the projection of a general Gaussian and the compositing of several, check both against independent calculations, and then read the records and images of the lab's training run, made on one RTX 5070. The commands that produced them are at the end.
 
 ```{mermaid}
 flowchart LR
@@ -29,7 +29,7 @@ from pathlib import Path
 
 ## Step 1. Project one Gaussian by hand {#ch36-step-one}
 
-A Gaussian of standard deviation 0.1 m and opacity 0.8 sits 5 m in front of a camera with a 500 px focal length. Its projection is a 2D Gaussian whose variance is $(f s / z)^2$ plus gsplat's 0.3 px² dilation:
+A Gaussian of standard deviation 0.1 m and opacity 0.8 sits 5 m in front of a camera with a 500 px focal length. Its projection is a 2D Gaussian whose variance is $(f s / z)^2$ plus gsplat's 0.3 px² dilation [@ye2025gsplat, appendix A.4]:
 
 ```{python}
 f, s, z, op, n = 500.0, 0.1, 5.0, 0.8, 201
@@ -38,9 +38,15 @@ v, u = np.mgrid[0:n, 0:n] + 0.5
 r2 = (u - n / 2) ** 2 + (v - n / 2) ** 2
 alpha = op * np.exp(-r2 / (2 * var))
 print(f"projected variance {var:.1f} px^2, standard deviation {np.sqrt(var):.3f} px")
-print(f"centre pixel {alpha.max():.4f}; pixels with alpha >= 1/255: {(alpha >= 1 / 255).sum()}")
+print(
+    f"centre pixel {alpha.max():.4f}; pixels with alpha >= 1/255:"
+    f" {(alpha >= 1 / 255).sum()}"
+)
 r_cut = np.sqrt(2 * var * np.log(op * 255))
-print(f"the 1/255 cut-off lies {r_cut:.1f} px from the centre, {r_cut / np.sqrt(var):.2f} standard deviations")
+print(
+    f"the 1/255 cut-off lies {r_cut:.1f} px from the centre, {r_cut / np.sqrt(var):.2f}"
+    " standard deviations"
+)
 ```
 
 ## Step 2. What the rasteriser returned {#ch36-step-g1}
@@ -56,26 +62,34 @@ print("G1 :", {k: r["G1"][k] for k in ("max_abs_diff", "peak", "PASS")})
 print("G1b:", r["G1"]["b"])
 print("G2 :", r["G2"])
 alpha_cut = np.where(alpha >= 1 / 255, alpha, 0.0)
-print(f"largest difference between the formula and the formula with the cut-off: {np.abs(alpha - alpha_cut).max():.5f}")
+print(
+    "largest difference between the formula and the formula with the cut-off:"
+    f" {np.abs(alpha - alpha_cut).max():.5f}"
+)
 ```
 
 The largest difference between the plain formula and the formula with the cut-off is 0.00388, the number gsplat produced: G1 failed because its model left out a rule of the rasteriser, not because the rasteriser is wrong.
 
 ## Step 3. Write the projection of any Gaussian {#ch36-step-project}
 
-Step 1's Gaussian was round and straight ahead. A trained model holds millions that are stretched, turned and off-axis. Each has a covariance $\Sigma = R S S^\top R^\top$ from a rotation $R$ (stored as a unit quaternion) and three scales $S = \operatorname{diag}(s_1, s_2, s_3)$. Seen from a camera with rotation $W$ (camera from world), the mean is at $\mathbf x = W\boldsymbol\mu + \mathbf t$ and the covariance turns into $W\Sigma W^\top$. The pinhole projection $u = f_x x/z + c_x$, $v = f_y y/z + c_y$ is not linear, so the 2D covariance uses its Jacobian at the mean ([the splatting equations of Section 36.1](36-01-gaussians-and-differentiable-rasterisation.qmd#eq-splat) give it as $\Sigma'$):
+Step 1's Gaussian was round and straight ahead. A trained model holds millions that are stretched, turned and off-axis. Each has a covariance $\Sigma = R S S^\top R^\top$ from a rotation $R$ (stored as a unit quaternion) and three scales $S = \operatorname{diag}(s_1, s_2, s_3)$. Seen from a camera with rotation $W$ (camera from world), the mean is at $\mathbf x = W\boldsymbol\mu + \mathbf t$ and the covariance turns into $W\Sigma W^\top$. The pinhole projection $u = f_x x/z + c_x$, $v = f_y y/z + c_y$ is not linear, so the 2D covariance uses its Jacobian at the mean ([the splatting equations of Section 36.1](36-01-gaussians-and-differentiable-rasterisation.qmd#eq-splat) give it as $\Sigma'$) [@kerbl20233d, eq. 5]:
 
-$$J = \begin{pmatrix} f_x/z & 0 & -f_x x/z^2 \\ 0 & f_y/z & -f_y y/z^2 \end{pmatrix}, \qquad \Sigma' = J\,W\Sigma W^\top J^\top + 0.3\,I .$$
+$$
+\begin{aligned}
+J &= \begin{pmatrix} f_x/z & 0 & -f_x x/z^2 \\ 0 & f_y/z & -f_y y/z^2 \end{pmatrix}, \\
+\Sigma' &= J\,W\Sigma W^\top J^\top + 0.3\,I .
+\end{aligned}
+$$
 
 ```{python}
 from scipy.spatial.transform import Rotation
 
 def project_gaussian(mu, quat, scales, W, t, fx, fy, cx, cy):
-    R = Rotation.from_quat(quat).as_matrix()                         # <1>
-    Sigma = R @ np.diag(scales ** 2) @ R.T
+    R = Rotation.from_quat(quat).as_matrix()  # <1>
+    Sigma = R @ np.diag(scales**2) @ R.T
     x, y, z = W @ mu + t
     J = np.array([[fx / z, 0, -fx * x / z**2], [0, fy / z, -fy * y / z**2]])
-    S2 = J @ W @ Sigma @ W.T @ J.T + 0.3 * np.eye(2)                 # <2>
+    S2 = J @ W @ Sigma @ W.T @ J.T + 0.3 * np.eye(2)  # <2>
     return np.array([fx * x / z + cx, fy * y / z + cy]), S2, z
 ```
 1. SciPy's quaternion order is $(x, y, z, w)$, scalar last
@@ -84,20 +98,47 @@ def project_gaussian(mu, quat, scales, W, t, fx, fy, cx, cy):
 Two checks. Step 1's round Gaussian must come out with variance 100.3 px² on both axes. And for a stretched, tilted Gaussian off to the side, the formula is only a first-order approximation, so compare it with what the camera really does to such a Gaussian: draw a million points from it, project every one exactly, and take the covariance of the pixels.
 
 ```{python}
-_, S_round, _ = project_gaussian(np.array([0, 0, 5.0]), [0, 0, 0, 1], np.full(3, 0.1), np.eye(3), np.zeros(3), 500, 500, 0, 0)
+_, S_round, _ = project_gaussian(
+    np.array([0, 0, 5.0]),
+    [0, 0, 0, 1],
+    np.full(3, 0.1),
+    np.eye(3),
+    np.zeros(3),
+    500,
+    500,
+    0,
+    0,
+)
 print("round Gaussian of Step 1:", np.round(S_round, 4).tolist())
 
-mu = np.array([1.5, -0.8, 6.0]); quat = Rotation.from_euler("xyz", [30, -20, 50], degrees=True).as_quat(); sc = np.array([0.3, 0.05, 0.12])
-for shrink in (1.0, 0.1):                                             # <1>
-    uv0, S2, _ = project_gaussian(mu, quat, sc * shrink, np.eye(3), np.zeros(3), 500, 500, 0, 0)
+mu = np.array([1.5, -0.8, 6.0])
+quat = Rotation.from_euler("xyz", [30, -20, 50], degrees=True).as_quat()
+sc = np.array([0.3, 0.05, 0.12])
+for shrink in (1.0, 0.1):  # <1>
+    uv0, S2, _ = project_gaussian(
+        mu, quat, sc * shrink, np.eye(3), np.zeros(3), 500, 500, 0, 0
+    )
     rng = np.random.default_rng(36)
-    P = mu + (rng.standard_normal((1_000_000, 3)) * sc * shrink) @ Rotation.from_quat(quat).as_matrix().T   # <2>
+    P = (
+        mu
+        + (rng.standard_normal((1_000_000, 3)) * sc * shrink)
+        @ Rotation.from_quat(quat).as_matrix().T
+    )  # <2>
     uv = 500 * P[:, :2] / P[:, 2:]
     S_mc = np.cov(uv.T) + 0.3 * np.eye(2)
-    print(f"scales x {shrink}: formula {np.round(S2, 2).tolist()}, Monte Carlo {np.round(S_mc, 2).tolist()}")
-    print(f"    largest relative difference {np.abs(S2 - S_mc).max() / np.abs(S_mc).max():.2%}; "
-          f"means {np.round(uv0, 2)} vs {np.round(uv.mean(0), 2)}")
-print(f"sampling noise of a variance from a million draws, sqrt(2 / n): {np.sqrt(2 / 1e6):.2%}")
+    print(
+        f"scales x {shrink}: formula {np.round(S2, 2).tolist()}, Monte Carlo"
+        f" {np.round(S_mc, 2).tolist()}"
+    )
+    print(
+        "    largest relative difference"
+        f" {np.abs(S2 - S_mc).max() / np.abs(S_mc).max():.2%}; means {np.round(uv0, 2)}"
+        f" vs {np.round(uv.mean(0), 2)}"
+    )
+print(
+    "sampling noise of a variance from a million draws, sqrt(2 / n):"
+    f" {np.sqrt(2 / 1e6):.2%}"
+)
 ```
 1. The same Gaussian, then one ten times smaller in every axis: if the difference comes from the first-order approximation, it should shrink with the Gaussian
 2. Points with covariance $R S S^\top R^\top$: standard normal draws scaled per axis, then rotated
@@ -112,48 +153,68 @@ A pixel sees every Gaussian whose $\alpha$ there is at least 1/255 (Step 2). Sor
 def alpha_map(uv0, S2, op, Hh, Ww):
     v, u = np.mgrid[0:Hh, 0:Ww] + 0.5
     d = np.stack([u - uv0[0], v - uv0[1]], -1)
-    q = np.einsum("hwi,ij,hwj->hw", d, np.linalg.inv(S2), d)          # <1>
+    q = np.einsum("hwi,ij,hwj->hw", d, np.linalg.inv(S2), d)  # <1>
     a = op * np.exp(-0.5 * q)
     return np.where(a >= 1 / 255, a, 0.0)
 
 def composite(gaussians, Hh, Ww):
-    order = sorted(range(len(gaussians)), key=lambda k: gaussians[k]["z"])   # <2>
-    C = np.zeros((Hh, Ww, 3)); T = np.ones((Hh, Ww)); D = np.zeros((Hh, Ww))
+    order = sorted(range(len(gaussians)), key=lambda k: gaussians[k]["z"])  # <2>
+    C = np.zeros((Hh, Ww, 3))
+    T = np.ones((Hh, Ww))
+    D = np.zeros((Hh, Ww))
     for k in order:
-        g = gaussians[k]; a = g["alpha"]
-        C += (T * a)[..., None] * g["rgb"]; D += T * a * g["z"]
-        T = T * (1 - a)                                                    # <3>
+        g = gaussians[k]
+        a = g["alpha"]
+        C += (T * a)[..., None] * g["rgb"]
+        D += T * a * g["z"]
+        T = T * (1 - a)  # <3>
     return C, D, 1 - T
 
 Hh, Ww, cam = 120, 160, (np.eye(3), np.zeros(3), 300, 300, 80, 60)
-spec = [([0.0, 0.0, 4.0], [0.2, 0.1, 0.1], 0.8, [1, 0, 0]), ([0.1, 0.05, 6.0], [0.3, 0.3, 0.1], 0.9, [0, 0, 1]),
-        ([-0.6, -0.1, 5.0], [0.15, 0.25, 0.1], 0.7, [0, 1, 0])]
+spec = [
+    ([0.0, 0.0, 4.0], [0.2, 0.1, 0.1], 0.8, [1, 0, 0]),
+    ([0.1, 0.05, 6.0], [0.3, 0.3, 0.1], 0.9, [0, 0, 1]),
+    ([-0.6, -0.1, 5.0], [0.15, 0.25, 0.1], 0.7, [0, 1, 0]),
+]
 gs = []
 for mu_, sc_, op_, rgb_ in spec:
     uv_, S_, z_ = project_gaussian(np.array(mu_), [0, 0, 0, 1], np.array(sc_), *cam)
-    gs.append(dict(alpha=alpha_map(uv_, S_, op_, Hh, Ww), rgb=np.array(rgb_, float), z=z_, uv=uv_))
+    gs.append(
+        dict(
+            alpha=alpha_map(uv_, S_, op_, Hh, Ww),
+            rgb=np.array(rgb_, float),
+            z=z_,
+            uv=uv_,
+        )
+    )
 C, D, A = composite(gs, Hh, Ww)
-print(f"pixels covered: {(A > 0).sum():,} of {Hh * Ww:,}; largest opacity {A.max():.4f}")
+print(
+    f"pixels covered: {(A > 0).sum():,} of {Hh * Ww:,}; largest opacity {A.max():.4f}"
+)
 ```
 1. $\boldsymbol\Delta^\top \Sigma'^{-1} \boldsymbol\Delta$ for every pixel at once
 2. Sorting by the depth of the mean, as the rasteriser does, is exact only when Gaussians do not interpenetrate; these three do not
 3. The transmittance: what is left for the Gaussians behind. `D` accumulates depth with the same weights as colour
 
-The same image can be built the other way round, from the farthest Gaussian to the nearest, each laid over what is behind it with the "over" operator $C \leftarrow \alpha_k\mathbf c_k + (1 - \alpha_k)C$. Nothing in that loop keeps a transmittance, so it is an independent check of yours:
+The same image can be built the other way round, from the farthest Gaussian to the nearest, each laid over what is behind it with the "over" operator [@porter1984compositing] $C \leftarrow \alpha_k\mathbf c_k + (1 - \alpha_k)C$. Nothing in that loop keeps a transmittance, so it is an independent check of yours:
 
 ```{python}
 C_back = np.zeros((Hh, Ww, 3))
 for g in sorted(gs, key=lambda g: -g["z"]):
     C_back = g["alpha"][..., None] * g["rgb"] + (1 - g["alpha"][..., None]) * C_back
-print(f"front to back vs back to front: largest difference {np.abs(C - C_back).max():.1e}")
+print(
+    f"front to back vs back to front: largest difference {np.abs(C - C_back).max():.1e}"
+)
 ```
 
 ```{python}
 #| label: fig-ch36-hands-composite
 #| fig-cap: "Three Gaussians composited on black: red in front of blue, green to the side. Right: the rendered expected depth where the opacity is above 0.5."
 fig, ax = plt.subplots(1, 2, figsize=(7.5, 2.8))
-ax[0].imshow(np.clip(C, 0, 1)); ax[0].set_title("colour")
-im_ = ax[1].imshow(np.where(A > 0.5, D / np.maximum(A, 1e-12), np.nan), cmap="viridis"); ax[1].set_title("expected depth (m)")
+ax[0].imshow(np.clip(C, 0, 1))
+ax[0].set_title("colour")
+im_ = ax[1].imshow(np.where(A > 0.5, D / np.maximum(A, 1e-12), np.nan), cmap="viridis")
+ax[1].set_title("expected depth (m)")
 fig.colorbar(im_, ax=ax[1], fraction=0.04)
 for a_ in ax:
     a_.axis("off")
@@ -165,10 +226,15 @@ plt.show()
 The lab measures the model's geometry from rendered depth: at each pixel, the sum of the Gaussians' depths with the compositing weights, divided by the opacity, `D / A` above. Take the pixel at the projected mean of the red Gaussian, where red (at 4 m) lies in front of blue (at 6 m). Predict first: will the rendered depth there be 4 m, 6 m, or something else?
 
 ```python
-u0, v0 = ...                              # gap 1: the pixel of the red Gaussian's projected mean
-w_red = ...                               # gap 2: the compositing weight of red at that pixel
-w_blue = ...                              #        and of blue, behind it
-print(f"weights red {w_red:.3f}, blue {w_blue:.3f}; rendered depth {D[v0, u0] / A[v0, u0]:.3f} m")
+# gap 1: the pixel of the red Gaussian's projected mean
+u0, v0 = ...
+# gap 2: the compositing weight of red at that pixel
+w_red = ...
+w_blue = ...  #        and of blue, behind it
+print(
+    f"weights red {w_red:.3f}, blue {w_blue:.3f}; rendered depth"
+    f" {D[v0, u0] / A[v0, u0]:.3f} m"
+)
 ```
 
 ::: {.callout-note collapse="true"}
@@ -177,10 +243,17 @@ print(f"weights red {w_red:.3f}, blue {w_blue:.3f}; rendered depth {D[v0, u0] / 
 ```{python}
 u0, v0 = (int(c) for c in gs[0]["uv"])
 a_red, a_blue = gs[0]["alpha"][v0, u0], gs[1]["alpha"][v0, u0]
-w_red = a_red; w_blue = (1 - a_red) * a_blue
+w_red = a_red
+w_blue = (1 - a_red) * a_blue
 print(f"pixel ({u0}, {v0}): alpha red {a_red:.3f}, blue {a_blue:.3f}")
-print(f"weights red {w_red:.3f}, blue {w_blue:.3f}; rendered depth {D[v0, u0] / A[v0, u0]:.3f} m")
-print(f"by hand: ({w_red:.3f} * 4 + {w_blue:.3f} * 6) / ({w_red:.3f} + {w_blue:.3f}) = {(w_red * 4 + w_blue * 6) / (w_red + w_blue):.3f} m")
+print(
+    f"weights red {w_red:.3f}, blue {w_blue:.3f}; rendered depth"
+    f" {D[v0, u0] / A[v0, u0]:.3f} m"
+)
+print(
+    f"by hand: ({w_red:.3f} * 4 + {w_blue:.3f} * 6) / ({w_red:.3f} + {w_blue:.3f}) ="
+    f" {(w_red * 4 + w_blue * 6) / (w_red + w_blue):.3f} m"
+)
 ```
 
 Neither. The red Gaussian stops 0.798 of the ray at the pixel, and the blue one 0.853 of the remaining 0.202, a weight of 0.172. The rendered depth is the weighted mean, 4.355 m, 36 cm behind the red Gaussian and in front of the blue one, a place where neither of them is. Wherever a pixel sees several semi-transparent Gaussians at different depths, rendered depth is an average of them, which is one way a model with good images can have depth far from any surface. Whether it accounts for the 29.0 cm median of Step 7 was not tested.
@@ -190,7 +263,7 @@ Neither. The red Gaussian stops 0.798 of the ray at the pixel, and the blue one 
 ## Predict before you read step 6 {#ch36-predict}
 
 ::: {.callout-tip appearance="simple"}
-The dataset paper's splatfacto reaches 20.47 dB in sequence and 19.92 dB out of sequence on these images after 5,000 steps (Tao et al. 2025, Table 5). The lab trains for 5,000 steps too. Write down what you expect for each test set, and which will be lower.
+The dataset paper's splatfacto reaches 20.47 dB in sequence and 19.92 dB out of sequence on these images after 5,000 steps [@tao2025oxford, Table 5]. The lab trains for 5,000 steps too. Write down what you expect for each test set, and which will be lower.
 :::
 
 ## Step 6. View quality {#ch36-step-views}
@@ -198,22 +271,30 @@ The dataset paper's splatfacto reaches 20.47 dB in sequence and 19.92 dB out of 
 ```{python}
 for k in ("in_seq", "out_seq"):
     v = r[k]
-    print(f"{k:8s} {v['images']:3d} images: PSNR {v['psnr']:.2f} dB, SSIM {v['ssim']:.3f}, LPIPS {v['lpips']:.3f}, "
-          f"render {v['render_s_median'] * 1000:.1f} ms")
-print(f"Gaussians: {r['history'][0][2]:,} at the start, {r['gaussians']:,} at the end; "
-      f"training took {r['history'][-1][3]:.0f} s")
+    print(
+        f"{k:8s} {v['images']:3d} images: PSNR {v['psnr']:.2f} dB, SSIM"
+        f" {v['ssim']:.3f}, LPIPS {v['lpips']:.3f}, render"
+        f" {v['render_s_median'] * 1000:.1f} ms"
+    )
+print(
+    f"Gaussians: {r['history'][0][2]:,} at the start, {r['gaussians']:,} at the end; "
+    f"training took {r['history'][-1][3]:.0f} s"
+)
 ```
 
 ```{python}
 #| label: fig-ch36-hands-views
 #| fig-cap: "Rendered (left) and photographed (right) views: an in-sequence test image (top) and an out-of-sequence one (bottom)."
 from PIL import Image
+
 fig, ax = plt.subplots(2, 2, figsize=(7.5, 4.2))
 for i, k in enumerate(("in_seq_1", "out_seq_1")):
-    ax[i, 0].imshow(Image.open(f"docs/assets/ch36/{k}.jpg")); ax[i, 1].imshow(Image.open(f"docs/assets/ch36/{k}_gt.jpg"))
+    ax[i, 0].imshow(Image.open(f"docs/assets/ch36/{k}.jpg"))
+    ax[i, 1].imshow(Image.open(f"docs/assets/ch36/{k}_gt.jpg"))
 for a in ax.ravel():
     a.axis("off")
-plt.tight_layout(); plt.show()
+plt.tight_layout()
+plt.show()
 ```
 
 The model fits the views near its training images far better than the paper's splatfacto, 24.77 dB against 20.47 dB, and falls below it out of sequence, 18.64 dB against 19.92 dB: a gap of 6.1 dB between the two test sets where the paper has 0.55 dB. The out-of-sequence views come from 213 to 355 s of the walk, a stretch no training image was taken in, and the lower left render smears the steps and grass in the foreground, where the photograph is sharp. Section 36.6 compares the protocols.
@@ -222,13 +303,19 @@ The model fits the views near its training images far better than the paper's sp
 
 ```{python}
 g = r["geometry"]
-print(f"{g['points']:,} depth points in the survey's footprint (of {g['points_before_region']:,})")
+print(
+    f"{g['points']:,} depth points in the survey's footprint (of"
+    f" {g['points_before_region']:,})"
+)
 print(f"median distance to the survey {g['median_m'] * 100:.1f} cm")
 for th in (5, 10):
-    print(f"{th:2d} cm: precision {g[f'precision_{th}cm']:.3f}, recall {g[f'recall_{th}cm']:.3f}, F {g[f'f_{th}cm']:.3f}")
+    print(
+        f"{th:2d} cm: precision {g[f'precision_{th}cm']:.3f}, recall"
+        f" {g[f'recall_{th}cm']:.3f}, F {g[f'f_{th}cm']:.3f}"
+    )
 ```
 
-The depth this model renders is a median 29.0 cm from the survey, and 10.8 % of its points are within 5 cm. The images are good and the geometry is not: the paper's OpenMVS has a precision of 0.766 at 5 cm on the same sequence (Tao et al. 2025, Table 4). Nothing in the loss asks the Gaussians to sit on a surface (Section 36.2).
+The depth this model renders is a median 29.0 cm from the survey, and 10.8 % of its points are within 5 cm. The images are good and the geometry is not: the paper's OpenMVS has a precision of 0.766 at 5 cm on the same sequence [@tao2025oxford, Table 4]. Nothing in the loss asks the Gaussians to sit on a surface (Section 36.2).
 
 ## Run the lab {#ch36-step-run}
 
