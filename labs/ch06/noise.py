@@ -23,6 +23,17 @@ bias plus whatever pose error remains, not separable here); the survey labels un
 differ by more than 10 cm, against all returns; percentiles of the separation of differing pairs.
 SMOKE (--smoke): 5 sweeps.
 
+H_shrink (added 22 Dec, rule written before the run). Median centring plus the MAD reads low on small patches, and far
+patches hold fewer returns. Is the fall of the noise with range (1.20 cm at 4 to 6 m, 0.87 cm at 10 to 15 m, incidence
+below 15 deg, a ratio of 0.73) made by the estimator? Unit Gaussian noise is sent through the same patches and the same
+centring; its robust spread in a bin is the factor by which that bin reads low (`shrink`), if the real noise is Gaussian
+and independent between returns. With every bin divided by its factor: supported if the ratio of the two bins is 0.90 or
+more, refuted if it stays below 0.85, undecided between. Known answers: all values published before this column was added
+are unchanged (the unit noise has its own generator), and every factor lies between 0.80 and 1.00.
+Result: refuted, ratio 0.76. The noise does fall with range. All published values were unchanged. The range check on the
+factors failed: two are 1.007 and 1.006. Tested cause: with 10,000 returns in patches of 373 a factor scatters by 0.009
+around 0.997, so an upper bound of exactly 1 left no room for sampling. The check stays failed.
+
 History. The first full run used the PCA normal with its arbitrary sign, so neighbouring returns of one patch could
 have residuals of opposite sign, the per-patch centring was wrong and the median residual by range meant nothing. That
 run gave N1 = 1.61 cm and N2 = 3.45 cm (predicted 3.41), both passing. Normals now point towards the sensor and d > 0
@@ -50,8 +61,8 @@ def main(ch01, labels, out, smoke):
     idx = np.linspace(0, len(S) - 1, 5).astype(int) if smoke else np.arange(0, len(S), 20)
     with RunRecord(out, dict(sweeps=idx.tolist(), gate_m=0.15, cell_m=0.5, min_patch=10, added_sd_m=0.03), [ch01 / "tls.npz", Path(labels)]) as rec:
         t = np.load(ch01 / "tls.npz"); off = t["offset"].astype(np.float64); x = t["xyz"].astype(np.float64); lab = np.load(labels)["label"]
-        tree = cKDTree(x); rng = np.random.default_rng(0)
-        cols = {k: [] for k in ("d", "dn", "inc", "r", "it", "cell", "sweep")}
+        tree = cKDTree(x); rng = np.random.default_rng(0); unit = np.random.default_rng(7)
+        cols = {k: [] for k in ("d", "dn", "z", "inc", "r", "it", "cell", "sweep")}
         lab_all = np.zeros(5, np.int64); lab_near = np.zeros(5, np.int64); lab_far = np.zeros(5, np.int64); sep = []
         normal = np.zeros((len(x), 3)); pl = np.nonzero(lab == 1)[0]; normal[pl] = geom.local_pca(x[pl], tree)[1]
         for k, i in enumerate(idx):
@@ -76,7 +87,7 @@ def main(ch01, labels, out, smoke):
             dd = ((p[m] - x[jj]) * n).sum(1); cosi = np.abs((u * n).sum(1))
             noise = rng.normal(0, 0.03, len(rr)); dn = dd + noise * (u * n).sum(1)          # 3 cm along the beam, projected
             cell = np.floor(x[jj] / 0.5).astype(np.int64); cell = (cell[:, 0] * 100003 + cell[:, 1]) * 100019 + cell[:, 2]
-            for key, v in (("d", dd), ("dn", dn), ("inc", np.degrees(np.arccos(np.clip(cosi, 0, 1)))), ("r", rr),
+            for key, v in (("d", dd), ("dn", dn), ("z", unit.normal(0, 1, len(rr))), ("inc", np.degrees(np.arccos(np.clip(cosi, 0, 1)))), ("r", rr),
                            ("it", a["intensity"][D["keep"]][m].astype(np.float64)), ("cell", cell), ("sweep", np.full(len(rr), k))):
                 cols[key].append(v)
         c = {k: np.concatenate(v) for k, v in cols.items()}
@@ -90,7 +101,7 @@ def main(ch01, labels, out, smoke):
             for g in np.nonzero(cnt >= 10)[0]:
                 med[g] = np.median(sv[starts[g]:starts[g] + cnt[g]])
             return v - med[inv]
-        cd, cdn = centred(c["d"]), centred(c["dn"])
+        cd, cdn, cz = centred(c["d"]), centred(c["dn"]), centred(c["z"])
         cosi = np.cos(np.radians(c["inc"]))
         tab = []
         for r0, r1 in zip(R_EDGES[:-1], R_EDGES[1:]):
@@ -98,15 +109,20 @@ def main(ch01, labels, out, smoke):
                 b = ok & (c["r"] >= r0) & (c["r"] < r1) & (c["inc"] >= i0) & (c["inc"] < i1)
                 if b.sum() >= 200:
                     tab.append(dict(r=[r0, r1], inc=[i0, i1], n=int(b.sum()), sd_normal_cm=robust_sd(cd[b]) * 100,
-                                    sd_range_cm=robust_sd(cd[b] / cosi[b]) * 100, intensity_p50=float(np.median(c["it"][b]))))
+                                    sd_range_cm=robust_sd(cd[b] / cosi[b]) * 100, shrink=robust_sd(cz[b]),
+                                    median_patch=int(np.median(cnt[inv][b])), intensity_p50=float(np.median(c["it"][b]))))
         ref = ok & (c["r"] >= 2) & (c["r"] < 10) & (c["inc"] < 30)
         s0 = robust_sd(cd[ref] / cosi[ref]) * 100; s1 = robust_sd(cdn[ref] / cosi[ref]) * 100
-        N1 = dict(n=int(ref.sum()), sd_range_cm=s0, PASS=bool(1 <= s0 <= 3))
+        N1 = dict(n=int(ref.sum()), sd_range_cm=s0, shrink=robust_sd(cz[ref]), PASS=bool(1 <= s0 <= 3))
         N2 = dict(sd_with_3cm_added_cm=s1, predicted_cm=float(np.hypot(s0, 3)), PASS=bool(abs(s1 / np.hypot(s0, 3) - 1) <= 0.10))
         bias = [dict(r=[r0, r1], median_d_cm=float(np.median(c["d"][(c["r"] >= r0) & (c["r"] < r1)]) * 100)) for r0, r1 in zip(R_EDGES[:-1], R_EDGES[1:])
                 if ((c["r"] >= r0) & (c["r"] < r1)).sum() >= 200]
         sp = np.concatenate(sep)
-        res = dict(sweeps=len(idx), returns_used=int(ok.sum()), patches=int((cnt >= 10).sum()), table=tab, bias=bias,
+        far, near = (next((q["sd_range_cm"] / q["shrink"] for q in tab if q["r"] == w and q["inc"] == [0, 15]), None) for w in ([10, 15], [4, 6]))
+        ratio = far / near if far and near else None
+        H = dict(ratio_corrected=ratio, verdict=None if ratio is None else "supported" if ratio >= 0.90 else "refuted" if ratio < 0.85 else "undecided",
+                 factors_in_range=bool(all(0.80 <= q["shrink"] <= 1.0 for q in tab)))
+        res = dict(H_shrink=H, sweeps=len(idx), returns_used=int(ok.sum()), patches=int((cnt >= 10).sum()), table=tab, bias=bias,
                    pairs=dict(labels_all=lab_all.tolist(), labels_near=lab_near.tolist(), labels_far=lab_far.tolist(),
                               sep_m=dict(min=float(sp.min()), p1=float(np.percentile(sp, 1)), p5=float(np.percentile(sp, 5)), p50=float(np.median(sp)))),
                    N1=N1, N2=N2)

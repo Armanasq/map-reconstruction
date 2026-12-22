@@ -3,14 +3,100 @@ title: "17.1 Occupancy grids and the log-odds update"
 subtitle: "Chapter 17 · Occupancy and free space"
 ---
 
-An occupancy grid divides space into cells, each either occupied or free, and keeps for each cell the probability that it is occupied given every measurement so far. With a static world and cells treated as independent, Bayes' rule for one cell becomes a sum when the probability is written as log-odds, $L = \log\frac{P}{1-P}$:
+```{python}
+#| include: false
+exec(open("../_setup.py").read())
+```
 
-$$L(n \mid z_{1:t}) = L(n \mid z_{1:t-1}) + L(n \mid z_t)$$
+Someone walked through the courtyard while the scanner was running, and the map has a row of ghosts. Later beams went straight through the place where the person had been. So the recording knows that the space is free now. How do you make a map that listens to that, without letting one stray beam punch a hole into a wall?
 
-This is Eq. 2 of Hornung et al. (2013). The term $L(n \mid z_t)$ is the inverse sensor model: how much one measurement says about one cell. For a laser, OctoMap uses two values (Sect. 5.1, Eq. 7). A cell in which a beam ended gets $l_\text{occ} = 0.85$, a probability of 0.7. A cell the beam crossed gets $l_\text{free} = -0.4$, a probability of 0.4. A cell no beam reached stays at 0.5, unknown.
+Cut space into cells and let the beams vote. This bench writes the vote for a single cell.
 
-The sum has no bound. A wall seen in a thousand sweeps would need more than two thousand beams through it before it read free, which in a static world is right. The world is not static, so OctoMap clamps the sum (Eq. 4, after Yguel et al., 2007):
+{{< include _walk-cell.html >}}
 
-$$L(n \mid z_{1:t}) = \max\big(\min\big(L(n \mid z_{1:t-1}) + L(n \mid z_t),\, l_\max\big),\, l_\min\big)$$
+## Where the sum comes from {#where-the-sum-comes-from}
 
-The library sets the bounds as probabilities, 0.1192 and 0.971. In log-odds they are −2.000 and 3.511, which the paper rounds to −2 and 3.5. The clamp makes the map forget at a fixed rate. A cell at the upper bound turns free after nine updates of “crossed” ($3.511/0.405 = 8.7$), however long it was seen before. The lab updates a cell once per sweep, so nine updates are nine sweeps, 0.9 s. A cell at the lower bound turns occupied after three hits. This is what lets a map carve out a person who stood in the same place for a minute, and it is also what lets nine unlucky sweeps take out a piece of wall.
+The bench used Bayes' rule with numbers. In letters it shows which assumptions were made on the way, and each of them will be broken by the data later.
+
+Let $o$ mean that the cell is occupied and $f$ that it is free. After the measurements $z_1, \dots, z_t$, Bayes' rule gives
+
+$$P(o \mid z_{1:t}) = \frac{P(z_t \mid o)\,P(o \mid z_{1:t-1})}{P(z_t \mid z_{1:t-1})}.$$
+
+Two assumptions are already in it. The cell does not change, so $o$ means the same thing for all $t$. And once you know whether the cell is occupied, earlier measurements tell you nothing more about the next one. The same line holds for $f$. Divide the two, and the denominator, which nobody knows, is gone:
+
+$$\frac{P(o \mid z_{1:t})}{P(f \mid z_{1:t})} = \frac{P(z_t \mid o)}{P(z_t \mid f)} \cdot \frac{P(o \mid z_{1:t-1})}{P(f \mid z_{1:t-1})}.$$
+
+Odds after equal odds before, times how much better one story explains the measurement than the other. Take the logarithm and write $L$ for the log-odds:
+
+$$L_t = L_{t-1} + \log\frac{P(z_t \mid o)}{P(z_t \mid f)} .$$
+
+The new term asks how likely the measurement is if the cell is occupied. Mapping programs usually state it the other way round, as the probability $P(o \mid z_t)$ that the cell is occupied after this one measurement. Bayes' rule once more turns one into the other and leaves a term for what was believed before any measurement, $L_t = L_{t-1} + \log\frac{P(o\mid z_t)}{P(f\mid z_t)} - \log\frac{P(o)}{P(f)}$. With a belief of one half the last term is zero. That is why it is missing in Eq. 2 of Hornung et al. (2013), and why a program that starts its cells at another value has to subtract it.
+
+The numbers of the bench are theirs too, from OctoMap: 0.7 for a cell in which a beam ended and 0.4 for a cell it crossed, a floor of −2 and a ceiling of 3.51. A cell nobody reached stays at zero, undecided, which is not the same as free.
+
+## How much of a wall survives? {#how-much-of-a-wall-survives}
+
+The last step of the bench said that a cell is erased if fewer than about a third of its beams end in it. For a wall seen head on that is no danger: a beam that enters the wall's cell ends there. At a slant it is. On its way to a point further along the wall, a beam skims the cells before it.
+
+That is enough for a prediction. Draw a straight wall across a grid of 10 cm cells, turned at random. Send parallel beams at it, as far apart as this sensor's are at 10 m, for 60 sweeps, each shifted a little. Give every cell its votes, once per sweep, and count how many of the wall's own points end in a cell that reads free. Nothing here is fitted to the walk. The range noise comes from Chapter 6, the rest from OctoMap.
+
+```{python}
+import numpy as np
+import matplotlib.pyplot as plt
+from recon3d.occupancy import HIT, CROSS
+
+def lost(slant, cell=0.10, spacing=0.10, sweeps=60, noise=0.012, walls=12):
+    """Share of a wall's points whose cell ends free; beams at `slant` degrees from the wall's normal."""
+    a, shares = np.radians(slant), []
+    for seed in range(walls):
+        g = np.random.default_rng(seed); turn = g.uniform(0, 2 * np.pi); start = g.uniform(0, cell, 2)
+        normal = np.array([np.cos(turn), np.sin(turn)]); along = np.array([-normal[1], normal[0]])
+        beam = -np.cos(a) * normal + np.sin(a) * along
+        L, ends = {}, []
+        for _ in range(sweeps):
+            step = spacing / np.cos(a)                                         # beams 10 cm apart land further apart on a slanted wall
+            x = np.arange(-2.5, 2.5, step) + g.uniform(0, step)
+            p = start + x[:, None] * along + g.normal(0, noise, len(x))[:, None] * beam
+            back = p[:, None] - np.arange(0, 2.5, 0.01)[None, :, None] * beam  # every centimetre of the last 2.5 m of each beam
+            hit = set(map(tuple, np.floor(p / cell).astype(int)))
+            crossed = set(map(tuple, np.unique(np.floor(back / cell).astype(int).reshape(-1, 2), axis=0))) - hit
+            for cells, vote in ((hit, HIT), (crossed, CROSS)):
+                for c in cells:
+                    L[c] = min(max(L.get(c, 0) + vote, -2.0), 3.51)
+            ends.append(p[np.abs(x) < 1])                                      # away from the ends of the wall
+        ends = np.floor(np.concatenate(ends) / cell).astype(int)
+        shares.append(np.mean([L[tuple(c)] <= 0 for c in ends]))
+    return np.mean(shares)
+
+slant = np.array([0, 20, 40, 50, 60, 65, 70, 75, 80, 85]); share = np.array([lost(s) for s in slant])
+for s, q in zip(slant, share):
+    print(f"beams {s:2d} degrees from the normal: {q:.0%} of the wall is erased")
+```
+
+The lab of this chapter carved 60 real sweeps in the same way and measured the slant of every point it lost (Section 17.4). Its four shares were known before this simulation was written, so this is not a blind prediction. But there is no knob in the simulation to turn.
+
+```{python}
+#| label: fig-ch17-slant
+#| fig-cap: "Share of a wall erased by its own later beams, against the angle between beam and wall normal. Line: the simulation above, with OctoMap's numbers and nothing fitted. Bars: 60 sweeps of Keble College 04, points sorted into four ranges of angle."
+#| fig-alt: "Bars at 6, 11, 26 and 51 percent for angles of 0 to 45, 45 to 60, 60 to 75 and 75 to 90 degrees. The simulated line starts near 3 percent, passes 10 percent at 60 degrees, crosses 40 percent near 75 and reaches about 70 percent at 85."
+edges, real = np.array([0, 45, 60, 75, 90]), np.array([0.06, 0.11, 0.26, 0.51])
+fig, ax = plt.subplots(figsize=(6.4, 3.3))
+ax.bar(edges[:-1], real, np.diff(edges), align="edge", color="#d9d4c8", edgecolor="white", label="recording")
+ax.plot(slant, share, "o-", label="simulation"); ax.set(xlabel="angle between beam and wall normal (degrees)", ylabel="share erased", ylim=(0, 1)); ax.legend(); plt.show()
+```
+
+The curve has the shape of the bars: little happens up to 45°, and beyond 75° about half of the wall is gone. In between the recording loses more, 11 % and 26 % where the simulation gives 6 to 9 % and 9 to 29 %. The simulated wall is perfectly flat, every pose is exact, and the beams are always 10 cm apart. Which of these makes the difference was not tested.
+
+The agreement says that most of what carving destroys at grazing angles needs no moving object, no bad pose and no rare accident. It is what the voting rule does to a clean wall.
+
+A floor seen from 1.2 m above it is met at more than 75° from 4.5 m on. Expect the ground to suffer first.
+
+## Two assumptions, broken {#two-assumptions-broken}
+
+The derivation needed a cell that does not change. People do. The ceiling is the repair, and it is a crude one: the map forgets everything at one speed, a ghost and a wall alike.
+
+It also needed measurements that are independent once the cell is known. Beams of one sweep are not. A hundred beams through one cell in one sweep share one pose, and if the pose is wrong they are wrong together. So the lab lets each sweep vote once per cell, as OctoMap does. And whether a beam crosses a wall's cell or ends in it is not chance at all. It is decided by the slant, the same way in every sweep. That dependence is what the figure shows, and no choice of 0.7 and 0.4 removes it.
+
+```{=html}
+<link rel="stylesheet" href="../assets/bench/bench.css"><script src="../assets/bench/bench.js" defer></script>
+```

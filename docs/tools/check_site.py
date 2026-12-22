@@ -5,9 +5,10 @@
 S1 every URL the course has published keeps a page: /, /setup/, /toc/ and /NN-slug/ for every chapter folder
 S2 every internal href and src resolves to a file, and an anchor on another page exists there
 S3 every old in-page anchor listed in assets/redirects.json leads to a page (and anchor) that exists
+S4 no page shows a reference that Quarto could not resolve (?@name)
 Exit status 1 if any check fails.
 """
-import json, sys
+import json, re, sys
 from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import urlparse, unquote
@@ -55,4 +56,6 @@ for slug, m in red.items():
         if t not in pages or (frag and frag not in pages[t].ids):
             rb.append((slug, anchor, to))
 print("S3", "PASS" if not rb else "FAIL", sum(len(m) for s, m in red.items() if s in chapters), "anchors", rb[:20]); ok &= not rb
+lost = sorted({str(f.relative_to(SITE.resolve())) for f in pages if re.search(r"\?@[a-z]+-", f.read_text(errors="replace"))})
+print("S4", "PASS" if not lost else "FAIL", len(lost), "pages with an unresolved reference", lost[:10]); ok &= not lost
 sys.exit(0 if ok else 1)

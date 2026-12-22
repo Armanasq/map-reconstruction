@@ -3,6 +3,68 @@ title: "18.3 Truncation and weighting"
 subtitle: "Chapter 18 · Truncated signed distance fusion"
 ---
 
-Far from a surface, one beam says little about the distance to the nearest surface: the nearest surface may be another wall the beam never saw. Every fusion therefore keeps the distances only within a band around each end point, the truncation distance. In front of the surface a voxel's value is clipped to the band's edge, and behind it the beam says nothing once it is more than the band behind its end point. KinectFusion drops such updates (Eq. 9), as do VDBFusion and the lab. The band must be wider than the noise, or noisy returns fall outside it, and narrower than the thinnest object, or the two sides of a wall interfere. Curless and Levoy (1996, Sect. 3) describe the same trade-off for the weight behind the surface: it "should persist far enough behind the surface to ensure that all distance ramps will contribute in the vicinity of the final zero crossing", and no further. The lab uses 15 cm, three voxels, as Chapters 1 and 2 did.
+```{python}
+#| include: false
+exec(open("../_setup.py").read())
+```
 
-Each update can carry a weight. Curless and Levoy weight a sample by the cosine of the angle between the beam and the surface, because grazing samples are the least reliable, and Chapter 2 showed that this weight reduces the error a sphere's grazing rays cause, enough to pass its test at 10 cm but not at 20 cm. VDBFusion takes the weight as a function supplied at run time (Vizzo et al., 2022, Sect. 4.4). The lab uses a constant weight of one, so each voxel holds the plain mean of its updates.
+The band $\tau$ is the one number of this method you have to choose. The bench showed what happens when it is too wide: a wall seen from both sides got thicker. This section works out how much, and what happens at the other end.
+
+## Too wide: walls grow {#too-wide-walls-grow}
+
+Take a wall with its front at $a$ and its back at $b$, thickness $T = b - a$. A sensor in front gives a voxel at depth $x$ the value $a - x$. A sensor behind gives it $x - b$. A voxel that hears both stores the mean,
+
+$$\tfrac12\big[(a - x) + (x - b)\big] = -\tfrac{T}{2} .$$
+
+The depth $x$ has dropped out. Wherever both sides speak, the field is flat, and it is negative. So it is not the readings that decide where the surface is but the reach of the bands. The sensor behind still speaks at $x = b - \tau$, and no further. If that point lies in front of the true front, which happens when $\tau > T$, the front is found there. The same happens at the back, and the wall comes out with the thickness
+
+$$T' = \max(T,\; 2\tau - T) .$$
+
+Test it, with the functions from the bench:
+
+```{python}
+import numpy as np
+import matplotlib.pyplot as plt
+from recon3d.tsdf import ramp, add, crossing
+
+size = 0.01; depth = (np.arange(200) + 0.5) * size; far = 200 * size          # voxels of 1 cm, so that the grid does not blur the result
+
+def fused_thickness(T, trunc, a=0.8):
+    D, W = np.zeros(200), np.zeros(200)
+    add(D, W, ramp(depth, a, trunc)); add(D, W, ramp(far - depth, far - a - T, trunc))
+    front = crossing(depth, D, W)
+    back = far - crossing(depth, D[::-1].copy(), W[::-1].copy())              # the back is a front, seen from the other end
+    return back[0] - front[0] if len(front) and len(back) else np.nan
+
+for T in (0.02, 0.05, 0.10, 0.15, 0.20, 0.30):
+    print(f"wall {100 * T:3.0f} cm: band 5 cm gives {100 * fused_thickness(T, 0.05):5.1f}, on paper {100 * max(T, 0.10 - T):5.1f};"
+          f"   band 15 cm gives {100 * fused_thickness(T, 0.15):5.1f}, on paper {100 * max(T, 0.30 - T):5.1f}")
+```
+
+Paper and program agree to about a voxel. Read the last column from the bottom up. A wall of 30 cm keeps its thickness. A partition of 10 cm doubles. A board of 2 cm becomes 27 cm thick, thicker than the wall, and the thinner it is the thicker it gets. Seen from one side only, none of this happens, so the same railing can be right in a map of the first walk past it and wrong after the second. More data made it worse.
+
+This is a property of the average and not of the voxel size. The voxels here are 1 cm wide.
+
+## Too narrow: readings fall out {#too-narrow-readings-fall-out}
+
+The band also has to hold the noise. A voxel just behind the wall is dropped by every reading that falls short of it by more than $\tau$. The readings that remain are the long ones, and their mean is too far away. Send readings with an error of 2 cm through bands of different width:
+
+```{python}
+truth, sigma = 0.8, 0.02; readings = truth + np.random.default_rng(3).normal(0, sigma, 4000)
+print("band (cm)   surface off by (mm)   weight just behind the wall, share of the readings")
+for trunc in (0.01, 0.02, 0.03, 0.04, 0.06, 0.10, 0.15):
+    D, W = np.zeros(200), np.zeros(200)
+    for r in readings:
+        add(D, W, ramp(depth, r, trunc))
+    z = crossing(depth, D, W)
+    print(f"{100 * trunc:7.0f}   {1000 * (z[0] - truth) if len(z) else np.nan:17.2f}   {W[80] / len(readings):20.2f}")
+print(f"the mean of the readings is off by {1000 * (readings.mean() - truth):.2f} mm")
+```
+
+At three standard deviations, 6 cm, the band costs a tenth of a millimetre. At two it costs 1.2 mm, at one 9 mm, and a band of half a standard deviation puts the wall 24 mm too far away. The last column shows the cause. When a tenth of the readings no longer reach the voxel behind the wall, it is the short tenth that is missing.
+
+So the band is squeezed from both sides: wider than about three standard deviations of the noise, thinner than the thinnest wall you want to keep. For this sensor the noise is about 1.2 cm (Chapter 6), errors of the pose add to it, and the course uses 15 cm, three voxels. That is safe for the noise and pays with every thin object seen from both sides. Curless and Levoy describe the same squeeze for the weight behind the surface: it "should persist far enough behind the surface to ensure that all distance ramps will contribute in the vicinity of the final zero crossing" (1996, Sect. 3), and no further.
+
+## Weights {#weights}
+
+`add` takes a weight, and so far it was always 1. If some readings are better than others, they should count more, and Section 18.4 finds how much more. Curless and Levoy weight by the cosine of the angle between beam and surface, because grazing readings are the least reliable. Chapter 2 tried that on a sphere: it passed its test with 10 cm voxels and not with 20. VDBFusion lets the user supply a function (Vizzo et al., 2022, Sect. 4.4). The lab of this chapter uses 1, so each voxel holds a plain mean.

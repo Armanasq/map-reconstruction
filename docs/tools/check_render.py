@@ -1,0 +1,116 @@
+"""Look at every rendered page the way a reader does: in a browser, in both themes, on a laptop and on a phone.
+
+    pip install playwright && playwright install chromium
+    python docs/tools/check_render.py docs/_site [--axe axe.min.js] [--only TEXT] [--json OUT]
+
+R1 no mark or label of an inline drawing is painted in the browser's default black (a missing style rule)
+R2 text of inline drawings has 4.5:1 contrast with the page, marks 3:1 (grid lines are exempt)
+R3 every image loads, and no picture with a transparent background is dark on the dark page
+R4 nothing makes the page scroll sideways
+R5 no script error
+R6 with --axe: no WCAG 2.2 A or AA violation that axe-core can find
+Exit status 1 if any check fails.
+"""
+import argparse, functools, json, os, sys, threading
+from concurrent.futures import ProcessPoolExecutor
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+a = argparse.ArgumentParser(); a.add_argument("site"); a.add_argument("--axe"); a.add_argument("--only", default=""); a.add_argument("--json")
+a.add_argument("--shard", default="1/1", help="K/N: the K-th of N parts of the pages")
+a.add_argument("--workers", type=int, default=min(12, os.cpu_count() or 2))
+VIEWS = [("light", 1366, 800), ("dark", 1366, 800), ("light", 390, 844), ("dark", 390, 844)]
+
+LOOK = r"""async () => {
+  const out = [], root = document.documentElement;
+  const rgb = s => { const m = s.match(/[\d.]+/g); return m ? m.map(Number) : null; };
+  const lum = c => { const f = c.slice(0, 3).map(v => { v /= 255; return v <= .03928 ? v / 12.92 : ((v + .055) / 1.055) ** 2.4; }); return .2126 * f[0] + .7152 * f[1] + .0722 * f[2]; };
+  const cr = (x, y) => { const a = lum(x), b = lum(y); return (Math.max(a, b) + .05) / (Math.min(a, b) + .05); };
+  const bg = rgb(getComputedStyle(document.body).backgroundColor);
+  document.querySelectorAll('main svg:is(.chart,.key)').forEach(svg => svg.querySelectorAll('text,rect,circle,line,polyline,polygon,path').forEach(e => {
+    if (e.closest('defs')) return;
+    const s = getComputedStyle(e), t = e.tagName, name = `${t}.${e.getAttribute('class')}`, stroked = t === 'line' || t === 'polyline';
+    const paint = stroked ? s.stroke : s.fill, c = rgb(paint);
+    if (paint.startsWith('url')) return;
+    if (stroked && s.fill !== 'none' && t === 'polyline') out.push(['R1', name + ' is filled']);
+    if (!c || paint === 'none') { if (stroked) out.push(['R1', name + ' has no stroke']); return; }
+    if (c[0] + c[1] + c[2] === 0) { out.push(['R1', name + ' default black']); return; }
+    if (e.classList.contains('grid') || e.hasAttribute('fill')) return;
+    const need = t === 'text' ? 4.5 : 3, k = cr(c, bg); if (k < need) out.push(['R2', `${name} ${k.toFixed(2)}:1`]);
+  }));
+  const imgs = [...document.querySelectorAll('main img')].filter(i => getComputedStyle(i).display !== 'none');
+  imgs.forEach(i => { i.loading = 'eager'; });
+  await Promise.all(imgs.map(i => i.complete ? 0 : new Promise(r => { i.onload = i.onerror = r; setTimeout(r, 8000); })));
+  for (const i of imgs) {
+    const src = i.getAttribute('src') || ''; if (!i.offsetParent) continue;
+    if (!i.naturalWidth) { out.push(['R3', 'does not load: ' + src.slice(0, 90)]); continue; }
+    if (src.startsWith('http')) continue;
+    const c = document.createElement('canvas'), w = c.width = Math.min(200, i.naturalWidth), h = c.height = Math.max(1, Math.round(w * i.naturalHeight / i.naturalWidth));
+    const g = c.getContext('2d'); let d; try { g.drawImage(i, 0, 0, w, h); d = g.getImageData(0, 0, w, h).data; } catch (e) { continue; }
+    let clear = 0, dark = 0, ink = 0; for (let k = 0; k < d.length; k += 4) { if (d[k + 3] < 32) clear++; else { ink++; if (cr([d[k], d[k + 1], d[k + 2]], bg) < 1.6) dark++; } }
+    if (clear > .3 * w * h && dark > .3 * ink) out.push(['R3', 'transparent picture close to the page colour: ' + src.slice(0, 90)]);
+  }
+  if (root.scrollWidth > innerWidth + 1) {
+    const w = [...document.querySelectorAll('main *')].filter(e => { const r = e.getBoundingClientRect(); if (r.width === 0 || r.right <= innerWidth + 1) return false;
+      for (let p = e.parentElement; p; p = p.parentElement) if (getComputedStyle(p).overflowX !== 'visible') return p === document.body || p === root; return true; }).pop();
+    out.push(['R4', `${root.scrollWidth - innerWidth} px too wide` + (w ? `: <${w.tagName.toLowerCase()} class="${w.getAttribute('class') || ''}">` : '')]);
+  }
+  return out;
+}"""
+AXE = "async () => (await axe.run(document, {runOnly: {type: 'tag', values: ['wcag2a','wcag2aa','wcag21a','wcag21aa','wcag22aa']}})).violations.map(v => ['R6', v.id + ' x' + v.nodes.length + ': ' + v.nodes[0].html.slice(0, 160)])"
+
+
+def look(job):
+    base, pages, axe = job
+    from playwright.sync_api import sync_playwright
+    found = []
+    with sync_playwright() as p:
+        b = p.chromium.launch()
+        for theme, w, h in VIEWS:
+            cx = b.new_context(viewport={"width": w, "height": h}, color_scheme=theme)
+            cx.add_init_script(f"try{{localStorage.setItem('quarto-color-scheme','{'alternate' if theme == 'dark' else 'default'}')}}catch(e){{}}")
+            for u in pages:
+                pg = cx.new_page(); errs = []; pg.on("pageerror", lambda e: errs.append(str(e)[:160]))
+                tag = f"{theme}/{w}"
+                try:
+                    pg.goto(f"{base}/{u}", wait_until="load", timeout=60000); pg.wait_for_timeout(250)
+                    if not pg.evaluate("t => document.body.classList.contains('quarto-' + t)", theme):
+                        found.append((u, tag, "R0", "theme did not apply")) if pg.query_selector("main") else None
+                    found += [(u, tag, *x) for x in pg.evaluate(LOOK)]
+                    if axe:
+                        pg.evaluate(axe); found += [(u, tag, *x) for x in pg.evaluate(AXE)]
+                except Exception as e:
+                    found.append((u, tag, "R0", repr(e)[:200]))
+                found += [(u, tag, "R5", x) for x in errs]; pg.close()
+            cx.close()
+        b.close()
+    return found
+
+
+if __name__ == "__main__":
+    o = a.parse_args(); site = Path(o.site).resolve()
+
+    class Quiet(SimpleHTTPRequestHandler):
+        def log_message(self, *x): pass
+
+        def copyfile(self, a, b):                                 # a browser that has moved on closes its connection
+            try:
+                super().copyfile(a, b)
+            except (ConnectionResetError, BrokenPipeError):
+                pass
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Quiet, directory=str(site))); threading.Thread(target=srv.serve_forever, daemon=True).start()
+    base = f"http://localhost:{srv.server_port}"                  # Quarto's scripts treat 127.0.0.1 as another site
+    pages = sorted(str(f.relative_to(site)) for f in site.rglob("*.html") if "site_libs" not in f.parts and o.only in str(f.relative_to(site)))
+    pages = [p for p in pages if 'http-equiv="refresh"' not in (site / p).read_text(errors="replace")[:3000] and "window.location.replace" not in (site / p).read_text(errors="replace")[:3000]]
+    k, n = map(int, o.shard.split("/")); pages = pages[k - 1::n]
+    axe = Path(o.axe).read_text() if o.axe else None
+    with ProcessPoolExecutor(o.workers) as ex:
+        found = [x for r in ex.map(look, [(base, pages[i::o.workers], axe) for i in range(o.workers) if pages[i::o.workers]]) for x in r]
+    if o.json:
+        Path(o.json).write_text(json.dumps(found, indent=0))
+    print(f"{len(pages)} pages, {len(VIEWS)} views each")
+    for r, what in [("R0", "page and theme load"), ("R1", "drawings are styled"), ("R2", "drawing contrast"), ("R3", "images"), ("R4", "no sideways scroll"), ("R5", "no script error")] + ([("R6", "axe-core")] if axe else []):
+        f = [x for x in found if x[2] == r]; print(r, "FAIL" if f else "PASS", what, f"{len(f)} on {len({x[0] for x in f})} pages" if f else "")
+        for x in sorted(set((x[0], x[1], x[3]) for x in f))[:12]: print("   ", *x)
+    sys.exit(bool(found))

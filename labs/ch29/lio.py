@@ -109,10 +109,15 @@ def gravity_start(t, a, t0):
 
 
 class LIO:
-    def __init__(self, t0, R0, dens=None, v0=None, sv0=1.0):
+    def __init__(self, t0, R0, dens=None, v0=None, sv0=1.0, tilt0=None, relative=False):
+        # tilt0 (rad) and relative are for diag_prior.py; the defaults are the published estimator
+        self.relative = relative; first = gtsam.noiseModel.Diagonal.Sigmas(np.r_[[1e-3] * 3, [1e-3] * 3])
+        if tilt0:                                                                # loose across the vertical, as before along it
+            up = np.asarray(R0).T @ [0, 0, 1.0]; S = np.eye(6) * 1e-6; S[:3, :3] = tilt0 ** 2 * (np.eye(3) - np.outer(up, up)) + 1e-6 * np.outer(up, up)
+            first = gtsam.noiseModel.Gaussian.Covariance(S)
         self.p = params(dens); prm = gtsam.ISAM2Params(); prm.setFactorization("QR"); self.isam = gtsam.ISAM2(prm); self.k = 0; self.t = t0
         g = gtsam.NonlinearFactorGraph(); v = gtsam.Values(); P0 = gtsam.Pose3(gtsam.Rot3(R0), np.zeros(3))
-        g.add(gtsam.PriorFactorPose3(X(0), P0, gtsam.noiseModel.Diagonal.Sigmas(np.r_[[1e-3] * 3, [1e-3] * 3])))
+        g.add(gtsam.PriorFactorPose3(X(0), P0, first))
         v0 = np.zeros(3) if v0 is None else np.asarray(v0, float)
         g.add(gtsam.PriorFactorVector(V(0), v0, gtsam.noiseModel.Isotropic.Sigma(3, sv0)))
         g.add(gtsam.PriorFactorConstantBias(B(0), gtsam.imuBias.ConstantBias(), gtsam.noiseModel.Diagonal.Sigmas(np.r_[[0.2] * 3, [0.01] * 3])))
@@ -134,7 +139,11 @@ class LIO:
     def update(self, pim, T_reg, t1, guess):
         k = self.k + 1; g = gtsam.NonlinearFactorGraph(); v = gtsam.Values()
         g.add(gtsam.CombinedImuFactor(X(k - 1), V(k - 1), X(k), V(k), B(k - 1), B(k), pim))
-        g.add(gtsam.PriorFactorPose3(X(k), gtsam.Pose3(T_reg), gtsam.noiseModel.Diagonal.Sigmas(SIG_POSE)))
+        N = gtsam.noiseModel.Diagonal.Sigmas(SIG_POSE)
+        if self.relative:
+            g.add(gtsam.BetweenFactorPose3(X(k - 1), X(k), self.nav.pose().between(gtsam.Pose3(T_reg)), N))
+        else:
+            g.add(gtsam.PriorFactorPose3(X(k), gtsam.Pose3(T_reg), N))
         v.insert(X(k), guess.pose()); v.insert(V(k), guess.velocity()); v.insert(B(k), self.bias)
         self.isam.update(g, v); e = self.isam.calculateEstimate()
         self.nav = gtsam.NavState(e.atPose3(X(k)), e.atVector(V(k))); self.bias = e.atConstantBias(B(k)); self.k = k; self.t = t1
@@ -193,7 +202,7 @@ def run(variant, idx, sw, imu, log=print, keep=None, start=None):
         M.add(src @ X_[:3, :3].T + X_[:3, 3], X_[:3, 3]); Xs.append(X_); ts_out.append(t0); ITS.append(its)
         if n % 500 == 0:
             log(variant, n, len(idx), "iters", its, "map", len(M.pts), "bias_g", np.round(lio.bias.gyroscope(), 4), flush=True)
-    run.iters = ITS
+    run.iters = ITS; run.last = lio
     return np.array(ts_out), np.array(Xs)
 
 

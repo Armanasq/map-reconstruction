@@ -3,10 +3,81 @@ title: "18.2 Projective and non-projective distance along a ray"
 subtitle: "Chapter 18 · Truncated signed distance fusion"
 ---
 
-A return does not measure the distance from a voxel to the surface. It measures the range along one beam. Every practical fusion therefore estimates the distance from the beam alone, and there are two common ways.
+```{python}
+#| include: false
+exec(open("../_setup.py").read())
+```
 
-The projective distance is measured along the beam: the range of the return minus the distance from the sensor to the voxel centre, projected onto the beam. KinectFusion uses it (Newcombe et al., 2011, Eq. 6), as Chapter 1's fusion did. For a surface seen at an angle it overestimates the distance to the surface, by a factor of one over the cosine of the angle of incidence, but it is zero where the beam meets the surface. The SLAM Handbook's chapter on dense maps puts it this way: "the projective distance overestimates the Euclidean distance, its zero crossings (the estimated surface) remain correct" (Reijgwart et al., 2026, Sect. 5.2).
+In the bench the beam met the wall head on, and distance along the beam was distance to the wall. In a corridor nearly every beam meets the wall at a slant. Then a voxel wants to know one thing and the sensor tells it another.
 
-The other is the straight-line distance from the voxel centre to the end point, signed by which side of the end point the voxel lies on along the beam. This is what VDBFusion computes (`ComputeSDF` in its `VDBVolume.cpp`), although the paper describes it as "the projective signed distance ... from the point to the center of each voxel" (Vizzo et al., 2022, Sect. 4.2). For a voxel on the beam the two agree. For a voxel beside the beam, the straight-line distance to a single end point is larger than its distance to the surface, and it does not vanish anywhere on the surface except at the end point itself.
+A voxel at $\mathbf c$ wants its distance to the wall, measured along the wall's normal. The sensor at $\mathbf o$ knows one end point $\mathbf p$ and the direction $\mathbf u$ of the beam. Two distances can be made from that:
 
-The lab fuses with both. On a noise-free plane seen obliquely, the projective distance puts the surface 0.4 mm behind its true position and the straight-line distance 2.7 mm behind it. Both are small against the 5 cm tolerance of the scores. Whether they differ on the map is part of the question in 18.5's lab.
+$$d_\text{proj} = \lVert\mathbf p-\mathbf o\rVert - (\mathbf c-\mathbf o)\cdot\mathbf u, \qquad d_\text{line} = \pm\lVert\mathbf p-\mathbf c\rVert .$$
+
+The first asks how much further along the beam the wall is. The second takes the straight line from the voxel to the end point, with a plus in front of it and a minus behind.
+
+## What each of them gets wrong {#what-each-gets-wrong}
+
+Write the voxel's position relative to the end point as a step $t$ back along the beam and a step $\mathbf e$ sideways, $\mathbf c = \mathbf p - t\,\mathbf u + \mathbf e$ with $\mathbf e \perp \mathbf u$. The beam meets the wall at the angle $\theta$ from the normal $\mathbf n$, so $-\mathbf u\cdot\mathbf n = \cos\theta$, and the true distance is
+
+$$s = (\mathbf c-\mathbf p)\cdot\mathbf n = t\cos\theta + \mathbf e\cdot\mathbf n .$$
+
+For a voxel on the beam, $\mathbf e = 0$. Both rules give $t$ where the truth is $t\cos\theta$. They are too large by $1/\cos\theta$, twice at 60°, and both are zero in the right place. A wrong scale does not move a zero.
+
+For a voxel beside the beam, $\mathbf e\cdot\mathbf n$ is not zero, and no single beam knows it. The projective rule leaves it out. Its zero is a small plane across the beam, not along the wall. One beam is wrong, but the next beam passes the voxel on its other side, where $\mathbf e\cdot\mathbf n$ has the opposite sign, and the mean of many takes it out. The straight-line rule gives $\pm\sqrt{t^2+e^2}$. That jumps from $-e$ to $+e$ at $t = 0$ and is never zero beside the beam. What the mean of many such jumps does is hard to see on paper, so try it.
+
+```{python}
+import numpy as np
+import matplotlib.pyplot as plt
+
+def distances(o, p, c):
+    """Both distances of voxel centres c (m, 2) to beams o -> p (n, 2); two arrays (n, m)."""
+    rho = np.linalg.norm(p - o, axis=1); u = (p - o) / rho[:, None]
+    along = np.einsum("nmk,nk->nm", c[None] - o[:, None], u)                  # how far down the beam each voxel is
+    proj = rho[:, None] - along
+    line = np.sign(proj) * np.linalg.norm(p[:, None] - c[None], axis=2)
+    return proj, line
+
+# by hand: a beam straight down onto the floor at z = 0; a voxel 3 cm above the end point and 4 cm beside it
+proj, line = distances(np.array([[0, 2.0]]), np.array([[0, 0.0]]), np.array([[0.04, 0.03]]))
+print(f"projective {proj[0, 0]:.3f} m, straight line {line[0, 0]:.3f} m, truth 0.030 m")
+```
+
+Now a floor and a sensor that looks at it at a fixed slant from many places. No noise at all, so whatever error comes out belongs to the rule. A voxel is updated by the beams that pass through it, as in the real map, and the floor is found in every column as in the bench.
+
+```{python}
+def floor_error(theta, rule, height, size=0.05, trunc=0.15, n=4000):
+    """Median height of the fused floor above the true one, in mm; beams at theta degrees from the vertical."""
+    a = np.radians(theta); x = np.linspace(-1.5, 1.5, n)
+    p = np.c_[x, np.full(n, height)]; o = p + 5 * np.array([-np.sin(a), np.cos(a)])
+    col, row = np.arange(-10, 10), np.arange(-6, 7)
+    c = np.stack(np.meshgrid((col + 0.5) * size, (row + 0.5) * size, indexing="ij"), -1).reshape(-1, 2)
+    d = distances(o, p, c); d, side = d[rule], d[0]
+    u = np.array([np.sin(a), -np.cos(a)])
+    across = np.abs((c[None] - p[:, None]) @ np.array([-u[1], u[0]]))         # how far beside the beam the voxel is
+    hit = (across < size / 2) & (np.abs(side) < trunc)
+    W = hit.sum(0); D = np.where(hit, np.clip(d, -trunc, trunc), 0).sum(0) / np.maximum(W, 1)
+    D, W = D.reshape(20, 13), W.reshape(20, 13); z = (row + 0.5) * size; out = []
+    for j in range(20):
+        i = np.flatnonzero((W[j, :-1] > 0) & (W[j, 1:] > 0) & (D[j, :-1] <= 0) & (D[j, 1:] > 0))
+        out += [z[k] - size * D[j, k] / (D[j, k + 1] - D[j, k]) for k in i]
+    return 1000 * (np.median(out) - height)
+
+angles = (0, 20, 40, 60, 70); heights = np.linspace(-0.025, 0.025, 11)[:-1]      # the floor at ten places within a voxel
+print("slant        ", *[f"{a:6d}" for a in angles], " degrees")
+for rule, name in enumerate(("projective   ", "straight line")):
+    e = np.array([[floor_error(a, rule, h) for h in heights] for a in angles])
+    print(name, *[f"{np.sqrt(np.mean(x ** 2)):6.2f}" for x in e], " mm, RMS over ten heights of the floor")
+```
+
+The projective rule finds the floor to a hundredth of a millimetre up to 60°, and at 70° it is a millimetre off. The sideways parts cancel, as the derivation hoped, as long as beams pass on both sides of the voxel.
+
+The straight line does worst where you would not look for it, at a slant of zero. Head on, every beam through a voxel has the same $t$, and the mean of $\sqrt{t^2+e^2}$ over the voxel's width is larger than $|t|$. It can never fall below a quarter of a voxel, 12.5 mm, however close the voxel is to the floor. A voxel 5 mm in front of the floor therefore claims to be 14 mm in front, and the zero is drawn towards the middle between the two voxels. At a slant, $t$ varies from beam to beam and the jumps average out better.
+
+This experiment has one slant at a time, no noise, and two dimensions.
+
+The [hands-on page](00-hands-on.qmd#ch18-step-plane) repeats the comparison in three dimensions with noise and a mixture of slants, and the projective rule wins there too, with 0.68 mm against 2.10 mm. Both are small against the 5 cm at which maps are scored in this course, and [the lab](the-lab.qmd) finds no detectable difference in precision between them on the walk.
+
+## Who uses which {#who-uses-which}
+
+KinectFusion uses the projective distance (Newcombe et al., 2011, Eq. 6). VDBFusion computes the straight line (`ComputeSDF` in its `VDBVolume.cpp`), although the paper describes it as "the projective signed distance ... from the point to the center of each voxel" (Vizzo et al., 2022, Sect. 4.2). When a paper and its code disagree, the code made the map.

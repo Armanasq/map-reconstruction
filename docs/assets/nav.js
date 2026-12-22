@@ -14,6 +14,12 @@
   });
   main.querySelectorAll("table").forEach(function (x) { if (x.scrollWidth > x.clientWidth + 1) { x.tabIndex = 0; if (!x.caption) x.setAttribute("aria-label", "Table, scrolls sideways"); } });
 
+  // a wide drawing keeps its size on a phone and scrolls inside its own box, which the keyboard can reach
+  main.querySelectorAll("svg.chart").forEach(function (g) {
+    var b = document.createElement("div"); b.className = "chart-scroll"; g.before(b); b.appendChild(g);
+    if (b.scrollWidth > b.clientWidth + 1) { b.tabIndex = 0; b.setAttribute("role", "group"); b.setAttribute("aria-label", "Chart, scrolls sideways"); }
+  });
+
   // small screens: the navigator is a panel opened from the page head
   var open = document.createElement("button"); open.className = "cn-open"; open.type = "button"; open.textContent = "Contents";
   open.setAttribute("aria-expanded", "false"); open.setAttribute("aria-controls", "cn"); if (head) head.prepend(open);

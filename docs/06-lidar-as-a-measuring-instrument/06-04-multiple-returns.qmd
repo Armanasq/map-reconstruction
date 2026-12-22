@@ -3,15 +3,178 @@ title: "6.4 Multiple returns"
 subtitle: "Chapter 6 · LiDAR as a measuring instrument"
 ---
 
-When a footprint spans two surfaces, the detector receives two pulses, and a dual-return sensor can report both. The QT64 manuals list dual return as "First & Last" (2022) and "Last & First" (2024). In both editions, the first return is in the odd block and the last in the even block of each pair. The 2022 edition is not quite consistent with itself: its figure explaining packet timing labels the two blocks "Last" and "Strongest", "taking dual-return (last and strongest) as an example". The course's source list also records an earlier PandarQT edition that gives last and strongest, but its download was refused, so it is not quoted here.
+```{python}
+#| include: false
+exec(open("../_setup.py").read())
+```
 
-The recording settles the question as far as the data can. Grouped by ring and azimuth, the 342 sweeps hold 9,931,372 slots with two points, 170 with one and none with three. In 95.7 % of the pairs the two points are identical: one surface, reported twice. In 4.3 % they differ by more than 10 cm. In every one of those 424,017 differing pairs, the point with the earlier timestamp is the nearer. First and last predicts exactly that. Last and strongest predicts that the last echo, the farther, would sit in whichever block the driver stamps consistently, never a perfect split by range. The one assumption in this argument is that the driver stamps the blocks of a packet in order, and the next paragraph supports it.
+Hold the scanner so that one beam falls half on a door frame and half on the wall behind it. Two surfaces answer, one flash of light. What distance should the instrument give?
 
-The two points of a pair are stamped 166.65 µs apart, the time between two rounds of firing. The manual says the two blocks of a dual-return round start at the same time. So the driver stamps the second echo as if it came one round later. On a walking platform that is harmless: 166.67 µs at 1.5 m/s is 0.25 mm.
+{{< include _walk-edge.html >}}
 
-How close can the two surfaces be? Among the pairs that differ at all, the smallest separation was 0.31 m. One per cent were closer than 0.89 m and five per cent closer than 1.11 m. Below some separation the two pulses merge into one and the sensor reports a single echo, twice. A pulse of length $\tau$ cannot separate surfaces closer than about $c\tau/2$, so a cut-off near 0.3 to 0.9 m points to a pulse of a few nanoseconds. That is an inference. The manual does not state the pulse width.
+Turn the same knobs with your hands. Start with the step at 60 cm and make the pulse longer. At some length the two bumps melt, and a range appears at which nothing stands.
 
-Where are the differing pairs? The labels of Chapter 5 answer it:
+```{=html}
+<div class="viz-echo" data-gap="60" data-width="15"><noscript>This figure needs JavaScript. The bench above contains the same calculation as printed code.</noscript></div>
+```
+
+The rule for equal echoes is short. Two bells of standard deviation $\sigma_p$, measured in range, have two tops only if they stand more than $2\sigma_p$ apart (Exercise 6). With unequal shares the weaker one is swallowed sooner.
+
+## Does the recording do that? {#does-the-recording-do-that}
+
+A model earns its place when it says something about data it has not seen. This one says: at a small depth step the beam on the edge gives one range in between, a ghost. At a large step it gives two echoes. And the step at which one turns into the other tells how long the pulse is, which the manual keeps to itself.
+
+The raw sweeps contain thousands of such edges. To find them, lay a sweep out as an image, one row per laser and one column per firing. The head turns 0.6° between firings, so the azimuth divided by 0.6 gives the column, once the constant offset of each ring is taken out.
+
+```{python}
+import numpy as np
+import matplotlib.pyplot as plt
+from recon3d import spires as SP
+from recon3d.pcd import xyz
+
+def firings(a):
+    """The nearest and the farthest range of every firing, (64, 600) each; NaN where nothing came back."""
+    p = xyz(a); r = np.linalg.norm(p, axis=1)
+    turn = np.degrees(np.arctan2(p[:, 1], p[:, 0])) % 360 / 0.6
+    near, far = np.full((64, 600), np.nan), np.full((64, 600), np.nan)
+    for k in range(64):
+        m = a["ring"] == k
+        if not m.any():
+            continue                                                                  # a few sweeps have an empty ring
+        offset = np.angle(np.exp(2j * np.pi * turn[m]).mean()) / (2 * np.pi)          # <1>
+        col = np.round(turn[m] - offset).astype(int) % 600
+        np.fmin.at(near[k], col, r[m]); np.fmax.at(far[k], col, r[m])                 # <2>
+    return near, far
+
+sweeps = SP.Sweeps("kb04")
+near, far = firings(sweeps[3000])
+print(f"{np.isfinite(near).mean():.0%} of the firings came back, {np.mean(far - near > 0.02):.1%} with two different echoes")
+```
+1. The fractional part of `turn` is an angle on a circle, 0.99 and 0.01 are neighbours. Averaging points on the circle gives the right mean, averaging the numbers does not
+2. `fmin.at` takes the smallest of all returns that fall into the same place, and ignores the NaN that was there first
+
+Now look for five firings in a row on one ring: two that agree, one in the middle, and two that agree at another distance. The middle one is a beam near an edge, and the two pairs say how large the step is. By hand, for ranges 6.01, 6.02, 6.31, 6.98, 7.00: the left side is at 6.02, the right side at 6.98, the step is 0.96 m, and 6.31 lies on neither. A ghost.
+
+```{python}
+def edges(near, far):
+    """Every depth step of 0.12 to 1.5 m: its height, the range before it, and what the middle firing gave."""
+    at = lambda x, k: np.roll(x, -k, axis=1)                                  # the value k firings further on
+    single = np.abs(far - near) < 0.02
+    a, b = at(near, -1), at(near, 1)
+    flat = (at(single, -2) & at(single, -1) & at(single, 1) & at(single, 2)
+            & (np.abs(at(near, -2) - a) < 0.05) & (np.abs(at(near, 2) - b) < 0.05))
+    low, high = np.fmin(a, b), np.fmax(a, b); step = high - low
+    use = flat & (step > 0.12) & (step < 1.5) & np.isfinite(near)
+    two = ~single
+    ghost = single & (near > low + 0.04) & (near < high - 0.04)
+    surface = single & ((np.abs(near - low) <= 0.04) | (np.abs(near - high) <= 0.04))
+    kind = np.select([surface, ghost, two], [0, 1, 2], 3)
+    return step[use], low[use], kind[use]
+
+row = np.full((1, 600), np.nan); row[0, 100:105] = [6.01, 6.02, 6.31, 6.98, 7.00]
+s, l, k = edges(row, row); print("the example by hand:", s.round(2), l, "kind", k)
+
+names = ("on a surface", "ghost", "two echoes")
+found = [edges(*firings(sweeps[i])) for i in range(1000, 6000, 50)]
+step, low, kind = (np.concatenate(x) for x in zip(*found))
+which = np.repeat(np.arange(len(found)), [len(f[0]) for f in found])          # the sweep each edge came from
+print(f"{len(step):,} edges in {len(found)} sweeps, {np.mean(kind == 3):.1%} of them fit none of the three names")
+```
+
+Before looking further, write the prediction down. The bench merged two walls below 30 cm, with a pulse of 1 ns, and Chapter 6's own search found no two echoes closer than 31 cm in 342 sweeps. The numbers agree so well that the first edition of this chapter took the pulse length from them. So: ghosts below about 30 cm, two echoes above, and the change somewhere between 30 and 50 cm.
+
+```{python}
+bins = np.array([0.12, 0.2, 0.3, 0.4, 0.5, 0.6, 0.8, 1.0, 1.2, 1.5])
+def shares(use):
+    """For every bin of step heights: the share of the three kinds, (9, 3)."""
+    return np.array([np.bincount(kind[use & (step >= a) & (step < b) & (kind < 3)], minlength=3) for a, b in zip(bins[:-1], bins[1:])], float)
+
+n = shares(step > 0); seen = n / n.sum(1, keepdims=True)
+print("step (m)     edges", *[f"{x:>13s}" for x in names])
+for a, b, m, s in zip(bins[:-1], bins[1:], n.sum(1), seen):
+    print(f"{a:.2f}-{b:.2f}  {m:7,.0f}", *[f"{x:13.2f}" for x in s])
+```
+
+The prediction is wrong. Ghosts stay above half of all edges up to a step of a metre, and two echoes become the more common answer only beyond 1.2 m. The model was right about what happens and wrong about where, by a factor of three or four.
+
+The mistake is worth a look, because it is easy to repeat. The smallest separation in 342 sweeps is an extreme. It is made by the one strangest pair among ten million, and it says nothing about the usual one. The percentiles were in the same record all along: only one differing pair in twenty is closer than 1.11 m.
+
+## A rival explanation, and a test that can kill it {#a-rival-explanation}
+
+Before the pulse is blamed, doubt the edges. A door frame has a side face. If the beam lands on that, the range in between is real and no ghost at all. The two stories differ in what happens with distance. A beam that straddles an edge does so within a fixed angle, so its share does not change much with range. A side face of fixed depth fills a smaller angle the farther away it is, so its share must fall. Rule, written before the numbers: if the share at 9 to 15 m is at most 0.6 of the share at 3 to 5 m, the side faces win. If all bands lie within 20 % of their mean, the beam wins.
+
+```{python}
+for a, b in ((0.5, 1.0), (1.0, 1.5)):
+    share = [np.mean(np.isin(kind[(step >= a) & (step < b) & (low >= r0) & (low < r1)], (1, 2)))
+             for r0, r1 in ((2, 3), (3, 5), (5, 7), (7, 9), (9, 15))]
+    print(f"steps {a} to {b} m, share in between at 2-3, 3-5, 5-7, 7-9, 9-15 m:", np.round(share, 2),
+          f" farthest over nearest band of the rule {share[4] / share[1]:.2f}, spread {np.min(share) / np.mean(share) - 1:+.0%} to {np.max(share) / np.mean(share) - 1:+.0%}")
+```
+
+The share rises with distance, by about a fifth. The side faces are refuted by the rule. The beam passes it, though not comfortably: the nearest band is 18 % and 19 % below the mean. Edges seen from 2 m may differ from edges seen from 10 m in other ways, and this was not followed up.
+
+## How long is the pulse, then? {#how-long-is-the-pulse}
+
+Let the bench's model answer. Simulate edges at random places in the beam, for several pulse lengths, and sort the results into the same three names. The beam is a round spot, so an edge that cuts it at a fraction $u$ of its radius leaves the share $(\arccos u - u\sqrt{1-u^2})/\pi$ on one side. One more unknown is needed, the size of the spot, given here as a part of the 0.6° between firings. Both are fitted on every other sweep. The remaining sweeps are the judge.
+
+```{python}
+x = np.arange(-3, 5, 0.005)                                                    # metres behind the near surface
+big = bins[2:]                                                                 # steps from 0.3 m on
+
+def simulate(pulse, spot, n=800, seed=0):
+    """Shares of the three kinds for steps in `big`; pulse is the standard deviation in metres, spot a part of 0.6 degrees."""
+    g = np.random.default_rng(seed); out = []
+    for a, b in zip(big[:-1], big[1:]):
+        gap = g.uniform(a, b, n)[:, None]
+        u = np.clip(g.uniform(-0.5, 0.5, n) / (spot / 2), -1, 1)
+        q = ((np.arccos(u) - u * np.sqrt(1 - u * u)) / np.pi)[:, None]          # the part of the light on the near surface
+        s = q * np.exp(-0.5 * (x / pulse) ** 2) + (1 - q) * np.exp(-0.5 * ((x - gap) / pulse) ** 2)
+        top = (s[:, 1:-1] > s[:, :-2]) & (s[:, 1:-1] >= s[:, 2:]) & (s[:, 1:-1] > 0.05)
+        first, last = x[1:-1][top.argmax(1)], x[1:-1][top.shape[1] - 1 - top[:, ::-1].argmax(1)]
+        two = last - first > 0.02
+        surface = ~two & ((np.abs(first) <= 0.04) | (np.abs(first - gap[:, 0]) <= 0.04))
+        out.append([surface.mean(), (~two & ~surface).mean(), two.mean()])
+    return np.array(out)
+
+fitted, judge = (shares(which % 2 == h)[2:] for h in (0, 1))
+fitted, judge = fitted / fitted.sum(1, keepdims=True), judge / judge.sum(1, keepdims=True)
+rms = lambda m, d: np.sqrt(np.mean((m - d) ** 2))
+result = {}
+for pulse in (0.10, 0.15, 0.20, 0.30, 0.40, 0.45, 0.50, 0.55, 0.60, 0.70):
+    spot = min(np.arange(0.4, 1.3, 0.1), key=lambda w: rms(simulate(pulse, w), fitted))
+    result[pulse] = spot
+    print(f"pulse {pulse:.2f} m: best spot {0.6 * spot:.2f} deg, misfit {rms(simulate(pulse, spot), fitted):.3f}, "
+          f"on the sweeps kept aside {rms(simulate(pulse, spot), judge):.3f}")
+```
+
+```{python}
+#| label: fig-ch06-edges
+#| fig-cap: "Beams on 51,000 depth steps of the recording (dots) and in simulations with two pulse lengths (lines). Left, the share with one range in between. Right, the share with two echoes. A pulse of 0.15 m, which the smallest separation suggests, predicts hardly any ghosts above 0.4 m."
+#| fig-alt: "Two panels against the height of the step. Left: measured ghosts stay near 0.55 up to 1 m and fall to 0.3. The 0.5 m pulse follows roughly, the 0.15 m pulse is near zero. Right: measured double echoes are near zero up to 1 m and rise to 0.43. The 0.15 m pulse predicts about 0.4 from 0.5 m on."
+mid = (big[:-1] + big[1:]) / 2; fig, axs = plt.subplots(1, 2, figsize=(8, 3.1), sharey=True)
+for ax, j in zip(axs, (1, 2)):
+    ax.plot(mid, seen[2:, j], "o", c="#4a4741", label="recording")
+    for pulse, colour in ((0.15, "#f47230"), (0.50, "#257de0")):
+        ax.plot(mid, simulate(pulse, result[pulse])[:, j], "-", c=colour, label=f"pulse {pulse} m")
+    ax.set(xlabel="height of the step (m)", title=("one range in between", "two echoes")[j - 1], ylim=(0, 1))
+axs[0].set_ylabel("share of the edges"); axs[1].legend(); plt.tight_layout(); plt.show()
+```
+
+A pulse of 0.15 m is refuted. It cannot produce ghosts at steps where the recording has six in ten. Lengths between 0.45 and 0.70 m do about equally well, on the fitted sweeps and on the others, so the honest answer is about half a metre and not a more exact number. That is some 3 ns for light that goes there and back, three times the pulse in the bench. The spot comes out at 0.54° to 0.66°, about as wide as the step between two firings.
+
+The model is not right in detail. Its best misfit is 0.12 to 0.14 where the counting error of a share is about 0.01, and the figure shows it: the recording has two echoes at steps where a half-metre bell still has one top. Real pulses are not bells, and surfaces do not all return light equally. The conclusion that survives such faults is the coarse one. This sensor blends surfaces that are less than about a metre apart, and at an edge the blend is a point in mid-air more often than not.
+
+Chapters 22 and 24 come back to the receiver. For a map the message is simpler: the points between a door frame and the wall behind it are not noise that averages away. More sweeps give more of them.
+
+## What the two records of a firing are {#what-the-two-records-of-a-firing-are}
+
+The sensor was set to report two echoes, and the manuals describe that mode as "First & Last" (2022) and "Last & First" (2024). The 2022 edition is not consistent with itself: a figure on packet timing labels the two blocks "Last" and "Strongest". The recording settles it as far as data can. Among the 342 sweeps, 424,017 pairs of echoes differ by more than 10 cm, and in every one the point with the earlier time stamp is the nearer. First and last predicts exactly that. With last and strongest, whichever echo came second in the packet would sometimes be the nearer. The argument assumes that the driver stamps the blocks of a packet in order.
+
+Most firings met one surface. In 95.7 % of the pairs both points are identical: one echo, reported twice. They are not two measurements, and a map that counts them as two is too sure of itself. Chapter 11 removes them.
+
+The two points of a pair are stamped 166.65 µs apart, the time between two rounds of firing, although the manual says both belong to the same flash. The driver stamps the second echo as if it came one round later. For someone walking at 1.5 m/s that is a quarter of a millimetre, and it can be ignored.
+
+Where do differing pairs come from? The survey, labelled by surface type in Chapter 5, says where each echo landed:
 
 <!-- generated:pairs-table -->
 | Survey label under the return | all returns | near echo of a differing pair | far echo |
@@ -23,4 +186,8 @@ Where are the differing pairs? The labels of Chapter 5 answer it:
 | vegetated | 1.7 % | 5.9 % | 2.2 % |
 <!-- /generated:pairs-table -->
 
-The near echo of a differing pair lies on an edge four times out of five, against two times in five for returns in general. Vegetated points are 3.5 times over-represented. This is what a footprint straddling a depth step would produce, and it agrees with the mixed pixels of Section 6.6. The far echo falls back onto planar surfaces much more often: the wall behind the window reveal, the ground behind the hedge.
+The near echo lies on an edge four times out of five, against two in five for returns in general, and the far echo falls back onto flat surfaces: the wall behind the frame, the ground behind the hedge. That is what a beam straddling an edge has to do.
+
+```{=html}
+<link rel="stylesheet" href="../assets/bench/bench.css"><script src="../assets/bench/bench.js" defer></script><script src="../assets/viz/echo.js" defer></script>
+```

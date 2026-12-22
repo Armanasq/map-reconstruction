@@ -3,6 +3,117 @@ title: "6.1 Time-of-flight ranging"
 subtitle: "Chapter 6 · LiDAR as a measuring instrument"
 ---
 
-A pulsed LiDAR measures the time $\tau$ between sending a short pulse of light and detecting its echo. The range is $r = c\tau/2$, where $c = 299{,}792{,}458$ m/s. One centimetre of range is 66.7 ps of round trip. A sensor reaches that by estimating the arrival time from the shape of the returned pulse: it thresholds it, fits it or correlates it with the outgoing one, and the precision depends on how much light came back. The QT64 works at 885 nm, invisible and inside the band where silicon detectors work.
+```{python}
+#| include: false
+exec(open("../_setup.py").read())
+```
 
-A continuous-wave LiDAR modulates the light instead and measures the phase of the modulation in the echo (AMCW) or the beat frequency between a chirped outgoing signal and its echo (FMCW). Phase repeats, so AMCW ranges are ambiguous beyond half a modulation wavelength. FMCW also measures radial velocity from the Doppler shift. Both are common in other sensors, but the QT64 is pulsed.
+A pulsed LiDAR sends a flash of light and times its echo. The light covers the distance twice, so an echo that arrives after $\tau$ comes from the range $r = c\tau/2$. That is the whole principle, and it hides a puzzle. Light covers 30 cm in a nanosecond, so one centimetre of range is 66.7 picoseconds of round trip. An affordable detector reads the light about once per nanosecond, which is one reading every 15 cm. The manual of the sensor in this course promises 2 cm.
+
+How does an instrument that looks every 15 cm measure to 2? Build one and see. You will need only NumPy, and the bench runs it for you.
+
+{{< include _walk-ranger.html >}}
+
+## Why the fit is that good {#why-the-fit-is-that-good}
+
+The bench measured 1.6 cm on a thousand walls. That number can be worked out on paper, and the paper version says what to change to make it smaller.
+
+Let the samples be $x_i = a\,s(t_i - \tau) + n_i$, a pulse of shape $s$ and height $a$ that arrives at $\tau$, with independent noise of standard deviation $\sigma_n$. Suppose the guess is off by a small $\delta$. To first order, moving the pulse by $\delta$ changes sample $i$ by $-\delta\,a\,s'(t_i-\tau)$. The least-squares estimate of $\delta$ is a weighted sum of the noise, with the slopes as weights, and the variance of such a sum is
+
+$$\sigma_\tau^2 = \frac{\sigma_n^2}{a^2 \sum_i s'(t_i-\tau)^2} .$$
+
+Read it before using it. A sample counts by the square of its slope, so the flanks do the work and the top contributes nothing, as the fourth step of the bench showed. For a bell of width $w$ read every $\Delta$, the sum is close to an integral, $\sum_i s'^2 \approx \frac{1}{\Delta}\int s'^2\,dt = \frac{\sqrt\pi}{2 w \Delta}$. Half the speed of light turns time into range:
+
+$$\sigma_r = \frac{c}{2}\,\frac{\sigma_n}{a}\,\sqrt{\frac{2 w \Delta}{\sqrt\pi}} .$$
+
+With $w = \Delta = 1$ ns and noise a tenth of the height this is $14.99 \times 0.1 \times 1.062 = 1.59$ cm. Three things make a range finder better: a stronger echo, a shorter pulse, and more samples per nanosecond. The first enters fully, the other two only as square roots. No unbiased method can do better than this from the same samples. It is the Cramér–Rao bound of the problem, and Chapter 24 uses the same argument on a whole map.
+
+The formula rests on an approximation for small $\delta$ and on an integral in place of a sum, so test it. Start Python in the repository root, in the environment from [Setup](../setup/index.qmd). The first import is the file you built in the bench.
+
+```{python}
+import numpy as np
+import matplotlib.pyplot as plt
+from recon3d.lidar import C, pulse, fit
+
+rng = np.random.default_rng(1)
+t = np.arange(0.0, 60.0)
+ratio = np.array([5, 7, 10, 20, 50, 100, 200])            # echo height over noise
+got = []
+for q in ratio:
+    truth = rng.uniform(20, 40, 2000)
+    echo = pulse(t, truth[:, None]) + rng.normal(0, 1 / q, (2000, len(t)))
+    err = 100 * C / 2 * (np.array([fit(t, e) for e in echo]) - truth)
+    err1 = 100 * C / 2 * (t[echo.argmax(1)] - truth)
+    got.append((err.std(), err1.std()))
+got = np.array(got); paper = 100 * C / 2 / ratio * np.sqrt(2 / np.sqrt(np.pi))
+for q, (f, b), p in zip(ratio, got, paper):
+    print(f"height / noise {q:3d}: brightest sample {b:5.2f} cm, fit {f:5.2f} cm, on paper {p:5.2f} cm")
+```
+
+```{python}
+#| label: fig-ch06-ranging
+#| fig-cap: "Spread of the measured range against the strength of the echo, 2,000 simulated walls per dot. The fit follows the line worked out on paper. The brightest sample stays at 4.3 cm, the spread of a rounding error of 15 cm, however strong the echo is."
+#| fig-alt: "Log-log plot. The fit's dots lie on a straight falling line labelled on paper, from about 2 cm at a ratio of 7 to below 0.1 cm at 200. The brightest-sample dots stay level near 4 to 5 cm."
+fig, ax = plt.subplots(figsize=(6.4, 3.4))
+ax.loglog(ratio, paper, "-", c="#4a4741", lw=1.2, label="on paper")
+ax.loglog(ratio[1:], got[1:, 0], "o", label="fit"); ax.loglog(ratio[1:], got[1:, 1], "s", label="brightest sample")
+ax.set(xlabel="echo height / noise", ylabel="spread of the range (cm)"); ax.legend(); plt.show()
+```
+
+Between a ratio of 10 and 200 the simulation and the formula agree to 1 %. At 5 they do not: 10 cm against 3. The derivation assumed that the guess is close, and the guess is the brightest sample. If that explanation is right, a few walls must have a brightest sample that is pure noise, far from the echo, and the rest must follow the formula:
+
+```{python}
+truth = rng.uniform(20, 40, 20_000)
+echo = pulse(t, truth[:, None]) + rng.normal(0, 1 / 5, (20_000, len(t)))
+lost = np.abs(t[echo.argmax(1)] - truth) > 3                  # the top of the echo is never 3 ns from its centre
+err = 100 * C / 2 * (np.array([fit(t, e) for e in echo]) - truth)
+print(f"ratio 5: {lost.mean():.2%} of the walls start from a noise spike; spread with them {err.std():.1f} cm, "
+      f"without them {err[~lost].std():.2f} cm, on paper {paper[0]:.2f} cm")
+```
+
+That is it. One wall in four hundred starts from a spike, and those few raise the spread from 3.3 cm to 17. Every estimator that starts from a guess has such a cliff, and an error bar computed from the formula knows nothing of it. You will meet the same cliff in Chapter 27, when a registration starts too far away.
+
+## Does the real sensor behave like this? {#does-the-real-sensor-behave-like-this}
+
+The formula makes a prediction that a recording can test. How strong is the echo from a wall at range $r$? The laser puts nearly all its light on the wall. The wall scatters a share $\rho$ of it over the whole half space in front, and a matt surface sends less in our direction the more obliquely it is lit, by the cosine of the angle of incidence $\theta$. Of that, the sensor's lens catches the light that falls on its area, and the same light is spread over a half sphere that grows with $r^2$:
+
+$$a \;\propto\; \frac{\rho\,\cos\theta}{r^2} .$$
+
+Only the way back thins the light out. On the way there the spot grows, but all of it still lands on the wall. If receiver noise is what limits the sensor, $\sigma_r \propto 1/a$, and the noise must grow with the square of the range. From 5 m to 12.5 m that is a factor of 6.25.
+
+Section 6.8 measures the noise of this sensor on walls the survey knows. Here are its numbers for beams that hit nearly square, next to the prediction started at 5 m:
+
+```{python}
+r = np.array([1.5, 3, 5, 8, 12.5, 20])                       # middle of the range bands of 6.8 (m)
+measured = np.array([1.25, 1.24, 1.24, 1.15, 0.94, 0.93])     # corrected noise of 6.8, incidence below 15 degrees (cm)
+predicted = measured[2] * (r / r[2]) ** 2
+for a, m, p in zip(r, measured, predicted):
+    print(f"{a:5.1f} m: measured {m:.2f} cm, if receiver noise were the limit {p:6.2f} cm")
+```
+
+The line at 5 m agrees because it was the starting point. Every other line is wrong, and not by a little. At 20 m it asks for sixteen times the noise at 5 m, and the measured noise is no larger than at 5 m. So receiver noise is not what limits this sensor between 1 and 25 m. What does is a question the recording cannot answer alone. Something that does not depend on the strength of the echo would fit, such as jitter of the clock, or the step in which the sensor rounds its ranges. Neither was tested here.
+
+The derivation was not wasted. It tells you which sensor would get worse with distance, and it turned "the noise is about a centimetre" into a statement with a content: this instrument has light to spare at every range where the course uses it.
+
+## The echo that arrives too early {#the-echo-that-arrives-too-early}
+
+There is a cheaper way to time an echo than fitting it: start a clock, and stop it when the light first crosses a fixed level. Many instruments did this. It has a fault that no averaging removes. A strong echo crosses the level on its way up earlier than a weak one from the same wall:
+
+```{python}
+fine = np.arange(0.0, 60.0, 0.001)
+for height in (0.3, 1, 5, 20):
+    crossing = fine[np.argmax(pulse(fine, 40.0, height) > 0.2)]
+    print(f"echo height {height:4.1f}: the level is crossed {100 * C / 2 * (40 - crossing):4.1f} cm of range before the top")
+```
+
+Two neighbouring walls, one twenty times as bright as the other, would stand 19 cm apart in the map. The error is called range walk, and it is a bias, the same for every pulse, so a thousand repetitions only make it more certain.
+
+Does the recording show it? Section 6.6 compares ranges with the survey and finds offsets between −2.0 and +3.2 cm over ranges at which the strength of the echo changes more than a hundredfold. A fixed level would do far worse than that, so this sensor does something better. The manual does not say what.
+
+## Other ways to time light {#other-ways-to-time-light}
+
+A continuous-wave LiDAR sends no pulse. It modulates the light and measures the phase of the modulation in the echo (AMCW), or it sweeps the frequency and measures the beat between outgoing and returning light (FMCW). A phase repeats, so AMCW ranges are ambiguous beyond half a modulation wavelength. FMCW also gets the speed along the beam, from the Doppler shift. The sensor of this course, a Hesai QT64, is pulsed. It works at 885 nm, which is invisible and which silicon detectors still see.
+
+```{=html}
+<link rel="stylesheet" href="../assets/bench/bench.css"><script src="../assets/bench/bench.js" defer></script>
+```
