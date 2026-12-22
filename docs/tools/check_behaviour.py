@@ -17,6 +17,12 @@ from playwright.sync_api import sync_playwright
 site = Path(sys.argv[1]).resolve(); bad = []
 class Quiet(SimpleHTTPRequestHandler):
     def log_message(self, *x): pass
+
+    def copyfile(self, a, b):
+        try:
+            super().copyfile(a, b)
+        except (ConnectionResetError, BrokenPipeError):
+            pass
 srv = ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Quiet, directory=str(site))); threading.Thread(target=srv.serve_forever, daemon=True).start()
 B = f"http://localhost:{srv.server_port}/"
 def say(k, ok, what):
@@ -41,8 +47,8 @@ with sync_playwright() as p:
         g.evaluate("f => scrollTo(0, f * (document.body.scrollHeight - innerHeight))", f); g.wait_for_timeout(700)
         hid.append(g.evaluate("() => { const a = document.querySelector('#cn #TOC a.active'), n = document.getElementById('cn').getBoundingClientRect(); if (!a) return 'none'; const r = a.getBoundingClientRect(); return r.top >= n.top && r.bottom <= n.bottom }"))
     say("H5", all(h is True for h in hid), f"at 30, 60 and 95 %: {hid}")
-    go("18-truncated-signed-distance-fusion/exercises.html"); g.keyboard.press("/"); g.keyboard.type("chapter 27"); g.wait_for_timeout(2500); r = g.locator(".search-result-title").all_inner_texts()[:8]
-    g.keyboard.press("Control+a"); g.keyboard.type("exercises"); g.wait_for_timeout(1500); r2 = g.locator(".search-result-title").all_inner_texts()[:8]
+    go("18-truncated-signed-distance-fusion/exercises.html"); g.keyboard.press("/"); g.keyboard.type("chapter 27", delay=40); g.wait_for_selector(".search-result-title", timeout=30000); g.wait_for_timeout(600); r = g.locator(".search-result-title").all_inner_texts()[:8]
+    g.keyboard.press("Control+a"); g.keyboard.type("exercises", delay=40); g.wait_for_timeout(2500); r2 = g.locator(".search-result-title").all_inner_texts()[:8]
     say("H6", any("Chapter 27" in x for x in r) and len(set(r2)) == len(r2) > 2, f"{r[:3]} | {r2[:3]}")
     go("02-tools-and-environment/02-03-viewing-3d-data.html"); g.locator("model-viewer").scroll_into_view_if_needed(); g.wait_for_timeout(6000)
     m = g.evaluate("() => { const e = document.querySelector('model-viewer'); return [!!customElements.get('model-viewer'), e.loaded, e.clientWidth, e.clientHeight] }"); say("H9", m[0] and m[1] and m[3] > 200, f"registered, loaded, size: {m}")
@@ -52,6 +58,6 @@ with sync_playwright() as p:
     g.emulate_media(media="print"); col = g.evaluate("() => ['main p', 'main h2', 'main .cell-output pre', 'main pre code span'].map(q => { const e = document.querySelector(q); return e ? getComputedStyle(e).color : null })")
     lum = [sum(map(float, re.findall(r"[\d.]+", x)[:3])) for x in col if x]; say("H8", max(lum) < 330, f"{col}")
     b.close()
-titles = collections.Counter(re.search(r"<title>(.*?)</title>", f.read_text(errors="replace"), re.S)[1].strip() for f in site.rglob("*.html") if "site_libs" not in f.parts and "refresh" not in f.read_text(errors="replace")[:3000] and "<title>" in f.read_text(errors="replace"))
+titles = collections.Counter(re.search(r"<title>(.*?)</title>", f.read_text(errors="replace"), re.S)[1].strip() for f in site.rglob("*.html") if "site_libs" not in f.parts and "refresh" not in f.read_text(errors="replace")[:3000] and "<title>Redirect" not in f.read_text(errors="replace") and "<title>" in f.read_text(errors="replace"))
 two = [x for x in titles.items() if x[1] > 1]; say("H7", not two, f"{len(titles)} titles, shared: {two[:4]}")
 sys.exit(bool(bad))

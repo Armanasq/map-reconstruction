@@ -14,6 +14,7 @@ from pathlib import Path
 from urllib.parse import urlparse, unquote
 
 D = Path(sys.argv[1] if len(sys.argv) > 1 else "docs"); SITE = D / "_site"; ok = True
+ROOT = urlparse(re.search(r"site-url: *(\S+)", (D / "_quarto.yml").read_text())[1]).path
 chapters = sorted(p.name for p in SITE.glob("[0-9][0-9]-*") if p.is_dir())
 miss = [s for s in ["", "setup", "toc"] + chapters if not (SITE / s / "index.html").exists()]
 print("S1", "PASS" if not miss else "FAIL", len(chapters), "chapters", miss); ok &= not miss
@@ -39,7 +40,8 @@ for f, p in pages.items():
         u = urlparse(r)
         if u.scheme or r.startswith(("mailto:", "data:", "javascript:", "//")) or not (u.path or u.fragment):
             continue
-        t = (f.parent / unquote(u.path)).resolve() if u.path else f
+        # 404.html is served at any depth, so Quarto writes its links from the root of the site
+        t = (SITE / unquote(u.path)[len(ROOT):]).resolve() if u.path.startswith(ROOT) else (f.parent / unquote(u.path)).resolve() if u.path else f
         if t.is_dir():
             t = t / "index.html"
         if not t.exists():

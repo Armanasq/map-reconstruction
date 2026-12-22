@@ -364,9 +364,11 @@ def search_index(names):
     if not f.exists():
         return
     rows = json.loads(f.read_text(encoding="utf-8"))
+    rows = [r_ for r_ in rows if r_.get("section") not in ("Sections of this chapter", "The works in full", "References")]
     for r_ in rows:
         r_["title"] = names.get(r_["href"].split("#")[0], r_["title"])
         r_["text"] = re.sub(r"^\s*3D Map Reconstruction\s*(Road map|Course map)\s*", "", r_["text"])
+        r_["text"] = re.sub(r"\s*Back to top\s*$", "", r_["text"])
         r_["text"] = re.sub(r"\\\(|\\\)|\\\[|\\\]", "", r_["text"])
     f.write_text(json.dumps(rows, indent=1, ensure_ascii=False), encoding="utf-8")
 
