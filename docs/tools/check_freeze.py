@@ -16,4 +16,10 @@ for p in sorted(D.glob("[0-9s]*/*.qmd")):
         bad.append(f"{r}: no stored outputs, render it")
     elif json.loads(f.read_text())["hash"] != hashlib.md5(t).hexdigest():
         bad.append(f"{r}: changed after its outputs were stored")
+    else:                                                      # an included exercise is copied into the stored text
+        md = json.loads(f.read_text())["result"]["markdown"]
+        for w in re.findall(r"include (_walk-[\w-]+\.html)", t.decode()):
+            s = re.search(r'<section class="bench".*</section>', (p.parent / w).read_text(), re.S)
+            if s and s[0] not in md:
+                bad.append(f"{r}: its stored text holds an older {w}")
 print(f"{n} pages with code:", "all outputs stored and current" if not bad else "\n  ".join(["FAIL"] + bad)); sys.exit(bool(bad))

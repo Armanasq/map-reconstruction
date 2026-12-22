@@ -15,8 +15,13 @@ onmessage = async function (e) {
       postMessage({ type: "ready" });
     } else if (m.type === "run") {
       // every step starts from the recorded solutions of the steps before it, so an earlier slip cannot spoil a later one
-      py.globals.set("k", m.step); py.globals.set("code", m.code);
-      var r = await py.runPythonAsync("while len(spaces) <= k:\n    ns = dict(spaces[-1]); core.run(steps[len(spaces) - 1], steps[len(spaces) - 1]['solution'], ns); spaces.append(ns)\njson.dumps(core.run(steps[k], code, dict(spaces[k])))");
+      py.globals.set("code", m.code);
+      for (var n = py.runPython("len(spaces)"); n <= m.step; n++) {
+        postMessage({ type: "note", text: "Running steps 1 to " + m.step + " with the course's solutions first: " + n });
+        await py.runPythonAsync("ns = dict(spaces[-1]); core.run(steps[len(spaces) - 1], steps[len(spaces) - 1]['solution'], ns); spaces.append(ns)");
+      }
+      postMessage({ type: "running" }); py.globals.set("k", m.step);
+      var r = await py.runPythonAsync("json.dumps(core.run(steps[k], code, dict(spaces[k])))");
       postMessage({ type: "result", id: m.id, result: JSON.parse(r) });
     }
   } catch (err) { postMessage({ type: "fail", id: m.id, text: String(err.message || err).split("\n").slice(-2).join(" ") }); }

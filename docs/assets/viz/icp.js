@@ -21,7 +21,8 @@ document.querySelectorAll(".viz-icp").forEach(function (box, n) {
     D.source.forEach(function (p) { dot(T[0] * p[0] + T[1] * p[1] + T[2] * p[2] + T[3], T[4] * p[0] + T[5] * p[1] + T[6] * p[2] + T[7], "#e0561c", 2); });
     g.fillStyle = st.color; g.fillRect(14, h - 16, 5 * k, 2); g.font = "13px " + st.fontFamily; g.fillText("5 m", 14, h - 22);
     var msg = "Iteration " + i + " of " + s.max + ": " + R.err[i].toFixed(R.err[i] < .1 ? 3 : 2) + " m from the reference pose, " + Math.round(100 * R.overlap[i]) + " % of points matched, residual " + (100 * R.rms[i]).toFixed(1) + " cm RMS";
-    out.textContent = msg; c.setAttribute("aria-label", "Top view of the target (grey) and the moved source (orange), " + cur + ". " + msg);
+    out.textContent = msg; s.setAttribute("aria-valuetext", i + " of " + s.max); c.setAttribute("aria-label", "Top view of the target (grey) and the moved source (orange), " + cur + ". " + msg);
   }
   s.addEventListener("input", draw); window.addEventListener("resize", draw); range(); draw();
+  new MutationObserver(draw).observe(document.body, { attributes: true, attributeFilter: ["class"] });      // the canvas keeps its colours until it is drawn again
 });
