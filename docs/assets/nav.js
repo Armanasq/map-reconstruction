@@ -7,6 +7,13 @@
   function get(k, s) { try { return JSON.parse((s || localStorage).getItem("cn-" + k)); } catch (e) { return null; } }
   function set(k, v, s) { try { (s || localStorage).setItem("cn-" + k, JSON.stringify(v)); } catch (e) { /* storage refused: nothing is remembered */ } }
 
+  // what the template leaves out: folded boxes work from the keyboard, and scrolling tables can be reached
+  document.querySelectorAll(".callout-header[data-bs-toggle]").forEach(function (b) {
+    b.setAttribute("role", "button"); b.tabIndex = 0;
+    b.addEventListener("keydown", function (e) { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); b.click(); } });
+  });
+  main.querySelectorAll("table").forEach(function (x) { if (x.scrollWidth > x.clientWidth + 1) { x.tabIndex = 0; if (!x.caption) x.setAttribute("aria-label", "Table, scrolls sideways"); } });
+
   // small screens: the navigator is a panel opened from the page head
   var open = document.createElement("button"); open.className = "cn-open"; open.type = "button"; open.textContent = "Contents";
   open.setAttribute("aria-expanded", "false"); open.setAttribute("aria-controls", "cn"); if (head) head.prepend(open);

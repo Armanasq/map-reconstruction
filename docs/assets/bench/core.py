@@ -43,8 +43,15 @@ def run(step, code, ns):
             ns["_error"] = f"{type(e).__name__}: {e}"
             hint = next((m for x, m in step.get("hints", []) if _truth(x, ns)), "")
             result.update(say=_tidy(e, code) + (". " + hint if hint else ""), out=out.getvalue()); return result
-        ns["_error"] = ""
-        failed = next((m for x, m in step.get("checks", []) if not _truth(x, ns)), None)
+        ns["_error"], crash, failed = "", "", None
+        for x, m in step.get("checks", []):
+            try:
+                if not bool(eval(x, ns)):
+                    failed = m
+            except Exception as e:                        # the reader's function broke while it was being tested
+                failed = m; ns["_error"] = f"{type(e).__name__}: {e}"; crash = _tidy(e, code) + ". " if any(f.filename == "<you>" for f in traceback.extract_tb(e.__traceback__)) else ""
+            if failed is not None:
+                break
         if failed is None and step.get("show"):
             exec(compile(step["show"], "<show>", "exec"), ns)
     result["out"] = out.getvalue()
@@ -55,5 +62,5 @@ def run(step, code, ns):
         except Exception:
             pass
     result["ok"] = failed is None
-    result["say"] = step.get("done", "") if failed is None else next((m for x, m in step.get("hints", []) if _truth(x, ns)), failed)
+    result["say"] = step.get("done", "") if failed is None else crash + next((m for x, m in step.get("hints", []) if _truth(x, ns)), failed)
     return result

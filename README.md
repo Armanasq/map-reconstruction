@@ -10,8 +10,8 @@ run on the raw recordings and scored against a terrestrial laser survey of the s
 **Read it at <https://armanasq.github.io/map-reconstruction/>.**
 
 The course is written for researchers and engineers who know linear algebra, probability and Python, and nothing yet
-about 3D reconstruction. The [outline](docs/toc/index.qmd) has 42 chapters in ten parts, all published except Chapters 25
-and 26, which were stopped when the method they depend on failed its own checks (Chapter 23 says how).
+about 3D reconstruction. The [outline](docs/toc/index.qmd) has 42 chapters in ten parts, all published except Chapter 25,
+which was stopped when the method it depends on failed its own checks (Chapter 23 says how).
 
 ## Quick start
 

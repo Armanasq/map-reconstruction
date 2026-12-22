@@ -17,10 +17,10 @@ STAGES = [("Data", "read, calibrate and time the sensors"), ("Poses", "where the
           ("Surface", "geometry from points"), ("Score", "how far from the truth")]
 STAGE_OF = {}
 for n in range(1, 43):
-    STAGE_OF[n] = ((6 <= n <= 11 and [0]) or (n in (12, 13, 41, 42) and [4]) or (n in (14, 15, 38) and [2]) or (16 <= n <= 26 and [3])
-                   or (27 <= n <= 33 and [1]) or (34 <= n <= 36 and [3]) or (n == 37 and [2, 3]) or (n == 39 and [1, 2])
+    STAGE_OF[n] = ((6 <= n <= 11 and [0]) or (n in (12, 13, 41, 42) and [4]) or (n in (14, 15, 38) and [2]) or (16 <= n <= 25 and [3])
+                   or (26 <= n <= 33 and [1]) or (34 <= n <= 36 and [3]) or (n == 37 and [2, 3]) or (n == 39 and [1, 2])
                    or (n == 40 and [0, 1, 2, 3, 4]) or [])
-FIRST = [10, 27, 14, 16, 12]                                   # where each stage's link leads
+FIRST = [10, 26, 14, 16, 12]                                   # where each stage's link leads
 
 
 class Tree(HTMLParser):
@@ -136,6 +136,17 @@ def navigator(top, parts, here, toc):
     return "\n".join(o), trail, pages_n
 
 
+def describe(t):
+    """An image without a text alternative gets its caption's first sentence. A written one (fig-alt) is better and stays."""
+    def fix(m):
+        fig = m[0]; cap = re.search(r"<figcaption[^>]*>(.*?)</figcaption>", fig, re.S)
+        if not cap:
+            return fig
+        words = " ".join(html.unescape(re.sub(r"<[^>]+>", " ", cap[1])).split()); words = esc(re.split(r"(?<=[a-z\)])\. ", words)[0][:220])
+        return re.sub(r"<img (?![^>]*\balt=\"[^\"]+\")", lambda k: f'<img alt="{words}" ', re.sub(r'(<img [^>]*?) alt=""', r"\1", fig))
+    return re.sub(r"<figure\b(?:(?!<figure\b).)*?</figure>", fix, t, flags=re.S)
+
+
 def rewrite(path):
     t = path.read_text(encoding="utf-8")
     if 'id="cn"' in t or '<nav id="quarto-sidebar"' not in t:
@@ -161,7 +172,7 @@ def rewrite(path):
     t = t.replace('<nav class="cb-head-nav" aria-label="Course">', trail + '<nav class="cb-head-nav" aria-label="Tools">', 1)
     t = t.replace('<header class="cb-head"', '<header class="cb-head" data-pages="%d"' % n, 1)
     t = t.replace("</body>", f'<script src="{root}assets/nav.js" data-root="{root}"></script></body>', 1)
-    path.write_text(t, encoding="utf-8")
+    path.write_text(describe(t), encoding="utf-8")
     return True
 
 

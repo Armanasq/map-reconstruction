@@ -75,6 +75,12 @@ def interp(ts, T, tq, max_gap=0.15):
     return out
 
 
+def imu(key):
+    """The raw IMU: times (n,) in s, specific force (n, 3) in m/s^2 and angular rate (n, 3) in rad/s, in the IMU's axes."""
+    x = np.loadtxt(seq_dir(key) / "raw/imu.csv", delimiter=",", skiprows=1)
+    return x[:, 0] + 1e-9 * x[:, 1], x[:, 2:5], x[:, 5:8]
+
+
 class Sweeps:
     """Raw LiDAR sweeps of one sequence, read from raw/lidar-clouds.zip without extracting it."""
 

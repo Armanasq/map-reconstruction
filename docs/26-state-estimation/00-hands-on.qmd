@@ -1,0 +1,346 @@
+---
+title: "Hands-on: which way was the walker facing?"
+subtitle: "Chapter 26 · State estimation"
+---
+
+```{python}
+#| include: false
+exec(open("../_setup.py").read())
+```
+
+The walker of the last two sections becomes real. For the 680 seconds of Keble College 04 you estimate one thing at every second: the direction the sensor faces. A gyroscope supplies the steps, and like the pedometer it lies a little. Places the operator came back to supply the tape measure. You use the function you wrote, `least_squares`, and the registration of Chapter 27. The reference trajectory stays closed until the answer is final.
+
+Start Python in the repository root, in the environment from [Setup](../setup/index.qmd), with these three lines. Every cell below assumes them.
+
+```python
+import numpy as np
+import matplotlib.pyplot as plt
+from pathlib import Path
+```
+
+```{mermaid}
+flowchart LR
+  G["gyroscope<br/>400 readings a second"] --> S["steps:<br/>turn per second"]
+  L["LiDAR at places<br/>seen twice"] --> R["your icp"] --> T["turn between<br/>the two visits"]
+  S --> E["least_squares"]
+  T --> E
+  E --> H["681 headings, one bias,<br/>and how sure"]
+```
+
+## Step 1. Decide what "facing" means {#ch26-step-state}
+
+A state has to be defined before it can be estimated. Heading sounds obvious: the compass direction of the sensor's $x$ axis. For a rig that is carried by hand it is a trap. Look at how far the sensor is tilted from upright during the walk. At rest an accelerometer measures the push that holds it up, so its average over a second points upwards:
+
+```{python}
+from recon3d import spires as SP
+
+t, force, omega = SP.imu("kb04")                                  # times (n,), specific force and angular rate (n, 3), IMU axes
+rate = 1 / np.median(np.diff(t))
+
+def running_mean(x, seconds=1.0):
+    k = np.ones(int(seconds * rate) | 1); k /= k.sum()            # <1>
+    return np.stack([np.convolve(x[:, c], k, "same") for c in range(3)], axis=1)
+
+up = running_mean(force); up /= np.linalg.norm(up, axis=1, keepdims=True)
+tilt = np.degrees(np.arccos(up[:, 2]))
+print(f"{len(t):,} readings at {rate:.0f} Hz over {t[-1] - t[0]:.0f} s")
+print(f"tilt: median {np.median(tilt):.1f} deg, largest {tilt.max():.1f} deg at {t[tilt.argmax()] - t[0]:.0f} s")
+```
+1. An odd window length keeps the average centred on its sample. `| 1` turns an even number into the next odd one
+
+Mostly the rig is held within a few degrees of upright, and once it is tilted by 43°. When a camera points steeply down, the compass direction of its $x$ axis can swing far while the sensor barely turns about the vertical. An early version of this page used that definition. The gyroscope and the reference then disagreed by 14° within one second, at exactly this moment, and nothing was wrong with either.
+
+The definition that survives tilting splits the orientation in two: first a lean that takes the vertical to where it is, then a turn about the vertical. The turn is the heading $\psi$. It comes with an exact rule for how fast it changes. With $\mathbf u$ the up direction in the sensor's axes, $\mathbf e = (0,0,1)$ the sensor's own axis and $\boldsymbol\omega$ the angular rate,
+
+$$
+\dot\psi = \mathbf a\cdot\boldsymbol\omega, \qquad \mathbf a = \frac{\mathbf u + \mathbf e}{1 + \mathbf u\cdot\mathbf e} .
+$$ {#eq-ch26-rate}
+
+For an upright sensor $\mathbf a$ is $(0, 0, 1)$ and the rule says: read the $z$ gyroscope. When it leans, the other two axes contribute. [Exercise 4](exercises.qmd) derives it from the quaternion.
+
+```{python}
+e = np.array([0, 0, 1.0])
+axis = (up + e) / (1 + up @ e)[:, None]                           # (n, 3), eq. above, for every reading
+turn = np.r_[0, np.cumsum(np.sum(axis * omega, axis=1)[:-1] * np.diff(t))]      # <1>
+turned = lambda when: np.interp(when, t, turn)                    # radians turned since the start, by the gyroscope alone
+print(f"the gyroscope says: {np.degrees(turn[-1]):.0f} deg turned in total by the end")
+```
+1. Rate times time step, summed: the counted steps of this walk. `turn[k]` is the heading at reading `k`, relative to the first
+
+## Step 2. Find places seen twice {#ch26-step-loops}
+
+A tape measure here is a pair of sweeps taken at the same place minutes apart. Register one to the other and the result says how much the sensor turned in between, however long the walk was. Which sweeps to pair is a question for [Chapter 30](../30-loop-closure-and-pose-graph-optimisation/index.qmd), which finds such places from the LiDAR alone. Take a quarter of its pairs as given.
+
+Two details decide whether the measurement is any good. A sweep takes 0.1 s, during which the sensor turns, so each point is first turned back to the sweep's middle with the gyroscope. And a registration gives the turn in tilted sensor axes, so both sweeps are levelled before reading the heading.
+
+```{python}
+import json
+from concurrent.futures import ProcessPoolExecutor
+from scipy.spatial.transform import Rotation
+from recon3d.cloud import thin
+from recon3d.coarse import coarse
+from recon3d.pcd import xyz
+from recon3d.register import icp
+
+R_li = (np.linalg.inv(SP.T_BASE_LIDAR) @ SP.T_BASE_IMU)[:3, :3]                 # IMU axes to LiDAR axes, from the calibration
+
+def sweep_at_middle(sweeps, i):
+    a = sweeps[i]; a = a[~SP.dual_duplicate_mask(a)]; P = xyz(a); far = np.linalg.norm(P, axis=1); keep = (far > 1) & (far < 60)
+    P, when = P[keep], a["timestamp"][keep].astype(float); middle = np.median(when)
+    w = R_li @ omega[(t > when.min()) & (t < when.max())].mean(axis=0)             # <1>
+    u = R_li @ up[np.argmin(np.abs(t - middle))]
+    return thin(Rotation.from_rotvec((when - middle)[:, None] * w).apply(P)), middle, u
+
+def level(u):                                                                       # <2>
+    v = np.cross(u, [0, 0, 1.0]); s = np.linalg.norm(v)
+    return Rotation.from_rotvec(v / s * np.arctan2(s, u[2])).as_matrix()
+
+def open_sweeps():
+    global sweeps
+    sweeps = SP.Sweeps("kb04")                                                      # <3>
+
+def revisit(pair):
+    P, t_p, u_p = sweep_at_middle(sweeps, pair[0]); Q, t_q, u_q = sweep_at_middle(sweeps, pair[1])
+    fit = icp(P, Q, coarse(P, Q))
+    R = level(u_q) @ fit.T[:3, :3] @ level(u_p).T                                   # a turn about the vertical, if all is well
+    return t_p, t_q, np.arctan2(R[1, 0] - R[0, 1], R[0, 0] + R[1, 1]), fit.overlap, fit.weakest, fit.rms
+
+pairs = [(d["a"], d["b"]) for d in json.loads(Path("results/ch30/full/lio/loops.json").read_text())["loops"]][::4]
+with ProcessPoolExecutor(8, initializer=open_sweeps) as pool:
+    visits = np.array(list(pool.map(revisit, pairs)))
+visits = visits[np.argsort(visits[:, 0])]
+print(f"{len(visits)} revisits, {np.min(visits[:, 0] - visits[:, 1]):.0f} to {np.max(visits[:, 0] - visits[:, 1]):.0f} s apart")
+print(f"overlap at least {visits[:, 3].min():.0%}, weakest direction at least {visits[:, 4].min():.2f}: the gate of Chapter 27 passes {np.sum((visits[:, 3] > .7) & (visits[:, 4] > .05))}")
+```
+1. The mean angular rate during this sweep, turned into the LiDAR's axes. Turning a point by its time offset times this rate moves it to where it would have been seen at the middle of the sweep
+2. The smallest rotation that makes `u` vertical
+3. Each worker process opens the archive itself. Processes that share one open file move each other's reading position, and the reads collide
+
+Compare them with the gyroscope before using them:
+
+```{python}
+def wrap(x):
+    return (x + np.pi) % (2 * np.pi) - np.pi                      # an angle is only known up to full turns
+
+surprise = np.degrees(wrap(visits[:, 2] - (turned(visits[:, 0]) - turned(visits[:, 1]))))
+gap = visits[:, 0] - visits[:, 1]
+print(f"revisit minus gyroscope: from {surprise.min():.1f} to {surprise.max():.1f} deg")
+print(f"per second of gap: median {np.median(surprise / gap):.4f} deg/s, all of one sign: {np.all(surprise < 0)}")
+```
+
+Every revisit says that the gyroscope counted too much, by about the same amount per second. Forty-two independent witnesses with the same story point to a cause and not to noise. The pedometer lies, and by how much is the one extra unknown we need.
+
+## Step 3. Write the walk as factors {#ch26-step-factors}
+
+The unknowns are the heading $\psi_k$ at every full second and one number more, the part of the gyroscope's rate that is not real, its bias $b$. There are two kinds of measurements.
+
+A step. Between seconds $k$ and $k+1$ the gyroscope turned by $\Delta_k$, of which $b$ times one second is false: $\psi_{k+1} - \psi_k + b\cdot 1 = \Delta_k$. Three unknowns, coefficients $-1, 1, 1$.
+
+A revisit. It compares headings at two moments that are not full seconds. The gyroscope is good over fractions of a second, so let it carry each moment back to the last full second.
+
+::: {.callout-tip appearance="simple"}
+## Predict before you read on
+
+The third kind is missing. Think of the corridor: which single factor must be added before this problem has an answer at all?
+:::
+
+```{python}
+from recon3d.estimate import least_squares
+
+start = np.ceil(t[0]); seconds = np.arange(start, np.floor(t[-1]) + 0.5); n = len(seconds)
+
+def one_bias(a, b):                                                                  # <1>
+    return [b - a]
+
+def factors(sigma_step, sigma_visit, visits, last=n, leak=one_bias):
+    """Unknowns 0 to last - 1 are headings, the ones after them are biases."""
+    B = [last + c for c in range(len(leak(start, start)))]
+    F = [([0], [1], 0.0, 1e-4)]                                                      # <2>
+    for k in range(last - 1):
+        a, b = seconds[k], seconds[k + 1]
+        F.append(([k, k + 1] + B, [-1, 1] + leak(a, b), turned(b) - turned(a), sigma_step))
+    for t_p, t_q, angle in visits[:, :3]:
+        if t_p >= seconds[last - 1]:
+            continue                                                                 # not seen again yet
+        i, j = int(t_p - start), int(t_q - start); a, b = seconds[i], seconds[j]
+        guess = turned(t_p) - turned(t_q); full = guess + wrap(angle - guess)        # <3>
+        value = full - (turned(t_p) - turned(a)) + (turned(t_q) - turned(b))         # <4>
+        F.append(([i, j] + B, [1, -1] + [q - p for p, q in zip(leak(a, t_p), leak(b, t_q))], value, sigma_visit))
+    return F
+
+STEP, VISIT = np.radians(0.1), np.radians(0.16)
+F = factors(STEP, VISIT, visits)
+print(f"{n + 1} unknowns, {len(F)} factors: 1 door, {n - 1} steps, {len(visits)} revisits")
+x, C, r = least_squares(F, n + 1)
+heading, bias = x[:n], x[n]; sd = np.sqrt(np.diag(C))
+print(f"bias {np.degrees(bias):.4f} +- {np.degrees(sd[n]):.4f} deg/s")
+```
+1. How much of an unknown bias leaks into the turn between two moments. With one bias it is simply the time between them. Step 6 replaces this function and nothing else
+2. The door: the first heading is called zero. No gyroscope and no revisit can say which way is north
+3. The registration knows the angle up to full turns, the gyroscope knows how many turns there were
+4. Both visits carried back to their last full second by the gyroscope. The bias acts during these fractions too, which the coefficients account for
+
+## Step 4. Choose the uncertainties without the answer sheet {#ch26-step-chi2}
+
+Two numbers went in without a reason: 0.1° for a step of one second and 0.16° for a revisit. The second bench showed what they do, they decide whom to believe. Test them the way the first bench did. If they are right, the squared normalised residuals add up to about the number of factors minus the number of unknowns.
+
+```{python}
+dof = len(F) - (n + 1)
+print(f"degrees of freedom: {dof}")
+for deg in (0.02, 0.05, 0.1, 0.2):
+    x_, C_, r_ = least_squares(factors(np.radians(deg), VISIT, visits), n + 1)
+    print(f"step noise {deg:4.2f} deg: sum of squares {np.sum(r_ ** 2):6.1f}, bias {np.degrees(x_[n]):.4f} +- {np.degrees(np.sqrt(C_[n, n])):.4f} deg/s")
+```
+
+At 0.1° per step the residuals are as large as claimed, 41.2 against 41. At 0.02° the claim is refuted: residuals four times too large for the certainty asserted, and yet that row reports the smallest error for the bias. At 0.2° the claims are too modest. The bias itself hardly moves. What changes by a factor of ten is how sure the program says it is, which is why the reported uncertainty of an estimate is worth nothing until it has been tested like this.
+
+This test was not entirely blind here. The 0.16° for a revisit was chosen after its errors had once been compared with the reference during the preparation of this page, and 0.1° was already known to fit a run with 83 revisits. The test itself uses neither.
+
+## Step 5. Open the answer sheet {#ch26-step-truth}
+
+Only now load the reference, turn its orientations into headings by the same definition, and compare.
+
+```{python}
+#| label: fig-ch26-heading
+#| fig-cap: "Error of the heading against the reference trajectory. Grey: gyroscope alone. Blue: all factors at once, with a band of two standard deviations as the estimate itself reports them. Ticks at the bottom mark the revisits."
+#| fig-alt: "The grey curve climbs steadily away from zero to thirteen degrees. The blue curve stays close to zero for the whole walk, inside a narrow band."
+ts, T_ref = SP.tum(SP.seq_dir("kb04") / "processed/trajectory/gt-tum.txt")
+ts, first = np.unique(ts, return_index=True); R = (T_ref[first] @ SP.T_BASE_IMU)[:, :3, :3]
+truth = np.unwrap(np.arctan2(R[:, 1, 0] - R[:, 0, 1], R[:, 0, 0] + R[:, 1, 1]))
+inside = (seconds >= ts[0]) & (seconds <= ts[-1]); true_heading = np.interp(seconds, ts, truth)
+
+def errors(h):
+    d = np.degrees(h - true_heading)[inside]; return d - d[0]                         # both start at the door
+
+gyro_only = errors(turned(seconds)); both = errors(heading); s = seconds[inside] - start
+for name, d in (("gyroscope alone", gyro_only), ("with revisits", both)):
+    print(f"{name:16s} RMS {np.sqrt(np.mean(d ** 2)):5.2f} deg, largest {np.abs(d).max():5.2f} deg")
+band = 2 * np.degrees(sd[:n])[inside]
+print(f"inside the band of two standard deviations: {np.mean(np.abs(both) < band):.0%} of the seconds")
+plt.fill_between(s, -band, band, color="#257de0", alpha=0.2, lw=0)
+plt.plot(s, gyro_only, color="#8a8780", label="gyroscope alone"); plt.plot(s, both, color="#257de0", label="with revisits")
+plt.plot(visits[:, 0] - start, np.full(len(visits), plt.ylim()[0]), "|", color="#4a4741"); plt.xlabel("time (s)"); plt.ylabel("heading error (deg)"); plt.legend(); plt.show()
+```
+
+Alone, the gyroscope is 12° off at the end, and its error grows like a straight line, as a constant bias would have it. With 42 glances at known places the error is 0.4° RMS for the whole walk, also for the minutes between 400 and 600 s in which no place was seen again. The bias explains the walk where nobody was looking.
+
+The bias can be checked against an independent source. [Chapter 8](../08-inertial-sensing/index.qmd) compared the same gyroscope with the reference trajectory and found 0.0003 rad/s about this axis, 0.017°/s. This page found 0.0196 ± 0.0040°/s without it.
+
+Two things in the picture deserve suspicion. At 405 s, where the rig is tipped over, the error jumps by more than a degree within seconds. And the true error is inside the band in every second, where 95 % would be right. The band is too wide. The steps were given an independent error each, as if the gyroscope rolled a die every second, and its real errors behave differently. The estimate is good; the model of its noise is only a stand-in that passes one test. Exercise 6 leaves this open.
+
+## Step 6. What the walk cannot tell you {#ch26-step-observe}
+
+A real gyroscope has a bias on each of its three axes. Why did we estimate only one? By @eq-ch26-rate the turn that a bias $\mathbf b = (b_x, b_y, b_z)$ adds in a second is $\mathbf a\cdot\mathbf b$, so nothing stops us from asking for all three:
+
+```{python}
+summed = np.vstack([np.zeros(3), np.cumsum(axis[:-1] * np.diff(t)[:, None], axis=0)])        # the integral of a over time
+
+def three_biases(a, b):
+    return [np.interp(b, t, summed[:, c]) - np.interp(a, t, summed[:, c]) for c in range(3)]
+
+x3, C3, r3 = least_squares(factors(STEP, VISIT, visits, leak=three_biases), n + 3)
+for name, value, s_ in zip("xyz", np.degrees(x3[n:]), np.degrees(np.sqrt(np.diag(C3)))[n:]):
+    print(f"bias about {name}: {value:+.3f} +- {s_:.3f} deg/s")
+print(f"sum of squares {np.sum(r3 ** 2):.1f}; with one bias it was {np.sum(r ** 2):.1f}")
+```
+
+The same walk, the same revisits, and three very different answers. The bias about $z$ is known to about 0.02°/s. The other two are known to half a degree per second, which is worse than the data sheet, so the walk has taught us nothing about them. The sum of squares agrees: two more unknowns improved it by 0.6, where two useless numbers improve it by 2 on average.
+
+@eq-ch26-rate explains why. For an upright sensor $\mathbf a$ is nearly $(0, 0, 1)$, and a bias about $x$ or $y$ does not touch the heading at all. Only leaning reveals it, and this rig leans by five degrees. Notice also that asking for three made the good one worse, from ±0.004 to ±0.023. Unknowns that the data cannot separate take certainty from the ones it could. That is a reason to leave them out of this problem, and to measure tilt as well if they matter, which Chapter 29 does.
+
+And before the first revisit?
+
+```{python}
+early = int(visits[0, 0] - start)
+print(f"the first revisit comes after {early} s; ask one second earlier:")
+try:
+    least_squares(factors(STEP, VISIT, visits, last=early), early + 1)
+except ValueError as error:
+    print("ValueError:", error)
+```
+
+One second before the first revisit there is no answer, and for a good reason: the headings can turn faster and the bias be smaller, second by second, without contradicting any reading. One second later there is one.
+
+## Step 7. Now, or afterwards? {#ch26-step-online}
+
+Everything so far looked back on the finished walk. A robot needs its heading while it walks. Solve the problem again every 20 s with only the factors known by then, and keep only the last heading each time. That is what a filter would have said, by the last bench. Before the first revisit the bias needs help: the data sheet says it is probably below 0.1°/s, and that belief enters as one more factor.
+
+```{python}
+#| label: fig-ch26-online
+#| fig-cap: "Heading error at each moment as it could be known then (orange) and as it is known afterwards from the whole walk (blue)."
+#| fig-alt: "The orange curve climbs to over four degrees before the first revisits and drops to near zero when they arrive. The blue curve is near zero throughout."
+live_t, live = [], []
+for last in range(20, n, 20):
+    known = factors(STEP, VISIT, visits, last) + [([last], [1], 0.0, np.radians(0.1))]
+    x_, _, _ = least_squares(known, last + 1); live_t.append(last - 1); live.append(x_[last - 1])
+live_t = np.array(live_t); d = np.degrees(np.array(live) - true_heading[live_t]); d -= np.degrees(heading[inside][0] - true_heading[inside][0]); keep = inside[live_t]
+after = np.interp(live_t[keep], s, both)
+print(f"as it happened: RMS {np.sqrt(np.mean(d[keep] ** 2)):.2f} deg, largest {np.abs(d[keep]).max():.2f}; afterwards, at the same moments: RMS {np.sqrt(np.mean(after ** 2)):.2f}, largest {np.abs(after).max():.2f}")
+plt.plot(live_t[keep], d[keep], "o-", ms=3, color="#d9541e", label="known at the time"); plt.plot(s, both, color="#257de0", label="known afterwards")
+plt.plot(visits[:, 0] - start, np.full(len(visits), plt.ylim()[0]), "|", color="#4a4741"); plt.xlabel("time (s)"); plt.ylabel("heading error (deg)"); plt.legend(); plt.show()
+```
+
+For three minutes the error climbs to 4.6° with nothing to stop it. Then a single old place comes into view, and within a few seconds the heading is right and the bias known. After that the live estimate stays within about 1.5°, and drifts a little again between 400 and 600 s, where the blue one does not: it knows what the revisits at the end will say.
+
+If you steer a robot, the orange curve is what you have. If you draw a map, waiting for the blue one straightens every wall that was drawn during the first three minutes.
+
+## Step 8. Break it, and let the numbers say so {#ch26-step-break}
+
+While this page was written, two mistakes were made in Step 2 and Step 3. The time of a sweep was taken from its start instead of its middle, 0.05 s early. And the heading between two full seconds was interpolated on a straight line instead of following the gyroscope. Neither raised an error. Put them back in and see who notices:
+
+```{python}
+def judged(F_):
+    x_, _, r_ = least_squares(F_, n + 1); return np.sum(r_ ** 2), np.sqrt(np.mean(errors(x_[:n]) ** 2))
+
+early_time = visits.copy(); early_time[:, :2] -= 0.05
+straight = []
+for f, (t_p, t_q, angle) in zip(F[n:], visits[:, :3]):
+    i, j = int(t_p - start), int(t_q - start); a, b_ = t_p - seconds[i], t_q - seconds[j]; g = turned(t_p) - turned(t_q)
+    straight.append(([i, i + 1, j, j + 1], [1 - a, a, -(1 - b_), -b_], g + wrap(angle - g), VISIT))
+print(f"{'':28s} sum of squares (expected {dof})   true RMS error")
+for name, F_ in (("correct", F), ("sweep time 0.05 s early", factors(STEP, VISIT, early_time)), ("straight line within seconds", F[:n] + straight)):
+    a, b_ = judged(F_); print(f"{name:28s} {a:14.0f} {b_:27.2f} deg")
+```
+
+Five hundredths of a second. The program runs, the headings look plausible, the true error grows from 0.40° to 1.01°, and without a reference trajectory nobody would know. But the sum of squares is 1,261 where 41 is expected. The straight line within a second, during which this walker can turn by 46°, gives 10,814.
+
+The test does not say what is wrong. It says that the story does not hold together, which is what you need to hear before you publish the map. Both mistakes were found in this way, and then by comparing single revisits with the gyroscope.
+
+## Step 9. Your turn: one wrong place {#ch26-step-yours}
+
+Place recognition makes mistakes. Give one revisit a false angle, 40° off, and see what it does to the headings. Then find it without being told which one it is.
+
+Write `worst(F)`: solve, look at the normalised residuals of the revisits, and return the position of the largest. Predict first: will the false revisit have the largest residual, or will its error be shared out among its neighbours, like the 30 cm of the corridor?
+
+```python
+bad = visits.copy(); bad[10, 2] += np.radians(40)
+
+def worst(F):
+    x_, _, r_ = least_squares(F, n + 1)
+    ...                                  # gap: the revisits are the factors from number n on
+```
+
+::: {.callout-note collapse="true"}
+## Solution and its output
+
+```{python}
+bad = visits.copy(); bad[10, 2] += np.radians(40)
+
+def worst(F_):
+    x_, _, r_ = least_squares(F_, n + 1)
+    return int(np.argmax(np.abs(r_[n:]))), r_[n:]
+
+F_bad = factors(STEP, VISIT, bad); who, r_visits = worst(F_bad); order = np.argsort(-np.abs(r_visits))
+print(f"largest residual: revisit {who}; the five largest: " + ", ".join(f"{k} ({abs(r_visits[k]):.0f})" for k in order[:5]))
+print("with it:    sum of squares %6.0f, true RMS error %.2f deg" % judged(F_bad))
+print("without it: sum of squares %6.0f, true RMS error %.2f deg" % judged(F_bad[:n + who] + F_bad[n + who + 1:]))
+```
+
+It betrays itself, but not alone. The false revisit has the largest residual, 94 standard deviations, and its two neighbours are at 57 and 22: they were right, and were blamed because the solution was pulled between them. Remove all three at once and two good measurements are lost. So take out only the worst, solve again and look again. Without it the sum of squares falls from 24,152 to 28.
+
+Twenty-eight is lower than the 41 of the correct data, because this revisit had been the least consistent one before anybody touched it, 2.2 standard deviations off with a true error of 0.32°. With many false revisits the worst residual can belong to a good one. Chapter 30 uses methods that survive that.
+:::
+
+## What to keep {#ch26-step-keep}
+
+`recon3d/estimate.py` holds `least_squares`, `predict` and `update`. `tests/test_estimate.py` checks them against the corridor solved by hand, and checks that the filter and the graph agree. [Chapter 29](../29-lidar-inertial-odometry/index.qmd) uses the same ideas for position, velocity, orientation and six biases at once, and [Chapter 30](../30-loop-closure-and-pose-graph-optimisation/index.qmd) for the poses of the whole walk.
