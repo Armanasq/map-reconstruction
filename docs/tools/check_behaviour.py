@@ -9,6 +9,7 @@ H7 no page shares its title with another
 H8 the printed page is dark on light when it is printed from the dark theme
 H9 the 3D model of Chapter 2 is drawn
 H10 a missing address, however deep, shows the page for it with the course's look and a working way back
+H12 with letters twice as large nothing is pushed out of the window, on a laptop and on a phone, and the head's controls do not overlap
 H11 a short formula in a line of text is not cut at the line end
 """
 import collections, functools, re, sys, threading
@@ -66,6 +67,11 @@ with sync_playwright() as p:
         g.set_viewport_size({"width": w, "height": 800})
         for u in ("18-truncated-signed-distance-fusion/18-04-the-weighted-running-average-as-a-least-squares.html", "27-point-cloud-registration/27-02-iterating-icp-and-its-variants.html"):
             go(u); g.wait_for_selector("main mjx-container", timeout=30000); g.wait_for_timeout(1500)
+            seen = -1                                                  # wait until no more formulas are being set
+            for _ in range(60):
+                now = g.evaluate("document.querySelectorAll('main mjx-container').length")
+                if now and now == seen: break
+                seen = now; g.wait_for_timeout(700)
             cut += g.evaluate("""() => [...document.querySelectorAll('main p mjx-container:not([display])')].filter(e => { const r = [...e.getClientRects()], n = r.reduce((s, x) => s + x.width, 0); return n < 230 && Math.max(...r.map(x => x.top)) - Math.min(...r.map(x => x.top)) > 12 }).map(e => (e.querySelector('[data-latex]') || e).getAttribute('data-latex'))""")
     say("H11", not cut, f"cut: {cut[:5]}")
     c.close(); c = b.new_context(viewport={"width": 390, "height": 844}, color_scheme="dark"); g = c.new_page(); go(LONG)
@@ -73,7 +79,15 @@ with sync_playwright() as p:
     say("H4", lab == "Close" and home and "cn-open" in f and k > 5, f"label {lab}, home visible {home}, focus on {f}, {k} headings")
     g.emulate_media(media="print"); col = g.evaluate("() => ['main p', 'main h2', 'main .cell-output pre', 'main pre code span'].map(q => { const e = document.querySelector(q); return e ? getComputedStyle(e).color : null })")
     lum = [sum(map(float, re.findall(r"[\d.]+", x)[:3])) for x in col if x]; say("H8", max(lum) < 330, f"{col}")
-    b.close()
+    b.close(); b = p.chromium.launch(args=["--blink-settings=defaultFontSize=32"]); out = []
+    for w in (1280, 390):
+        g = b.new_page(viewport={"width": w, "height": 850})
+        for u in (P, "18-truncated-signed-distance-fusion/the-lab.html"):
+            go(u); out += g.evaluate("""() => { const o = [], W = document.documentElement; if (W.scrollWidth > innerWidth + 1) o.push(innerWidth + ': ' + (W.scrollWidth - innerWidth) + ' px too wide');
+              const r = [...document.querySelectorAll('.cn-open, .cn-crumb li:last-child, .cb-head-nav > a, #quarto-search, .quarto-color-scheme-toggle')].map(e => e.getBoundingClientRect()).filter(x => x.width).sort((a, b) => a.left - b.left);
+              r.forEach((x, i) => { if (i && x.left < r[i - 1].right - 1) o.push(innerWidth + ': controls overlap'); if (x.right > innerWidth + 1) o.push(innerWidth + ': control outside') }); return o }""")
+        g.close()
+    say("H12", not out, str(out)); b.close()
 titles = collections.Counter(re.search(r"<title>(.*?)</title>", f.read_text(errors="replace"), re.S)[1].strip() for f in site.rglob("*.html") if "site_libs" not in f.parts and "refresh" not in f.read_text(errors="replace")[:3000] and "<title>Redirect" not in f.read_text(errors="replace") and "<title>" in f.read_text(errors="replace"))
 two = [x for x in titles.items() if x[1] > 1]; say("H7", not two, f"{len(titles)} titles, shared: {two[:4]}")
 sys.exit(bool(bad))

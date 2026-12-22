@@ -136,5 +136,9 @@
     main.querySelectorAll('mjx-container[display="true"]').forEach(function (m) { var p = m.closest("p"); if (p && m.scrollWidth > m.clientWidth + 1) p.classList.add("cn-widemath"); });
     main.querySelectorAll("mjx-container").forEach(function (m) { if (m.scrollWidth > m.clientWidth + 1 && m.getAttribute("display") === "true") m.tabIndex = 0; else m.removeAttribute("tabindex"); }); }
   addEventListener("load", function () { if (window.MathJax && MathJax.startup && MathJax.startup.promise) MathJax.startup.promise.then(function () { formulas(); setTimeout(formulas, 800); }); });
+  // on a slow machine they are set long after loading: look again whenever new ones have appeared
+  var later; new MutationObserver(function (ms) {
+    if (ms.some(function (m) { return Array.prototype.some.call(m.addedNodes, function (n) { return n.nodeType === 1 && (n.tagName === "MJX-CONTAINER" || n.querySelector("mjx-container")); }); })) { clearTimeout(later); later = setTimeout(formulas, 120); }
+  }).observe(main, { childList: true, subtree: true });
   var submit = function () { document.querySelectorAll(".cb-head .aa-SubmitButton").forEach(function (x) { x.tabIndex = -1; }); }; submit(); addEventListener("load", submit);
 })();

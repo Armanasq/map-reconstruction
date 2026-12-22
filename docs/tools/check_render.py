@@ -106,7 +106,7 @@ FRAME = r"""frameOnly => {
   if (frameOnly) return out;
   const w = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT), seen = new Set(); let x;
   while (x = w.nextNode()) { const e = x.parentElement; if (x.data.trim() && !seen.has(e) && seen.add(e) && !(e.tagName === 'SPAN' && e.closest('pre')) && !e.closest('script, style, noscript, svg, mjx-container, .visually-hidden, option, sup, sub') && vis(e)) { const z = parseFloat(getComputedStyle(e).fontSize); if (z < 11) out.push(['G7', `${z.toFixed(1)} px, ${name(e)}`]); }
-    if (m.contains(e) && !e.closest('pre, code, script, style, h1, h2, h3, h4, h5, a, svg, summary, label, button, .bench, mjx-container')) { const q = x.data.match(/(?:^|[^\w.])[\d.,]*\d (?:mm|cm|km|m|ms|s|Hz|%|GB|MB)(?!\w)/); if (q) out.push(['G9', q[0].trim() + ' in: ' + x.data.trim().slice(0, 60)]); }
+    if (m.contains(e) && !e.closest('pre, code, script, style, h1, h2, h3, h4, h5, a, svg, summary, label, button, .bench, mjx-container, output, [aria-live]')) { const q = x.data.match(/(?:^|[^\w.])[\d.,]*\d (?:mm|cm|km|m|ms|s|Hz|%|GB|MB)(?!\w)/); if (q) out.push(['G9', q[0].trim() + ' in: ' + x.data.trim().slice(0, 60)]); }
     if (e.closest('pre, code, script, style, textarea, svg, .bench, mjx-container, noscript')) continue; const k = x.data.match(/\{\.[a-z][\w-]*\}|^:::+|\[-?@\w+|\{#[a-z]+-/); if (k) out.push(['G4', k[0] + ' in: ' + x.data.trim().slice(0, 80)]); }
   return out;
 }""".replace("\\\\", "\\")

@@ -160,7 +160,7 @@ def page_end(parts, here):
 
 
 SKIP = {"a", "h1", "h2", "h3", "h4", "h5", "h6", "pre", "code", "script", "style", "svg", "button", "summary", "label", "option", "title", "textarea"}
-UNIT = r"(?:nm|µm|mm|cm|dm|km|m|ns|µs|ms|s|min|h|Hz|kHz|MHz|GHz|kB|MB|GB|TB|KiB|MiB|GiB|rad|mrad|px|pixels|kg|W|V|K|%|°|°/s|m/s|points|returns|sweeps)"
+UNIT = r"(?:mm²|cm²|km²|m²|cm³|m³|nm|µm|mm|cm|dm|km|m|ns|µs|ms|s|min|h|Hz|kHz|MHz|GHz|kB|MB|GB|TB|KiB|MiB|GiB|rad|mrad|px|pixels|kg|W|V|K|%|°|°/s|m/s|points|returns|sweeps)"
 REF = re.compile(r"\b(Chapter|Section)[ \u00a0\n](\d{1,2})(?:\.(\d{1,2}))?(?![\d.]*\d)")
 OUTSIDE = re.compile(r"(?i)(handbook|textbook|manual|szeliski|bishop|hartley|barfoot|thrun|et al\.|paper|thesis|specification|dissertation)[^.;]{0,60}$")
 
