@@ -4,13 +4,16 @@
     VDB_PYTHON=<python with vdbfusion> python -m labs.ch19.diag_mesh OUT_DIR
 
 What the source shows (VDBFusion 0.1.6, VDBVolume.cpp and MarchingCubes.cpp): distances are evaluated at the voxel
-centre (i + 1/2) v, the same centres as Chapter 18, but the ray is walked by OpenVDB's DDA through cells centred at
-i v, so a ray updates voxels half a voxel diagonally off the cells it crosses. With holes not filled, a cube is meshed
+centre (i + 1/2) v, the same centres as Chapter 18. With holes not filled, a cube is meshed
 only if all eight of its voxels have weight, where Chapter 18 keeps a face if both voxels of every edge it crosses do.
 Test 1, the sphere of Chapter 2 (dense, every voxel near the surface seen): the unique vertices of VDBFusion and of
 Chapter 18 with either rule. Test 2, the 60 smoke sweeps: Chapter 18's straight-line fusion meshed with its own rule
 and with the eight-voxel rule. Prediction, written before test 2: the eight-voxel rule removes at least two thirds
 of the gap between Chapter 18's 1,099,588 triangles and VDBFusion's 816,832; what remains is the traversal.
+Correction, 22 Dec 2026: this docstring first said that OpenVDB's DDA walks cells centred at i v, half a voxel off. That is
+wrong: math/DDA.h takes Coord::floor(pos), so cell i covers [i v, (i + 1) v). Vertical rays at x = y = 0.07 m with
+v = 0.1 m give a mesh whose first vertex is at 0.05 m, the centre of the cell they cross. The remaining 3,029 triangles
+(819,861 against 816,832) therefore have no tested cause.
 """
 import json, os, subprocess, sys, tempfile
 from multiprocessing import Pool

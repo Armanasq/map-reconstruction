@@ -8,7 +8,7 @@ subtitle: "Chapter 19 · VDBFusion on Spires"
 exec(open("../_setup.py").read())
 ```
 
-VDBFusion (Vizzo et al. 2022) is a TSDF library on a sparse OpenVDB grid. Its Python wheel exists only for Python 3.10, so the course runs it in a separate environment and talks to it through files. This page runs the library, checks it on the sphere of Chapter 2, and then has you write the library's two rules yourself in numpy: the signed distance it gives a voxel, and the running average it keeps. Your version is checked against the lab's on the same real returns, and its meshes are scored next to the library's. Every output was printed by the cell above it on the course machine.
+VDBFusion [@vizzo2022vdbfusion] is a TSDF library on a sparse OpenVDB grid [@museth2013vdb]. Its last release has wheels for Python 3.6 to 3.10 only, so the course runs it in a separate environment and talks to it through files. This page runs the library, checks it on the sphere of Chapter 2, and then has you write the library's two rules yourself in numpy: the signed distance it gives a voxel, and the running average it keeps. Your version is checked against the lab's on the same real returns, and its meshes are scored next to the library's. Every output was printed by the cell above it on the course machine.
 
 ```{mermaid}
 flowchart LR
@@ -35,13 +35,27 @@ VDBFusion is a library the course does not reimplement, so what you write is the
 import json, os, subprocess, tempfile
 from pathlib import Path
 
-VDB_PYTHON = os.environ.get("VDB_PYTHON", str(Path.home() / "micromamba/envs/vdb310/bin/python"))
-print(subprocess.run([VDB_PYTHON, "-c", "import sys, vdbfusion, numpy; print(sys.version.split()[0], numpy.__version__)"],
-                     capture_output=True, text=True).stdout.strip())
+VDB_PYTHON = os.environ.get(
+    "VDB_PYTHON", str(Path.home() / "micromamba/envs/vdb310/bin/python")
+)
+print(
+    subprocess.run(
+        [
+            VDB_PYTHON,
+            "-c",
+            (
+                "import sys, vdbfusion, numpy; print(sys.version.split()[0],"
+                " numpy.__version__)"
+            ),
+        ],
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+)
 work = Path(tempfile.mkdtemp())
 ```
 
-The script. Its settings are the stated rule of Section [19.1](19-01-configuration-by-a-stated-rule.qmd), the Newer College example of the library's repository, except where a parameter is passed in:
+The script. Its settings are the stated rule of Section [19.1](19-01-configuration-by-a-stated-rule.qmd), the Newer College example of the library's repository [@vdbfusion-code], except where a parameter is passed in:
 
 ```{python}
 WRAPPER = r"""
@@ -65,11 +79,22 @@ json.dump(dict(calls=len(cut) - 1, triangles=len(T), integrate_s=round(t1 - t0, 
 (work / "vdb_wrap.py").write_text(WRAPPER)
 
 def vdb(P, O, v, min_weight, fill_holes, G=None):
-    G = np.arange(len(P)) if G is None else G                                  # <5>
+    G = np.arange(len(P)) if G is None else G  # <5>
     np.savez(work / "rays.npz", P=P, O=O, G=G)
     out = str(work / "mesh.npz")
-    r = subprocess.run([VDB_PYTHON, str(work / "vdb_wrap.py"), str(work / "rays.npz"), out, str(v), str(min_weight),
-                        "1" if fill_holes else "0"], capture_output=True, text=True)
+    r = subprocess.run(
+        [
+            VDB_PYTHON,
+            str(work / "vdb_wrap.py"),
+            str(work / "rays.npz"),
+            out,
+            str(v),
+            str(min_weight),
+            "1" if fill_holes else "0",
+        ],
+        capture_output=True,
+        text=True,
+    )
     assert r.returncode == 0, r.stderr
     z = np.load(out)
     return z["V"], z["T"], json.loads(Path(out + ".json").read_text())
@@ -77,7 +102,7 @@ def vdb(P, O, v, min_weight, fill_holes, G=None):
 1. `voxel_size` in metres; the library stores it as a 32-bit float. `sdf_trunc` is the truncation $\tau$, three voxels as in the Newer College example and in Chapter 18. `space_carving=False`: the library updates only the voxels within $\tau$ of each end point, not the free space along the whole ray, as in Chapter 18
 2. The rays come sorted by group `G`; `cut` marks where each group starts. A group is the set of returns that share one sensor position
 3. `integrate(points, origin)` takes one origin per call: every point of the call is a ray from that origin. Both arrays must be contiguous float64, or the library refuses them. No weight is passed, so every update has weight 1, the Newer College setting
-4. `min_weight`: a voxel is meshed only if its accumulated weight reaches this. `fill_holes`: whether cubes with voxels no ray reached are meshed too. Step 2 shows what that second one does
+4. `min_weight`: a voxel is meshed only if its accumulated weight reaches this. `fill_holes`: whether cubes with voxels no ray reached are meshed too, after the hole filling that @curless1996volumetric describe [@vizzo2022vdbfusion, sec. 4.6]. Step 2 shows what that second one does
 5. Without groups, every ray is its own group with its own origin, which is how the sphere's rays are given
 
 Nothing in `vdb` is the method: it writes rays to a file, runs your script in the library's environment, and reads the mesh back.
@@ -96,22 +121,51 @@ o, p = map(np.concatenate, zip(*(SPH.scan(org, 40000, rng) for org in SPH.origin
 for fill in (True, False):
     V, Tr, st = vdb(p, o, 0.05, 0.0, fill)
     e = np.linalg.norm(V - SPH.C, axis=1) - SPH.R
-    print(f"fill_holes={fill!s:5}: {st['triangles']:7,} triangles, median |e| {np.median(np.abs(e)) * 1000:.2f} mm, "
-          f"mean e {e.mean() * 1000:+.2f} mm, 99th pct |e| {np.percentile(np.abs(e), 99) * 1000:.1f} mm")
-    plt.hist(np.clip(e * 1000, -60, 20), bins=80, alpha=0.6, log=True, label=f"fill_holes={fill}")
-plt.xlabel("radial error (mm, clipped to [-60, 20])"); plt.ylabel("vertices"); plt.legend(); plt.show()
+    print(
+        f"fill_holes={fill!s:5}: {st['triangles']:7,} triangles, median |e|"
+        f" {np.median(np.abs(e)) * 1000:.2f} mm, mean e {e.mean() * 1000:+.2f} mm, 99th"
+        f" pct |e| {np.percentile(np.abs(e), 99) * 1000:.1f} mm"
+    )
+    plt.hist(
+        np.clip(e * 1000, -60, 20),
+        bins=80,
+        alpha=0.6,
+        log=True,
+        label=f"fill_holes={fill}",
+    )
+plt.xlabel("radial error (mm, clipped to [-60, 20])")
+plt.ylabel("vertices")
+plt.legend()
+plt.show()
 ```
 
 Check your wrapper against the lab's (`labs/ch19/integrate.py`, which the full lab runs) on the same rays, with holes filled:
 
 ```{python}
 np.savez(work / "sph.npz", P=p, O=o)
-subprocess.run([VDB_PYTHON, "-m", "labs.ch19.integrate", "--rays", str(work / "sph.npz"), str(work / "lab.npz"), "0.05", "0.0", "1"],
-               capture_output=True, text=True, check=True)
+subprocess.run(
+    [
+        VDB_PYTHON,
+        "-m",
+        "labs.ch19.integrate",
+        "--rays",
+        str(work / "sph.npz"),
+        str(work / "lab.npz"),
+        "0.05",
+        "0.0",
+        "1",
+    ],
+    capture_output=True,
+    text=True,
+    check=True,
+)
 V_me, T_me, _ = vdb(p, o, 0.05, 0.0, True)
 z_lab = np.load(work / "lab.npz")
-print(f"your wrapper: {len(T_me):,} triangles; the lab's: {len(z_lab['T']):,}; "
-      f"identical vertices and triangles: {np.array_equal(V_me, z_lab['V']) and np.array_equal(T_me, z_lab['T'])}")
+print(
+    f"your wrapper: {len(T_me):,} triangles; the lab's: {len(z_lab['T']):,}; identical"
+    " vertices and triangles:"
+    f" {np.array_equal(V_me, z_lab['V']) and np.array_equal(T_me, z_lab['T'])}"
+)
 ```
 
 Hole filling moves the median error from 2.46 to 4.11 mm, and the mean from +2.38 to −48.7 mm, with a 99th percentile of 164 mm against 7.6 mm. Hole filling meshes cubes that contain voxels no ray updated, which here are voxels inside the sphere, and their default value puts surface where there is none. The lab found this in its first smoke run and changed the setting of its comparison mesh to holes not filled before the full run.
@@ -130,23 +184,30 @@ sw = SP.Sweeps("kb04")
 Pw, Ow, Tw = [], [], []
 for i in range(3000, 3100):
     pp, t, r = returns(sw[i])
-    w = world(pp, t, ts, T, "point"); oo = (SP.interp(ts, T, t) @ SP.T_BASE_LIDAR)[:, :3, 3]
-    ok = np.isfinite(w[:, 0]); Pw.append(w[ok]); Ow.append(oo[ok]); Tw.append(t[ok])
+    w = world(pp, t, ts, T, "point")
+    oo = (SP.interp(ts, T, t) @ SP.T_BASE_LIDAR)[:, :3, 3]
+    ok = np.isfinite(w[:, 0])
+    Pw.append(w[ok])
+    Ow.append(oo[ok])
+    Tw.append(t[ok])
 Pw, Ow, Tw = np.concatenate(Pw), np.concatenate(Ow), np.concatenate(Tw)
 c = SP.interp(ts, T, [sw.t[3050]])[0][:3, 3]
-lo_k = np.floor((c[:2] - 5) / F.V).astype(np.int64) // 20 * 20; hi_k = lo_k + 200    # <1>
+lo_k = np.floor((c[:2] - 5) / F.V).astype(np.int64) // 20 * 20
+hi_k = lo_k + 200  # <1>
 m = np.all((Pw[:, :2] >= lo_k * F.V - F.HALO) & (Pw[:, :2] < hi_k * F.V + F.HALO), 1)
 P, O, tt = Pw[m], Ow[m], Tw[m]
-order = np.argsort(tt, kind="stable"); P, O, tt = P[order], O[order], tt[order]
+order = np.argsort(tt, kind="stable")
+P, O, tt = P[order], O[order], tt[order]
 _, G = np.unique(tt, return_inverse=True)
-O_g = np.zeros((G.max() + 1, 3)); O_g[G] = O
+O_g = np.zeros((G.max() + 1, 3))
+O_g[G] = O
 print(f"{len(P):,} returns in {G.max() + 1:,} groups of one timestamp")
 ```
 1. The lower corner is rounded down to a multiple of 20 voxels. Your mesh in Step 5 is made by the lab's `F.mesh`, which meshes whole blocks of 20 voxels aligned to that grid; [Chapter 18, Step 5](../18-truncated-signed-distance-fusion/00-hands-on.qmd#ch18-step-real) found that on a square off the grid it leaves strips unmeshed
 
 ## Step 4. Write VDBFusion's update {#ch19-step-update}
 
-For every return the library walks the voxels on the ray from $\tau$ before the end point $\mathbf p$ to $\tau$ beyond it, with the truncation $\tau$ three voxels (15 cm at 5 cm). At each voxel centre $\mathbf c$ it computes a signed distance (`ComputeSDF` in `VDBVolume.cpp`):
+For every return the library walks the voxels on the ray from $\tau$ before the end point $\mathbf p$ to $\tau$ beyond it, with the truncation $\tau$ three voxels (15 cm at 5 cm). At each voxel centre $\mathbf c$ it computes a signed distance (`ComputeSDF` in `VDBVolume.cpp`) [@vdbfusion-code]:
 
 $$d = \operatorname{sign}\big((\mathbf c - \mathbf o)\cdot(\mathbf p - \mathbf c)\big)\;\lVert \mathbf p - \mathbf c\rVert .$$
 
@@ -154,26 +215,30 @@ The size is the straight-line distance to the end point, not the distance along 
 
 ```{python}
 def compute_sdf(o, p, c):
-    side = np.einsum("ij,ij->i", c - o, p - c)                  # <1>
+    side = np.einsum("ij,ij->i", c - o, p - c)  # <1>
     return np.sign(side) * np.linalg.norm(p - c, axis=1)
 
-print(compute_sdf(np.zeros((1, 3)), np.array([[2.0, 0, 0]]), np.array([[1.9, 0.03, 0]])))
+print(
+    compute_sdf(np.zeros((1, 3)), np.array([[2.0, 0, 0]]), np.array([[1.9, 0.03, 0]]))
+)
 ```
 1. The dot product of "sensor to centre" with "centre to end point" is positive if the centre is in front of the end point, negative if behind it. `einsum("ij,ij->i")` is a row-by-row dot product
 
-The walk through the voxels is Chapter 17's traversal (`ray_keys`, after Amanatides and Woo), which you wrote and checked [there](../17-occupancy-and-free-space/00-hands-on.qmd#ch17-step-rays); here it is reused for the segment from $\mathbf p - \tau\mathbf u$ to $\mathbf p + \tau\mathbf u$.
+The walk through the voxels is Chapter 17's traversal [`ray_keys`, after @amanatides1987fast], which you wrote and checked [there](../17-occupancy-and-free-space/00-hands-on.qmd#ch17-step-rays); here it is reused for the segment from $\mathbf p - \tau\mathbf u$ to $\mathbf p + \tau\mathbf u$.
 
 ```{python}
 from labs.ch17.carve import ray_keys
+
 VOX, TAU = 0.05, 0.15
 
 def vdb_updates(o, p):
     u = (p - o) / np.linalg.norm(p - o, axis=1)[:, None]
     a, b = p - TAU * u, p + TAU * u
-    k, r = ray_keys(a, b, VOX)                                   # <1>
-    k = np.r_[k, np.floor(b / VOX).astype(np.int64)]; r = np.r_[r, np.arange(len(p))]   # <2>
-    d = compute_sdf(o[r], p[r], (k + 0.5) * VOX)                 # <3>
-    keep = d > -TAU                                              # <4>
+    k, r = ray_keys(a, b, VOX)  # <1>
+    k = np.r_[k, np.floor(b / VOX).astype(np.int64)]
+    r = np.r_[r, np.arange(len(p))]  # <2>
+    d = compute_sdf(o[r], p[r], (k + 0.5) * VOX)  # <3>
+    keep = d > -TAU  # <4>
     return k[keep], np.minimum(d[keep], TAU), r[keep]
 ```
 1. `k` holds the integer keys of the voxels the segment enters, `r` the index of the ray each key belongs to
@@ -181,7 +246,7 @@ def vdb_updates(o, p):
 3. Voxel `k` has its centre at `(k + 0.5) * VOX`
 4. Behind the surface by the full truncation or more: no update. In front, the distance is clipped at $\tau$
 
-The library keeps, per voxel, a weight $W$ and a distance $D$, and updates them with each new $d$ of weight $w$ (Curless and Levoy 1996):
+The library keeps, per voxel, a weight $W$ and a distance $D$, and updates them with each new $d$ of weight $w$ [@curless1996volumetric, eqs. 3 and 4]:
 
 $$D \leftarrow \frac{W D + w\, d}{W + w}, \qquad W \leftarrow W + w .$$
 
@@ -190,14 +255,17 @@ With the unit weights of the Newer College settings ($w = 1$), $D$ after $n$ upd
 ```{python}
 def integrate(o, p, lo_k, hi_k):
     k, d, _ = vdb_updates(o, p)
-    inside = np.all((k[:, :2] >= lo_k) & (k[:, :2] < hi_k), 1)    # <1>
+    inside = np.all((k[:, :2] >= lo_k) & (k[:, :2] < hi_k), 1)  # <1>
     key, inv = np.unique(k[inside], axis=0, return_inverse=True)  # <2>
     W = np.bincount(inv.ravel())
     D = np.bincount(inv.ravel(), d[inside]) / W
     return key, D, W
 
 key_y, D_y, W_y = integrate(O, P, lo_k - 1, hi_k + 1)
-print(f"{len(key_y):,} voxels updated; median weight {np.median(W_y):.0f}, largest {W_y.max():,}")
+print(
+    f"{len(key_y):,} voxels updated; median weight {np.median(W_y):.0f}, largest"
+    f" {W_y.max():,}"
+)
 ```
 1. Keep the voxels of the square and a one-voxel border, the region Chapter 18's lab fuses for this square
 2. `inv` numbers each update by its voxel; `bincount` then sums per voxel, with weights `d` for $\sum d$ and without for the count
@@ -206,16 +274,24 @@ Now check your fusion against the lab's straight-line fusion (`labs.ch18.fusion.
 
 ```{python}
 key_l, D_l, W_l, _ = F.fuse(O, P, "euclid", lo_k - 1, hi_k + 1)
-k_l = F.A.unpack(key_l); o_l = np.lexsort(k_l.T[::-1]); k_l, D_l, W_l = k_l[o_l], D_l[o_l], W_l[o_l]   # <1>
+k_l = F.A.unpack(key_l)
+o_l = np.lexsort(k_l.T[::-1])
+k_l, D_l, W_l = k_l[o_l], D_l[o_l], W_l[o_l]  # <1>
 same = len(k_l) == len(key_y) and np.array_equal(k_l, key_y)
-print(f"your voxels and the lab's: {len(key_y):,} and {len(k_l):,}, identical keys: {same}")
-print(f"weights equal in {(W_y == W_l).sum():,} of {len(W_y):,} voxels; largest distance difference {np.abs(D_y - D_l).max():.1e} m")
+print(
+    f"your voxels and the lab's: {len(key_y):,} and {len(k_l):,}, identical keys:"
+    f" {same}"
+)
+print(
+    f"weights equal in {(W_y == W_l).sum():,} of {len(W_y):,} voxels; largest distance"
+    f" difference {np.abs(D_y - D_l).max():.1e} m"
+)
 ```
 1. The lab stores keys packed into one integer; unpack them and sort them the way `np.unique(axis=0)` does, so the two lists line up
 
 ## Step 5. Your mesh, the library's mesh, and Chapter 18's {#ch19-step-compare}
 
-Now run the library on the same returns, once with minimum weight 0 and holes not filled, and once with the Newer College settings, and mesh your own grid with Chapter 18's marching cubes. `F.mesh` is the lab's copy of the `mesh_field` you wrote in [Chapter 18](../18-truncated-signed-distance-fusion/00-hands-on.qmd#ch18-step-mesh), which gives the same triangles on a square on the block grid:
+Now run the library on the same returns, once with minimum weight 0 and holes not filled, and once with the Newer College settings, and mesh your own grid with Chapter 18's marching cubes [@lorensen1987marching]. `F.mesh` is the lab's copy of the `mesh_field` you wrote in [Chapter 18](../18-truncated-signed-distance-fusion/00-hands-on.qmd#ch18-step-mesh), which gives the same triangles on a square on the block grid:
 
 ```{python}
 meshes = {}
@@ -230,23 +306,30 @@ meshes["your fusion, Chapter 18's mesh"] = (Ve, Fe)
 print(f"your fusion, meshed with Chapter 18's rule: {len(Fe):,} triangles")
 ```
 
-VDBFusion's mesh covers the whole volume it touched, halo included, while yours covers the square only, so compare them inside the square. Two things differ between your update and the library's. The meshing rule: VDBFusion meshes a cube only if all eight of its corner voxels were updated, Chapter 18 only if the two voxels of every edge the surface crosses were. And the walk: the lab's `diag_mesh.py` records, from the library's source, that its ray walk passes through cells centred on $i v$, not $(i + \tfrac12) v$, so it updates voxels half a voxel off the cells your walk visits. The lab found the first difference when its prediction of the triangle count failed.
+VDBFusion's mesh covers the whole volume it touched, halo included, while yours covers the square only, so compare them inside the square. One thing is known to differ, the meshing rule: VDBFusion meshes a cube only if all eight of its corner voxels were updated, Chapter 18 only if the two voxels of every edge the surface crosses were. The lab found this when its prediction of the triangle count failed.
 
 ```{python}
 from scipy.spatial import cKDTree
 from recon3d.pcd import read_pcd, xyz
-from labs.ch16.surfaces import sample                  # Chapter 16's sampler, which you wrote as sample_mesh
 
-G_s = xyz(read_pcd(SP.tls_path("kb04")))              # the survey: used here to score, never as input
+# Chapter 16's sampler, which you wrote as sample_mesh
+from labs.ch16.surfaces import sample
+
+# the survey: used here to score, never as input
+G_s = xyz(read_pcd(SP.tls_path("kb04")))
 in_sq = lambda X: np.all((X[:, :2] >= lo_k * F.V) & (X[:, :2] < hi_k * F.V), 1)
 ref = G_s[in_sq(G_s) & (G_s[:, 2] < c[2] + 15)]
 tg = cKDTree(G_s)
 rng = np.random.default_rng(19)
 for name, (V_, T_) in meshes.items():
-    X = sample(V_, T_, rng, spacing=0.02); X = X[in_sq(X)]
+    X = sample(V_, T_, rng, spacing=0.02)
+    X = X[in_sq(X)]
     prec = np.mean(tg.query(X, workers=-1)[0] < 0.05)
     rec = np.mean(cKDTree(X).query(ref, workers=-1)[0] < 0.05)
-    print(f"{name:36s} {len(X):9,} samples in the square  precision {prec:.3f}  recall {rec:.3f}")
+    print(
+        f"{name:36s} {len(X):9,} samples in the square  precision {prec:.3f}  recall"
+        f" {rec:.3f}"
+    )
 ```
 
 Your fusion, meshed with Chapter 18's rule, scores precision 0.963 and recall 0.932 inside the square, and the library 0.964 and 0.931: the same to 0.001, despite the two differences above. The Newer College settings trade recall for precision: 0.845 and 0.984.
@@ -260,9 +343,12 @@ The Newer College settings mesh a voxel only once it has 10 updates. Your grid h
 Predict first: is the share of near-surface voxels below 10 updates larger or smaller than the share of all voxels below 10?
 
 ```python
-near = ...                       # gap 1: voxels within half a voxel of the surface
-low = ...                        # gap 2: voxels with fewer than 10 updates
-print(f"near the surface: {low[near].mean():.1%} below 10 updates; all voxels: {low.mean():.1%}")
+near = ...  # gap 1: voxels within half a voxel of the surface
+low = ...  # gap 2: voxels with fewer than 10 updates
+print(
+    f"near the surface: {low[near].mean():.1%} below 10 updates; all voxels:"
+    f" {low.mean():.1%}"
+)
 ```
 
 ::: {.callout-note collapse="true"}
@@ -271,8 +357,14 @@ print(f"near the surface: {low[near].mean():.1%} below 10 updates; all voxels: {
 ```{python}
 near = np.abs(D_y) < VOX / 2
 low = W_y < 10
-print(f"near the surface: {low[near].mean():.1%} below 10 updates ({near.sum():,} voxels); all voxels: {low.mean():.1%} ({len(W_y):,})")
-print(f"voxels below 10 updates: {(low & near).sum():,} near the surface, {low.sum():,} in all")
+print(
+    f"near the surface: {low[near].mean():.1%} below 10 updates ({near.sum():,}"
+    f" voxels); all voxels: {low.mean():.1%} ({len(W_y):,})"
+)
+print(
+    f"voxels below 10 updates: {(low & near).sum():,} near the surface, {low.sum():,}"
+    " in all"
+)
 ```
 
 Only 5.0 % of the 18,715 voxels near the surface have fewer than 10 updates, against 22.5 % of all 210,359 voxels. So most of what a minimum weight of 10 removes lies away from the surface, in the front and back of the truncation band: 941 low-weight voxels near the surface against 47,354 in all. Yet the library's recall fell from 0.931 to 0.845 with the Newer College settings. Whether those near-surface voxels are the ones that carry the lost recall, or whether hole filling plays a part, is not tested on this page.
