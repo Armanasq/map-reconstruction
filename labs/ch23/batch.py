@@ -55,6 +55,19 @@ Engines. The E-pass runs fast.py's compiled kernel by default. fast.py's check F
 reference on all 57,600 smoke firings at the initial and at the true parameters, with and without gradients: every
 table and accumulated statistic agreed to 0.002 of a 1e-9 relative tolerance. One compiled process took 5.5-6.2 s a
 pass, the reference 67-84 s on 20 processes. CH23_ENGINE=reference runs the reference.
+History (22 Dec): two causes, each found by a test. diag_dof.py: sigma was the maximum-likelihood value RSS / sw, which
+ignores the residuals used up by the fitted offsets (1,080 of 33,019 echoes in the truth-start smoke fit); with sw - p the
+miss of -6.2 se becomes -1.8. The final sigma now uses sw - p. diag_basin.py: of the 1,738 by which the default fit lies
+below the truth-start fit, about 1,250 come from firings through the hedge and most of the rest from ground elements whose
+true offset is above 4 cm; they drifted the wrong way, went dark and out of existence, and their echoes became clutter.
+Small steps cannot undo that. relocate() lets every element try distant values and keeps one only if the exact bound rises;
+it uses the data alone. Rule for its first test, written before running (from the saved smoke-13 fit, 40 iterations):
+the hypothesis "the search, not the model, fails B3" is supported if the bound passes 71,000 (truth start 71,549, smoke 13
+69,810) and B3 passes. Result: bound 71,147, B3 FAIL (offsets 96.3 %, existence 96.0 %, backscatter 79.2 %, transmittance 69.1 %), B4 FAIL
+on the incidence term alone (-3.7 se; it was -6.5; clutter +3.3 -> +0.8). Not supported as written. The remaining 402 lie in the hedge
+(about 370, the layers' shares of light) and in lost ground elements. One of those stood 14 cm off, where no firing reached it, and
+relocate() only moved elements that are reached: corrected, every element reached anywhere on the grid may move. B1 to B4 are unchanged. If supported, the verdict comes from a full run from the default start, and
+a second scene with another random seed, on which nothing was tried, guards against tuning to this one.
 History: the first full run stopped before its first iteration: inverting one element's 3 x 3 information matrix at the
 truth gave a negative variance (RuntimeWarning under -W error). The B3 standard errors now come from se_informative
 (eigen-directions above 1e-12 of the largest), the same computation G1 already used; on every smoke element with a
@@ -187,6 +200,8 @@ ELEV = np.radians(np.linspace(-52.1, 52.1, 64))
 G = {}
 START = os.environ.get("CH23_START", "default")     # "truth" starts the fit at the true parameters (cause test)
 GEN = os.environ.get("CH23_GEN", "model")           # "helios": fit generator 2's events (helios_gen.py, CH23_EVENTS)
+RELOCATE = int(os.environ.get("CH23_RELOCATE", "15"))  # every so many iterations; 0: never, as in the runs up to 17 Dec
+JOINT = int(os.environ.get("CH23_JOINT", "0"))           # a joint step every so many iterations; 0: never (it gains nothing, see its docstring)
 ENGINE = os.environ.get("CH23_ENGINE", "fast")       # "reference": the per-firing Python below; "fast": fast.py
 
 
@@ -657,6 +672,107 @@ def element_block(pool, th, eps, S, part, nh, nch):
     return cur, S3, L3, float(acc[moving].mean()) if moving.any() else 0.0
 
 
+D_GRID = np.arange(-0.10, 0.1001, 0.01)                                   # m; the start is 0 and the step cap 5 cm
+LB_GRID = np.log([0.001, 0.003, 0.01, 0.03, 0.1, 0.3, 1.0])
+T_GRID = np.array([1e-3, 0.1, 0.3, 0.5, 0.7, 0.9, 0.99])
+
+
+def relocate(pool, th, eps, S, nch):
+    """Search beyond the reach of small steps, from the data alone. Every element reached by a firing tries, as existing
+    (eps 1 - 1e-6), all offsets of D_GRID with its own backscatter and three fixed ones, then all pairs of LB_GRID and
+    T_GRID at its best offset. A proposal is taken only if the exact bound over the element's firings, with the prior and
+    entropy of its existence, rises. One colour of elements at a time, as in element_block, so that each change is exact.
+    Returns th, eps, S (with gradients), the bound and the number of elements moved."""
+    nE = len(th["d"]); cur = {k: (v.copy() if isinstance(v, np.ndarray) else v) for k, v in th.items()}; e = eps.copy(); L0 = S["L"] + prior_entropy(eps)
+    H = lambda q: np.log(0.5) - np.clip(q, 1e-300, 1) * np.log(np.clip(q, 1e-300, 1)) - (1 - q) * np.log(np.maximum(1 - q, 1e-300))
+    at = [_pairs(S)] + [_pairs(epass(pool, dict(cur, d=np.full(nE, s)), e, False, nch)) for s in (-0.1, 0.0, 0.1)]      # everywhere it may go
+    j, f = (np.concatenate(x) for x in zip(*at)); col = colours(j, f, nE)
+    Sc, moved = S, np.zeros(nE, bool); alive = np.zeros(nE, bool); alive[j] = True      # also those that no firing reaches where they are now
+
+    def trial(pend, d, lb, lt, ex):
+        c = dict(cur, d=np.where(pend, d, cur["d"]), lb=np.where(pend, lb, cur["lb"]), lt=np.where(pend, lt, cur["lt"])); q = np.where(pend, ex, e)
+        ja, fa = _pairs(Sc); fsel = np.zeros(len(Sc["Lf"]), bool); fsel[fa[pend[ja]]] = True
+        S2 = epass_sub(pool, c, q, pend, fsel, nch); jb, fb = _pairs(S2); jj, ff = np.concatenate([ja, jb]), np.concatenate([fa, fb]); m = pend[jj]
+        jf = np.unique(np.stack([jj[m], ff[m]], 1), axis=0); shared = np.bincount(jf[:, 1], minlength=len(S2["Lf"])) > 1
+        clash = np.zeros(nE, bool); np.logical_or.at(clash, jf[:, 0], shared[jf[:, 1]])
+        gain = np.zeros(nE); np.add.at(gain, jf[:, 0], S2["Lf"][jf[:, 1]] - Sc["Lf"][jf[:, 1]]); gain += np.where(pend, H(q) - H(e), 0.0)
+        return np.where(pend & ~clash, gain, -np.inf), S2, jf
+
+    for c in range(int(col.max()) + 1):
+        pend = alive & (col == c)
+        if not pend.any():
+            continue
+        best = np.full(nE, 1e-6); D, B, T = cur["d"].copy(), cur["lb"].copy(), cur["lt"].copy(); X = e.copy()
+        def keep(gain, d, lb, lt, ex):
+            w = gain > best; best[w] = gain[w]
+            for a, v in ((D, d), (B, lb), (T, lt), (X, ex)):
+                a[w] = np.broadcast_to(v, nE)[w]
+        one = 1 - 1e-6
+        for d in D_GRID:
+            for lb in (cur["lb"], np.log(0.3), np.log(0.05), np.log(0.003)):
+                keep(trial(pend, d, lb, cur["lt"], one)[0], d, lb, cur["lt"], one)
+        at = D.copy()
+        for lb in LB_GRID:
+            for tt in T_GRID:
+                keep(trial(pend, at, lb, _logit(tt), one)[0], at, lb, _logit(tt), one)
+        go = pend & (best > 1e-6)
+        if not go.any():
+            continue
+        gain, S2, jf = trial(go, D, B, T, X); ok = go & (gain > 0)                    # all winners of the colour together
+        for a, k in ((D, "d"), (B, "lb"), (T, "lt")):
+            cur[k] = np.where(ok, a, cur[k])
+        e = np.where(ok, X, e); moved |= ok; tf = np.zeros(len(S2["Lf"]), bool); tf[jf[ok[jf[:, 0]], 1]] = True; Sc = _merge(Sc, S2, tf)
+    S3 = epass(pool, cur, e, True, nch); L3 = S3["L"] + prior_entropy(e)
+    return (cur, e, S3, L3, int(moved.sum())) if L3 >= L0 else (th, eps, S, L0, 0)
+
+
+def _grads(args):
+    """Gradient of the bound's own term per firing, as (firing, parameter, value) triples; parameters 3 j + (d, lb, lt), then kap, off, cinc."""
+    a, b, th, eps = args; nE = len(th["d"]); col = {"d": 0, "lb": 1, "lt": 2, "kap": 0, "off": 1, "cinc": 2}; F, K, V_ = [], [], []
+    for f, c in enumerate(crossings(G["o"][a:b], G["u"][a:b], th["d"])):
+        if len(c) > MMAX:
+            continue
+        js = np.array([x[0] for x in c], np.int64); zs, _, per = firing(c, G["obs"][a + f], th, True); q = np.prod(np.where(zs, eps[js], 1 - eps[js]), axis=1) if len(js) else np.ones(1); g = {}
+        for qi, pz in zip(q, per):
+            if pz is not None and qi > 1e-12:
+                for k, v in pz[0].items():
+                    i = 3 * k[1] + col[k[0]] if isinstance(k, tuple) else 3 * nE + col[k]; g[i] = g.get(i, 0.0) + qi * v
+        F += [a + f] * len(g); K += list(g); V_ += list(g.values())
+    return np.array(F, np.int64), np.array(K, np.int64), np.array(V_)
+
+
+def joint_step(pool, th, eps, S, nch, lam):
+    """One damped step for the backscatters and transmittances of all elements together. The outer-product matrix of the per-firing gradients
+    holds how they trade against each other (the layers of a hedge share the light), which the element blocks ignore. The first version moved
+    the offsets and range-error terms as well and was rejected at all 8 dampings: somewhere among 2,000 moved offsets a sub-ray always changes
+    its cell and the bound jumps. Brightness and transmittance move no crossing. The second version was rejected
+    too: a fixed floor of 1e-6 let elements without information jump a full unit at any damping. The floor now grows with the damping, and the step gains
+    0.00002 in the bound: the element blocks had already reached a maximum in these parameters. The idea that the fit creeps along a ridge between
+    the hedge's layers is refuted; what is left are separate maxima. Taken only if the exact bound rises, else the damping grows. Returns th, S, bound, damping, damping tries used."""
+    from scipy.sparse import coo_matrix, diags
+    from scipy.sparse.linalg import splu
+    nE = len(th["d"]); n = len(G["obs"]); cuts = np.linspace(0, n, nch + 1).astype(int); L0 = S["L"] + prior_entropy(eps)
+    F, K, V_ = (np.concatenate(x) for x in zip(*pool.map(_grads, [(a, b, th, eps) for a, b in zip(cuts[:-1], cuts[1:])])))
+    keep = (K < 3 * nE) & (K % 3 != 0); F, K, V_ = F[keep], K[keep], V_[keep]        # backscatter and transmittance only (docstring)
+    J = coo_matrix((V_, (F, K)), shape=(n, 3 * nE + 3)).tocsr(); g = np.asarray(J.sum(0)).ravel(); H = (J.T @ J).tocsc(); D = H.diagonal()
+    for h in range(8):
+        x = splu((H + diags(lam * (D + 0.1) + 1e-9)).tocsc()).solve(g); e = x[:3 * nE].reshape(-1, 3); c = {k: (v.copy() if isinstance(v, np.ndarray) else v) for k, v in th.items()}
+        for i, (k, cap) in enumerate((("d", 0.02), ("lb", 1.0), ("lt", 1.0))):
+            c[k] = th[k] + np.clip(e[:, i], -cap, cap)
+        for i, k in enumerate(("kap", "off", "cinc")):
+            c[k] = th[k] + float(x[3 * nE + i])
+        S2 = epass(pool, c, eps, True, nch); L2 = S2["L"] + prior_entropy(eps)
+        if L2 > L0:
+            return c, S2, L2, max(lam / 5, 1e-4), h
+        lam = max(lam, 1e-3) * 6
+    return th, S, L0, lam, 8
+
+
+def spent(S, sig):
+    """Residuals used up by fitted parameters: min(1, echo weight) per element offset, and the three range-error terms."""
+    return float(np.minimum(S["B"][:, 0, 0] * sig ** 2, 1).sum()) + 3
+
+
 def mstep(th, S, step, part):
     """Proposed parameters for one block: part "d" or "lbt" (Newton with the outer-product Hessian per element, on the offsets or on log backscatter and logit transmittance) or part
     "globals" (WLS for range error, closed forms for sigma, pf, pc)."""
@@ -733,9 +849,9 @@ INIT = dict(pf=0.1, pc=0.05, kap=0.0, off=0.0, cinc=0.0, sig=0.03)
 
 
 def main(out, smoke):
-    out = Path(out) / (("smoke" if smoke else "full") + ("" if START == "default" else "_" + START) + ("" if GEN == "model" else "_" + GEN)); out.mkdir(parents=True, exist_ok=True); rng = np.random.default_rng(2300)
+    out = Path(out) / (("smoke" if smoke else "full") + ("" if START == "default" else "_file" if START.startswith("file:") else "_" + START) + ("" if GEN == "model" else "_" + GEN)); out.mkdir(parents=True, exist_ok=True); rng = np.random.default_rng(int(os.environ.get("CH23_SEED", "2300")))
     W = int(os.environ.get("WORKERS", "8")); iters = int(os.environ.get("CH23_ITERS", "150"))
-    with RunRecord(out, dict(start=START, engine=ENGINE, generator=GEN, smoke=smoke, V=V, K=K, DELTA=DELTA, SP=SP, S0=S0, SD=SD, NQ=NQ, MMAX=MMAX, truth=TRUTH, init=INIT, iters=iters), []) as rec:
+    with RunRecord(out, dict(seed=int(os.environ.get("CH23_SEED", "2300")), relocate=RELOCATE, joint=JOINT, start=os.path.basename(START), engine=ENGINE, generator=GEN, smoke=smoke, V=V, K=K, DELTA=DELTA, SP=SP, S0=S0, SD=SD, NQ=NQ, MMAX=MMAX, truth=TRUTH, init=INIT, iters=iters), []) as rec:
         P, off, tr, pl = scene(rng); o, u = firings(smoke); _init(P, off, pl, o, u, None)
         th_true = dict(d=tr["d"], lb=tr["lb"], lt=tr["lt"], **TRUTH); t0 = time.time()
         if GEN == "helios":                                               # generator 2: events from helios_gen.py
@@ -777,14 +893,21 @@ def main(out, smoke):
                 gm = pl == [p_["name"] for p_ in P].index("glass")
                 for k in ("d", "lb", "lt"):
                     th[k][gm] = tr[k][gm]
+            if START.startswith("file:"):                                # continue from a saved fit (cause tests)
+                z_ = np.load(START[5:]); eps = z_["eps"]; th = {k: (z_[k].copy() if z_[k].ndim else float(z_[k])) for k in z_.files if k != "eps"}
             S = epass(pool, th, eps, True, nch); hist = [S["L"] + prior_entropy(eps)]; steps = []
             B2 = None; start = dict(d=1.0, lbt=1.0, globals=1.0)              # each block starts at twice its last accepted step
+            burn = 0 if START.startswith("file:") else EPS_BURN; lam = 0.1
             for it in range(iters):
+                if RELOCATE and it >= burn and (it - burn) % RELOCATE == 0 and it < iters - 10:
+                    t1 = time.time(); th, eps, S, Lr, nm = relocate(pool, th, eps, S, nch); hist.append(Lr); log("relocate", nm, "elements, bound", Lr, "s", round(time.time() - t1))
+                if JOINT and it >= burn + JOINT and (it - burn) % JOINT == 0:
+                    t1 = time.time(); th, S, Lj, lam, h = joint_step(pool, th, eps, S, nch, lam); hist.append(Lj); log("joint", "bound", Lj, "damping", lam, "tries", h, "off", th["off"], "cinc", th["cinc"], "s", round(time.time() - t1))
                 bt = (__import__("labs.ch23.fast", fromlist=["x"]).bound_from_tables if ENGINE == "fast" else bound_from_tables)
                 Lt = bt(S["tables"], eps)                                 # same state as hist[-1]: must agree
                 if abs(Lt - hist[-1]) > 1e-9 * abs(hist[-1]):
                     log("bound mismatch before eps step", Lt, hist[-1], "kernel", S["L"] + prior_entropy(eps), "iteration", it)
-                if it < EPS_BURN:                                         # existence held while elements adapt
+                if it < burn:                                         # existence held while elements adapt
                     Le, he = hist[-1], -1
                 else:
                     eps, Le, he = (__import__("labs.ch23.fast", fromlist=["x"]).eps_step if ENGINE == "fast" else eps_step)(S["tables"], eps, active)
@@ -822,11 +945,12 @@ def main(out, smoke):
         cls = reach >= 20; ex = dict(n=int(cls.sum()), accuracy=float(((eps > 0.5) == tr["z"])[cls].mean()))
         B3 = dict(**res3, existence=ex, PASS=bool(all(v["share_within_3se"] is not None and v["share_within_3se"] >= 0.9 for v in res3.values()) and ex["accuracy"] >= 0.95))
         n = S["n"]; seb = lambda p: np.sqrt(p * (1 - p) / n)
+        sig_ml, p_ = th["sig"], spent(S, th["sig"]); th["sig"] = float(sig_ml * np.sqrt(S["sw"] / (S["sw"] - p_)))   # unbiased divisor (diag_dof.py)
         Xi = np.linalg.inv(S["X"]) * th["sig"] ** 2; sew = np.sqrt(np.diag(Xi))
         g4 = dict(pf=(th["pf"], TRUTH["pf"], float(seb(TRUTH["pf"]))), pc=(th["pc"], TRUTH["pc"], float(seb(TRUTH["pc"]))),
                   kap=(th["kap"], TRUTH["kap"], float(sew[0])), off=(th["off"], TRUTH["off"], float(sew[1])), cinc=(th["cinc"], TRUTH["cinc"], float(sew[2])),
-                  sig=(th["sig"], TRUTH["sig"], float(th["sig"] / np.sqrt(2 * S["sw"]))))
-        B4 = dict(values={k: dict(estimate=float(a), truth=b, se=c) for k, (a, b, c) in g4.items()}, PASS=bool(all(abs(a - b) <= 3 * c for a, b, c in g4.values())))
+                  sig=(th["sig"], TRUTH["sig"], float(th["sig"] / np.sqrt(2 * (S["sw"] - p_)))))
+        B4 = dict(values={k: dict(estimate=float(a), truth=b, se=c) for k, (a, b, c) in g4.items()}, sigma_ml=float(sig_ml), spent=p_, PASS=bool(all(abs(a - b) <= 3 * c for a, b, c in g4.values())))
         res = dict(firings=len(obs), events=counts, skipped=int(St["skipped"]), elements=int(nE), well_observed=int(well.sum()), iterations=len(steps), steps=steps,
                    answerable=bool(np.median(se[well, 0]) < 0.005), median_se_d_mm=1e3 * float(np.median(se[well, 0])), B1=B1, B2=B2, B3=B3, B4=B4,
                    per_material={P[i]["name"]: dict(elements=int(((pl == i) & well).sum()), median_abs_d_mm=1e3 * float(np.median(np.abs(th["d"] - tr["d"])[(pl == i) & well])) if ((pl == i) & well).any() else None,

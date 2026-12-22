@@ -36,7 +36,7 @@ mean within 25 px of them is 5-8 px. The score is below that local null on 8 of 
 failed; the local null is reported. The full run was set to 120 images per camera, not 60, before it ran: the smoke
 bootstrap intervals, scaled by sqrt(n), gave 95 % widths up to 0.41 deg and 25 ms at 60 images, too wide for P2 and P3.
 """
-import io, json, sys, zipfile
+import io, json, os, sys, zipfile
 from pathlib import Path
 import numpy as np
 from scipy import ndimage
@@ -46,7 +46,7 @@ from recon3d.pcd import xyz
 from recon3d.spires import ROOT, Sweeps, T_BASE_LIDAR, T_CAM_LIDAR, dual_duplicate_mask, interp, seq_dir, tum
 from recon3d.runrec import RunRecord
 
-CAP = 15.0
+CAP = 15.0; TURN = os.environ.get("CH09_TURN") == "1"           # 1: with the firing delay in the azimuths (diag_groups.py)
 ANG = np.round(np.arange(-1.0, 1.0001, 0.05), 3)
 DT = np.round(np.arange(-0.060, 0.0601, 0.002), 3)
 
@@ -75,6 +75,9 @@ def world_returns(S, ts, T, ti, edges=True):
             r = np.linalg.norm(xyz(a), axis=1); e = np.nonzero(np.isfinite(r) & (r >= 1.5) & (r <= 60))[0]; r = r[e]
         t = a["timestamp"][e].astype(np.float64); k = np.abs(t - ti) <= 0.05; e, r, t = e[k], r[k], t[k]
         G = interp(ts, T, t) @ T_BASE_LIDAR; p = xyz(a)[e]
+        if TURN:
+            from labs.ch09.diag_groups import turned
+            p = turned(p, a["ring"][e].astype(int))
         w = np.einsum("nij,nj->ni", G[:, :3, :3], p) + G[:, :3, 3]; ok = np.isfinite(w[:, 0])
         pw.append(w[ok]); rr.append(r[ok])
     return np.concatenate(pw), np.concatenate(rr)

@@ -30,6 +30,20 @@ at the true poses): supported, the poses move to a median 4.38 cm / 0.139 deg fr
 36.9 to 33.1 mm. The cost this refinement descends has its minimum away from the true poses; F1 stays failed (it
 tests whether refinement recovers the truth, and it does not). The full run on a real trajectory then measures what
 that bias does there; criteria and predictions unchanged.
+Cause, 22 Dec. diag_f1e.py casts the same sweeps from exactly known poses into a mesh: F1 fails there too (3.02 -> 3.45 cm), so the reference
+is not to blame; the refinement is. diag_f1g.py takes it apart (280 -> 210 sweeps, started at the truth): 2.50 cm off as published. With a sensor
+that stands still during each sweep the same code is 0.70 cm off, and 0.10 cm with a Tukey loss on the point-to-plane distance: wrong matches
+pulled the poses. With the real motion 1.21 cm are left: a constant twist does not describe a hand within 0.1 s. CH31_FIXED=1 uses: de-skewing
+to the time of the pose (it was the median return time), the twist from both neighbours, finer voxels, the Tukey loss, five rounds. Judged on
+synthetic sweeps of 300 to 360 s: 3.03 -> 1.84 cm, 1.52 needed: FAIL. diag_floor.py: with a constant twist per sweep the best rigid pose of a
+sweep lies 2.8 cm from the pose at its middle, however good the map; a spline through the poses did not help (1.74 against 1.21 cm). The turning
+inside a sweep has to be measured: GYRO de-skews with the walk's gyroscope, as Chapter 29 does.
+Rule, written before the judging runs: with these settings F1, criterion unchanged, on synthetic sweeps of a stretch not used for the choice
+(300 to 360 s), then on the real sweeps as before. Only the second is F1.
+Result: exact truth 3.03 -> 0.34 cm, 0.300 -> 0.020 deg: holds. Real sweeps 3.02 -> 2.51 cm, 0.302 -> 0.124 deg: F1 FAIL on position. diag_judge.py: the
+survey finds the refined poses and the reference equally good (28.3 and 28.4 mm).
+Full walk with CH31_FIXED=1 on Chapter 30's loop-closed LiDAR-inertial trajectory. Predictions, written before the run: median thickness below the
+30.6 mm of the reference poses; precision at 5 cm higher than before refinement; ATE within 10 % of the 0.125 m before it.
 Answerability, before the first run: on Chapter 29's 600-sweep smoke stretch the LiDAR-inertial map was 25.4 mm thick
 against 24.1 mm for the reference, a headroom of 1.3 mm; the full runs give the headroom of each candidate input. The
 input is chosen by a rule fixed now: the Chapter 29 or 30 trajectory with the largest thickness headroom over the
@@ -43,7 +57,7 @@ from pathlib import Path
 os.environ.setdefault("OMP_NUM_THREADS", "1")
 import numpy as np
 import open3d as o3d
-from scipy.spatial.transform import Rotation
+from scipy.spatial.transform import Rotation, Slerp
 
 from labs.ch27 import register as RG
 from labs.ch28 import odom as O
@@ -54,13 +68,41 @@ from recon3d.pcd import read_pcd, xyz
 from recon3d.runrec import RunRecord
 
 KEY = "kb04"; BLOCK = 10.0; VOX_MAP, VOX_SRC, MAXC, ITS, ROUNDS = 0.1, 0.25, 0.3, 30, 3
+AT_POSE, CENTRAL, TUKEY, SPLINE, GYRO = False, False, 0.0, False, False             # False, False, 0 is the refinement published on 21 Dec
+if os.environ.get("CH31_FIXED") == "1":                 # chosen on synthetic data with exact truth (diag_f1g.py), frozen before the runs that judge them
+    AT_POSE, CENTRAL, GYRO, TUKEY, VOX_SRC, VOX_MAP, ROUNDS = True, True, True, 0.05, 0.10, 0.05, 5
 W = int(os.environ.get("WORKERS", "8")); _G = {}
 
 
 def sweep_world(i, ts, Xs, sid):
     """Sweep i de-skewed with the twist between poses i-1 and i (of _G["deskew"] if a diagnostic set it, else Xs)."""
-    p, tau = O.sweep_points(_G["sw"][sid[i]]); t0 = float(np.median(tau)); j = max(i, 1); D = _G.get("deskew"); D = Xs if D is None else D
-    xi = O.log6(np.linalg.inv(D[j - 1]) @ D[j]) / (ts[j] - ts[j - 1]); return O.deskew(p, tau, t0, xi)
+    p, tau = O.sweep_points(_G["sw"][sid[i]]); t0 = float(ts[i]) if AT_POSE else float(np.median(tau)); j = max(i, 1); D = _G.get("deskew"); D = Xs if D is None else D
+    if GYRO:                                            # turning within the sweep from the gyroscope, translation at the mean velocity of the neighbours
+        tg, Rg = _G["gyro"]; k = np.searchsorted(tg, [min(tau.min(), ts[i]) - 0.01, max(tau.max(), ts[i]) + 0.01]); k = slice(max(k[0] - 1, 0), k[1] + 1); S_ = Slerp(tg[k], Rotation.from_matrix(Rg[k]))
+        lo, hi = max(i - 1, 0), min(i + 1, len(ts) - 1); v = (D[hi][:3, 3] - D[lo][:3, 3]) @ D[i][:3, :3] / (ts[hi] - ts[lo])
+        return (S_(ts[i]).inv() * S_(np.clip(tau, tg[k][0], tg[k][-1]))).apply(p) + (tau - ts[i])[:, None] * v
+    if SPLINE:                                          # a smooth curve through nine poses instead of one constant twist
+        from scipy.interpolate import CubicSpline
+        from scipy.spatial.transform import RotationSpline
+        w = np.arange(max(i - 4, 0), min(i + 5, len(ts))); w = w[np.abs(ts[w] - ts[i]) < 0.6]
+        if len(w) >= 4:
+            s = ts[w] - ts[i]; q = np.clip(tau - ts[i], s[0], s[-1]); R0, c0 = D[i][:3, :3], D[i][:3, 3]
+            v = RotationSpline(s, Rotation.from_matrix(D[w][:, :3, :3]))(q).apply(p) + CubicSpline(s, D[w][:, :3, 3])(q); return (v - c0) @ R0
+    lo, hi = (max(i - 1, 0), min(i + 1, len(ts) - 1)) if CENTRAL else (j - 1, j)
+    xi = O.log6(np.linalg.inv(D[lo]) @ D[hi]) / (ts[hi] - ts[lo]); return O.deskew(p, tau, t0, xi)
+
+
+def integrate(t, w):
+    """Orientation of the LiDAR over time from angular rates w (n, 3) in its own axes, first one the identity. It drifts; only differences over 0.1 s are used."""
+    R = np.empty((len(t), 3, 3)); R[0] = np.eye(3); d = Rotation.from_rotvec(0.5 * (w[1:] + w[:-1]) * np.diff(t)[:, None]).as_matrix()
+    for k in range(len(d)):
+        R[k + 1] = R[k] @ d[k]
+    U, _, Vt = np.linalg.svd(R); return t, U @ Vt
+
+
+def gyroscope(t0, t1):
+    """integrate() of the walk's own gyroscope between two times, turned into the LiDAR's axes with the calibration."""
+    t, _, w = SP.imu(KEY); k = (t > t0 - 1) & (t < t1 + 1); return integrate(t[k], w[k] @ L.T_LIDAR_IMU[:3, :3].T)
 
 
 def _local(i):
@@ -79,7 +121,7 @@ def _reopen():
 def _register(i):
     p = O.voxel_down(sweep_world(i, _G["ts"], _G["Xs"], _G["sid"]), VOX_SRC)
     tgt = _G["maps"][1 - _G["par"][i]]; src = o3d.geometry.PointCloud(o3d.utility.Vector3dVector(p))
-    r = RG.reg.registration_icp(src, tgt, MAXC, _G["Xs"][i], RG.reg.TransformationEstimationPointToPlane(),
+    r = RG.reg.registration_icp(src, tgt, MAXC, _G["Xs"][i], RG.reg.TransformationEstimationPointToPlane(RG.reg.TukeyLoss(k=TUKEY)) if TUKEY else RG.reg.TransformationEstimationPointToPlane(),
                                 RG.reg.ICPConvergenceCriteria(max_iteration=ITS))
     return i, r.transformation, r.fitness
 
@@ -140,9 +182,11 @@ def main(out, traj, smoke, name, inj):
         k = (tb >= tb[0] + 100) & (tb < tb[0] + 160); tb, Tb = tb[k], Tb[k]
     Xs = Tb @ SP.T_BASE_LIDAR; sid = np.searchsorted(sw.t, tb, "right") - 1
     lag = tb - sw.t[sid]; assert np.all((lag > 0) & (lag < 0.1)), "pose times are not inside their sweeps"
-    cfg = dict(traj="reference+injected" if inj else Path(traj).name, smoke=smoke, block=BLOCK, vox=[VOX_MAP, VOX_SRC], maxc=MAXC, its=ITS, rounds=ROUNDS)
+    cfg = dict(traj="reference+injected" if inj else Path(traj).name, smoke=smoke, block=BLOCK, vox=[VOX_MAP, VOX_SRC], maxc=MAXC, its=ITS, rounds=ROUNDS, at_pose=AT_POSE, central=CENTRAL, tukey=TUKEY, gyro=GYRO)
     with RunRecord(out, cfg, [SP.seq_dir(KEY) / "processed/trajectory/gt-tum.txt"]) as rec:
         res = dict(poses=len(tb), inject=inj); t0 = time.time()
+        if GYRO:
+            _G["gyro"] = gyroscope(tb[0], tb[-1])
         X0 = inject(Xs) if inj else Xs
         Xr, res["rounds"] = refine(tb, X0, sid)
         res["F2"] = dict(poses_in=len(tb), poses_out=len(Xr), PASS=bool(len(Xr) == len(tb)))
