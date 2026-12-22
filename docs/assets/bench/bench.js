@@ -73,7 +73,7 @@
     function file() {                                                  // the file so far; lines this step added are marked
       var last = -1; S.forEach(function (s, i) { if (s.file && me.done[i] && i <= me.at) last = i; }); var slot = right.querySelector(".b-file"); if (last < 0) { slot.replaceChildren(); return; }
       var before = ""; S.forEach(function (s, i) { if (s.file && i < last) before = s.file; }); var old = before.split("\n"), text = S[last].file;
-      slot.replaceChildren(h("h5", {}, [h("code", {}, D.file), " so far"]), h("pre", {}, text.replace(/\n$/, "").split("\n").map(function (l) { return h("span", { class: l.trim() && old.indexOf(l) < 0 ? "new" : "" }, l + "\n"); })),
+      slot.replaceChildren(h("h5", {}, [h("code", {}, D.file), " so far"]), h("pre", { class: /\.md$/.test(D.file) ? "text" : "" }, text.replace(/\n$/, "").split("\n").map(function (l) { return h("span", { class: l.trim() && old.indexOf(l) < 0 ? "new" : "" }, l + "\n"); })),
         h("button", { type: "button", class: "b-link", onclick: function () { var a = h("a", { href: URL.createObjectURL(new Blob([text], { type: "text/x-python" })), download: D.file.split("/").pop() }); a.click(); } }, "Download " + D.file.split("/").pop()));
     }
     function ask(s, i) {

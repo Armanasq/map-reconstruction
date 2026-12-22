@@ -1,0 +1,198 @@
+---
+title: "Start here: a sweep without labels"
+subtitle: "Chapter 10 · The Oxford Spires dataset"
+---
+
+```{python}
+#| include: false
+exec(open("../_setup.py").read())
+```
+
+The rest of this chapter tells you what is in the dataset. This page does not. It gives you one tenth of a second of it, 56,866 rows with the column names taken off, and asks you to find out. Every dataset you will ever use comes with a description, and descriptions are written by people who were in a hurry. The ability to look at raw numbers and say what they can and cannot be is what protects you.
+
+The method is always the same, and it is worth more than the answers:
+
+1. Summarise before you plot
+2. For each guess, name a consequence that would be absurd if the guess were wrong, and check it
+3. Write down what is settled and what is not, separately
+
+{{< include _walk-unknown.html >}}
+
+```{=html}
+<link rel="stylesheet" href="../assets/bench/bench.css"><script src="../assets/bench/bench.js" defer></script>
+```
+
+The sweep is number 3,000 of Keble College 04 from the Oxford Spires dataset (Tao et al. 2025), shared under its licence, CC BY-NC-SA 4.0.
+
+## The question one cloud cannot answer {#ch10-mirror}
+
+Swap left and right in the whole table. The ground stays below, distances stay the same, the walls stay straight. A mirrored cloud looks as good as a real one, and such mistakes are common: a sign flipped in a driver, a left-handed convention, two columns exchanged. Nothing in a single sweep gives it away.
+
+A second sensor does. The recording also holds a gyroscope, which knows about turning and nothing about walls. When the sensor turns left, everything it sees must move to the right by the same angle. In a mirrored cloud it would move to the left.
+
+Start Python in the repository root, in the environment from [Setup](../setup/index.qmd), with these three lines. Every cell below assumes them.
+
+```python
+import numpy as np
+import matplotlib.pyplot as plt
+from pathlib import Path
+```
+
+How far did the view turn between two sweeps half a second apart? Take the lasers that look nearly horizontally. For each, write the distance as a function of direction, 600 numbers around the circle: a skyline. Then slide the later skyline along the earlier one until they match best.
+
+```{python}
+from recon3d import spires as SP
+
+def skyline(sweep, lasers=range(28, 37)):
+    """Horizontal distance by direction, one row of 600 per laser; NaN where nothing came back."""
+    away = np.hypot(sweep["x"], sweep["y"]).astype(float)
+    where = (np.degrees(np.arctan2(sweep["y"], sweep["x"])) % 360 / 0.6).astype(int) % 600      # <1>
+    out = np.full((len(lasers), 600), np.nan)
+    for row, k in enumerate(lasers):
+        m = (sweep["ring"] == k) & (away > 1); out[row, where[m]] = away[m]
+    return out
+
+def view_turned(before, after, most=100):
+    steps = np.arange(-most, most + 1)
+    misfit = [np.nanmedian(np.abs(np.roll(before, s, axis=1) - after)) for s in steps]          # <2>
+    return 0.6 * steps[np.argmin(misfit)]
+
+# a view we turn ourselves, by +12 degrees
+sweeps = SP.Sweeps("kb04"); test = skyline(sweeps[3000])
+print("turned by 12.0, found", view_turned(test, np.roll(test, 20, axis=1)))
+```
+1. The laser head fires every 0.6°, so 600 cells fit one turn. `% 600` catches the one direction that rounds up to a full circle
+2. The median, not the mean: people walk through, and edges jump by metres. Half of the directions may be wrong before it moves
+
+Now 60 places along the walk, and the gyroscope's answer for the same half second. Its axes are not the LiDAR's. The calibration file says how they are related, and here we need only its third row, the turning about the vertical:
+
+```{python}
+#| label: fig-ch10-mirror
+#| fig-cap: "Turn of the view between two sweeps 0.5 s apart against the turn of the sensor from the gyroscope, for three recordings. A right-handed cloud must lie on the falling line, a mirrored one on the rising line."
+#| fig-alt: "Points from three recordings lie along the falling diagonal. None follow the rising diagonal."
+to_lidar = (np.linalg.inv(SP.T_BASE_LIDAR) @ SP.T_BASE_IMU)[:3, :3]
+print("IMU axes seen from the LiDAR:\n", to_lidar.round(2))
+
+fig, ax = plt.subplots(figsize=(5.2, 4.4))
+for key, colour, mark in (("kb04", "#257de0", "o"), ("kb03", "#d9541e", "x"), ("oq01", "#4a4741", "+")):
+    sweeps = SP.Sweeps(key); t, _, rate = SP.imu(key); about_up = rate @ to_lidar[2]; pairs = []
+    for i in np.linspace(100, len(sweeps) - 100, 60).astype(int):
+        a, b = sweeps[i], sweeps[i + 5]; ta, tb = np.median(a["timestamp"]), np.median(b["timestamp"])
+        sensor = np.degrees(about_up[(t >= ta) & (t < tb)].mean() * (tb - ta))
+        pairs.append((sensor, view_turned(skyline(a), skyline(b))))
+    pairs = np.array(pairs); turning = np.abs(pairs[:, 0]) > 3
+    slope = np.polyfit(*pairs[turning].T, 1)[0]
+    print(f"{key}: {turning.sum()} of 60 places with a turn above 3 deg, slope {slope:+.3f}, correlation {np.corrcoef(pairs[turning].T)[0, 1]:+.3f}")
+    ax.plot(*pairs.T, mark, ms=5, color=colour, label=key, mfc="none")
+lim = 45; ax.plot([-lim, lim], [lim, -lim], lw=1, color="#4a4741"); ax.plot([-lim, lim], [-lim, lim], ":", lw=1, color="#4a4741")
+ax.set_xlim(-lim, lim); ax.set_ylim(-lim, lim); ax.set_xlabel("sensor turned (deg, gyroscope)"); ax.set_ylabel("view turned (deg, LiDAR)"); ax.legend(); plt.show()
+```
+
+All three recordings lie on the falling line, with slopes of −0.97 to −1.00. The view moves against the sensor, so the cloud is right-handed: with $x$ forward and $z$ up, $y$ points to the left. That also settles the clockwise turning of the head from step 7.
+
+Notice what made this work. The gyroscope and the LiDAR share no component and no code. When two instruments that can only be wrong in different ways agree, the agreement means something. Comparing the LiDAR with a map made from the same LiDAR would have proved nothing.
+
+## Draw the rig from its calibration {#ch10-rig}
+
+A calibration file is a list of numbers that nobody can check by reading. Draw it. The dataset's file gives, for pairs of sensors, the matrix $T_{ab}$ that takes coordinates in frame $b$ to frame $a$. Its last column is where the origin of $b$ sits in $a$, and its first three columns are the directions of $b$'s axes in $a$. To draw everything in one frame, chain the matrices until the first index is always the same:
+
+```{python}
+#| label: fig-ch10-rig
+#| fig-cap: "The rig to scale, drawn from the calibration. Left: from above, forward to the top. Right: from the right side, forward to the right. Red, green and blue are the x, y and z axes of each sensor, 3 cm long; an axis that points at the viewer shrinks to a dot."
+#| fig-alt: "Two drawings of five coordinate frames a few centimetres apart. The LiDAR sits about twelve centimetres above the base, the three cameras and the inertial sensor below it, with the cameras looking forward, left and right."
+inv = np.linalg.inv
+frames = {"base": np.eye(4), "LiDAR": SP.T_BASE_LIDAR, "IMU": SP.T_BASE_IMU}
+for k, T_cam_lidar in enumerate(SP.T_CAM_LIDAR):
+    frames[f"cam{k}"] = SP.T_BASE_LIDAR @ inv(T_cam_lidar)                 # base from LiDAR, times LiDAR from camera
+
+compass = lambda v: ("forward" if v[0] > 0.9 else "back" if v[0] < -0.9 else "left" if v[1] > 0.9 else "right" if v[1] < -0.9 else "up" if v[2] > 0.9 else "down" if v[2] < -0.9 else "slanted")
+for name, T in frames.items():
+    print(f"{name:6s} at {(T[:3, 3] * 100).round(1) + 0.0} cm; x points {compass(T[:3, 0]):8s} y {compass(T[:3, 1]):8s} z {compass(T[:3, 2])}")
+
+fig, axes = plt.subplots(1, 2, figsize=(9, 4.4))
+for ax, (h, v), names, flip in ((axes[0], (1, 0), ("left", "forward"), True), (axes[1], (0, 2), ("forward", "up"), False)):
+    for name, T in frames.items():
+        o = T[:3, 3] * 100
+        for c, colour in enumerate(("#d33", "#2a2", "#26c")):
+            tip = o + 3 * T[:3, c]; ax.plot([o[h], tip[h]], [o[v], tip[v]], color=colour, lw=2)
+        shift = {"base": (6, -12), "cam2": (-30, 14), "cam1": (6, 14), "IMU": (-28, -12)}.get(name, (6, 5))
+        ax.plot(o[h], o[v], "o", ms=3, color="#161616"); ax.annotate(name, (o[h], o[v]), xytext=shift, textcoords="offset points", fontsize=8)
+    ax.set_aspect("equal"); ax.set_xlabel(f"{names[0]} (cm)"); ax.set_ylabel(f"{names[1]} (cm)")
+    if flip:
+        ax.invert_xaxis()                                                    # seen from above with forward up, left is on the left
+plt.tight_layout(); plt.show()
+```
+
+Now it can be checked by eye. The LiDAR sits 12.4 cm above the base, and the cameras look forward, left and right from a ring about 11 cm across. A surprise is in the drawing too: the LiDAR's red axis points backwards. Its $x$ axis looks at the person carrying it. A map made without this half turn would be drawn with every sweep facing the wrong way, and [Chapter 4](../04-rotations-and-frames/lab-wrong-frames-in-a-real-map.qmd) shows what that looks like. The IMU's $x$ axis points left. Cameras follow a convention of their own, $x$ right, $y$ down, $z$ along the view.
+
+If a matrix is used in the wrong direction, $T_{ba}$ for $T_{ab}$, its drawing shows a LiDAR 12.4 cm below the base. This is the quickest test of a calibration convention there is.
+
+## Turn it into a check {#ch10-sheet}
+
+An investigation that lives in your head is lost by next week. Write it as a function that fails loudly when a file does not match the data sheet, and run it on recordings you have not looked at.
+
+```{python}
+def check_sweep(sweep):
+    P = np.c_[sweep["x"], sweep["y"], sweep["z"]].astype(float); r = np.linalg.norm(P, axis=1); far = r > 1
+    count, edge = np.histogram(P[far, 2], np.arange(-10, 10, 0.1)); t = sweep["timestamp"] - sweep["timestamp"].min()
+    rising = [np.median(P[sweep["ring"] == k, 2] / r[sweep["ring"] == k]) for k in np.unique(sweep["ring"])]
+    one = sweep["ring"] == 20; order = np.argsort(t[one])
+    speed = np.degrees(np.polyfit(t[one][order], np.unwrap(np.arctan2(P[one, 1], P[one, 0])[order]), 1)[0])
+    return {"64 channels at most": np.unique(sweep["ring"]).size <= 64 and sweep["ring"].max() <= 63, "within 60 m": r.max() <= 60,
+            "ground 1 to 2.5 m below": -2.5 < edge[count.argmax()] < -1, "channels rise": bool(np.all(np.diff(rising) > 0)),
+            "10 turns per second": abs(abs(speed) - 3600) < 72, "lasts 0.1 s": 0.095 < t.max() < 0.105}
+
+for key in ("kb04", "kb03", "oq01"):
+    sweeps = SP.Sweeps(key); results = [check_sweep(sweeps[i]) for i in np.linspace(0, len(sweeps) - 1, 100).astype(int)]
+    print(key, {name: sum(bool(q[name]) for q in results) for name in results[0]}, "of 100")
+```
+
+Four of the six statements hold for all 300 sweeps. Two do not, and a check that fails is a finding, not a nuisance.
+
+The ground. A rig that leans smears a flat floor over many heights, since ten degrees over ten metres are 1.8 m. If that is the cause, levelling the cloud first should repair it. The accelerometer knows where up is:
+
+```{python}
+def ground_height(sweep, up):
+    P = np.c_[sweep["x"], sweep["y"], sweep["z"]].astype(float); P = P[np.linalg.norm(P, axis=1) > 1]
+    count, edge = np.histogram(P @ up, np.arange(-10, 10, 0.1)); return edge[count.argmax()]
+
+for key in ("kb04", "kb03", "oq01"):
+    sweeps = SP.Sweeps(key); t, push, _ = SP.imu(key); asis = level = 0; still = []
+    for i in np.linspace(0, len(sweeps) - 1, 100).astype(int):
+        s = sweeps[i]; up = to_lidar @ push[np.abs(t - np.median(s["timestamp"])) < 0.5].mean(axis=0); up /= np.linalg.norm(up)
+        asis += -2.5 < ground_height(s, [0, 0, 1]) < -1; good = -2.5 < ground_height(s, up) < -1; level += good
+        if not good:
+            still.append(int(i))
+    print(f"{key}: ground found in {asis} of 100 sweeps as they are, {level} after levelling; still missing in {still}")
+```
+
+It explains every failure on two recordings and few of those on Keble 03, where two stretches remain in which the fullest slice is somewhere else. What the walker passed there was not investigated. [Exercise 6](exercises.qmd) sends you to look.
+
+The speed. A few sweeps give 3,680 to 3,720 degrees per second instead of 3,600. The first idea was that the carrier's own turning adds to the head's. It was tested against the gyroscope and does not hold, with a correlation of −0.17 on Keble 04. The cause is open.
+
+## Your turn: the other file {#ch10-imu}
+
+`raw/imu.csv` has eight columns. Pretend that its first line, which names them, is missing. Which columns are the time, which three are accelerations and which three are rotation rates? Use the method from the top of the page: a summary first, then for each guess a consequence that would be absurd if it were wrong.
+
+```python
+x = np.loadtxt(SP.seq_dir("kb04") / "raw/imu.csv", delimiter=",", skiprows=1)
+# 1. one row per column: smallest, largest, median
+# 2. three columns c for which the length of (c1, c2, c3) should be about 9.81. Why that number, for someone who walks?
+```
+
+::: {.callout-note collapse="true"}
+## Solution and its output
+
+```{python}
+x = np.loadtxt(SP.seq_dir("kb04") / "raw/imu.csv", delimiter=",", skiprows=1)
+for c in range(x.shape[1]):
+    print(f"column {c}: {x[:, c].min():18.4f} to {x[:, c].max():18.4f}, median {np.median(x[:, c]):18.4f}")
+print("seconds of column 0 between rows:", np.unique(np.diff(x[:, 0])), " column 1 in units of 1e-9 s:", x[:, 1].max() < 1e9)
+for group in ((2, 3, 4), (5, 6, 7)):
+    size = np.linalg.norm(x[:, group], axis=1); print(f"length of columns {group}: median {np.median(size):.3f}, 5 % to 95 %: {np.percentile(size, 5):.2f} to {np.percentile(size, 95):.2f}")
+```
+
+Column 0 is a clock again, but it only ever steps by whole seconds, and column 1 runs up to just below a billion: together, seconds and nanoseconds. Anyone who reads column 0 alone gets 400 rows with the same time.
+
+A sensor at rest feels the push that holds it up against gravity, 9.81 m/s², and somebody who walks feels it on average. The length of columns 2 to 4 is 9.60 in the median and swings with the steps. They are accelerations in m/s², and column 4 carries most of it, so it points up. Columns 5 to 7 are small and centred on zero, as turning is when the walk has no preferred direction. In degrees per second a largest value of 3.35 would mean that this person never turned a corner. In radians it is 192° per second, a brisk turn of the wrist.
+:::

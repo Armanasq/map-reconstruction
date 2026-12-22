@@ -110,7 +110,7 @@ def navigator(top, parts, here, toc):
             if m:
                 tag, words = m[1], m[2]
             else:                                              # by file name: titles are free to change
-                tag = "Build" if stem.startswith("00-") else "Lab" if stem.startswith("lab") or stem == "the-lab" else "Test" if re.match(r"01-\D", stem) else ""
+                tag = "Look" if stem.startswith("02-") else "Build" if stem.startswith("00-") else "Lab" if stem.startswith("lab") or stem == "the-lab" else "Test" if re.match(r"01-\D", stem) else ""
                 words = re.sub(r"^(Hands-on|Engineering|Lab): *", "", text); words = words[0].upper() + words[1:]
             shown = f'<span class="cn-n">{tag}</span> {esc(words)}'
             o.append(f'<li><a href="{esc(h)}"{attr}>{shown}</a>{toc if is_here else ""}</li>')
