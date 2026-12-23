@@ -3,6 +3,162 @@ title: "20.2 Three measures of a curve"
 subtitle: "Chapter 20 · Error against the number of observations"
 ---
 
-The slope is fitted by least squares to the log of the median error against the log of the number of sweeps over the six levels, and its standard error comes from 2,000 resamples of 10 m blocks, a block bootstrap [@kunsch1989jackknife]. The area is the trapezoid of the median error over $\log_2$ of the number of sweeps, divided by the span, so it is the average error across the levels in millimetres. The third measure was planned as sensitivity to the order in which observations arrive. The fusion is a running mean, so the order cannot matter, and check S2 confirms it on the real returns of one square fused forward and in reverse: every voxel's mean agrees to $1.7 \times 10^{-16}$ m and the triangles are the same. The measure kept is the spread of the median error over the three disjoint subsets at $k = 8$, which shows how much the answer depends on which sweeps were used. It is 0.25 mm under condition 1 and 1.0 mm on the real returns.
+```{python}
+#| include: false
+exec(open("../_setup.py").read())
+```
 
-The vertex error is measured to a local survey plane rather than to the nearest survey point, and the reason is a finding of the smoke runs. Survey points held out of the 1 cm survey lie a median 10.2 mm from their nearest remaining neighbour but 2.2 mm from the plane of their 16 nearest. Distance to the nearest point therefore cannot resolve errors below about 1 cm. The lab's history gives the details.
+On the simulated wall the truth was a plane and the error a subtraction. On the walk the truth is a survey, a cloud of points, and the map grows new surfaces while you add sweeps. A careless measurement on such data can turn a falling curve into a flat one or a rising one. The lab made two of these mistakes in its first runs. This section is about the three choices behind one dot and one number: what an error is measured to, which places are compared, and how a curve becomes a slope.
+
+## Distance to what? {#distance-to-what}
+
+The obvious error of a vertex is its distance to the nearest survey point. Put a vertex exactly on a surveyed wall and ask for that distance. It is not zero, since the vertex lies between survey points. If the points are scattered over the wall with $\lambda$ of them per unit area, a circle of radius $r$ holds none with probability $e^{-\lambda\pi r^2}$, and the median distance to the nearest one is where this is one half:
+
+$$
+r_{1/2} = \sqrt{\frac{\ln 2}{\pi\lambda}} .
+$$ {#eq-ch20-floor}
+
+One point per square centimetre gives 4.7 mm. That is the smallest median this measure can report for a perfect map. A curve that falls towards it bends and goes flat, and looks like a map that has stopped improving.
+
+The wall between the points is not unknown, though. Near the vertex the survey lies on a plane, and the distance to that plane has no such floor. Fit it as in [Section 5.4](../05-geometry-of-3d-data/05-04-local-geometry.qmd): take the 16 nearest survey points within 10 cm, subtract their mean $\bar{\mathbf g}$, and take the direction $\mathbf n$ in which they vary least. The error is $(\mathbf v - \bar{\mathbf g})\cdot\mathbf n$. It has a sign, and the sign will turn out to matter more than the size, so fix it: point $\mathbf n$ at the sensor, and a positive error is a surface that stands in front of the true one.
+
+Write it for one vertex first. Start Python in the repository root, in the environment from [Setup](../setup/index.qmd).
+
+```{python}
+import numpy as np
+import matplotlib.pyplot as plt
+from scipy.spatial import cKDTree
+
+def offset_one(q, survey, tree, front, k=16, reach=0.10):
+    """Signed distance of the point q (3,) from the survey's plane near it,
+    positive towards front (3,). NaN with fewer than 6 survey points in reach."""
+    d, i = tree.query(q, k=k, distance_upper_bound=reach)
+    X = survey[i[np.isfinite(d)]]
+    if len(X) < 6:
+        return np.nan
+    c = X.mean(0)
+    n = np.linalg.eigh((X - c).T @ (X - c))[1][:, 0]
+    n = n * np.sign(n @ (front - q))
+    return (q - c) @ n
+
+# by hand: a flat survey at z = 0, a point every centimetre, a vertex 4 mm above it
+# in the middle between four of them, and a sensor 3 m up
+line = np.arange(-0.2, 0.2, 0.01)
+flat = np.stack(np.meshgrid(line, line, [0.0]), -1).reshape(-1, 3)
+tree = cKDTree(flat)
+q = np.array([0.005, 0.005, 0.004])
+up = np.array([0, 0, 3.0])
+print(f"to the plane {1000 * offset_one(q, flat, tree, up):+.2f} mm")
+print(f"seen from below {1000 * offset_one(q, flat, tree, -up):+.2f} mm")
+print(f"to the nearest survey point {1000 * tree.query(q)[0]:.2f} mm")
+```
+
+The plane gives the 4 mm that were put in. The nearest point is twice as far away, $\sqrt{4^2 + 5^2 + 5^2} = 8.1$ mm.
+
+A map has a million vertices, and a Python loop over them takes minutes. The version for many vertices does the same with one new idea. `query` returns a table with a row per vertex and 16 columns, and some rows have fewer than 16 neighbours in reach. The gaps are filled with the first neighbour and given the weight 0, so that every row has the same length and the sums come out as if the gaps were not there.
+
+```{python}
+def plane_offset(q, survey, tree, front, k=16, reach=0.10):
+    """offset_one for many points: q (n, 3) and front (n, 3) give the offsets (n,)
+    and the normals (n, 3)."""
+    d, i = tree.query(q, k=k, distance_upper_bound=reach, workers=4)
+    near = np.isfinite(d)
+    ok = near.sum(1) >= 6
+    e, normal = np.full(len(q), np.nan), np.full((len(q), 3), np.nan)
+    near, i = near[ok], i[ok]
+    X = survey[np.where(near, i, i[:, :1])]  # (n, 16, 3)
+    w = near[..., None]
+    c = (X * w).sum(1) / w.sum(1)
+    Y = (X - c[:, None]) * w
+    n = np.linalg.eigh(np.einsum("nki,nkj->nij", Y, Y))[1][:, :, 0]
+    n *= np.sign(np.einsum("ni,ni->n", n, front[ok] - q[ok]))[:, None]
+    e[ok] = np.einsum("ni,ni->n", q[ok] - c, n)
+    normal[ok] = n
+    return e, normal
+```
+
+Now the real survey. Which error would a perfect map have? Take points of the survey itself, hide them, and measure how far they lie from the rest. The measure that gives the smaller number is the finer instrument.
+
+```{python}
+from recon3d import spires as SP
+from recon3d.pcd import read_pcd, xyz
+
+def survey_square(key, lo, size, margin=0.5):
+    """Survey points (n, 3) of a square and a margin around it. Only for scoring."""
+    a = read_pcd(SP.tls_path(key))
+    ok = (a["x"] > lo[0] - margin) & (a["x"] < lo[0] + size + margin)
+    ok &= (a["y"] > lo[1] - margin) & (a["y"] < lo[1] + size + margin)
+    return xyz(a[ok]).astype(np.float64)
+
+lo = np.array([-30.0, 5.0])
+survey = survey_square("kb04", lo, 10)
+g = np.random.default_rng(0)
+hidden = np.zeros(len(survey), bool)
+hidden[g.choice(len(survey), 5000, replace=False)] = True
+rest, test = survey[~hidden], survey[hidden]
+tree = cKDTree(rest)
+sensor = np.tile([-25.0, 6.0, -3.9], (len(test), 1))
+e, _ = plane_offset(test, rest, tree, sensor)
+near = tree.query(test)[0]
+one = np.array([offset_one(q, rest, tree, sensor[0]) for q in test[:500]])
+print(f"{len(survey):,} survey points in the square")
+print(f"median to the nearest other point {1000 * np.median(near):.1f} mm")
+print(f"median to the plane of the 16 nearest {1000 * np.nanmedian(np.abs(e)):.1f} mm")
+print(f"no plane for {np.isnan(e).mean():.1%}")
+print(f"loop and table differ by {np.nanmax(np.abs(one - e[:500])):.0e} m")
+```
+
+The plane measure sees a perfect map as 1.3 mm off, the nearest point as 10.6 mm. That is more than the 4.7 mm of the formula, and the reason is that this survey is not scattered at random. It was thinned to about one point per centimetre, so points keep their distance from each other, and a hidden survey point sits just where the others are not. A vertex anywhere on the wall fares better than that, down to about 5 mm. Either way the floor is several times what the plane reports, and an error of 3 mm drowns in it. The lab's third smoke run was measured to the nearest point, and one of its checks failed for this reason ([the lab](the-lab.qmd#the-checks)).
+
+## The same places {#the-same-places}
+
+The second trap is in the word median. A denser level of sweeps also reaches surfaces that a sparser one never touched. They tend to be far away and seen at a slant. Follow two walls:
+
+```{python}
+def wall(n, error):
+    """Absolute errors of n vertices with this median error, metres."""
+    return np.abs(np.random.default_rng(n).normal(0, error / 0.6745, n))
+
+sparse = wall(1000, 0.010)  # only the near wall is meshed
+dense_near, dense_far = wall(1001, 0.005), wall(3000, 0.025)
+both = np.concatenate([dense_near, dense_far])
+print(f"sparse: {1000 * np.median(sparse):.0f} mm")
+print(f"dense, everything: {1000 * np.median(both):.0f} mm")
+print(f"dense, where the sparse one has surface: {1000 * np.median(dense_near):.0f} mm")
+```
+
+The near wall got twice as good, a second wall was won, and the median went from 10 mm to 17. Nothing became worse except the summary. So each curve of the lab is measured twice. One counts every vertex. The other, the main one, counts only the vertices in a fixed footprint, the 5 cm voxels that hold a vertex at the sparsest level. On the real returns the two disagree about the direction: over every vertex the error rises with more sweeps, slope +0.181, and over the footprint it falls, slope −0.093.
+
+## What a slope says {#what-a-slope-says}
+
+The slope is the least-squares line through $\log$ error against $\log$ sweeps. For the pure mean it is $-\tfrac12$. The lab's real curve has $-0.093$, and it is tempting to read that as one fifth of the ideal and move on. It has a better reading. Let the squared error be a part that never falls and a part that falls as it should, $e^2 = c^2 + a^2/n$. Then
+
+$$
+\frac{d\ln e}{d\ln n} = \frac{1}{2e^2}\,\frac{d\,e^2}{d\ln n} = -\frac12\cdot\frac{a^2/n}{e^2} .
+$$ {#eq-ch20-slope}
+
+Twice the slope, without its sign, is the share of the squared error that averaging is still removing. A slope of $-0.093$ says 19 %. And since that share shrinks as $n$ grows, the slope is not a constant of the method. It depends on where on the curve you stand. Take the lab's medians and look at the last step alone:
+
+```{python}
+import json
+from pathlib import Path
+
+def slope(n, e):
+    """Slope of the least-squares line through log e against log n."""
+    x, y = np.log(n), np.log(e)
+    return np.sum((x - x.mean()) * (y - y.mean())) / np.sum((x - x.mean()) ** 2)
+
+lab = json.loads(Path("results/ch20/obs/full/obs.json").read_text())
+print("condition   whole curve  still averaging   last doubling  still averaging")
+for name in ("static", "pose", "bias", "real"):
+    n = np.array(lab["sweeps"][name])
+    e = np.array(lab["curves_footprint"][name]["medians_mm"])
+    a, b = slope(n, e), slope(n[-2:], e[-2:])
+    print(f"{name:10s}  {a:+11.3f}  {2 * abs(a):15.0%}  {b:+14.3f}  {2 * abs(b):15.0%}")
+```
+
+Under static geometry three quarters of the squared error is still averaging over the whole curve, and 61 % at its end. The rest is a floor, to which the survey's own noise belongs. Under a bias the last doubling changes nothing. The real returns stand next to the bias: at the full number of sweeps, 5 % of the squared error is of the kind that more sweeps would reduce. Doubling the walk once more would lower the median by little more than a tenth of a millimetre.
+
+A slope needs an error bar, and vertices are not independent: a wall that is off is off over its whole length. The lab cuts the region into 10 m blocks, draws as many blocks as there are with replacement, refits, and repeats this 2,000 times, a block bootstrap [@kunsch1989jackknife]. [Section 13.2](../13-experiments-statistics-and-reproducibility/13-02-spatial-blocks-and-the-block-bootstrap.qmd) explains why blocks. The [hands-on page](00-hands-on.qmd#ch20-step-boot) does it for one square.
+
+Two more numbers stand in the lab's tables. The area is the mean of the median error over the levels, on the axis $\log_2 n$, in millimetres, and it says which of two curves lies lower. The spread is the difference between three maps made from disjoint sets of sweeps of the same size. It was meant to measure how much the order of the sweeps matters, but a mean does not know the order of its terms, and the lab confirms that: fused backwards, every voxel agrees to $1.7\times10^{-16}$ m. What the spread shows is how much depends on which sweeps were taken. It is 0.25 mm under static geometry and 1.0 mm on the real returns, small against the 14 mm that remain. Whatever holds the real curve up is common to all three sets.

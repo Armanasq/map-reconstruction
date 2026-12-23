@@ -3,14 +3,137 @@ title: "20.3 Simple explanations, run as methods"
 subtitle: "Chapter 20 · Error against the number of observations"
 ---
 
-If the real curve is flat because of something simple, removing that thing should bring back the slope of condition 1. Four explanations are run as methods on the real returns at every level:
+```{python}
+#| include: false
+exec(open("../_setup.py").read())
+```
 
-- every return, duplicates kept, against the baseline that removes them
-- keyframes only, a sweep kept when the sensor has moved 0.5 m since the last kept one
-- Huber weights [@huber1964robust], a second pass that weights each update by $\min(1, 2\,\text{cm}/|d - D_1|)$, with $D_1$ the first pass's mean
-- a count filter that removes, before fusion, each return whose 10 cm voxel holds returns of fewer than 3 sweeps, a dynamic-object removal that needs no survey
+Before anyone builds a better model of the sensor, the simple explanations of a flat curve have to be tried, because each of them comes with a remedy of a few lines. Perhaps wild readings pull the mean, and it needs weights. Perhaps the walk lingers in some places and hears the same pose a thousand times. Perhaps it is people. A remedy is also a test: if the explanation is right, the remedy brings the slope back.
 
-Free-space carving is not run. Chapter 17 found it costly at the scale of the walk, and inside a fusion it would need every ray of the walk through the region, not only the rays that end in it.
+What each remedy can do is known before it touches the walk. [Section 20.1](20-01-five-conditions.qmd) says what the errors look like, so try the remedies there first, where the right answer is known.
+
+## Weights against wild readings {#weights-against-wild-readings}
+
+The mean minimises squares, and a reading that is far off pulls as hard as its distance. @huber1964robust limits the pull: beyond a distance $\delta$ it stays constant. As a weight on each reading this is $\min(1, \delta/|d - D|)$, with $D$ the present estimate. The estimate is needed to compute the weights, so fuse twice, first plainly to get $D_1$, then with the weights that $D_1$ gives.
+
+::: {.callout-tip appearance="simple"}
+## Predict before you run
+
+The cell applies this second pass to readings of one wall with noise, with a bias, with a shared pose error, and with one reading in ten 5 to 15 cm too short, such as leaves in front of the wall. In which of the four does it help?
+:::
+
+```{python}
+import numpy as np
+import matplotlib.pyplot as plt
+
+def huber(r, delta=0.02):
+    """Second pass over the readings r (n,): weights from the plain mean."""
+    d = np.abs(r - r.mean())
+    w = np.minimum(1, delta / np.maximum(d, 1e-12))
+    return np.sum(w * r) / np.sum(w)
+
+def readings(g, kind, n=600):
+    """Errors of n readings of one wall, one per sweep, in metres."""
+    r = g.normal(0, 0.012, n)
+    if kind == "bias":
+        r += 0.015
+    if kind == "shared pose error":
+        r += g.normal(0, 0.015)
+    if kind == "leaves":
+        r[: n // 10] -= g.uniform(0.05, 0.15, n // 10)
+    return r
+
+def rms(x):
+    return 1000 * np.sqrt(np.mean(np.square(x)))
+
+g = np.random.default_rng(3)
+print("600 readings          mean   weighted   (mm, RMS over 300 walls)")
+for kind in ("noise", "bias", "shared pose error", "leaves"):
+    R = [readings(g, kind) for _ in range(300)]
+    a, b = rms([r.mean() for r in R]), rms([huber(r) for r in R])
+    print(f"{kind:18s}  {a:6.2f}  {b:9.2f}")
+```
+
+It helps against the leaves, where the error falls from 10 mm to 3.5, and in no other case. With pure noise it does no harm either. With a bias or a shared pose error it returns the mean to the last digit, and it has to: weights compare the readings with each other, and when all of them are off by the same amount none of them stands out. No rule that looks only at the disagreement among readings can find an error on which they agree.
+
+## Fewer sweeps, better chosen {#fewer-sweeps-better-chosen}
+
+A mean over sweeps with $m_i$ readings each weighs every pose by its number of readings, and with independent pose errors its variance is $\sigma_a^2 \sum m_i^2/(\sum m_i)^2$. For equal $m_i$ this is $\sigma_a^2/S$. It is larger as soon as the counts are unequal, and a walk makes them very unequal: someone who stops to open a door for a minute records 600 sweeps from one place with, in effect, one pose. The remedy is a keyframe rule. Keep a sweep only when the sensor has moved 0.5 m since the last one kept.
+
+```{python}
+def keyframes(x, step=0.5):
+    """Indices of the sweeps kept: each at least `step` from the last one kept."""
+    keep = [0]
+    for i in range(1, len(x)):
+        if abs(x[i] - x[keep[-1]]) >= step:
+            keep.append(i)
+    return np.array(keep)
+
+# 5 cm per sweep past the wall, with and without a stop of 600 sweeps half way
+steady = 0.05 * np.arange(400)
+stop = np.concatenate([steady[:200], np.full(600, steady[199]), steady[200:]])
+
+def walk_error(g, x, pose=0.015, noise=0.012, memory=0.0):
+    """Errors of one reading per sweep. The pose error depends on the place: equal
+    where the sensor stands still. memory in metres; 0: new in every sweep."""
+    moved = np.r_[0, np.abs(np.diff(x))]
+    r = np.exp(-moved / memory) if memory else (moved == 0) * 1.0
+    a = np.zeros(len(x))
+    a[0] = g.normal(0, pose)
+    for i in range(1, len(x)):
+        a[i] = r[i] * a[i - 1] + np.sqrt(1 - r[i] ** 2) * g.normal(0, pose)
+    return a + g.normal(0, noise, len(x))
+
+print("walk    memory   sweeps -> kept   all sweeps   keyframes   (mm)")
+for name, x in (("steady", steady), ("stop", stop)):
+    k = keyframes(x)
+    for memory in (0.0, 5.0):
+        R = [walk_error(g, x, memory=memory) for _ in range(300)]
+        a, b = rms([r.mean() for r in R]), rms([r[k].mean() for r in R])
+        print(
+            f"{name:7s} {memory:4.0f} m   {len(x):6d} -> {len(k):4d}  {a:11.2f} "
+            f" {b:10.2f}"
+        )
+```
+
+On the steady walk with pose errors that are new in every sweep, keyframes make things worse, 1.0 mm to 3.1, since nine tenths of the independent opinions were thrown away. With a pose error that lasts for 5 m they change nothing: 40 sweeps and 400 sweeps hold the same few poses. They pay when the walker stops. The stop puts 600 sweeps with one and the same pose error into the mean, the error jumps to 8.8 mm, and the keyframes bring it back to 3.1.
+
+So the keyframe rule is a repair for uneven weights. It adds no information, and where the walk is even it cannot help.
+
+## Counting witnesses {#counting-witnesses}
+
+People and leaves give surfaces that few sweeps saw. A person is somewhere else in the next sweep, and a wall is still there. So count, for every voxel of 10 cm, how many different sweeps have a return in it, and drop the returns of voxels with fewer than three. Counting sweeps instead of returns matters, because one sweep can put a dozen returns on a coat.
+
+The code needs a count of distinct pairs. Give each pair of voxel and sweep one row, throw away repeats with `np.unique`, and count the rows of each voxel:
+
+```{python}
+from recon3d.voxels import pack
+
+def witnesses(p, s, cell=0.10):
+    """For each return p (n, 3) of sweep s (n,), the number of different sweeps
+    with a return in its voxel."""
+    voxel = np.unique(pack(np.floor(p / cell).astype(np.int64)), return_inverse=True)[1]
+    pairs = np.unique(np.c_[voxel, s], axis=0)
+    return np.bincount(pairs[:, 0])[voxel]
+
+# by hand: three returns of sweep 0 on a coat, and a wall seen by sweeps 0, 1 and 2
+p = np.array([[1, 1, 1.0]] * 3 + [[3, 1, 1.0]] * 3) + 0.05
+print(witnesses(p, np.array([0, 0, 0, 0, 1, 2])))
+
+# a person of 50 cm crosses at 1.2 m/s; a sweep every 0.1 s, then every 0.8 s
+for every in (1, 2, 4, 8):
+    s = np.repeat(np.arange(0, 80, every), 200)
+    x = 0.12 * s + g.uniform(-0.25, 0.25, len(s))
+    person = np.c_[x, np.full(len(s), 1.55), g.uniform(-0.6, 0.5, len(s))]
+    kept = witnesses(person, s) >= 3
+    print(f"every {every} sweeps: {kept.mean():4.0%} of the person's returns stay")
+```
+
+The filter is no judge of people. It is a judge of how long a place was occupied. At 1.2 m/s a body of 50 cm covers a point for 0.42 s, four sweeps at 10 Hz, and four witnesses are enough to stay. With every second sweep most of the person goes, with every fourth all of it. The same filter with the same threshold is strict on a sparse map and lenient on a dense one, so it works against a loss that grows with the number of sweeps just where the loss is largest. Someone who stands still is never removed.
+
+## On the walk {#on-the-walk}
+
+The lab runs these remedies on the real returns at every level: Huber weights with $\delta = 2$ cm, keyframes every 0.5 m, and the count filter with 10 cm voxels and three sweeps. A fourth variant keeps the repeated returns that Chapter 11 found and the baseline removes. Free-space carving is not run. Chapter 17 found it costly at the scale of the walk, and inside a fusion it would need every ray through the region, not only the rays that end in it.
 
 <!-- generated:methods-table -->
 | Condition or method | sweeps at k = 1 | median error, k = 32 to 1 (mm) | slope (se) | area (mm) | subsets at k = 8 (mm) | slope, all vertices (se) | precision, recall at k = 1 |
@@ -34,4 +157,4 @@ Free-space carving is not run. Chapter 17 found it costly at the scale of the wa
 | 4 pose error − 1 static | -0.0979 (0.0091) | -0.0112 (0.0010) |
 <!-- /generated:pairs-table -->
 
-None of them brings the slope back. Every return, Huber weights and the count filter all lie within 0.008 of the baseline's −0.093, about one standard error, and keyframes only gives −0.100. The differences they make show at a fixed number of sweeps instead. The count filter raises precision at every sweep by 0.053 (standard error 0.007) for 0.005 of recall. Keyframes only raises it by 0.122 (0.016) for 0.008 of recall, which the comparison cannot tell from zero. Keyframes only fuses 1,298 sweeps, though, and the baseline at a similar count, 1,586 sweeps at $k = 4$, has precision 0.731 and recall 0.854 against keyframes' 0.750 and 0.852. Most of the keyframe gain is therefore fewer sweeps, and fewer sweeps is the failure this chapter is about. Huber weights change precision by less than 0.001.
+None of them brings the slope back. Twice the slope is the share of the squared error that averaging still removes ([Section 20.2](20-02-three-measures-of-a-curve.qmd#what-a-slope-says)), and with every remedy that share stays between 17 and 20 %. Every return, Huber weights and the count filter all lie within 0.008 of the baseline's −0.093, about one standard error, and keyframes only gives −0.100. The differences they make show at a fixed number of sweeps instead. The count filter raises precision at every sweep by 0.053 (standard error 0.007) for 0.005 of recall. Keyframes only raises it by 0.122 (0.016) for 0.008 of recall, which the comparison cannot tell from zero. Keyframes only fuses 1,298 sweeps, though, and the baseline at a similar count, 1,586 sweeps at $k = 4$, has precision 0.731 and recall 0.854 against keyframes' 0.750 and 0.852. Most of the keyframe gain is therefore fewer sweeps, and fewer sweeps is the failure this chapter is about. Their lower median error, 11.6 mm, is taken over a footprint of their own and cannot be set against the baseline's 13.9. Huber weights change precision by less than 0.001.
