@@ -3,36 +3,161 @@ title: "32.7 When your numbers disagree"
 subtitle: "Chapter 32 · Multi-view geometry"
 ---
 
-The geometry of this chapter is exact on exact data, which makes its failures on real images informative: each one says something about the data, the threshold or the reference rather than the algebra. These are the disagreements the lab met.
+```{python}
+#| include: false
+exec(open("../_setup.py").read())
+```
+
+The algebra of this chapter is exact on exact data. On real images its failures therefore speak about the data, the settings or the reference. Two such failures are worked through here. In both, the first explanation that fitted was not the right one.
 
 ## PnP fails although the essential matrix works {#pnp-fails}
 
-The first smoke run estimated the relative pose of all three pairs within 0.18° of the reference, then failed check M4: our PnP lost one of three images outright and missed the others by a median 0.57°. Three explanations fitted. The triangulated points might be too poor (H1), our PnP implementation might be wrong (H2), or the 2 px RANSAC threshold, borrowed from the essential-matrix step, might be too tight for points that carry their own error (H3).
-
-`labs/ch32/diag_m4.py` tested all three on ten pairs, with the rules written in its docstring before it ran. Only five pairs had enough triangulated points with a LiDAR return to compare. A failed PnP counts as an infinite error, so a median over five pairs with two failures is the third-best result.
+The first smoke run of the lab estimated the relative pose of all three pairs within 0.18° of the reference. Then the third image of one of them was lost, and the others were off by half a degree. The lab's PnP draws six points, solves the linear equations of Section 32.4, and counts the points that agree to 2 px. Three explanations were written down: the triangulated points are too poor (H1), the implementation is wrong (H2), or 2 px is too tight for points that carry an error of their own (H3). `labs/ch32/diag_m4.py` tested them on five pairs that had enough points, with the rules fixed before it ran. A failed pose counts as an infinite error.
 
 | PnP run on 5 pairs | Median rotation error | Median position error | Failures |
 |---|---|---|---|
 | ours, 2 px, triangulated points | 0.27° | 5.7 cm | 2 |
-| ours, 2 px, LiDAR points | none (a failure counts as infinite) | none | 3 |
+| ours, 2 px, LiDAR points | none | none | 3 |
 | COLMAP P3P, 12 px, triangulated points | 0.18° | 1.5 cm | 0 |
 | COLMAP P3P, 12 px, LiDAR points | 0.10° | 1.3 cm | 0 |
 | ours, 12 px, triangulated points | 0.11° | 1.9 cm | 0 |
 
-Better points did not rescue our PnP (with LiDAR points it failed more often), so H1 was refuted. The solver of COLMAP [@schonberger2016structure] with the same triangulated points did well, which first looked like an implementation fault (H2), but the same rows hide a difference in threshold: COLMAP's default is 12 px [@colmap-docs, `pose.h`]. Our solver with 12 px and nothing else changed failed on none of the five pairs and landed 1.9 cm and 0.11° from the reference. H3 was supported.
+Better points did not help, so H1 was refuted. Our solver at COLMAP's default of 12 px [@colmap-docs, `pose.h`] lost nothing, so H3 counted as supported, the lab went to 12 px, and this page used to end here with a lesson about thresholds.
 
-The lesson is general. A RANSAC threshold describes the error of everything that enters the residual. For the essential matrix that is two features, each good to a pixel. For PnP it is one feature and one 3D point, and a 3 % depth error at 7 m moves the point's projection by about 3 px from a camera 1 m to the side (Section 32.4). With 2 px the consensus does not form even though the true pose has enough support: on the hands-on pair the reference pose put 389 of 728 points within 2 px, but the best of 500 six-point solutions, 14.0 m and 13.3° from the truth, collected 64 (`labs/ch32/diag_pnp2.py`). A minimal sample of noisy points gives a rough pose, and the threshold must be wide enough for a rough pose to collect the true inliers before refinement narrows it. PnP now has its own threshold, `THR_PNP` in `labs/ch32/geom.py`, M4's criterion did not change, and the first smoke run's FAIL stays in the record ([Results and open issues](state-of-this-chapter.qmd)).
+It left a loose end. On the full run, at 12 px, the same PnP lost 13 of 60 images, one of them with 1,150 matched points. If the threshold had been the cause, that should not happen.
 
-## Your estimate disagrees with the reference more than with a second implementation {#reference-error}
+Section 32.4 found another suspect. A linear solution from six points is metres off even when all six are right, because it spreads their noise over eleven unknowns where a pose has six. Few points agree with such a pose, whatever the threshold within reason. The rival explanation makes a prediction that the threshold does not: refine each six-point pose on its own six points, change nothing else, and the lost images come back, at 12 px and at 2 px alike. Written before the run: at least ten of the thirteen.
 
-In the smoke run our eight-point estimate missed the reference rotation by a median 0.18° and COLMAP's five-point estimate by 0.15°, but the two estimates differed from each other by only 0.04°. The two share no code, so a mistake in one solver is unlikely to be the 0.15°. They do share their input: the same matches, the same calibration and the same image times. The disagreement can therefore lie in the reference's relative pose over half a second, in the calibration or in the timing, and this comparison cannot tell which. Chapter 27's triangle test found the same for LiDAR registration. The general move is to put two estimators side by side before blaming either one on the strength of a reference, and to list what they have in common, because agreement says nothing about that.
+```{python}
+import json
+from pathlib import Path
+import numpy as np
+from scipy.spatial import cKDTree
+from recon3d import spires as SP
+from recon3d.multiview import (
+    CAMS,
+    Images,
+    angle,
+    camera_pose,
+    centre,
+    epipolar_error,
+    essential,
+    find_essential,
+    find_pose,
+    in_front,
+    match,
+    pose_gap,
+    ray_angle,
+    relative_pose,
+    sift,
+    triangulate,
+)
+from recon3d.register import difference, transform
+
+cam, img, px, I = CAMS[0], Images("kb04"), 1 / 698, np.eye(4)
+ts, T_ref = SP.tum(SP.seq_dir("kb04") / "processed/trajectory/gt-tum.txt")
+start = img.t[0][0]
+
+def look(seconds):
+    """Reference pose, features and descriptors of the cam0 image at this time."""
+    i = img.nearest(0, start + seconds)
+    P = camera_pose(0, img.t[0][i], ts, T_ref)
+    return P, *sift(img.gray(0, i)), img.t[0][i]
+
+rows = json.loads(Path("results/ch32/mvg.full.json").read_text())["rows"]
+lost = [r["t"] for r in rows if not np.isfinite(r["pnp_pos_err"])]
+print("time    step   points   2 px: agree, off by        12 px: agree, off by")
+for s in lost:
+    (P1, uv1, d1, _), (P2, uv2, d2, _), (P3, uv3, d3, _) = map(
+        look, (s, s + 0.5, s + 1)
+    )
+    k = match(d1, d2)
+    b1, b2 = cam.unproject(uv1[k[:, 0]]), cam.unproject(uv2[k[:, 1]])
+    _, ok, _ = find_essential(b1, b2, 2 * px, np.random.default_rng(1))
+    X = triangulate([P1, P2], [b1[ok], b2[ok]])  # <1>
+    good = in_front(P1, X, b1[ok]) & in_front(P2, X, b2[ok])
+    good &= ray_angle(P1, P2, X) > np.radians(2)
+    seen = match(d1[k[ok, 0]][good], d3)
+    X, b3 = X[good][seen[:, 0]], cam.unproject(uv3[seen[:, 1]])
+    line = f"{s:5.0f} s {np.linalg.norm(centre(P2) - centre(P1)):4.2f} m {len(X):6,}   "
+    for limit in (2, 12):
+        try:
+            T, agreed, _ = find_pose(X, b3, limit * px, np.random.default_rng(3))
+            d, a = pose_gap(P3, T)
+            line += f"{agreed.sum():6,}  {100 * d:5.1f} cm {a:5.2f} deg  "
+        except (ValueError, np.linalg.LinAlgError):
+            line += "    no pose               "
+    print(line)
+```
+1. With the reference's motion, as the lab does, so that only the solver is different
+
+The prediction holds. The images that come back include the one with over a thousand points, and most of them land within three centimetres, with 2 px as with 12. The ones that stay lost, or are far off, have something else in common: the camera had moved 2 to 12 cm between the first two images, so the points themselves had no depth worth the name. No solver can repair that.
+
+So the threshold was a cause only in the sense that a wide one hides a bad solver. H3 had been tested against H1 and H2, and it won, and it was still not the explanation, because the true one was not on the list. The remedy that H3 suggested worked well enough to stop the search. What exposed it was a leftover case that the accepted explanation could not cover.
+
+The lab still counts votes for the linear pose at 12 px, and its records and its check M4 stay as they are.
+
+## Ours against the reference {#ours-vs-reference}
+
+[]{#reference-error}
+
+Over the lab's 60 pairs our rotation misses the reference by a median 0.125° and COLMAP's by 0.127°, and the two miss each other by 0.043°. It is tempting to conclude that the reference is wrong. The two programs share no code. They do share their input: the same features, the same calibration, the same time stamps. An error in any of those would move both together. Agreement between two estimates says nothing about what they have in common.
+
+Section 32.3 found a witness from outside. The LiDAR measures the distance of a feature without any of it: the sweep and the image are linked by one pose at one time, not by the motion between two images. On one pair it sided with the images. One pair is an anecdote, so here are twelve more places, spread over the walk. The prediction was written before the first run: in at least eight of ten places the distances computed with the images' own motion are nearer the LiDAR's than those computed with the reference's.
+
+```{python}
+sweeps = SP.Sweeps("kb04")
+wins = judged = 0
+print(
+    "time    motions    points   miss of the planes     distance off (median, signed)"
+)
+print("        differ by           reference  images      reference       images")
+for s in np.linspace(60, 640, 12):
+    (P1, uv1, d1, t1), (P2, uv2, d2, _) = look(s), look(s + 0.5)
+    k = match(d1, d2)
+    uv, b1, b2 = uv1[k[:, 0]], cam.unproject(uv1[k[:, 0]]), cam.unproject(uv2[k[:, 1]])
+    ref = P2 @ np.linalg.inv(P1)
+    E, ok, _ = find_essential(b1, b2, 2 * px, np.random.default_rng(1))
+    own, _ = relative_pose(E, b1[ok], b2[ok])
+    own[:3, 3] *= np.linalg.norm(ref[:3, 3])
+    i = int(np.argmin(np.abs(sweeps.t - t1)))
+    L = SP.deskew(sweeps[i], ts, T_ref)["p"]
+    L = transform(P1, L[np.isfinite(L).all(1)])
+    L = L[L[:, 2] > 0.2]
+    gap, j = cKDTree(cam.project(L)).query(uv)
+    line, off = "", []
+    for T in (ref, own):
+        X = triangulate([I, T], [b1, b2])
+        use = (
+            ok & (gap < 1.5) & in_front(I, X, b1) & (ray_angle(I, T, X) > np.radians(2))
+        )
+        if use.sum() < 10:
+            break
+        e = np.linalg.norm(X[use], axis=1) / np.linalg.norm(L[j[use]], axis=1) - 1
+        off.append(np.median(np.abs(e)))
+        line += f"   {off[-1]:5.1%} {np.median(e):+5.1%}"
+    miss = [
+        np.median(epipolar_error(essential(T), b1, b2)[ok]) / px for T in (ref, own)
+    ]
+    head = f"{s:4.0f} s {difference(ref, own)[1]:6.3f} deg"
+    if len(off) < 2:
+        print(f"{head}   too little motion to triangulate")
+        continue
+    judged, wins = judged + 1, wins + (off[1] < off[0])
+    print(f"{head} {use.sum():6d}     {miss[0]:4.2f} px  {miss[1]:4.2f} px  {line}")
+print(f"the images' motion is nearer the LiDAR in {wins} of {judged} places")
+```
+
+The prediction holds, with nothing to spare. Where the two motions differ by 0.1° or more, the LiDAR prefers the images every time. In the two places where it prefers the reference, the motions differ by less than that, and so do the distances. The signed errors point the same way: with the reference's motion they are positive in nine places of ten and reach 5 %, and no scatter of features would push all distances outwards.
+
+What this shows is limited to motion over half a second. A reference pose that is off by a tenth of a degree is no worse than [Chapter 27](../27-point-cloud-registration/index.qmd) estimates it to be, and the error does not build up along the walk, as that of a chain of image pairs would. It also does not say where in the reference the error sits. The poses, their interpolation to the image's time, and the time stamps of the images would all look alike here. For the reader who wants to judge a two-view method on this dataset the consequence is practical: below about 0.15° over half a second, the reference is not the better instrument.
 
 ## A rotation alone almost explains the rig {#rotation-alone}
 
-The three cameras' centres are 77 to 111 mm apart. Matches between cam0 and cam1 at one instant satisfied the calibrated essential matrix to a median 0.33 px in the smoke run, while a pure rotation, which ignores the baseline, left 0.87 px on one frame and 10.9 px on another. The size of the second number depends on how near the matched surfaces are: at 10 m a 77 mm baseline shifts a point by about 5 px, at 50 m by 1 px. A rotation-only model that fits on one frame is therefore no evidence that the baseline can be neglected, only that the scene in that frame was far away.
+The three cameras' centres are 77 to 111 mm apart. Matches between cam0 and cam1 at one instant satisfied the calibrated essential matrix to a median 0.33 px in the lab, while a pure rotation, which ignores the baseline, left 0.87 px on one frame and 10.9 px on another. The size of the second number depends on how near the matched surfaces are: at 10 m a 77 mm baseline shifts a point by about 5 px, at 50 m by 1 px. That a rotation fits on one frame says that the scene was far away in that frame, not that the baseline can be neglected.
 
 ## Where this stops {#where-this-stops}
 
-Every pose in this chapter came from the reference or was compared with it, and each problem had two or three images. The next chapter drops both: structure from motion chains thousands of such two-view and PnP steps with no reference, and its errors accumulate along the walk instead of being reset at every pair. The chapter also used only the linear solvers and a Gauss-Newton refinement of a single pose. Joint refinement of all poses and points is bundle adjustment, which Chapter 33 runs through COLMAP.
+Every problem of this chapter had two or three images, and its scale came from the reference. [Chapter 33](../33-structure-from-motion/index.qmd) chains hundreds of these steps with no reference, and then moves all poses and points together until they fit the images best.
 
-@hartley2004multiple [ch. 7, 9 and 12] treat resection, the essential matrix and triangulation for pinhole cameras with homogeneous image points. Everything on this page used unit bearings instead, which is what makes the same algebra work for a fisheye image whose corners are 82.7° off the axis, where a pinhole projection does not exist.
+@hartley2004multiple [ch. 7, 9 and 12] treat resection, the essential matrix and triangulation for pinhole cameras with homogeneous image points. The bearings used here make the same algebra work for a fisheye image whose corners are 82.7° off the axis.

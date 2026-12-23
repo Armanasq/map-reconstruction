@@ -3,8 +3,128 @@ title: "33.3 Fisheye cameras in structure from motion"
 subtitle: "Chapter 33 · Structure from motion"
 ---
 
-The `OPENCV_FISHEYE` camera model of COLMAP [@schonberger2016structure; @colmap-docs] is the equidistant model with four polynomial terms that Chapter 7 calibrated and Chapter 32 used, $\theta_d = \theta(1 + k_1\theta^2 + k_2\theta^4 + k_3\theta^6 + k_4\theta^8)$. The lab passes each camera's Kalibr intrinsics [@tao2025oxford, p. 845] to COLMAP and tells the mapper not to refine them. Two reasons: the calibration was made on a target and is better constrained than a self-calibration from a walk, and letting three focal lengths and twelve distortion terms float would add freedoms that trade against the poses.
+```{python}
+#| include: false
+exec(open("../_setup.py").read())
+```
 
-A wide field of view should help structure from motion in two ways. The same point stays in view for longer [@zhang2016benefit, sec. I], so tracks are longer, and a view whose corners lie 82.7° from the axis sees the ground and the buildings at once, which constrains rotation well. The cost is resolution: one pixel spans 1/698 rad, about 0.08°, where a pinhole lens with a 60° horizontal field on the same 1440 px sensor would give 0.046° per pixel at its centre, so the same feature is localised less precisely in angle. Which of the two effects wins depends on the scene: in tests of visual odometry the wide lens was better indoors and the narrow one in a street [@zhang2016benefit].
+Most images that structure from motion was built for came through lenses with a field of view near 60°. The cameras of this rig see 124° across and more than 160° along the diagonal, on the same number of pixels. What does a reconstruction gain from that, and what does it pay? Two arguments for the wide lens are tested here, and one of them fails.
 
-The three cameras are a rig. Their relative poses are fixed by the mount and known from calibration, and a rig-aware reconstruction, which COLMAP 4 offers [@colmap-docs, page on rigs], would estimate one pose per instant instead of three. The lab reconstructs each image independently and then measures how well the three poses of one instant reproduce the calibrated relative rotation and the 77 mm baseline; that measurement is check S2 and a test of the whole pipeline at once.
+The price is easy to state. One pixel of the fisheye spans 1/698 of a radian, 0.082°. A pinhole lens with a horizontal field of 60° on the same 1,440 pixels has a focal length of $720/\tan 30° = 1{,}247$ px, and its pixel spans 0.046° in the middle. The same feature, found with the same error in pixels, gives the fisheye a ray that is 1.8 times less certain.
+
+The gain can be computed as well, without a single image. The LiDAR knows where the surfaces are, the reference where the camera was, and the camera model which of the surfaces it saw.
+
+```{python}
+import numpy as np
+from recon3d import spires as SP
+from recon3d.multiview import CAMS, camera_pose, pose_refine, unit
+from recon3d.register import transform
+
+cam = CAMS[0]
+f60 = 720 / np.tan(np.radians(30))  # the pinhole of 60 degrees, in pixels
+
+def in_fisheye(Y):
+    uv = cam.project(Y)
+    return (Y[:, 2] > 0) & (uv > 0).all(1) & (uv[:, 0] < 1440) & (uv[:, 1] < 1080)
+
+def in_pinhole(Y):
+    z = np.maximum(Y[:, 2], 1e-9)
+    return (
+        (Y[:, 2] > 0)
+        & (np.abs(Y[:, 0] / z) < 720 / f60)
+        & (np.abs(Y[:, 1] / z) < 540 / f60)
+    )
+
+ts, T_ref = SP.tum(SP.seq_dir("kb04") / "processed/trajectory/gt-tum.txt")
+sweeps = SP.Sweeps("kb04")
+places = np.linspace(60, 640, 15)  # seconds into the walk
+```
+
+## Does a point stay in view longer? {#in-view}
+
+A point is worth more to a reconstruction the more images see it. Take the points that a lens sees now, move the camera as the walker moved it, and count how many are still inside the image after 1, 2, 4 and 8 seconds. Walls that would hide a point in between are ignored, which flatters both lenses.
+
+```{python}
+later = (0.5, 1, 2, 4, 8)
+kept, first = {"fisheye": [], "60 deg": []}, {"fisheye": [], "60 deg": []}
+for s in places:
+    k = int(np.argmin(np.abs(sweeps.t - sweeps.t[0] - s)))
+    t = sweeps.t[k]
+    P = [camera_pose(0, t + d, ts, T_ref) for d in (0, *later)]
+    if not np.isfinite(P).all():
+        continue
+    L = SP.deskew(sweeps[k], ts, T_ref)["p"]
+    L = L[np.isfinite(L).all(1)]
+    for name, sees in (("fisheye", in_fisheye), ("60 deg", in_pinhole)):
+        now = sees(transform(P[0], L))
+        first[name].append(now.sum())
+        kept[name].append([sees(transform(Q, L[now])).mean() for Q in P[1:]])
+print("seconds later   " + " ".join(f"{d:6}" for d in later) + "   in view at first")
+for name, v in kept.items():
+    print(
+        f"{name:14s}  " + " ".join(f"{q:6.0%}" for q in np.median(v, 0)),
+        f"{np.median(first[name]):12,.0f} returns",
+    )
+```
+
+We expected the fisheye to keep its points several times longer, which @zhang2016benefit [sec. I] name as an argument for wide lenses. On this walk it does not. Of the points that each lens sees, the same share is still there after every interval. The wide image begins with many more of them. But what it has in addition lies at its edges and close to the walker, and this is what leaves first. In numbers, though not in shares, the wide lens always holds more points of the past.
+
+## Turning and stepping aside look different {#turn-or-step}
+
+The second gain is less obvious. Turn a camera a little to the left, or move it a step to the right. Through a narrow lens the two are hard to tell apart: in both cases the picture slides sideways. Only the difference between near and far gives them away, and at the edges of a wide view the difference in direction. The question is how much. [Section 32.4](../32-multi-view-geometry/32-04-camera-pose-from-known-points.qmd) has the tool: the matrix $H$ of a pose estimate, whose inverse holds the error bars.
+
+Give both lenses 300 points that they see, with each feature found to 0.2 px of its own pixels, and compare. Then give the narrow lens the fisheye's coarse pixel, to separate the effect of the width from that of the resolution.
+
+::: {.callout-tip appearance="simple"}
+## Predict before you run
+
+The narrow lens has rays that are 1.8 times sharper. Which lens places the camera better, and which turns it better?
+:::
+
+```{python}
+rng = np.random.default_rng(33)
+cases = {
+    "fisheye": (in_fisheye, 698),
+    "60 deg": (in_pinhole, f60),
+    "60 deg, coarse pixels": (in_pinhole, 698),
+}
+out = {name: [] for name in cases}
+for s in places:
+    k = int(np.argmin(np.abs(sweeps.t - sweeps.t[0] - s)))
+    P = camera_pose(0, sweeps.t[k], ts, T_ref)
+    if not np.isfinite(P).all():
+        continue
+    L = SP.deskew(sweeps[k], ts, T_ref)["p"]
+    Y = transform(P, L[np.isfinite(L).all(1)])
+    for name, (sees, focal) in cases.items():
+        view = Y[sees(Y)]
+        cell = np.unique((view / 1.0).astype(int), axis=0, return_index=True)[1]  # <1>
+        X = view[rng.choice(cell, 300, replace=len(cell) < 300)]
+        _, H = pose_refine(np.eye(4), X, unit(X), iterations=1)
+        C = (0.2 / focal) ** 2 * np.linalg.inv(H)
+        sd = np.sqrt(np.diag(C))
+        out[name].append((
+            np.degrees(np.linalg.norm(sd[:3])),
+            1000 * np.linalg.norm(sd[3:]),
+            abs(C[1, 3]) / sd[1] / sd[3],
+        ))
+print(f"{'':22s} rotation   position   tie between turn and side step")
+for name, v in out.items():
+    r, p, c = np.median(v, 0)
+    print(f"{name:22s} {r:7.4f} deg {p:6.2f} mm {c:10.2f}")
+```
+1. One point per cubic metre, at most. The LiDAR returns crowd near the sensor, and real features do not
+
+The narrow lens is ahead in both, by about an eighth. The third line takes the two effects apart. With pixels as coarse as the fisheye's, the errors of the narrow view would be one and a half times those of the wide one. So the width is worth a factor of 1.5, the finer pixel one of 1.8, and on this rig the pixel wins by a little.
+
+The last column is the correlation between the error of a turn about the vertical and that of a step to the side. At 1 the two could not be told apart. The wide view does separate them better, as the argument said. It only starts from blunter rays.
+
+This holds for the same number of points in both views, which favours the narrow one, since the fisheye has more to choose from. @zhang2016benefit found the wide lens better indoors and the narrow one in a street, where everything of interest is far ahead.
+
+One thing is missing from this comparison. It takes for granted that a feature can be matched equally well through both lenses. At the edge of a fisheye image a window changes its shape while it moves, and a descriptor that was made for flat images recognises it less often. We did not measure that here.
+
+## How the lab uses the lens {#how-the-lab}
+
+COLMAP [@schonberger2016structure; @colmap-docs] knows the model of these lenses under the name `OPENCV_FISHEYE`. It is the equidistant model with four terms that Chapter 7 calibrated and [Section 32.1](../32-multi-view-geometry/32-01-projective-geometry-and-homogeneous-coordinates.qmd#not-pinholes) used. The lab passes each camera's Kalibr calibration [@tao2025oxford, p. 845] and tells the mapper not to change it. The calibration comes from a target with known corners, seen from many sides. Three focal lengths and twelve distortion terms set free during a walk could trade against the poses, and on 20 s of the walk a free principal point wandered by several pixels ([engineering page](01-building-the-reconstruction.qmd#ch33-eng-halfpixel)).
+
+The three cameras are a rig. Their positions relative to each other are fixed by the mount and known from the calibration. A reconstruction that uses this estimates one pose per instant instead of three, and it gets the metres for free. COLMAP 4 can do it [@colmap-docs, page on rigs]. The lab leaves the three free on purpose and then measures how well their poses reproduce the calibrated rotation and the 77 mm between them. That is check S2, a test of the whole pipeline that needs no reference.

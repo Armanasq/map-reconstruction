@@ -3,26 +3,278 @@ title: "32.3 Triangulation and its uncertainty"
 subtitle: "Chapter 32 · Multi-view geometry"
 ---
 
-With both camera poses known, a matched pair of bearings fixes a point: it is where the two rays meet. Measured rays never meet exactly, so triangulation is a small estimation problem. The linear method [@hartley2004multiple, sec. 12.2; @szeliski2022computer, sec. 11.2.4] writes, for each view with pose $[R \mid \mathbf t]$ (camera from world), that the bearing is parallel to the point in that camera's frame:
+```{python}
+#| include: false
+exec(open("../_setup.py").read())
+```
+
+Two rays, two camera positions, and the point is where the rays meet. Take the image pair of Section 32.2 and look at how well they meet.
+
+```{python}
+import numpy as np
+import matplotlib.pyplot as plt
+from scipy.spatial import cKDTree
+from recon3d import spires as SP
+from recon3d.multiview import (
+    CAMS,
+    Images,
+    angle,
+    camera_pose,
+    eight_point,
+    epipolar_error,
+    essential,
+    four_poses,
+    match,
+    sift,
+    skew,
+    unit,
+)  # <1>
+from recon3d.register import transform
+
+cam, img, px = CAMS[0], Images("kb04"), 1 / 698
+ts, T_ref = SP.tum(SP.seq_dir("kb04") / "processed/trajectory/gt-tum.txt")
+t = img.t[0][0] + 20
+i1, i2 = img.nearest(0, t), img.nearest(0, t + 0.5)
+P1, P2 = (camera_pose(0, img.t[0][i], ts, T_ref) for i in (i1, i2))
+T21 = P2 @ np.linalg.inv(P1)
+uv1, d1 = sift(img.gray(0, i1))
+uv2, d2 = sift(img.gray(0, i2))
+pairs = match(d1, d2)
+good = (
+    epipolar_error(
+        essential(T21), cam.unproject(uv1[pairs[:, 0]]), cam.unproject(uv2[pairs[:, 1]])
+    )
+    < 2 * px
+)
+uv1, uv2 = uv1[pairs[good, 0]], uv2[pairs[good, 1]]
+b1, b2 = cam.unproject(uv1), cam.unproject(uv2)
+
+R, t21 = T21[:3, :3], T21[:3, 3]
+c2, u2 = -R.T @ t21, b2 @ R  # <2>
+n = np.cross(b1, u2)
+miss = np.abs(n @ c2) / np.linalg.norm(n, axis=1)  # <3>
+print(f"{good.sum():,} matches; rays pass each other at {100 * np.median(miss):.1f} cm")
+```
+1. `unit` divides rows by their length and `angle` is the angle between matching rows
+2. Everything in camera 1's frame: the second centre and the second ray turned back. `b2 @ R` is $R^\top\mathbf b_2$ for every row
+3. The common perpendicular of the two rays is $\mathbf b_1\times\mathbf u_2$. The gap is the part of the baseline along it
+
+They never meet. A point has to be chosen, and that makes triangulation an estimation problem with two noisy measurements and one unknown point.
+
+## A linear answer {#linear}
+
+The point $\mathbf X$ lies on the ray $\mathbf b$ of a camera with pose $[R\mid\mathbf t]$ when, in that camera's frame, it is parallel to $\mathbf b$. Parallel vectors have a zero cross product:
 
 $$
 \mathbf b \times (R\mathbf X + \mathbf t) = \mathbf 0 \quad\Longleftrightarrow\quad [\mathbf b]_\times\,[R \mid \mathbf t]\,\begin{bmatrix}\mathbf X \\ 1\end{bmatrix} = \mathbf 0 .
 $$ {#eq-dlt-tri}
 
-Two views stack into a $6 \times 4$ system whose null vector, the last right singular vector, is the homogeneous point. `triangulate` in `labs/ch32/mvg.py` solves all points of a pair at once this way. @hartley1997triangulation give the optimal two-view method, which minimises the image error instead of the algebraic one; the lab uses the linear method throughout.
+Three equations, linear in the point, of which two are independent: the third says nothing about sliding along the ray. Two views give six rows and four homogeneous unknowns. The answer is again the last right singular vector [@hartley2004multiple, sec. 12.2; @szeliski2022computer, sec. 11.2.4]. More views add more rows, so the function takes any number of them.
+
+```{python}
+def triangulate(poses, bearings):
+    """Points (n, 3) from v >= 2 views: poses (v, 4, 4), bearings (v, n, 3). Linear."""
+    A = [skew(b) @ T[:3] for T, b in zip(poses, bearings)]  # <1>
+    x = np.linalg.svd(np.concatenate(A, 1))[2][:, -1]  # <2>
+    with np.errstate(divide="ignore", invalid="ignore"):
+        return x[:, :3] / x[:, 3:]  # <3>
+
+# by hand: a point 4 m ahead of camera 1; camera 2 stands 3 m to the right, so it
+# sees the point 3 m to its left and 4 m ahead, along (-3, 0, 4) / 5
+I, right = np.eye(4), np.eye(4)
+right[0, 3] = -3.0
+X = triangulate([I, right], [np.array([[0, 0, 1.0]]), np.array([[-0.6, 0, 0.8]])])
+print("by hand (0, 0, 4):", X.round(12)[0])
+```
+1. `skew(b)` holds one 3 by 3 matrix per match, shape `(n, 3, 3)`. The product with the 3 by 4 pose broadcasts to `(n, 3, 4)`
+2. Glued along the rows of each match, `(n, 3v, 4)`. NumPy decomposes the whole stack in one call
+3. Parallel rays give a fourth coordinate near 0, the point that is nowhere from Section 32.1. The division then returns infinities, which later tests must reject
+
+What the method minimises is the length of a cross product, not an angle or a pixel. @hartley1997triangulation give the two-view method that minimises the image error. The [build page](00-hands-on.qmd#ch32-step-yours) compares the linear method with a second one and finds the difference small wherever the depth is worth having.
+
+Now Section 32.2 can be finished. Of the four motions with the same $E$, take the one that puts the points in front of both cameras.
+
+```{python}
+def in_front(T, X, b):
+    """True where the point lies along its bearing and not on the backward half of it."""
+    return np.sum(transform(T, X) * b, 1) > 0
+
+E = eight_point(b1, b2)
+for T in four_poses(E):
+    X = triangulate([I, T], [b1, b2])
+    front = in_front(I, X, b1) & in_front(T, X, b2)
+    print(f"{front.sum():5,} of {len(X):,} points in front of both cameras")
+```
+
+There is no close call here. `relative_pose` in the module keeps the best of the four.
 
 ## How large the error is {#how-large}
 
-Let the two rays from centres a baseline $B$ apart meet at the point with an angle $\alpha$ between them, the *triangulation angle*. Turning one ray by a small angle $\delta$ slides the intersection along the other ray by $d\,\delta/\sin\alpha$, where $d$ is the distance from that camera. If each ray carries an independent angular error with standard deviation $\sigma_\theta$, the distance error has standard deviation
+Move one ray by a fifth of a pixel. How far does the meeting point move? Draw the triangle: the two centres a baseline $B$ apart, the point at distances $d_1$ and $d_2$ from them, and the angle $\alpha$ between the rays at the point.
+
+```{=html}
+<figure>
+<svg class="chart" viewBox="0 0 640 250" role="img" aria-label="A triangle with camera 1 and camera 2 at the ends of a short baseline B and the point X far to the right, where the two rays meet at the small angle alpha. A second ray from camera 2, turned by delta, meets the first ray further away.">
+<line class="ref" x1="60" y1="190" x2="60" y2="70"/><text x="34" y="134">B</text>
+<line class="line s1" x1="60" y1="190" x2="600" y2="100"/><line class="line s1" x1="60" y1="70" x2="420" y2="130"/>
+<line class="line s2" x1="60" y1="70" x2="535" y2="111" style="stroke-dasharray:6 4"/>
+<circle class="dot s1" cx="60" cy="190" r="5"/><circle class="dot s1" cx="60" cy="70" r="5"/><circle class="dot s1" cx="420" cy="130" r="6"/><circle class="dot s2" cx="535" cy="111" r="6"/>
+<text x="72" y="212">camera 1</text><text x="72" y="56">camera 2</text><text x="412" y="158">X</text><text x="505" y="96">X, moved</text><text x="360" y="133">α</text><text x="150" y="77">δ</text><text x="230" y="180">d₁</text><text x="240" y="118">d₂</text>
+</svg>
+<figcaption>Two cameras and one point, not to scale. The ray of camera 2 is turned by <i>δ</i> (dashed), and the meeting point moves along the ray of camera 1.</figcaption>
+</figure>
+```
+
+By the law of sines $d_1 = B\sin\theta_2/\sin\alpha$, where $\theta_1$ and $\theta_2$ are the angles at the two centres and $\alpha = \pi-\theta_1-\theta_2$. Turn the second ray by a small $\delta$ in the plane of the triangle, so that $\theta_2$ grows by $\delta$ and $\alpha$ shrinks by it:
 
 $$
-\sigma_d \approx \frac{\sqrt 2\, d\,\sigma_\theta}{\sin\alpha}, \qquad \frac{\sigma_d}{d} \approx \frac{\sqrt 2\,\sigma_\theta}{\sin\alpha} \approx \frac{\sqrt 2\, d\,\sigma_\theta}{B} .
+\frac{\partial d_1}{\partial\theta_2} = B\,\frac{\cos\theta_2\sin\alpha+\sin\theta_2\cos\alpha}{\sin^2\alpha} = \frac{B\sin\theta_1}{\sin^2\alpha} = \frac{d_2}{\sin\alpha},
+\qquad
+\frac{\partial d_1}{\partial\theta_1} = \frac{d_1\cos\alpha}{\sin\alpha} .
+$$
+
+Give each ray an independent error with standard deviation $\sigma_\theta$ and add the variances. For the small angles that matter, $d_1\approx d_2 = d$ and $\cos\alpha\approx1$:
+
+$$
+\frac{\sigma_d}{d} \approx \frac{\sqrt 2\,\sigma_\theta}{\sin\alpha} \approx \frac{\sqrt 2\, d\,\sigma_\theta}{B_\perp} ,
 $$ {#eq-tri-sigma}
 
-The relative error grows with distance for a fixed baseline, and the absolute error grows with its square. This is the main difference between a camera pair and a LiDAR, whose range error hardly depends on range (Chapter 6).
+where $B_\perp$ is the part of the baseline across the ray. Everything about the scene is packed into one number, the *triangulation angle* $\alpha$. The relative error grows with distance and the absolute error with its square. A LiDAR's hardly depends on distance ([Chapter 6](../06-lidar-as-a-measuring-instrument/index.qmd)), which is why the two sensors complement each other.
 
-Put in the numbers of cam0. One pixel is $\sigma_\theta = 0.082° = 0.00143$ rad. A triangulation angle of 2° gives $\sigma_d/d = \sqrt2 \times 0.00143 / 0.0349 = 5.8\,\%$; for a Gaussian error the median of $|e|$ is $0.674\,\sigma$, so about 3.9 % at one pixel of noise. That is why the lab compares only points whose angle exceeds 2°, and why its depth check allows 5 %. Below 1° the same pixel costs 12 % of the depth, and points that are seen almost head-on from both centres, along the direction of travel, have angles near zero whatever their distance.
+The derivation was linear: small $\delta$ compared with $\alpha$. Far away $\alpha$ is small too. Find out where the formula stops working, with a point at 60° from the direction of motion and a noise of one pixel, 20,000 times:
 
-## Checking against an independent instrument {#against-the-lidar}
+```{python}
+def jitter(b, sigma, rng):
+    """Bearings turned by a random angle of standard deviation sigma per axis."""
+    e = rng.normal(0, sigma, b.shape)
+    return unit(b + e - np.sum(e * b, 1, keepdims=True) * b)
 
-The lab triangulates the inlier matches of each pair with the two reference poses, which makes the points metric, and compares each point's distance from the first camera with the LiDAR return that projects within 1.5 px of the same pixel. The LiDAR is the independent instrument: its range noise is 1 to 2 cm (1.2 cm measured in Chapter 6, 2 cm in its manual), and its returns were moved into the camera with the reference trajectory and the published extrinsic, so the comparison also tests that chain. Two things can make a pair disagree by much more than @eq-tri-sigma without either instrument being wrong: a LiDAR return from a nearer or farther surface than the feature, when a depth edge falls inside the 1.5 px window, and a feature on something that moved between the two images. The lab does not separate them; it reports the median, which a minority of such pairs does not move far.
+rng = np.random.default_rng(32)
+beside = np.eye(4)
+beside[0, 3] = -1.0  # camera 2 one metre along x
+print("angle  distance  on paper  16 %..84 % of the results  mean  behind")
+for deg in (10, 3, 1, 0.5, 0.25, 0.1):
+    a, th = np.radians(deg), np.radians(60)
+    d = np.sin(np.pi - th - a) / np.sin(a)
+    X = np.tile(d * np.array([np.cos(th), 0, np.sin(th)]), (20_000, 1))
+    r1, r2 = (jitter(unit(transform(T, X)), px, rng) for T in (I, beside))
+    Y = triangulate([I, beside], [r1, r2])
+    ok = in_front(I, Y, r1) & in_front(beside, Y, r2)
+    q = np.linalg.norm(Y[ok], axis=1) / d
+    lo, hi = np.percentile(q, [16, 84])
+    print(
+        f"{deg:5.2f} {d:7.1f} m {np.sqrt(2) * px / np.sin(a):8.1%}"
+        f" {lo - 1:+13.1%} ..{hi - 1:+7.1%} {q.mean() - 1:+13.1%} {1 - ok.mean():7.1%}"
+    )
+```
+
+Down to 1° the formula holds. At half a degree the errors are lopsided: a ray turned outwards makes the point fly off, the same turn inwards brings it only a little closer. The mean is then too far, and averaging many such points does not help. At a tenth of a degree, when the noise is as large as the angle, a fifth of the points come out behind the cameras. The inverse distance $1/d$ behaves better. It is proportional to $\sin\alpha$, so its error stays symmetric, which is why Chapter 34 searches depth in steps of $1/d$.
+
+A practical rule follows. Points seen under less than about ten times the angular noise have an error bar that cannot be trusted, and programs drop them. COLMAP's limit is 1.5° ([Chapter 33](../33-structure-from-motion/01-building-the-reconstruction.qmd#ch33-eng-angle)).
+
+## Against the LiDAR {#against-the-lidar}
+
+Now real points. The matches are triangulated with a motion in metres, and each point's distance is compared with the LiDAR return whose image falls within 1.5 px of the feature. The sweep was taken within 50 ms of image 1 and is moved into it with the reference trajectory. Its range error is 1 to 2 cm, far below what is tested here.
+
+Two motions are on trial: the reference, which missed the epipolar planes by a pixel, and the images' own estimate, which missed them by a sixth of one. The images do not know metres, so their $\mathbf t$ gets the length of the reference's.
+
+```{python}
+sweeps = SP.Sweeps("kb04")
+i = int(np.argmin(np.abs(sweeps.t - img.t[0][i1])))
+L = SP.deskew(sweeps[i], ts, T_ref)["p"]
+L = transform(P1, L[np.isfinite(L).all(1)])  # returns in camera 1's frame
+L = L[L[:, 2] > 0.2]
+gap, j = cKDTree(cam.project(L)).query(uv1)
+lidar = np.linalg.norm(L, axis=1)[j]
+
+own = max(
+    four_poses(E),
+    key=lambda T: in_front(I, (X := triangulate([I, T], [b1, b2])), b1).sum()
+    + in_front(T, X, b2).sum(),
+)  # <1>
+own[:3, 3] *= np.linalg.norm(T21[:3, 3])
+noise = np.median(epipolar_error(E, b1, b2)) / 0.674 / np.sqrt(2)  # <2>
+print(f"noise of a feature: {noise / px:.2f} px")
+print("angle (deg)  points | reference: median, signed | own: median, signed | paper")
+result = {}
+for lo, hi in ((0.5, 1), (1, 2), (2, 4), (4, 9)):
+    row = f"{lo:4} to {hi:<4}"
+    for name, T in (("ref", T21), ("own", own)):
+        X = triangulate([I, T], [b1, b2])
+        a = np.degrees(angle(X, X - (-T[:3, :3].T @ T[:3, 3])))
+        use = in_front(I, X, b1) & in_front(T, X, b2) & (gap < 1.5)
+        k = use & (a >= lo) & (a < hi)
+        rel = np.linalg.norm(X, axis=1) / lidar - 1
+        result[name] = a[use], rel[use]
+        row += f" {k.sum():5d} | " if name == "ref" else " | "
+        row += f"{np.median(np.abs(rel[k])):7.1%} {np.median(rel[k]):+7.1%}"
+    paper = np.median(0.674 * np.sqrt(2) * noise / np.sin(np.radians(a[k])))
+    print(row + f" | {paper:6.1%}")
+```
+1. The motion with most points in front, as above. `relative_pose` in the module does this in a readable loop
+2. Undo what the epipolar error did to the noise of one ray. It mixes the errors of both rays, which multiplies the standard deviation by $\sqrt2$, and the median of $\lvert e\rvert$ is 0.674 of a normal distribution's standard deviation
+
+```{python}
+#| label: fig-ch32-tri
+#| fig-cap: "Distance from two images divided by distance from the LiDAR, minus one, against the angle between the rays. Left with the motion of the reference trajectory, right with the motion the images give themselves. The curves enclose two thirds of the points if the features alone were at fault."
+#| fig-alt: "Two scatter plots. On the left the cloud of points drifts upwards, away from zero, below four degrees. On the right it stays centred on zero and spreads only below one degree."
+fig, ax = plt.subplots(1, 2, figsize=(8.4, 3.3), sharey=True)
+grid = np.geomspace(0.2, 9, 100)
+band = np.sqrt(2) * noise / np.sin(np.radians(grid))
+for a, name, title in zip(
+    ax, ("ref", "own"), ("reference motion", "images' own motion")
+):
+    a.scatter(*result[name], s=7, alpha=0.6)
+    a.plot(grid, band, c="k", lw=1)
+    a.plot(grid, -band, c="k", lw=1)
+    a.set(xscale="log", xlim=(0.1, 12), ylim=(-0.4, 0.4))
+    a.set(xlabel="angle between the rays (deg)", xticks=[0.1, 0.3, 1, 3, 10])
+    a.set_xticklabels(["0.1", "0.3", "1", "3", "10"])
+    a.set_title(title, fontsize=9)
+ax[0].set_ylabel("distance / LiDAR - 1")
+plt.show()
+```
+
+Read the signed column first. With the reference's motion, points between 2° and 4° come out 3.6 % too far. The median without regard to sign is 3.8 %, hardly larger, so nearly all of them are too far. Noise in the features scatters points to both sides. It cannot push them all outwards. Something shared by all points does, and the two columns share everything except the motion. Replace the reference's motion by the one from the images and most of the bias goes.
+
+So the third witness has spoken, and for the images. The two motions differ by 0.12° of rotation. That is hardly visible on a trajectory plot and it costs several percent of the distance at 8 m, because a turn of the camera by $\delta$ acts on @eq-tri-sigma like an error of the ray by $\delta$, and 0.12° is a pixel and a half. The verdict covers this pair. [Section 32.7](32-07-when-your-numbers-disagree.qmd#ours-vs-reference) calls the same witness at twelve more places of the walk.
+
+The images' own points still miss the paper's prediction, which counts only the noise of the features. The LiDAR return beside a feature is up to 1.5 px away and may lie on another brick or another building, and its own error is not zero. The table does not say how much each contributes.
+
+## Where a walking camera is blind {#blind}
+
+The angle depends on where in the image a point is. Colour the LiDAR returns by the error that @eq-tri-sigma predicts for them, with this pair's motion and noise:
+
+```{python}
+#| label: fig-ch32-blind
+#| fig-cap: "Error of the distance that two images half a second apart can give, predicted for every LiDAR return in view. The cross marks the direction of motion."
+#| fig-alt: "Fisheye image of the quad under coloured dots. Dots near the image edges and on the near ground are below 1 percent, dots on the far chapel reach 5 to 10 percent and those around the cross exceed 10."
+a = angle(L, L - (-own[:3, :3].T @ own[:3, 3]))
+err = np.sqrt(2) * noise / np.sin(a)
+uvL = cam.project(L)
+seen = (uvL > 0).all(1) & (uvL[:, 0] < 1440) & (uvL[:, 1] < 1080)
+plt.figure(figsize=(7, 4.6))
+plt.imshow(img.gray(0, i1), cmap="gray", alpha=0.6)
+plt.scatter(
+    *uvL[seen].T,
+    c=100 * err[seen],
+    s=2.5,
+    cmap="viridis",
+    norm="log",
+    vmin=0.3,
+    vmax=30,
+)
+bar = plt.colorbar(shrink=0.8, ticks=[0.3, 1, 3, 10, 30])
+bar.ax.set_yticklabels(["0.3", "1", "3", "10", "30"])
+bar.set_label("predicted error (% of the distance)")
+plt.plot(*cam.project(-(own[:3, :3].T @ own[:3, 3])[None])[0], "+", c="r", ms=16, mew=2)
+plt.axis("off")
+plt.show()
+near = np.linalg.norm(L[seen], axis=1) < 10
+print(
+    f"median error within 10 m {np.median(err[seen][near]):.1%},"
+    f" beyond 10 m {np.median(err[seen][~near]):.1%}"
+)
+```
+
+Straight ahead there is no depth, however close the wall. The camera that looks where it walks measures best what it is about to pass. This is why the rig has side cameras, and why Chapter 34 picks neighbouring images whose baseline lies across the view.

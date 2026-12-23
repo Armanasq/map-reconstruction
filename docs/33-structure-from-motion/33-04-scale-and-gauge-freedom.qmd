@@ -3,10 +3,116 @@ title: "33.4 Scale and gauge freedom"
 subtitle: "Chapter 33 · Structure from motion"
 ---
 
-Images alone fix a reconstruction only up to a similarity transform. Rotating, translating or scaling every pose and every point together leaves every reprojection in the bundle-adjustment cost of Section 33.2 unchanged, so seven numbers (three for rotation, three for translation, one for scale) are not determined by the data. This is the gauge freedom [@triggs2000bundle, sec. 9]. Bundle adjustment fixes it by convention, for instance by holding the first pose and the distance between two cameras, and the coordinates it returns have no meaning beyond the model.
+```{python}
+#| include: false
+exec(open("../_setup.py").read())
+```
 
-To compare a reconstruction with metric reference data, the gauge is removed by alignment. Given positions $\mathbf p_k$ from the reconstruction and $\mathbf q_k$ from the reference at the same times, the similarity $(s, R, \mathbf t)$ that minimises $\sum_k \|\mathbf q_k - (s R \mathbf p_k + \mathbf t)\|^2$ has a closed form [@umeyama1991least, eqs. 38 to 43]: centre both sets, take the SVD of their cross-covariance $U D V^\top$, set $R = U S V^\top$ with $S$ correcting a reflection, and $s = \operatorname{tr}(DS) / \sigma_p^2$. The lab's ATE is the RMS of the residuals after this alignment.
+Section 33.2 had to add a small number to the diagonal of its matrix before it could be inverted. Here is why, on a scene small enough to look at whole: four cameras, twenty points, exact rays, and the matrix of the normal equations at the true answer.
 
-Two consequences matter when reading the numbers. The alignment absorbs any error that is itself a similarity, so a reconstruction that is uniformly 2 % too small scores perfectly; only the bending of the trajectory and the noise remain in the ATE. And a reconstruction with an independent scale per part, as two disconnected models have, cannot be aligned as one: the lab scores the largest model and counts the images outside it.
+```{python}
+import numpy as np
+from recon3d import spires as SP
+from recon3d.multiview import angle, ba_blocks, similarity, unit
+from recon3d.register import exp, transform
 
-The rig gives an independent metric check that does not use the reference at all: after alignment, the distance between the cam0 and cam1 centres of one instant should come out near the calibrated 77.17 mm. A scale error from the alignment, or a reconstruction that placed the cameras of one instant inconsistently, shows up there.
+rng = np.random.default_rng(4)
+X = rng.uniform([-4, -2, 5], [4, 2, 12], (20, 3))
+T = np.array(
+    [exp(np.r_[rng.normal(0, 0.05, 3), -0.6 * k, 0.1 * k, 0]) for k in range(4)]
+)
+cam, pt = np.repeat(np.arange(4), 20), np.tile(np.arange(20), 4)
+b = np.concatenate([unit(transform(P, X)) for P in T])
+_, U, V, W, _, _ = ba_blocks(T, X, cam, pt, b)
+n = 4 * 6 + 20 * 3
+H = np.zeros((n, n))
+for i in range(4):
+    H[6 * i : 6 * i + 6, 6 * i : 6 * i + 6] = U[i]
+for j in range(20):
+    a = 24 + 3 * j
+    H[a : a + 3, a : a + 3] = V[j]
+H[:24, 24:] = W.transpose(0, 2, 1, 3).reshape(24, 60)
+H[24:, :24] = H[:24, 24:].T
+print("smallest eigenvalues:", *(f"{v:.0e}" for v in np.linalg.eigvalsh(H)[:9]))
+```
+
+Seven eigenvalues are zero to rounding, and the eighth is not. There are seven directions in which the 84 unknowns can move without changing a single ray.
+
+## The seven directions {#seven}
+
+They are easy to name. Turn the whole scene, cameras included. Shift it. Enlarge it. In formulas, replace every point by $\mathbf X' = sQ\mathbf X+\mathbf a$ and every pose by $R' = RQ^\top$, $\mathbf t' = s\,\mathbf t-RQ^\top\mathbf a$. Then
+
+$$
+R'\mathbf X'+\mathbf t' = RQ^\top(sQ\mathbf X+\mathbf a)+s\,\mathbf t-RQ^\top\mathbf a = s\,(R\mathbf X+\mathbf t) .
+$$
+
+The point in the camera's frame is multiplied by $s$, and its direction does not change. Three numbers for $Q$, three for $\mathbf a$, one for $s$: seven, as counted. Neither matches, however many, nor a better algorithm can remove them. This is the *gauge freedom* of the problem [@triggs2000bundle, sec. 9]. The coordinates of a reconstruction from images are therefore a convention. The adjustment of Section 33.2 held the first pose, which settles six of the seven, and left the scale to the damping $\lambda$, which lets no direction drift that the data do not ask for.
+
+Which sensor would take the seventh away? Anything that measures metres between two things in the scene. In this rig that could be the 77 mm between two cameras of one instant. The [engineering page](01-building-the-reconstruction.qmd#ch33-eng-yourturn) tries it. An accelerometer removes the scale and also two of the rotations, because it feels which way is down ([Chapter 29](../29-lidar-inertial-odometry/index.qmd)).
+
+## Taking the gauge out {#alignment}
+
+To compare a reconstruction with a reference in metres, choose the seven numbers that bring the two as close as possible. Given positions $\mathbf p_k$ from the images and $\mathbf q_k$ from the reference at the same times, minimise
+
+$$
+\sum_k \bigl\lVert \mathbf q_k - (sR\,\mathbf p_k+\mathbf t)\bigr\rVert^2 .
+$$
+
+[Section 27.1](../27-point-cloud-registration/27-01-the-problem-and-its-cost-functions.qmd) solved this for $s = 1$. The best $\mathbf t$ maps one mean onto the other, so work with the centred $\mathbf p_k$ and $\mathbf q_k$. The best $R$ makes $\sum_k\mathbf q_k\cdot R\,\mathbf p_k$ as large as possible, and it comes from the SVD of the covariance $\Sigma = \frac1n\sum_k\mathbf q_k\mathbf p_k^\top = UDV^\top$ as $R = U\,S\,V^\top$, where $S = \operatorname{diag}(1,1,\pm1)$ rules out a mirror image. A factor $s > 0$ in front does not change which $R$ is best. What is new is one line. With $R$ fixed, the cost is a parabola in $s$,
+
+$$
+\frac1n\sum_k\lVert\mathbf q_k\rVert^2 \;-\; 2s\,\operatorname{tr}(DS) \;+\; s^2\,\frac1n\sum_k\lVert\mathbf p_k\rVert^2,
+$$
+
+because $\frac1n\sum_k\mathbf q_k\cdot R\,\mathbf p_k = \operatorname{tr}(R^\top\Sigma) = \operatorname{tr}(DS)$ at the best $R$. Its lowest point is at $s = \operatorname{tr}(DS)\,/\,\frac1n\sum_k\lVert\mathbf p_k\rVert^2$. This is the closed form of @umeyama1991least [eqs. 38 to 43].
+
+```{python}
+def similarity(P, Q, scale=True):
+    """s, R, t that bring s R p + t closest to q in the least-squares sense."""
+    p, q = P.mean(0), Q.mean(0)
+    U, d, Vt = np.linalg.svd((Q - q).T @ (P - p) / len(P))
+    D = np.array([1.0, 1.0, np.sign(np.linalg.det(U @ Vt))])
+    R = U * D @ Vt  # <1>
+    s = float(d @ D / np.mean(np.sum((P - p) ** 2, 1))) if scale else 1.0
+    return s, R, q - s * R @ p
+
+# by hand: a triangle, doubled, turned by 90 degrees about z and moved by (1, 0, 0)
+P = np.array([[0, 0, 0], [1, 0, 0], [0, 2, 0.0]])
+Q = np.array([[1, 0, 0], [1, 2, 0], [-3, 0, 0.0]])
+s, R, t = similarity(P, Q)
+print("scale", round(s, 12), " t", t.round(12), " R", R.round(12).tolist())
+```
+1. `U * D` multiplies the columns of `U` by the entries of `D`, the same as `U @ np.diag(D)`
+
+## What the fit hides {#hides}
+
+Whatever can be absorbed by the seven numbers will be, and the score will not mention it. The dataset ships the trajectory that its authors reconstructed from the same images with COLMAP. Score it, then spoil it in two ways.
+
+```{python}
+ts, T_ref = SP.tum(SP.seq_dir("kb04") / "processed/trajectory/gt-tum.txt")
+tc, T_col = SP.tum(SP.seq_dir("kb04") / "processed/trajectory/colmap-tum.txt")
+G = SP.interp(ts, T_ref, tc)[:, :3, 3]
+ok = np.isfinite(G[:, 0])
+C, G = T_col[ok, :3, 3], G[ok]
+
+def ate(C, G, scale):
+    s, R, t = similarity(C, G, scale)
+    return np.sqrt(np.mean(np.sum((s * C @ R.T + t - G) ** 2, 1))), s
+
+# -2 % at the start, +2 % at the end
+grow = 1 + 0.02 * np.linspace(-1, 1, len(C))[:, None]
+steps = np.diff(C, axis=0)
+bent = np.vstack([C[:1], C[0] + np.cumsum(steps * grow[1:], 0)])
+print("trajectory                        rigid fit   fit with scale")
+for name, A in (
+    ("as published", C),
+    ("2 % too small everywhere", 0.98 * C),
+    ("scale drifts from -2 % to +2 %", bent),
+):
+    (a, _), (c, s) = ate(A, G, False), ate(A, G, True)
+    print(f"{name:32s} {a:7.3f} m {c:9.3f} m  (s = {s:.4f})")
+```
+
+The first line reproduces the 0.07 m that the paper reports with a rigid fit [@tao2025oxford, Table 3]. The second shows what the scale hides: a map with every wall 2 % too close would get the same score as a correct one. That is fair for a camera that never claimed to know metres, as long as the report says which fit was used. An error in the scale that changes along the walk is not absorbed. It is the usual way in which a reconstruction from one camera goes wrong, because the scale is handed from image to image through the points.
+
+A last limit. If a reconstruction falls apart into two models with no image in common, each has its own seven numbers, and one fit cannot serve both. The lab therefore scores the largest model and counts the images outside it.

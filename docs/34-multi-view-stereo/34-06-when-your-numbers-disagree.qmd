@@ -3,6 +3,11 @@ title: "34.6 When your numbers disagree"
 subtitle: "Chapter 34 · Multi-view stereo"
 ---
 
+```{python}
+#| include: false
+exec(open("../_setup.py").read())
+```
+
 ## Two implementations disagree on a window with no texture {#constant-window}
 
 Check V2 compares the box-filter ZNCC of the lab with a direct computation, window by window, at 200 random pixels. On its first run the direct version printed a warning and returned NaN for one pixel: the drawn window was uniform, its variance zero, and ZNCC was 0/0. The box-filter version returned a finite number there, because it raises each window's variance to at least $10^{-8}$ before it divides. Neither is right; the score is undefined. The check now draws again wherever either window's sum of squares is below $10^{-6}$, with its tolerance unchanged, and it passes at $2.8 \times 10^{-5}$. In the sweep itself such windows still score whatever the guard gives, and a threshold of 0.5 on the score is what keeps them out of the depth map.
@@ -25,7 +30,61 @@ The lesson is to read the smoke run as a budget: multiply its counts by the size
 
 ## The sweep that more planes do not improve {#plane-spacing}
 
-On the hands-on page, a quarter-resolution sweep of one image had a median relative error of 4.3 % against the LiDAR with 64 planes and 3.3 % with 192. If the error came from the spacing of the planes, the median would be about a quarter of a step: 2.2 % and 0.7 %. The page did not find the larger source; resolution, refinement between planes and the choice of image all differ between the page and the lab, which reached 0.66 % on its smoke run.
+A sweep of one image at a quarter of its resolution missed the LiDAR by a median of a few percent. The first suspect is the spacing of the planes. If it were the cause, the error would be spread evenly over half a step to either side, its median would be a quarter of a step, and three times as many planes would divide it by three. The second suspect is the resolution: a match that is off by a third of a pixel is off by four times the angle when the pixels are four times as large. Each suspect predicts what its own cure would do. Try both cures, on two images.
+
+```{python}
+import numpy as np
+from recon3d import spires as SP
+from recon3d.stereo import (
+    benchmark_views,
+    load_view,
+    metric_poses,
+    pick,
+    plane_depths,
+    project,
+    sweep,
+)
+
+views = benchmark_views("runs/nvs/nvs_keble_04")
+ts, T_ref = SP.tum(SP.seq_dir("kb04") / "processed/trajectory/gt-tum.txt")
+poses, _, _ = metric_poses(views, ts, T_ref)
+centres = -np.einsum("nji,nj->ni", poses[:, :3, :3], poses[:, :3, 3])
+sweeps = SP.Sweeps("kb04")
+
+def errors(i, factor, planes):
+    """Median relative error against the LiDAR: best plane, and with the parabola."""
+    away = np.linalg.norm(centres - centres[i], axis=1)
+    same_way = poses[:, 2, :3] @ poses[i, 2, :3] > np.cos(np.radians(30))
+    near = np.flatnonzero((away > 0.3) & (away < 3) & same_way)
+    near = near[np.argsort(away[near])][:4]
+    ref, K = load_view(views[i], factor)
+    back = np.linalg.inv(poses[i])
+    sources = [(*load_view(views[j], factor), poses[j] @ back) for j in near]
+    zs = plane_depths(planes)
+    volume = sweep(ref, K, sources, zs)
+    fine, score = pick(zs, volume)
+    best = np.where(score >= 0.5, zs[volume.argmax(0)], np.nan)
+    s = int(np.argmin(np.abs(sweeps.t - views[i]["t"])))
+    L = SP.deskew(sweeps[s], ts, T_ref)["p"]
+    uv, z = project(K, L[np.isfinite(L).all(1)] @ poses[i][:3, :3].T + poses[i][:3, 3])
+    ok = (
+        np.isfinite(z)
+        & (uv > -0.5).all(1)
+        & (uv < np.array(ref.shape[::-1]) - 0.5).all(1)
+    )
+    c, r = np.round(uv[ok]).astype(int).T
+    e = [np.nanmedian(np.abs(d[r, c] / z[ok] - 1)) for d in (best, fine)]
+    step = np.median(z[ok]) * (1 / zs[0] - 1 / zs[1])
+    return *e, step / 4
+
+print("image  size  planes   best plane   with parabola   if spacing were all")
+for i in (300, 100):
+    for factor, planes in ((4, 64), (4, 192), (2, 192)):
+        a, b, q = errors(i, factor, planes)
+        print(f"{i:5d}   1/{factor} {planes:7d} {a:11.1%} {b:14.1%} {q:18.1%}")
+```
+
+Look at the column of the best plane first. On image 100 with 64 planes the error is what the spacing predicts, 5.2 %, because the LiDAR's returns are further away there and the steps are coarser. On image 300 it is twice the prediction, so spacing is not all. The parabola then removes most of what the spacing did: with it, three times as many planes gain 0.5 and 0.7 percentage points. Halving the pixels gains more on both images, from 2.8 to 1.5 % and from 1.7 to 1.0 %, nearly the factor of two that the second suspect promised. Resolution was the larger cause. The lab, at the full resolution, comes to a median of 0.66 % on the twelve images of its smoke run, which are other images than these two.
 
 ## Higher recall than the published method, lower precision {#vs-openmvs}
 

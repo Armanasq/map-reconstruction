@@ -3,16 +3,354 @@ title: "34.1 Plane sweeping and PatchMatch stereo"
 subtitle: "Chapter 34 · Multi-view stereo"
 ---
 
-Structure from motion leaves a few points per image, wherever a feature was matched. Multi-view stereo estimates a depth for every pixel of a reference image, given its pose and the poses of a few neighbouring source images. For each pixel and each candidate depth, the pixel's ray is followed to that depth, the 3D point is projected into each source image, and the patches around the reference pixel and its projections are compared. The depth whose patches agree best is kept.
+```{python}
+#| include: false
+exec(open("../_setup.py").read())
+```
 
-Plane sweeping [@collins1996space] organises the search by depth. It places a set of planes parallel to the reference image, here 192 of them spaced evenly in inverse depth between 1 and 100 m, so that steps are fine near the camera and coarse far away. For each plane every source image is warped into the reference view, a homography for a pinhole camera [@szeliski2022computer, sec. 12.1.2], and a score is computed for every pixel at once. On a GPU that is one `grid_sample` of PyTorch [@paszke2019pytorch] per source image and plane; @gallup2007real ran a multi-view plane sweep in real time on graphics hardware.
+Structure from motion leaves a point wherever a feature was matched, and nothing in between. Between the features the wall is still in the picture. Can every pixel have a depth?
 
-The score of this lab is the zero-mean normalised cross-correlation over a 7 × 7 window [@szeliski2022computer, eq. 9.11],
+The poses are known now, and that changes the search. A pixel of one image can only appear on its epipolar curve in another ([Section 32.2](../32-multi-view-geometry/32-02-epipolar-geometry-and-the-essential-matrix.qmd#walk)), and its place on the curve is its depth. So walk along the curve and compare at each step what is there with what was here.
+
+```{python}
+import numpy as np
+import matplotlib.pyplot as plt
+from scipy.ndimage import map_coordinates, uniform_filter
+from recon3d import spires as SP
+from recon3d.stereo import benchmark_views, load_view, metric_poses, project  # <1>
+
+views = benchmark_views("runs/nvs/nvs_keble_04")
+ts, T_ref = SP.tum(SP.seq_dir("kb04") / "processed/trajectory/gt-tum.txt")
+poses, scale, rms = metric_poses(views, ts, T_ref)
+print(f"{len(views):,} images; centres {100 * rms:.1f} cm RMS from the reference")
+
+i = 300
+centres = -np.einsum("nji,nj->ni", poses[:, :3, :3], poses[:, :3, 3])
+away = np.linalg.norm(centres - centres[i], axis=1)
+same_way = poses[:, 2, :3] @ poses[i, 2, :3] > np.cos(np.radians(30))  # <2>
+near = np.flatnonzero((away > 0.3) & (away < 3) & same_way)
+near = near[np.argsort(away[near])][:4]
+ref, K = load_view(views[i], 4)  # <3>
+back = np.linalg.inv(poses[i])
+sources = [(*load_view(views[j], 4), poses[j] @ back) for j in near]
+print("neighbours", near.tolist(), "at", away[near].round(2).tolist(), "m")
+print(f"image {ref.shape[1]} x {ref.shape[0]} px, focal length {K[0, 0]:.1f} px")
+```
+1. The undistorted images of the dataset's novel-view benchmark [@tao2025oxford], and their COLMAP poses [@schonberger2016structure] brought to metres. The [build page](00-hands-on.qmd#ch34-step-poses) writes these readers
+2. The third row of a camera-from-world rotation is the optical axis in the world. Images that look elsewhere share no surface with this one
+3. Reduced to a quarter, so that everything on this page runs in seconds without a graphics card
+
+These images are pinhole images, cut out of the fisheye views. The price was a smaller field of view. The gain is that a window of pixels keeps its shape, more or less, when it moves.
+
+## What to compare {#zncc}
+
+A single pixel has one number, and thousands of pixels in the other image have the same. Compare small windows, here 7 by 7. The obvious measure is the sum of squared differences. It fails on real cameras, because each image has its own exposure: the same wall is 20 % brighter in one of them.
+
+A change of exposure multiplies the brightness, and stray light adds to it. Take both out of each window before comparing. Subtract the window's mean, divide by the length of what is left, and multiply the two windows pixel by pixel:
 
 $$
-\text{ZNCC}(a, b) = \frac{\sum (a - \bar a)(b - \bar b)}{\sqrt{\sum (a - \bar a)^2 \sum (b - \bar b)^2}},
+\text{ZNCC}(a, b) = \frac{\sum (a - \bar a)(b - \bar b)}{\sqrt{\sum (a - \bar a)^2 \sum (b - \bar b)^2}} .
 $$ {#eq-zncc}
 
-which ignores a change of gain and offset between the two images, so exposure differences between cameras do not matter. It lies in $[-1, 1]$ and is undefined on a window of constant brightness. With four sources the lab averages the best two scores, so a point hidden in one or two source images still scores well.
+It is the correlation coefficient of the 49 pairs of numbers [@szeliski2022computer, eq. 9.11]: 1 for windows that differ only in brightness and contrast, 0 for unrelated ones. There is one case where it says nothing. A window of uniform brightness has nothing left after subtracting the mean, and the fraction is 0/0. In practice it is worse than undefined: what is left is the noise of the sensor, stretched to full length, and noise correlates with something somewhere.
 
-The fronto-parallel assumption is the weakness of the plain sweep: a window on a wall seen at a slant covers a range of depths, and the warped source patch is sheared. PatchMatch stereo [@bleyer2011patchmatch, sec. 2.2] instead gives every pixel its own plane, a depth and a normal, starts them at random, and lets good planes spread to neighbouring pixels while refining them with random perturbations. COLMAP's dense stereo adds joint view selection and photometric and geometric priors [@schonberger2016pixelwise]. The lab does not run it, because the COLMAP build on the course machine has no CUDA, which its dense reconstruction requires [@colmap-docs, FAQ]. The published OpenMVS result of the dataset paper [@tao2025oxford, Table 4] stands in as the reference, since OpenMVS computes its depth maps with a PatchMatch algorithm too [@openmvs].
+```{python}
+def zncc(a, b, window=7, least_std=0.002):
+    """Correlation of the windows around every pixel of a and b, blind to brightness and
+    contrast. Windows with less contrast than least_std (images run from 0 to 1) score 0.
+    """
+    mean = lambda x: uniform_filter(x, window)  # <1>
+    ma, mb = mean(a), mean(b)
+    va, vb = mean(a * a) - ma**2, mean(b * b) - mb**2  # <2>
+    flat = (va < least_std**2) | (vb < least_std**2)
+    return np.where(
+        flat, 0, (mean(a * b) - ma * mb) / np.sqrt(np.where(flat, 1, va * vb))
+    )
+
+other = 0.8 * ref + 0.1
+print(f"darker and paler copy: {zncc(ref, other)[60, 120]:.6f}")
+noisy = ref + np.random.default_rng(0).normal(0, 0.03, ref.shape)
+w = np.s_[57:64, 117:124]
+print(
+    f"noisy copy: {zncc(ref, noisy)[60, 120]:.6f}, by np.corrcoef"
+    f" {np.corrcoef(ref[w].ravel(), noisy[w].ravel())[0, 1]:.6f}"
+)
+```
+1. The mean over the window around every pixel at once
+2. Variance as mean of the square minus square of the mean
+
+## Which depths to try {#planes}
+
+Steps of equal length in depth would be a waste. For two cameras side by side a baseline $B$ apart, a point at depth $z$ appears $fB/z$ pixels further to one side in the second image. It is this shift that the image can resolve, to about a pixel, and it is proportional to $1/z$. So take equal steps in $1/z$: fine near the camera, coarse far away, and each step moves the match by the same number of pixels.
+
+All pixels can take a step together. The points at depth $z$ of all reference pixels form a plane parallel to the image, and a plane is carried from one pinhole image to another by a 3 by 3 matrix. To find it, note that a point on the plane satisfies $\mathbf n^\top\mathbf X/z = 1$ with $\mathbf n = (0, 0, 1)^\top$. Multiply the translation by this 1:
+
+$$
+\begin{aligned}
+R\mathbf X+\mathbf t &= R\mathbf X+\mathbf t\,\frac{\mathbf n^\top\mathbf X}{z} = \Bigl(R+\frac{\mathbf t\,\mathbf n^\top}{z}\Bigr)\mathbf X, \\
+H_z &= K_s\Bigl(R+\frac{\mathbf t\,\mathbf n^\top}{z}\Bigr)K^{-1} .
+\end{aligned}
+$$ {#eq-homography}
+
+$H_z$ takes a reference pixel to the source pixel where it would be seen if its depth were $z$ [@szeliski2022computer, sec. 12.1.2]. Only the third column of $R$ changes from plane to plane.
+
+```{python}
+def plane_depths(n, near=1.0, far=100.0):
+    """n depths from near to far in equal steps of 1/z, which are equal steps in pixels."""
+    return 1 / np.linspace(1 / near, 1 / far, n)
+
+def plane_homography(K_ref, K_src, T_src_ref, z):
+    """3 x 3 map from reference pixels to source pixels for points at depth z."""
+    M = T_src_ref[:3, :3].copy()
+    M[:, 2] += T_src_ref[:3, 3] / z
+    return K_src @ M @ np.linalg.inv(K_ref)
+
+def warp(src, H, shape):
+    """The source image read where H sends each pixel of an image of this shape; NaN
+    outside the source or behind its camera."""
+    v, u = np.mgrid[0 : shape[0], 0 : shape[1]]
+    x, y, w = np.einsum(
+        "ij,jhw->ihw", H, np.stack([u, v, np.ones_like(u)]).astype(float)
+    )
+    ahead = w > 1e-9
+    w = np.where(ahead, w, 1)
+    out = map_coordinates(
+        src, [y / w, x / w], order=1, mode="constant", cval=np.nan
+    )  # <1>
+    return np.where(ahead, out, np.nan)
+
+# by hand: 4 m deep, second camera 1 m to the right: 100 x 1 / 4 = 25 px to the left
+square = np.array([[100.0, 0, 50], [0, 100, 40], [0, 0, 1]])
+right = np.eye(4)
+right[0, 3] = -1.0
+q = plane_homography(square, square, right, 4.0) @ [60, 40, 1]
+print("pixel (60, 40) goes to", (q[:2] / q[2]).tolist())
+```
+1. SciPy wants rows before columns, $v$ before $u$. `order=1` interpolates linearly between the four nearest pixels
+
+Sweeping the plane through space gives the method its name [@collins1996space]. On a graphics card the warp is one instruction of the texture unit, and @gallup2007real swept several cameras in real time that way.
+
+## The sweep {#sweep}
+
+```{python}
+def sweep(ref, K_ref, sources, zs, window=7, best=2, compare=zncc):
+    """Score (planes, h, w) of every depth at every pixel: the mean of the `best` highest
+    scores over the sources, which are triples (image, K, T_src_ref). A window that leaves
+    a source scores -1 there."""
+    volume = np.empty((len(zs), *ref.shape), np.float32)
+    for k, z in enumerate(zs):
+        scores = []
+        for src, K, T in sources:
+            view = warp(src, plane_homography(K_ref, K, T, z), ref.shape)
+            seen = np.isfinite(view)
+            whole = uniform_filter(seen.astype(float), window) > 0.999
+            s = compare(ref, np.where(seen, view, 0), window)
+            scores.append(np.where(whole, s, -1))
+        volume[k] = np.sort(scores, axis=0)[-best:].mean(0)  # <1>
+    return volume
+
+zs = plane_depths(128)
+volume = sweep(ref, K, sources, zs)
+print("volume", volume.shape)
+```
+1. The mean of the best two of four. A bush that hides the wall from one or two of the neighbours then does no harm
+
+Every pixel now has 128 scores. Before taking the best, look at some of them, next to the depth that the LiDAR measured at the same moment.
+
+```{python}
+sweeps = SP.Sweeps("kb04")
+s = int(np.argmin(np.abs(sweeps.t - views[i]["t"])))
+L = SP.deskew(sweeps[s], ts, T_ref)["p"]
+uvL, zL = project(K, L[np.isfinite(L).all(1)] @ poses[i][:3, :3].T + poses[i][:3, 3])
+ok = np.isfinite(zL)
+uvL, zL = uvL[ok], zL[ok]
+marks = [  # name, column, row
+    ("near wall", 225, 88),
+    ("far building", 100, 55),
+    ("path", 140, 110),
+    ("lawn", 60, 90),
+    ("sky", 60, 15),
+]
+
+def lidar_at(u, v):
+    """Depth of the LiDAR's returns within 1.5 px, or None."""
+    d = np.hypot(*(uvL - [u, v]).T)
+    return round(float(np.median(zL[d < 1.5])), 2) if (d < 1.5).sum() else None
+
+print({name: lidar_at(u, v) for name, u, v in marks})
+```
+
+Choose a pixel. The horizontal axis is even in $1/z$, as the sweep was.
+
+```{python}
+#| echo: false
+#| output: asis
+import base64, io, json
+from IPython.display import HTML, display
+from PIL import Image
+
+big = np.asarray(Image.open(views[i]["path"]).convert("L").resize((750, 402)))
+f = io.BytesIO()
+Image.fromarray(big).save(f, "JPEG", quality=65)
+data = dict(
+    w=750,
+    h=402,
+    z=zs.round(3).tolist(),
+    img="data:image/jpeg;base64," + base64.b64encode(f.getvalue()).decode(),
+    p=[
+        dict(
+            name=name,
+            uv=[3 * u + 1, 3 * v + 1],
+            lidar=lidar_at(u, v),
+            s=volume[:, v, u].round(3).tolist(),
+        )
+        for name, u, v in marks
+    ],
+)
+display(
+    HTML(
+        '<div class="viz-zncc"><script type="application/json">'
+        + json.dumps(data, separators=(",", ":"))
+        + "</script><noscript>This figure needs JavaScript. The next figure shows the"
+        " same curves.</noscript></div>"
+    )
+)
+```
+
+```{=html}
+<script src="../assets/viz/zncc.js" defer></script>
+```
+
+```{python}
+#| label: fig-ch34-curves
+#| fig-cap: "Score against depth for the pixels of the figure above. The dotted line is the depth of the LiDAR where it has a return."
+#| fig-alt: "Five small plots. The far building and the lawn have one clear peak on the dotted line. The near wall has a broad plateau beside it with a second hill behind. The path has a low peak on the line and a long shelf of scores nearly as high. The sky is a flat line at zero."
+fig, ax = plt.subplots(1, len(marks), figsize=(10, 2.2), sharey=True)
+for a, (name, u, v) in zip(ax, marks):
+    a.plot(1 / zs, volume[:, v, u], lw=1.2)
+    d = lidar_at(u, v)
+    if d:
+        a.axvline(1 / d, c="k", ls=":", lw=1)
+    a.set(xlim=(0.7, 0), xticks=[0.5, 0.2, 0.1, 0.02], ylim=(-1, 1.05))
+    a.set_xticklabels(["2", "5", "10", "50"])
+    a.set_title(name, fontsize=8)
+ax[0].set_ylabel("score")
+fig.supxlabel("depth (m)", fontsize=9)
+fig.tight_layout()
+plt.show()
+```
+
+Each curve is a lesson.
+
+The far building is the case that everybody draws: one sharp peak, at the depth of the LiDAR. Its windows and string courses look like nothing else along the curve.
+
+The near wall has a broad top and a second hill at twice the distance. The courses of the wall repeat, and a window laid one course further up fits nearly as well. The top is broad because the wall stands at a slant and one depth cannot fit the whole window.
+
+The path has its best score at the right place, 0.8, and then a shelf of 0.7 all the way to the horizon. Asphalt is a grey surface with little structure, and the smooth change of light across the window correlates with any other smooth change of light. If the shelf were a little higher, the depth would be 50 m instead of 2.4, and nothing in the winning score would tell.
+
+The sky has no contrast at all, and `zncc` refuses it. Without that refusal the sky would have a depth at every pixel, taken from the noise.
+
+## Taking the peak {#peak}
+
+The best plane is only the nearest of 128. Between the planes the score follows a smooth curve, and near its top any smooth curve looks like a parabola. Through the best score $s_0$ and its neighbours $s_-$ and $s_+$, one step of $1/z$ away on either side, goes exactly one parabola, and its top lies
+
+$$
+\delta = \frac{s_--s_+}{2\,(s_--2s_0+s_+)}
+$$
+
+steps from the middle [@szeliski2022computer, sec. 12.4.1]. When the best plane is a peak, $\lvert\delta\rvert$ is at most one half.
+
+```{python}
+def pick(zs, volume, least=0.5):
+    """Depth and score of the best plane, moved between planes by a parabola through its
+    two neighbours in 1/z. NaN where the best score is below `least`."""
+    k = volume.argmax(0)
+    inside = np.clip(k, 1, len(zs) - 2)
+    at = lambda i: np.take_along_axis(volume, i[None], 0)[0].astype(float)  # <1>
+    a, s, c = at(inside - 1), at(inside), at(inside + 1)
+    bend = a - 2 * s + c
+    peak = (k == inside) & (bend < 0)  # <2>
+    step = np.where(peak, (a - c) / (2 * np.where(peak, bend, 1)), 0)
+    inv = 1 / zs[k] + step * (1 / zs[1] - 1 / zs[0])
+    score = volume.max(0)
+    return np.where(score >= least, 1 / inv, np.nan), score
+
+depth, score = pick(zs, volume)
+h, w = ref.shape
+inside = (uvL > -0.5).all(1) & (uvL[:, 0] < w - 0.5) & (uvL[:, 1] < h - 0.5)
+c, r = np.round(uvL[inside]).astype(int).T
+z = zL[inside]
+
+def off(depth):
+    """Relative error at the LiDAR's pixels, where there is a depth."""
+    e = depth[r, c] / z - 1
+    return e[np.isfinite(e)]
+
+plain = np.where(score >= 0.5, zs[volume.argmax(0)], np.nan)
+print(f"{np.isfinite(depth).mean():.0%} of the pixels have a depth")
+for name, d in (("best plane", plain), ("with the parabola", depth)):
+    e = np.abs(off(d))
+    print(
+        f"{name:18s} off the LiDAR by {np.median(e):.1%} (median), 90 % within"
+        f" {np.quantile(e, 0.9):.0%}"
+    )
+```
+1. One plane per pixel, chosen by the index image `i`
+2. At the first and last plane there is no second neighbour, and no parabola
+
+```{python}
+#| label: fig-ch34-sweep-small
+#| fig-cap: "The reference image, its depth where the best score is at least 0.5, and the best score itself."
+#| fig-alt: "Three panels: a grey image of the quad, a depth map in colour with smooth walls and speckled lawn, and a score image that is bright on textured walls and dark in the sky."
+fig, ax = plt.subplots(1, 3, figsize=(10, 2.1))
+ax[0].imshow(ref, cmap="gray")
+ax[1].imshow(depth, vmin=2, vmax=30, norm="log", cmap="viridis")
+ax[2].imshow(score, vmin=0, vmax=1, cmap="magma")
+for a, name in zip(ax, ("image", "depth, 2 to 30 m", "score, 0 to 1")):
+    a.set_title(name, fontsize=9)
+    a.axis("off")
+plt.show()
+```
+
+The facades come out as surfaces, the roof line is sharp, and the ground rises towards the horizon as it should. On the asphalt and the near lawn there are holes, and next to them specks of far depth: pixels whose shelf won. The median error is that of the good pixels. One in ten is off by more than a fifth, and Section 34.2 is about those.
+
+## How the error grows with depth {#error}
+
+Let the match be off by $\epsilon$ pixels. From $u = fB/z$ follows $du = -\frac{fB}{z^2}\,dz$, so
+
+$$
+\sigma_z = \frac{z^2}{f\,B}\,\epsilon .
+$$ {#eq-ch34-depth}
+
+It is the formula of [Section 32.3](../32-multi-view-geometry/32-03-triangulation-and-its-uncertainty.qmd#how-large) for a pinhole and a baseline across the view: twice as far, four times the error; half the baseline, twice the error. The formula has two inputs that we can change, so test both. Sweep the same image once with neighbours close by and once with neighbours further away, and sort the errors by depth.
+
+```{python}
+def sources_between(lo, hi):
+    k = np.flatnonzero((away > lo) & (away < hi) & same_way)
+    k = k[np.argsort(away[k])][:4]
+    return [(*load_view(views[j], 4), poses[j] @ back) for j in k], away[k].mean()
+
+print("mean distance        median error at depth")
+print("of the neighbours   2-5 m   5-10 m  10-20 m  20-40 m")
+for lo, hi in ((0.3, 1.8), (2, 3.2), (4, 6)):
+    near_by, B = sources_between(lo, hi)
+    d, _ = pick(zs, sweep(ref, K, near_by, zs))
+    e = np.abs(d[r, c] / z - 1)
+    cells = []
+    for a, b in ((2, 5), (5, 10), (10, 20), (20, 40)):
+        k = np.isfinite(e) & (z > a) & (z <= b)
+        cells.append(f"{np.median(e[k]):7.1%}" if k.sum() > 30 else "      -")
+    print(f"{B:10.1f} m        " + "  ".join(cells))
+```
+
+The baseline does what the formula says, and what it leaves out. From 10 m on, longer baselines give smaller errors, though not by the full ratio. Up close they do harm. A wall at 3 m looks different from a place 2 m further on, much of it is out of the picture, and a window that cannot be recognised has no use for a sharper angle. With neighbours 2.5 m away the median of the nearest band is not an error but a different answer.
+
+The distance does not do what the formula says. It predicts a relative error that grows in proportion to $z$, and from 2 to 40 m that would be a factor of ten. The table shows nothing of the kind. The bands do not hold the same surfaces. The near one is asphalt and a slanted wall, the far one a richly decorated facade that faces the camera. The formula speaks of a match that is off by the same $\epsilon$ everywhere, and these matches are not. We have not separated the two effects here. A fair test would look at one facade from many distances.
+
+The practical rule survives: near things want short baselines and far things long ones, so the best neighbours depend on the depth that one is looking for.
+
+## Planes that lean {#patchmatch}
+
+The sweep assumes that a window lies at one depth. A path seen at a grazing angle does not. Within seven pixels its depth may change by a metre, and the warped window is sheared against the true one, so even the best plane scores badly. PatchMatch stereo [@bleyer2011patchmatch, sec. 2.2] gives each pixel a plane of its own, with a depth and a direction. That is too many possibilities to try them all. It starts from random planes, and since neighbours usually lie on the same surface, a pixel tries the planes of its neighbours and keeps the best, with small random changes. One lucky guess spreads over a whole wall. COLMAP's dense stereo adds the choice of the source images for each pixel, and compares depth maps with each other while it runs [@schonberger2016pixelwise].
+
+The lab does not run it, because COLMAP's version needs CUDA [@colmap-docs, FAQ] and the build on the course machine has none. The published result of OpenMVS on this sequence [@tao2025oxford, Table 4] stands in for it. OpenMVS computes its depth maps with a PatchMatch algorithm too [@openmvs].

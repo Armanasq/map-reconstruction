@@ -3,24 +3,276 @@ title: "32.2 Epipolar geometry, and the essential and fundamental matrices"
 subtitle: "Chapter 32 · Multi-view geometry"
 ---
 
-Two cameras see the same point $\mathbf X$. Write the second camera's frame as $\mathbf x_2 = R\,\mathbf x_1 + \mathbf t$. The ray $\mathbf b_1$ from the first centre, the ray $\mathbf b_2$ from the second and the baseline $\mathbf t$ lie in one plane, the *epipolar plane*, so their triple product vanishes [@longuethiggins1981computer; @hartley2004multiple, sec. 9.6]:
+```{python}
+#| include: false
+exec(open("../_setup.py").read())
+```
+
+A feature in one image is a ray. It could be an ornament 5 m away or a chimney at 50. A second image, taken from somewhere else, sees that ray from the side. This section takes two images of the walk, half a second apart, and asks what the second one can say about a feature of the first.
+
+```{python}
+import numpy as np
+import matplotlib.pyplot as plt
+from recon3d import spires as SP
+from recon3d.multiview import CAMS, Images, camera_pose, sift, match  # <1>
+from recon3d.register import transform
+
+cam, img = CAMS[0], Images("kb04")
+ts, T_ref = SP.tum(SP.seq_dir("kb04") / "processed/trajectory/gt-tum.txt")
+t = img.t[0][0] + 20
+i1, i2 = img.nearest(0, t), img.nearest(0, t + 0.5)
+g1, g2 = img.gray(0, i1), img.gray(0, i2)
+P1, P2 = (camera_pose(0, img.t[0][i], ts, T_ref) for i in (i1, i2))  # <2>
+T21 = P2 @ np.linalg.inv(P1)  # <3>
+uv1, d1 = sift(g1)
+uv2, d2 = sift(g2)
+pairs = match(d1, d2)
+uv1, uv2 = uv1[pairs[:, 0]], uv2[pairs[:, 1]]
+b1, b2 = cam.unproject(uv1), cam.unproject(uv2)
+print(f"{len(pairs):,} matches; the camera moved {np.linalg.norm(T21[:3, 3]):.2f} m")
+```
+1. The file you will have written by the end of the chapter. Reading images and camera poses is plumbing and is spelled out on the [build page](00-hands-on.qmd#ch32-step-data). `sift` finds features and `match` pairs them. Section 32.5 writes the matcher; until then, take the pairs as given
+2. World to camera, from the reference trajectory and the calibration of the rig. The chapter uses them to look at the truth, not to estimate it
+3. First camera to second camera: back to the world, then into the second. $\mathbf x_2 = R\,\mathbf x_1 + \mathbf t$
+
+## Walk along the ray {#walk}
+
+Put a point on the ray of a feature, 0.6 m from the camera. Where would the second camera see it? Then at 1 m, 2 m and so on, to 200 m.
+
+```{python}
+#| label: fig-ch32-curves
+#| fig-cap: "Eight features of image 1 (left) and, in image 2 (right), every place where each of them could appear if its distance ran from 0.6 to 200 m. The rings are the matches that the descriptors chose. They know nothing of the curves and lie on them."
+#| fig-alt: "Two fisheye photographs of a college quad. In the right one eight coloured curves run outwards, away from a point on the path ahead, and each passes through the ring of its own feature."
+depths = 1 / np.linspace(1 / 0.6, 1 / 200, 300)
+
+def seen_from_2(b):
+    X = depths[:, None] * b  # the points on the ray, camera 1's frame
+    Y = transform(T21, X)  # the same points in camera 2's frame
+    uv = cam.project(Y)
+    uv[Y[:, 2] < 0] = np.nan  # behind the image plane of camera 2
+    return uv
+
+show = [1031, 1760, 3074, 545, 214, 885, 4252, 4478]
+fig, ax = plt.subplots(1, 2, figsize=(10, 3.9))
+for a, g in zip(ax, (g1, g2)):
+    a.imshow(g, cmap="gray")
+    a.set(xlim=(0, 1440), ylim=(1080, 0))
+    a.axis("off")
+for k, c in zip(show, plt.cm.Set2(range(8))):
+    ax[0].plot(*uv1[k], "o", c=c, ms=6)
+    ax[1].plot(*seen_from_2(b1[k]).T, c=c, lw=1.6)
+    ax[1].plot(*uv2[k], "o", c=c, ms=9, mfc="none", mew=1.8)
+fig.tight_layout()
+plt.show()
+```
+
+The second image leaves the feature one freedom, a curve. Its place on the curve is its distance. Follow the curves inwards: they all point at one place on the path ahead. It is the *epipole*, the direction in which the camera moved. A point straight ahead has no curve at all. It stays where it is, whatever its distance.
+
+Try it on single features. Slide the assumed depth until the dot meets the ring, and compare with the LiDAR, which the images never saw. The two agree roughly and not better. Section 32.3 finds out why.
+
+```{python}
+#| echo: false
+#| output: asis
+import base64, io, json
+from IPython.display import HTML, display
+from PIL import Image
+from scipy.spatial import cKDTree
+
+sw = SP.Sweeps("kb04")
+near = int(np.argmin(np.abs(sw.t - img.t[0][i1])))
+L = SP.deskew(sw[near], ts, T_ref)["p"]
+L = transform(P1, L[np.isfinite(L).all(1)])
+L = L[L[:, 2] > 0.2]
+gap, j = cKDTree(cam.project(L)).query(uv1)
+rng_l = np.linalg.norm(L, axis=1)
+
+def jpeg(g):
+    f = io.BytesIO()
+    Image.fromarray(g).resize((720, 540)).save(f, "JPEG", quality=62)
+    return "data:image/jpeg;base64," + base64.b64encode(f.getvalue()).decode()
+
+grid = 1 / np.linspace(1 / 0.8, 1 / 120, 120)
+rows = []
+for k in [545, 3074, 885, 4252, 214, 1031]:
+    Y = transform(T21, grid[:, None] * b1[k])
+    q = cam.project(Y)
+    ok = (Y[:, 2] > 0) & (q >= -40).all(1) & (q[:, 0] < 1480) & (q[:, 1] < 1120)
+    rows.append(
+        dict(
+            p=(uv1[k] / 2).round(1).tolist(),
+            q=(uv2[k] / 2).round(1).tolist(),
+            c=[(x / 2).round(1).tolist() if o else None for x, o in zip(q, ok)],
+            lidar=round(float(rng_l[j[k]]), 2) if gap[k] < 3 else None,
+        )
+    )
+data = dict(w=720, h=540, s=2, a=jpeg(g1), b=jpeg(g2), z=grid.round(3).tolist(), f=rows)
+display(
+    HTML(
+        '<div class="viz-epipolar"><script type="application/json">'
+        + json.dumps(data, separators=(",", ":"))
+        + "</script><noscript>This figure needs JavaScript. The figure above shows"
+        " the same curves for eight features.</noscript></div>"
+    )
+)
+```
+
+```{=html}
+<script src="../assets/viz/epipolar.js" defer></script>
+```
+
+The images are from the Oxford Spires dataset [@tao2025oxford], reduced here and shared under its licence, CC BY-NC-SA 4.0.
+
+## The plane behind the curve {#the-plane}
+
+The curve is a line seen by a fisheye (Section 32.1): the ray of camera 1, seen by camera 2. A line fills a plane with the centre of the camera that looks at it. That plane contains both centres and the point, so it is the same plane from both sides, the *epipolar plane*.
+
+Write "in the plane" as an equation, in camera 2's frame. The plane contains the baseline $\mathbf t$, which leads from camera 2 to camera 1, and the direction of the first ray, which camera 2 knows as $R\,\mathbf b_1$. Its normal is $\mathbf n = \mathbf t\times R\,\mathbf b_1$. The second ray must be perpendicular to it:
 
 $$
-\mathbf b_2^\top E\, \mathbf b_1 = 0, \qquad E = [\mathbf t]_\times R .
+\mathbf b_2^\top(\mathbf t\times R\,\mathbf b_1) = \mathbf b_2^\top\,[\mathbf t]_\times R\;\mathbf b_1 = \mathbf b_2^\top E\,\mathbf b_1 = 0, \qquad E = [\mathbf t]_\times R .
 $$ {#eq-essential}
 
-$E$ is the essential matrix. It has five degrees of freedom, three for $R$ and two for the direction of $\mathbf t$, because @eq-essential does not change when $\mathbf t$ is scaled: two images alone never give the length of the baseline. Its singular values are $(s, s, 0)$, and a matrix with that structure factors into a rotation and a translation direction in exactly four ways [@hartley2004multiple, results 9.17 and 9.19]. Only one of them puts the triangulated points in front of both cameras (section 9.6.3 there).
+$[\mathbf t]_\times$ is the matrix that does the cross product with $\mathbf t$. $E$ is the *essential matrix* [@longuethiggins1981computer; @hartley2004multiple, sec. 9.6]. Look at what the equation lacks. There is no point $\mathbf X$ in it and no depth. It relates two measurements directly, so matches can judge a motion before a single point has been reconstructed.
 
-When the cameras are pinholes with calibrations $K_1, K_2$, writing @eq-essential for pixels instead of rays gives the *fundamental matrix* $F = K_2^{-\top} E K_1^{-1}$, which relates uncalibrated pixel coordinates and has seven degrees of freedom [@hartley2004multiple, sec. 9.2.4]. On the fisheyes of this dataset no $K$ turns pixels into rays linearly, so this course uses $E$ on bearings throughout. The epipolar "line" of a pixel is then a curve in the other image: a great circle on the sphere of directions, projected through the fisheye model.
+A real match misses the plane by a little, and $\mathbf b_2^\top E\,\mathbf b_1$ is not the amount: it changes when $E$ is scaled. Divide by the length of the normal $E\,\mathbf b_1$ and it becomes the sine of the angle between ray and plane. $E^\top\mathbf b_2$ is the normal as seen from camera 1, so each match has two such angles. We take their mean.
 
-## The eight-point algorithm {#the-eight-point-algorithm}
+```{python}
+def skew(v):
+    """[v]x of one vector (3,) or of every row (n, 3): skew(v) @ w equals cross(v, w)."""
+    x, y, z = np.moveaxis(np.asarray(v, float), -1, 0)
+    o = np.zeros_like(x)
+    rows = np.stack([o, -z, y, z, o, -x, -y, x, o], -1)
+    return rows.reshape(*x.shape, 3, 3)
 
-@eq-essential is linear in the nine entries of $E$. Each correspondence gives one row $(\mathbf b_2 \otimes \mathbf b_1)^\top \operatorname{vec}(E) = 0$. Eight rows determine $E$ up to scale; with more, the least-squares solution is the right singular vector of the stacked rows with the smallest singular value. That matrix does not have two equal singular values in general, so the last step replaces them by $(1, 1, 0)$. @hartley1997defense showed that the method becomes comparable with the best iterative ones once the coordinates are normalised, which brings their entries to about the same size. Those of unit bearings already are. The five-point solver of @nister2004efficient needs the minimum number of points, which matters for RANSAC (Section 32.5), and is the one COLMAP runs [@colmap-docs, `essential_matrix.h`].
+def essential(T):
+    """E of a pair with x2 = R x1 + t, so that b2^T E b1 = 0 for every true match."""
+    return skew(T[:3, 3]) @ T[:3, :3]
 
-## How well a match fits {#epipolar-error}
+def epipolar_error(E, b1, b2):
+    """Angle of each ray from the epipolar plane of its partner, mean of both sides."""
+    n2, n1 = b1 @ E.T, b2 @ E  # <1>
+    s = np.abs(np.sum(b2 * n2, 1))
+    s2, s1 = s / np.linalg.norm(n2, axis=1), s / np.linalg.norm(n1, axis=1)
+    return (np.arcsin(np.minimum(s1, 1)) + np.arcsin(np.minimum(s2, 1))) / 2
 
-$\mathbf b_2^\top E \mathbf b_1$ is algebraic and has no unit. The lab uses an angle instead. $E\mathbf b_1$ is the normal of the epipolar plane seen from the second camera, so $|\mathbf b_2^\top E \mathbf b_1| / \lVert E\mathbf b_1\rVert$ is the sine of the angle between $\mathbf b_2$ and that plane, and the same holds the other way round. The lab averages the two angles. Divided by $1/698$ rad, the result is close to a distance in pixels near the image centre, where one pixel of cam0 is 0.082°.
+# by hand: camera 2 one metre to the side, first ray straight ahead, second ray
+# tilted 1 degree up, out of the horizontal plane that contains both centres
+beside = np.eye(4)
+beside[0, 3] = 1.0
+a = np.radians(1)
+tilted = np.array([[0, np.sin(a), np.cos(a)]])
+e = epipolar_error(essential(beside), np.array([[0, 0, 1.0]]), tilted)
+print(f"tilted by 1 degree: {np.degrees(e[0]):.9f} degrees")
+
+px = 1 / 698  # radians per pixel at the image centre
+e = epipolar_error(essential(T21), b1, b2) / px
+print(f"real matches: median {np.median(e):.2f} px, {np.mean(e < 2):.1%} within 2 px")
+```
+1. Row $n$ of `b1 @ E.T` is $E\,\mathbf b_1$ of match $n$. Transposing twice is the price of points as rows
+
+A median of about one pixel, from a motion that was measured without these images. That could be what a feature is worth. It is not, as the next estimate shows.
+
+## The motion from the matches alone {#the-eight-point-algorithm}
+
+Turn @eq-essential around. The matches are known, $E$ is not. Written out it is a sum over the nine entries of $E$, and in them it is linear:
+
+$$
+\sum_{i,j} b_{2,i}\,b_{1,j}\,E_{ij} = 0 .
+$$
+
+Each match gives one equation with nine unknowns. The scale of $E$ is free, because the right side is zero, so eight equations are enough. That is the eight-point algorithm. With more than eight matches no $E$ satisfies all of them, and we ask for the one of length 1 that makes the sum of squares smallest. For equations stacked as rows of $A$ this is the last right singular vector of $A$ ([Section 3.2](../03-mathematical-toolkit/03-02-least-squares.qmd)).
+
+The answer is then a general 3 by 3 matrix. An essential matrix is not general. $[\mathbf t]_\times$ sends $\mathbf t$ to zero and turns every vector across $\mathbf t$ by 90°, stretching it by $\lVert\mathbf t\rVert$. So two directions are stretched alike and one is lost. The rotation $R$ does not alter lengths. The singular values of $E$ are therefore $(\lVert\mathbf t\rVert, \lVert\mathbf t\rVert, 0)$, and the last step forces this pattern on the estimate.
+
+```{python}
+def eight_point(b1, b2):
+    """E from eight or more matches, by linear least squares; singular values (1, 1, 0)."""
+    if len(b1) < 8:
+        raise ValueError(f"eight matches are needed, got {len(b1)}")
+    A = np.einsum("ni,nj->nij", b2, b1).reshape(len(b1), 9)  # <1>
+    E = np.linalg.svd(A, full_matrices=len(b1) < 9)[2][-1].reshape(3, 3)  # <2>
+    U, _, Vt = np.linalg.svd(E)
+    return U @ np.diag([1.0, 1.0, 0.0]) @ Vt
+
+good = e < 2
+for name, k in (("8 matches", np.flatnonzero(good)[::640][:8]), ("all of them", good)):
+    E = eight_point(b1[k], b2[k])
+    left = np.median(epipolar_error(E, b1[good], b2[good])) / px
+    print(f"E from {name:11s}: median distance {left:.2f} px over all good matches")
+```
+1. For every match the nine products $b_{2,i}b_{1,j}$, laid out in the order in which `E.reshape(9)` reads $E$
+2. Exactly eight rows have a ninth direction that all of them miss. NumPy returns it only if asked for the full matrix
+
+Eight matches are a poor basis: a small error in each is carried far. The estimate from all matches leaves a sixth of a pixel. The reference pose left more than a whole one. So a SIFT feature in these images is good to about 0.2 px, and the first pixel of error came from somewhere else: the motion that the reference trajectory reports over this half second does not fit the images. Which of the two is wrong is a fair question. It needs a third witness, and Section 32.3 calls one.
+
+One caution. Here the good matches were picked with the reference motion in hand. Without it, wrong matches would take part in the least squares with full weight. Section 32.5 deals with that.
+
+@hartley1997defense showed why this method had a bad name before: with raw pixels as coordinates, some columns of $A$ are a million times larger than others and the answer drowns. Bearings have entries of order one, and the problem does not arise. [Chapter 33's engineering page](../33-structure-from-motion/01-building-the-reconstruction.qmd#ch33-eng-normalise) measures it. The five-point algorithm [@nister2004efficient] gets by with the least number of matches that five unknowns need, which counts in Section 32.5. COLMAP runs it [@colmap-docs, `essential_matrix.h`].
+
+## What two images cannot tell {#no-scale}
+
+Double the baseline, and double the distance of every point:
+
+```{python}
+X = 8.0 * b1[show[:3]]  # three features, as if 8 m away
+double = T21.copy()
+double[:3, 3] *= 2
+print(cam.project(transform(T21, X)).round(3).tolist())
+print(cam.project(transform(double, 2 * X)).round(3).tolist())
+```
+
+The same pixels to the last digit. A photograph of a model railway and one of a railway differ in nothing that this geometry can see. In the equations: $\mathbf b_2^\top E\,\mathbf b_1 = 0$ stays true when $\mathbf t$ is scaled. $E$ holds the rotation, three numbers, and the direction of $\mathbf t$, two numbers. The metres must come from elsewhere. In this rig they can come from the known distance between two of its cameras, from the accelerometer, or from the LiDAR.
+
+There is a worse case. If the camera only turned, $\mathbf t = \mathbf 0$, then $E = 0$ and every matrix fits. The curves of the figure above would shrink to points, and no depth would move them.
+
+## Four motions, one matrix {#four}
+
+$E$ is known, up to a sign and a scale. The motion still has to be taken out of it. Do it by hand once.
+
+Let $\mathbf t$ have length 1 and choose $\mathbf u_1, \mathbf u_2$ so that $U = [\mathbf u_1\ \mathbf u_2\ \mathbf t]$ is a right-handed frame. In this frame the cross product with $\mathbf t$ is easy: $\mathbf t\times\mathbf u_1 = \mathbf u_2$, $\mathbf t\times\mathbf u_2 = -\mathbf u_1$ and $\mathbf t\times\mathbf t = 0$. As a matrix,
+
+$$
+[\mathbf t]_\times = U\begin{bmatrix}0&-1&0\\1&0&0\\0&0&0\end{bmatrix}U^\top
+= U\,\operatorname{diag}(1,1,0)\,W\,U^\top, \qquad
+W = \begin{bmatrix}0&-1&0\\1&0&0\\0&0&1\end{bmatrix},
+$$
+
+and $W$ is a turn by 90° about the third axis. Multiply by $R$ from the right:
+
+$$
+E = U\,\operatorname{diag}(1,1,0)\;\underbrace{W\,U^\top R}_{V^\top} .
+$$
+
+This has the form of a singular value decomposition: orthogonal, diagonal, orthogonal. So the SVD of $E$ gives us $U$ and $V$, the last column of $U$ is the direction of motion, and solving for the rotation gives $R = U\,W^\top V^\top$. Start from $-\mathbf t$ instead, and the same steps give $R = U\,W\,V^\top$. Since the sign of $E$ was free, each rotation goes with either sign of $\mathbf t$. Four motions explain all matches equally well [@hartley2004multiple, result 9.19].
+
+```{python}
+def four_poses(E):
+    """The four poses (R, t) with |t| = 1 that have this E, up to its sign."""
+    U, _, Vt = np.linalg.svd(E)
+    U, Vt = U * np.sign(np.linalg.det(U)), Vt * np.sign(np.linalg.det(Vt))  # <1>
+    W = np.array([[0.0, -1, 0], [1, 0, 0], [0, 0, 1]])
+    out = []
+    for R in (U @ W @ Vt, U @ W.T @ Vt):
+        for t in (U[:, 2], -U[:, 2]):
+            T = np.eye(4)
+            T[:3, :3], T[:3, 3] = R, t
+            out.append(T)
+    return out
+
+E = eight_point(b1[good], b2[good])
+for T in four_poses(E):
+    turn = np.degrees(np.arccos((np.trace(T[:3, :3]) - 1) / 2))
+    e = np.median(epipolar_error(essential(T), b1[good], b2[good])) / px
+    print(f"turned {turn:5.1f} deg, t = {T[:3, 3].round(2)}: {e:.2f} px")
+```
+1. An SVD may return mirror images for $U$ and $V$. Their signs are free as well, and with determinant +1 the products are rotations
+
+Two of them turn the camera by about 2° and two by half a turn. All fit to a sixth of a pixel. The third entry of $\mathbf t$ is about $-1$ in the true one, because $\mathbf t$ is where camera 2 sees camera 1, and that is behind it. The difference is in the points: only for one of the four do the two rays of a match meet in front of both cameras. In the others they meet behind one of them, or behind both. To tell, we need the points, and that is the next section.
+
+## Pixels without calibration {#fundamental}
+
+For two pinhole cameras with calibrations $K_1$ and $K_2$ the bearing is $K^{-1}$ times the pixel, and @eq-essential becomes $\mathbf x_2^\top F\,\mathbf x_1 = 0$ with the *fundamental matrix* $F = K_2^{-\top}E\,K_1^{-1}$. It relates raw pixels, needs no calibration and has seven degrees of freedom [@hartley2004multiple, sec. 9.2.4]. On a fisheye no matrix turns pixels into rays, so this course works with $E$ and bearings.
 
 ## The three cameras at one instant {#the-rig}
 
-The rig's cameras face forward (cam0), left (cam1) and right (cam2), at 89.9° and 89.7° from cam0. Their optical centres are 77 mm apart for cam0 with either side camera and 111 mm for cam1 with cam2. The calibration therefore gives each pair an essential matrix with a short baseline that is not zero. For a point 10 m away, 77 mm of baseline turns the ray by up to 0.44°, about 5 px, compared with a pure rotation. Matches in the narrow overlaps at the image edges thus test the calibration twice: they must lie on the calibrated epipolar curves, and a rotation alone explains them only if they are far away. Step 10 of the hands-on page makes both tests.
+The rig's cameras face forward (cam0), left (cam1) and right (cam2), at 89.9° and 89.7° from cam0. Their centres are 77 mm apart for cam0 with either side camera and 111 mm for cam1 with cam2. The calibration therefore gives each pair an essential matrix of its own, with no walking involved. For a point 10 m away, 77 mm of baseline turns the ray by up to 0.44°, about 5 px. The views overlap only in narrow strips at the image edges. Matches there test the calibration twice: they must lie on the calibrated epipolar curves, and a rotation alone explains them only if they are far away. The [build page](00-hands-on.qmd#ch32-step-rig) makes both tests.

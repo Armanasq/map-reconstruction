@@ -3,8 +3,188 @@ title: "34.2 Fusing depth maps into a surface"
 subtitle: "Chapter 34 · Multi-view stereo"
 ---
 
-A depth map from one reference image is noisy, and wrong where the window saw a reflection, a moving person or a texture-less wall. Fusion keeps what several depth maps agree on. The lab follows the geometric part of COLMAP's rule [@schonberger2016pixelwise, secs. 4.5 and 4.7], with the default thresholds of the program [@colmap-docs]: a pixel's 3D point is projected into a neighbour image, the neighbour's depth at that pixel is read and projected back, and the two agree if the round trip ends within 2 px of the starting pixel and the depths differ by less than 1 %. A pixel is kept if it agrees with at least two of its four neighbours, so that three images support it, as in the paper. COLMAP also compares the normals, which a plain sweep does not estimate. Kept pixels become points, merged in 1 cm voxels so that the many views of one surface patch count once.
+```{python}
+#| include: false
+exec(open("../_setup.py").read())
+```
 
-The rule is a geometric one and needs no appearance at all, which makes it a useful check on its own: with exact depth maps every pixel of a visible surface passes, and with one depth map scaled by 5 % none does (check V3 of the lab). On real images it removes most of the isolated errors of the sweep at the price of the surfaces seen by fewer than three images.
+A depth map from Section 34.1 is right at most of its pixels and wrong at the rest, and at a single pixel nothing tells which. The score helps a little. A second opinion helps more. The neighbouring images have depth maps of their own, computed around other pixels with other windows. A true surface point is found by several of them. A mistake is seldom made twice in the same place.
 
-The fused points can be meshed, for example by Poisson surface reconstruction [@kazhdan2013screened] or, after converting each depth map into a truncated signed distance, by the fusion of Chapter 18. The lab scores the points directly against the survey, as the dataset paper does for OpenMVS [@tao2025oxford{}, section "3D reconstruction benchmark"], and leaves meshing to the exercises.
+```{python}
+import numpy as np
+import matplotlib.pyplot as plt
+from recon3d import spires as SP
+from recon3d.stereo import (
+    benchmark_views,
+    load_view,
+    metric_poses,
+    pick,
+    plane_depths,
+    sweep,
+)
+
+all_views = benchmark_views("runs/nvs/nvs_keble_04")
+ts, T_ref = SP.tum(SP.seq_dir("kb04") / "processed/trajectory/gt-tum.txt")
+poses, _, _ = metric_poses(all_views, ts, T_ref)
+centres = -np.einsum("nji,nj->ni", poses[:, :3, :3], poses[:, :3, 3])
+
+def neighbours(i, count=4):
+    """The nearest images 0.3 to 3 m away that look the same way to within 30 degrees."""
+    d = np.linalg.norm(centres - centres[i], axis=1)
+    same_way = poses[:, 2, :3] @ poses[i, 2, :3] > np.cos(np.radians(30))
+    ok = np.flatnonzero((d > 0.3) & (d < 3) & same_way)
+    return ok[np.argsort(d[ok])][:count]
+
+zs = plane_depths(128)
+
+def depth_map(i):
+    ref, K = load_view(all_views[i], 4)
+    away = np.linalg.inv(poses[i])
+    sources = [(*load_view(all_views[j], 4), poses[j] @ away) for j in neighbours(i)]
+    return pick(zs, sweep(ref, K, sources, zs))[0], K, poses[i]
+
+first = 300
+group = [first, *neighbours(first)]
+views = [depth_map(i) for i in group]
+print(
+    "images",
+    [int(i) for i in group],
+    "with a depth at",
+    ", ".join(f"{np.isfinite(d).mean():.0%}" for d, _, _ in views),
+    "of their pixels",
+)
+```
+
+## There and back {#round-trip}
+
+How do two depth maps agree? They were made in different cameras, so their numbers cannot be compared directly. Take a pixel $\mathbf u$ of the first map. Its depth makes it a point, and the point falls on a pixel of the second image. Read the depth that the second map has *there*, which makes another point, and look where that one falls in the first image. If both maps are right about the same surface, the journey ends where it began.
+
+Two tolerances decide. The return may miss by 2 pixels, and the two depths, both measured in the first camera, may differ by 1 %. They ask different things. A wrong depth at the second camera moves the returning point along the second camera's ray, which the first camera sees from the side, as a shift. When the second camera stands on the line of sight, the shift vanishes and only the depth can tell.
+
+```{python}
+def points_of(depth, K):
+    """Camera-frame points (h, w, 3) of a depth map."""
+    v, u = np.mgrid[0 : depth.shape[0], 0 : depth.shape[1]]
+    return (
+        np.stack([u, v, np.ones_like(u)], -1) @ np.linalg.inv(K).T * depth[..., None]
+    )  # <1>
+
+def project(K, X):
+    """Pixels (..., 2) and depth of camera-frame points."""
+    z = np.where(X[..., 2] > 1e-9, X[..., 2], np.nan)
+    return (X @ K.T)[..., :2] / z[..., None], z
+
+def round_trip(depth, K, other, K_other, T_other_ref, pixels=2.0, share=0.01):
+    """True where a pixel, sent to the other image by its depth and back by the depth
+    found there, returns within `pixels` and with a depth within `share`."""
+    X = points_of(depth, K)
+    uv, _ = project(K_other, X @ T_other_ref[:3, :3].T + T_other_ref[:3, 3])
+    h, w = other.shape
+    ok = np.isfinite(uv).all(-1)
+    c = np.where(ok, np.round(np.where(ok, uv[..., 0], 0)), -1).astype(int)  # <2>
+    r = np.where(ok, np.round(np.where(ok, uv[..., 1], 0)), -1).astype(int)
+    ok &= (c >= 0) & (c < w) & (r >= 0) & (r < h)
+    c, r = np.where(ok, c, 0), np.where(ok, r, 0)
+    there = points_of(other, K_other)[r, c]
+    R, t = T_other_ref[:3, :3], T_other_ref[:3, 3]
+    back, z = project(K, (there - t) @ R)
+    v, u = np.mgrid[0 : depth.shape[0], 0 : depth.shape[1]]
+    with np.errstate(invalid="ignore"):  # <3>
+        near = np.hypot(back[..., 0] - u, back[..., 1] - v) < pixels
+        return ok & near & (np.abs(z - depth) < share * depth)
+
+# by hand: a wall 4 m ahead, the second camera 1 m to the right, looking the same way
+K = np.array([[100.0, 0, 50], [0, 100, 40], [0, 0, 1]])
+right = np.eye(4)
+right[0, 3] = -1.0
+wall = np.full((80, 100), 4.0)
+seen = round_trip(wall, K, wall, K, right)
+print(f"right about the wall: {seen[:, 25:].mean():.0%} of the pixels both cameras see")
+for wrong in (1.005, 1.02, 1.10):
+    share = round_trip(wall * wrong, K, wall, K, right)[:, 25:].mean()
+    print(f"first map {wrong - 1:.1%} too far: {share:.0%}")
+```
+1. The point of every pixel, $z\,K^{-1}(u, v, 1)^\top$. `project` is the way back. NaN depths stay NaN and fail every test at the end
+2. NumPy cannot turn NaN into a whole number, so the unusable pixels are parked at −1 first
+3. Comparing with NaN is false, which is what we want
+
+A point 4 m away moves by $100\times1/4 = 25$ pixels between the two cameras, so the first 25 columns have no partner. With 2 % too much the return misses by half a pixel, and only the depth tolerance catches it.
+
+## Ask several, keep what two confirm {#vote}
+
+One agreeing neighbour could be a coincidence. The lab follows the rule of COLMAP [@schonberger2016pixelwise, secs. 4.5 and 4.7] with the default tolerances of the program [@colmap-docs]: a pixel stays if at least two of its four neighbours confirm it, so that three images support it. COLMAP compares the surface normals too, which a sweep over parallel planes does not have.
+
+```{python}
+def fuse(views, neighbours, least=2, **limits):
+    """Points in the world that at least `least` neighbours confirm. views is a list of
+    (depth, K, T_cam_world), neighbours[i] the indices to ask about view i. Returns the
+    points and, for each view, the mask of the pixels they came from."""
+    points, masks = [], []
+    for (depth, K, T), near in zip(views, neighbours):
+        votes = np.zeros(depth.shape, int)
+        for j in near:
+            other, Kj, Tj = views[j]
+            votes += round_trip(depth, K, other, Kj, Tj @ np.linalg.inv(T), **limits)
+        keep = votes >= least
+        points.append((points_of(depth, K)[keep] - T[:3, 3]) @ T[:3, :3])  # <1>
+        masks.append(keep)
+    return np.concatenate(points), masks
+
+everyone = [[j for j in range(5) if j != i] for i in range(5)]
+sweeps = SP.Sweeps("kb04")
+depth, K, T = views[0]
+s = int(np.argmin(np.abs(sweeps.t - all_views[first]["t"])))
+L = SP.deskew(sweeps[s], ts, T_ref)["p"]
+uv, z = project(K, L[np.isfinite(L).all(1)] @ T[:3, :3].T + T[:3, 3])
+ok = (
+    np.isfinite(z)
+    & (uv > -0.5).all(1)
+    & (uv < np.array(depth.shape[::-1]) - 0.5).all(1)
+)
+c, r = np.round(uv[ok]).astype(int).T
+z = z[ok]
+
+def against_lidar(name, mask):
+    k = mask[r, c] & np.isfinite(depth[r, c])
+    e = np.abs(depth[r, c][k] / z[k] - 1)
+    print(
+        f"{name:22s} {mask.mean():6.0%} of the pixels; LiDAR: {k.sum():5,} returns,"
+        f" median {np.median(e):.1%}, beyond 5 %: {np.mean(e > 0.05):.0%}"
+    )
+
+against_lidar("every depth", np.isfinite(depth))
+for least in (1, 2, 3):
+    against_lidar(f"confirmed by {least}", fuse(views, everyone, least)[1][0])
+loose = dict(pixels=2.0, share=0.02)
+against_lidar("by 2, within 2 %", fuse(views, everyone, 2, **loose)[1][0])
+```
+1. Camera to world: $R^\top(\mathbf x-\mathbf t)$, for rows
+
+Each further vote removes more pixels and more mistakes. At a quarter of the resolution the 1 % is a hard test: a pixel of the small image is 1/67 of a radian, so one pixel of shift between images a metre apart is worth 15 % of the depth at 10 m, and the parabola has to find a fifteenth of a pixel. The last line doubles the tolerance and gets back twice as many pixels, with 19 % of gross errors instead of 15 %. There is no right number. It is the exchange between a map with holes and a map with ghosts that every filter in this course has offered ([Section 15.3](../15-accumulating-a-point-cloud-map/15-03-voxels-and-outliers.qmd)), and Exercise 3 measures it on the finished map.
+
+```{python}
+#| label: fig-ch34-fused
+#| fig-cap: "The depth map of image 300 before (left) and after (right) the vote of its neighbours, two of four, within 2 %."
+#| fig-alt: "Two colour-coded depth maps of a college quad. The left one is nearly full, with speckles of wrong depth on the near ground. The right one has islands of depth on the walls and a thin scatter on the ground."
+points, masks = fuse(views, everyone, 2, **loose)
+fig, ax = plt.subplots(1, 2, figsize=(9, 2.7))
+for a, d in zip(ax, (depth, np.where(masks[0], depth, np.nan))):
+    shown = a.imshow(d, vmin=2, vmax=30, norm="log", cmap="viridis")
+    a.axis("off")
+bar = fig.colorbar(shown, ax=ax, shrink=0.8, ticks=[2, 5, 10, 20, 30])
+bar.ax.set_yticklabels(["2", "5", "10", "20", "30"])
+bar.minorticks_off()
+bar.set_label("depth (m)")
+plt.show()
+print(f"{len(points):,} points from five images")
+```
+
+## What agreement cannot see {#blind-spot}
+
+The vote removes mistakes that are different in every image. A mistake that all of them make alike passes with honours. If the poses are off by one common transform, all depth maps agree and the whole cloud stands in the wrong place. If a window on a slanted wall pulls the depth towards the middle of the window, it does so in every image that looks from nearly the same side. And a mirror image in a clean window pane is, for a camera, a real scene behind the glass, confirmed by everybody who sees it.
+
+This is the lesson of [Section 32.7](../32-multi-view-geometry/32-07-when-your-numbers-disagree.qmd#ours-vs-reference) once more. Agreement clears only what the witnesses do not share. The lab therefore scores the fused points against the survey, which no image had a part in.
+
+## From points to a surface {#surface}
+
+Many images see the same patch of wall, so the fused points are stacked in layers. The lab merges them in voxels of 1 cm, which counts every patch once. To get a surface, one can give the points to Poisson reconstruction ([Section 16.2](../16-surfaces-from-points/16-02-poisson-reconstruction.qmd)) [@kazhdan2013screened], or treat each depth map like a LiDAR sweep and average signed distances as in [Chapter 18](../18-truncated-signed-distance-fusion/index.qmd). The second way uses more of what is known: every ray also says that the space in front of the point is empty. The lab scores the points themselves, as the dataset paper does with OpenMVS [@tao2025oxford{}, section "3D reconstruction benchmark"], and leaves the mesh to the exercises.

@@ -3,20 +3,58 @@ title: "32.1 Projective geometry and homogeneous coordinates"
 subtitle: "Chapter 32 · Multi-view geometry"
 ---
 
-A camera measures directions, not points. Everything on the ray from the optical centre through a pixel lands on that pixel, so an image constrains a point in space up to its distance. Homogeneous coordinates make this explicit: the 3-vector $\mathbf x = (x, y, w)$ and every non-zero multiple of it name the same image point $(x/w, y/w)$, and a pinhole camera is a linear map from homogeneous world points to homogeneous image points,
+```{python}
+#| include: false
+exec(open("../_setup.py").read())
+```
+
+Take the front camera of the rig and three points in front of it: one 2 m away, one 20 m, one 200 m, all in the same direction. Start Python in the repository root, in the environment from [Setup](../setup/index.qmd).
+
+```{python}
+import numpy as np
+from recon3d import spires as SP
+from recon3d.camera import Fisheye
+
+cam = Fisheye.from_yaml(SP.ROOT / "calibration/cam0.yaml")
+direction = np.array([0.24, 0.12, 0.96])  # x right, y down, z forward
+for metres in (2, 20, 200):
+    print(
+        f"{metres:3d} m away: pixel", cam.project(metres * direction[None]).round(6)[0]
+    )
+```
+
+One pixel for all three. A camera records where light came from and throws away how far it came. An image is therefore a set of directions, and everything in this chapter follows from taking that literally.
+
+## Coordinates in which the scale does not matter {#homogeneous}
+
+If only the direction counts, then $(0.24, 0.12, 0.96)$ and $(48, 24, 192)$ should be the same thing. Homogeneous coordinates say so. Three numbers $\mathbf x = (x, y, w)$, not all zero, stand for a ray through the camera centre, and any multiple of them stands for the same ray. The usual picture of a flat image is a slice through these rays: where the ray crosses the plane $w = 1$, at $(x/w, y/w)$.
+
+The notation pays for itself in three places.
+
+A line. The rays that end on a straight line in space fill a plane through the camera centre. A plane through the origin has a normal $\mathbf l$, and a ray lies in it when
 
 $$
-\begin{aligned}
-\lambda \begin{bmatrix} u \\ v \\ 1 \end{bmatrix} &= K \,[R \mid \mathbf t]\, \begin{bmatrix} \mathbf X \\ 1 \end{bmatrix}, \\
-K &= \begin{bmatrix} f_x & 0 & c_x \\ 0 & f_y & c_y \\ 0 & 0 & 1 \end{bmatrix},
-\end{aligned}
+\mathbf l^\top\mathbf x = 0 .
+$$ {#eq-ch32-line}
+
+So a line in the image is three numbers too, again up to scale. Two rays span one such plane, and its normal is perpendicular to both: $\mathbf l = \mathbf x_1\times\mathbf x_2$.
+
+A projection. A world point $\mathbf X$ has the coordinates $R\mathbf X+\mathbf t$ in the camera's frame. Written with a fourth coordinate 1, that is a matrix product, $[R\mid\mathbf t]\,(\mathbf X, 1)$, and the result already is the ray. A pinhole camera then only relabels rays as pixels, by $K$:
+
+$$
+\lambda \begin{bmatrix} u \\ v \\ 1 \end{bmatrix} = K \,[R \mid \mathbf t]\, \begin{bmatrix} \mathbf X \\ 1 \end{bmatrix}, \qquad
+K = \begin{bmatrix} f_x & 0 & c_x \\ 0 & f_y & c_y \\ 0 & 0 & 1 \end{bmatrix} .
 $$ {#eq-pinhole}
 
-with $\lambda$ the depth of the point along the optical axis. Lines in the image are 3-vectors too: the point $\mathbf x$ lies on the line $\mathbf l$ when $\mathbf l^\top \mathbf x = 0$, and the line through two points is their cross product. @hartley2004multiple [ch. 2 and 6] develop the whole algebra; this chapter needs only these two facts and the camera model.
+The unknown $\lambda$ is the depth along the optical axis, the number the camera threw away. The division by $\lambda$ makes projection nonlinear. In homogeneous coordinates it is postponed to the end, and until then every step is linear in $\mathbf X$, in $R$ and in $\mathbf t$. Sections 32.3 and 32.4 solve for points and for poses with nothing but the SVD because of this.
 
-## The cameras of this dataset are not pinholes {#not-pinholes}
+A point that is nowhere. Set the fourth coordinate of a point to 0 and @eq-pinhole gives $KR\,\mathbf X$: the translation is gone. That is what a star does, or the end of a long street. The point is so far away that moving the camera does not move its image. Triangulation will return such points when two rays are parallel, and the four numbers can hold the answer although three metric coordinates cannot.
 
-The three cameras of the Spires rig are fisheyes, described by the equidistant model of @kannala2006generic and calibrated with Kalibr [@tao2025oxford, pp. 844 and 845] (Chapter 7). A ray at angle $\theta$ from the optical axis lands at a distance $f\,\theta_d$ from the principal point, not $f\tan\theta$, with $\theta_d$ an odd polynomial of $\theta$ [@kannala2006generic, eq. 6]. In the form that OpenCV [@opencv-fisheye] and Kalibr use, its first coefficient is absorbed in $f$:
+@hartley2004multiple [ch. 2 and 6] develop the whole algebra.
+
+## These cameras are not pinholes {#not-pinholes}
+
+@eq-pinhole describes a lens that images straight lines as straight lines. The three cameras of the Spires rig are fisheyes, described by the equidistant model of @kannala2006generic and calibrated with Kalibr [@tao2025oxford, pp. 844 and 845]. A ray at angle $\theta$ from the optical axis lands at a distance $f\,\theta_d$ from the principal point, not $f\tan\theta$, with $\theta_d$ an odd polynomial of $\theta$ [@kannala2006generic, eq. 6]. In the form that OpenCV [@opencv-fisheye] and Kalibr use, its first coefficient is absorbed in $f$:
 
 $$
 \begin{aligned}
@@ -25,14 +63,50 @@ $$
 \end{aligned}
 $$ {#eq-equidistant}
 
-@eq-pinhole is then false, but its geometric content survives if the pixel is replaced by its *bearing*, the unit vector of the ray that produced it. Every result of this chapter is written for bearings $\mathbf b$; `Fisheye.unproject` in `recon3d/camera.py` inverts @eq-equidistant by Newton's method on $\theta$. Bearings help on these cameras for a second reason: cam0's image reaches 61.5° from the axis at its left edge, 62.9° at its right edge and 82.7° in its farthest corner, where $\tan\theta$ grows without bound and no pinhole image of finite size could hold the view.
+No matrix $K$ does this. What happens to the geometry? Put it to the test with a straight line in space, a roof edge that runs past the camera. Its pixels should not lie on a line. Its rays should still lie in a plane.
+
+```{python}
+def misfit(v):
+    """RMS distance of the rows of v from the best line or plane through the origin."""
+    return np.linalg.svd(v)[1][-1] / np.sqrt(len(v))
+
+s = np.linspace(-4, 12, 50)
+edge = np.array([-3, -5, 6]) + s[:, None] * np.array([0.8, 0.0, 0.6])
+uv = cam.project(edge)
+print(f"pixels off a straight line: {misfit(uv - uv.mean(0)):.2f} px RMS")
+rays = cam.unproject(uv)
+print(f"rays off a plane:           {698 * misfit(rays):.1e} px RMS")
+```
+
+The fisheye broke the pixels and left the rays alone. That settles how this chapter works. Before any geometry, each pixel is replaced by its *bearing*, the unit vector $\mathbf b$ of the ray that produced it. `cam.unproject` finds it by inverting @eq-equidistant with Newton's method ([Section 7.2](../07-cameras/07-02-lens-distortion-and-fisheye-models.qmd)). A bearing is a homogeneous coordinate with its free scale fixed to length 1, so everything above holds for it word for word. Undistorting the images to pinhole ones would be the other way out, and it has a price here:
+
+```{python}
+corner = cam.unproject(np.array([[0.0, 0.0], [0.0, cam.cy], [1439.0, cam.cy]]))
+theta = np.degrees(np.arccos(corner[:, 2]))
+for name, a in zip(("top left corner", "left edge", "right edge"), theta):
+    print(
+        f"{name:15s} {a:5.1f} deg off the axis,"
+        f" in a pinhole image {698 * np.tan(np.radians(a)):6,.0f} px from the centre"
+    )
+```
+
+A pinhole image that still shows the corner would reach more than 5,000 px from its centre, most of it stretched blur. Chapter 34 uses pinhole images all the same, cropped, because its windows of pixels need them.
 
 ## A worked example by hand {#a-worked-example-by-hand}
 
-Take the point $\mathbf X_c = (1, 0.5, 4)$ m in cam0's frame ($x$ right, $y$ down, $z$ along the axis), with cam0's calibration $f_x = 698.169$, $f_y = 698.515$, $c_x = 712.765$, $c_y = 560.575$, $k_1 = -0.04114$, $k_2 = -0.00242$, $k_3 = 0.00340$, $k_4 = -0.00185$.
+Take the point $\mathbf X_c = (1, 0.5, 4)$ m in cam0's frame, with cam0's calibration $f_x = 698.169$, $f_y = 698.515$, $c_x = 712.765$, $c_y = 560.575$, $k_1 = -0.04114$, $k_2 = -0.00242$, $k_3 = 0.00340$, $k_4 = -0.00185$.
 
 1. $\rho = \sqrt{1^2 + 0.5^2} = 1.11803$ and $\theta = \operatorname{atan2}(1.11803, 4) = 0.27255$ rad, or 15.62°
 2. $\theta^2 = 0.07428$, so the bracket of @eq-equidistant is $1 - 0.003056 - 0.000013 + 0.000001 - 0.0000001 = 0.99693$ and $\theta_d = 0.27172$
 3. $\theta_d/\rho = 0.24303$, so $u = 698.169 \times 0.24303 \times 1 + 712.765 = 882.44$ and $v = 698.515 \times 0.24303 \times 0.5 + 560.575 = 645.46$
 
-A pinhole with the same $K$ would put the point at $(887.31, 647.89)$, about 5 px away, although the point is only 15.6° off the axis. At 76° off the axis the pinhole answer is $u = 3505$, more than twice the image width; the fisheye puts the point at $u = 1565$, just outside the right edge. Step 1 of the hands-on page runs the same numbers through the code.
+```{python}
+X = np.array([[1.0, 0.5, 4.0]])
+u, v = cam.project(X)[0]
+pinhole = cam.fx * X[0, 0] / X[0, 2] + cam.cx, cam.fy * X[0, 1] / X[0, 2] + cam.cy
+print(f"fisheye ({u:.2f}, {v:.2f}), pinhole ({pinhole[0]:.2f}, {pinhole[1]:.2f})")
+back = cam.unproject(np.array([[u, v]]))[0]
+print("bearing", back.round(6), " X / |X|", (X[0] / np.linalg.norm(X)).round(6))
+```
+
+The two models disagree by 5 px although the point is only 15.6° off the axis. A feature is found to a fraction of a pixel, as the next section will show, so the wrong model would drown the signal.

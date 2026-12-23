@@ -3,10 +3,166 @@ title: "33.1 Features and matching, classical and learned"
 subtitle: "Chapter 33 · Structure from motion"
 ---
 
-Structure from motion starts from the same matches as Chapter 32, made between many images instead of two. The features must be found again in images taken from other places, at other scales and under other light, and the matcher must decide which pairs of images to compare at all.
+```{python}
+#| include: false
+exec(open("../_setup.py").read())
+```
 
-SIFT [@lowe2004distinctive, secs. 3 and 6] finds blobs at the extrema of a difference-of-Gaussians scale space and describes each by histograms of gradient orientation in a 4 × 4 grid around it, 128 numbers normalised against contrast. It is the default of COLMAP [@schonberger2016structure; @colmap-docs] and of this lab. On Keble College 04 an image of 1440 × 1080 px gives about 11,000 SIFT features (Chapter 32's hands-on page). The lab sets COLMAP's `max_num_features` to 8,192, but that setting does not cap the count exactly: on five test images it gave 10,426 to 13,548 features, against 11,961 to 23,257 with a limit of 100,000, and the full run's extraction log reports a median of 11,466 per image (`labs/ch33/diag_features.py`).
+A reconstruction needs places that can be found again: in an image taken from two metres further on, turned by twenty degrees, with the window now half as large. Most of an image is no such place. A patch of lawn looks like the next patch, and a straight edge looks the same all along. Chapter 32 borrowed its features from COLMAP. This section builds a finder of its own, to see what a feature is, and then asks which images are worth comparing at all.
 
-Learned detectors and descriptors replace the hand-made gradient histograms by a network trained on image pairs. SuperPoint [@detone2018superpoint] detects and describes in one pass, and SuperGlue [@sarlin2020superglue] and LightGlue [@lindenberger2023lightglue] match two sets of features with attention over both images at once, so that the context of a feature can settle what its descriptor leaves ambiguous [@sarlin2020superglue, sec. 3.1]. The brick courses and identical windows of this quad would be a good place to try them. They are not used in this lab: none is installed on the course machine, and the comparison would need its own answerability check.
+```{python}
+import numpy as np
+import matplotlib.pyplot as plt
+from scipy.ndimage import gaussian_filter, maximum_filter, minimum_filter, zoom
+from scipy.spatial import cKDTree
+from recon3d.multiview import Images, sift
 
-Which pairs to match is the second decision. Exhaustive matching of $n$ images compares $n(n-1)/2$ pairs, 505,000 for the lab's 1,005 images. A video-like sequence needs far fewer. Sequential matching compares each image with its next $k$ neighbours in time. The lab names the images so that the three cameras of one instant sit next to each other, so $k = 15$ would span five instants of all three cameras. The lab also sets COLMAP's `quadratic_overlap`, which this section first described as adding pairs at quadratic steps to reach across gaps. That was wrong. In COLMAP 4.2.1 the option replaces the $k$ neighbours by images $i + 2^j$, and since no power of two is a multiple of 3, the lab never matches a camera with itself at another time. [The engineering page](01-building-the-reconstruction.qmd#ch33-eng-pairing) found this by listing the pairs, and measured what it costs: on a 20 s window one camera is lost and the points fall from 69,801 to 7,855; on the full walk the ATE is unchanged (0.610 m with linear pairing, 0.603 m with the lab's). Revisits that are far apart in time, such as the walk's return to the quad, need loop detection with a vocabulary tree [@szeliski2022computer, sec. 7.1.4], which the lab leaves out (Chapter 30 closes loops with the LiDAR).
+img = Images("kb04")
+whole = img.gray(0, img.nearest(0, img.t[0][0] + 20))
+gray = whole[100:612, 700:1212].astype(float) / 255  # part of the facade
+print(gray.shape, "pixels")
+```
+
+## A blob has a size {#scale}
+
+Take a bright round spot. Smooth the image a little and a little more, and subtract the two. On flat ground nothing remains. On the spot something does, and it is strongest when the smoothing is about as wide as the spot: much narrower smoothing does not notice it, much wider smoothing has washed it out both times. So the *difference of Gaussians*
+
+$$
+D(x, y, \sigma) = I * G_{1.26\,\sigma} - I * G_{\sigma}
+$$
+
+answers two questions at once, where a spot is and how large. It is a maximum or a minimum among its neighbours in $x$, in $y$ and in $\sigma$. A second image from twice the distance shows the spot at half the size, and the extremum is found at half the $\sigma$.
+
+For a disc of radius $\rho$ the best $\sigma$ can be worked out. In the limit of a small step, $D$ is proportional to $\sigma^2$ times the Laplacian of the smoothed image. At the centre of the disc that is
+
+$$
+\sigma^2\nabla^2 G_\sigma * \text{disc} \;=\; -\frac{\rho^2}{\sigma^2}\,e^{-\rho^2/2\sigma^2},
+$$
+
+whose size is largest where the derivative by $\rho^2/\sigma^2$ vanishes, at $\rho^2 = 2\sigma^2$. The best smoothing is $\rho/\sqrt2$. With a step of 1.26 between the two Gaussians the middle of the pair stands for $\sigma$.
+
+```{python}
+STEP = 2 ** (1 / 3)  # three smoothings per doubling of the scale
+
+def differences(gray, first=1.6, count=13):
+    """Stack (count, h, w) of differences of Gaussians, and the sigma each stands for."""
+    s = first * STEP ** np.arange(count + 1)
+    soft = np.array([gaussian_filter(gray, v) for v in s])
+    return soft[1:] - soft[:-1], np.sqrt(s[1:] * s[:-1])
+
+y, x = np.mgrid[0:160, 0:160]
+for radius in (4, 8, 16):
+    disc = (np.hypot(x - 80, y - 80) <= radius).astype(float)
+    D, s = differences(disc)
+    best = s[np.abs(D[:, 80, 80]).argmax()]
+    print(
+        f"disc of radius {radius:2d}: strongest at sigma {best:5.2f}, on paper"
+        f" {radius / np.sqrt(2):5.2f}"
+    )
+```
+
+The answer comes in steps of 26 %, the ratio of the smoothings, and agrees within one step.
+
+## Which extrema to keep {#extrema}
+
+An extremum must beat its 26 neighbours, and by a margin, or noise will fill the sky with features. One more test is needed. An edge also gives a strong difference, and it is an extremum by accident anywhere along its length. An edge bends the surface $D$ across itself and not along. The two curvatures are the eigenvalues of the matrix of second derivatives, and their ratio follows from its trace and determinant without computing either: $\operatorname{tr}^2/\det = (r+1)^2/r$ for a ratio $r$ [@lowe2004distinctive, sec. 4.1].
+
+```{python}
+def blobs(gray, contrast=0.012, edge=10):
+    """Rows (x, y, sigma) of the blobs of a grey image from 0 to 1."""
+    D, s = differences(gray)
+    top = (D == maximum_filter(D, 3)) & (D > contrast)  # <1>
+    low = (D == minimum_filter(D, 3)) & (D < -contrast)
+    k, y, x = np.nonzero(top | low)
+    inner = (k > 0) & (k < len(s) - 1) & (y > 1) & (x > 1)
+    inner &= (y < gray.shape[0] - 2) & (x < gray.shape[1] - 2)
+    k, y, x = k[inner], y[inner], x[inner]
+    at = lambda dy, dx: D[k, y + dy, x + dx]
+    xx = at(0, 1) - 2 * at(0, 0) + at(0, -1)
+    yy = at(1, 0) - 2 * at(0, 0) + at(-1, 0)
+    xy = (at(1, 1) - at(1, -1) - at(-1, 1) + at(-1, -1)) / 4
+    det, tr = xx * yy - xy**2, xx + yy
+    round_ = (det > 0) & (tr**2 * edge < (edge + 1) ** 2 * det)
+    return np.c_[x, y, s[k]][round_]
+
+ours = blobs(gray)
+theirs = sift(whole)[0] - [700, 100]
+inside = ((theirs > 8) & (theirs < 504)).all(1)
+gap = cKDTree(theirs).query(ours[:, :2])[0]
+chance = cKDTree(theirs).query(np.random.default_rng(1).uniform(8, 504, (2000, 2)))[0]
+print(f"ours {len(ours)}, COLMAP's in the same window {inside.sum()}")
+print(
+    f"of ours, {np.mean(gap < 1.5):.0%} lie within 1.5 px of one of COLMAP's;"
+    f" of random places {np.mean(chance < 1.5):.0%}"
+)
+```
+1. `maximum_filter(D, 3)` holds the largest value of each 3 by 3 by 3 neighbourhood. Where it equals `D`, the pixel is its own maximum
+
+```{python}
+#| label: fig-ch33-blobs
+#| fig-cap: "The blobs of a part of the facade. Each circle has the radius of the disc that would give the same response, 1.41 times its sigma."
+#| fig-alt: "Brick facade with windows, covered with circles of many sizes."
+fig, ax = plt.subplots(figsize=(6, 6))
+ax.imshow(gray, cmap="gray")
+for bx, by, bs in ours:
+    ax.add_patch(plt.Circle((bx, by), 1.41 * bs, fill=False, color="#ffb000", lw=0.8))
+ax.axis("off")
+plt.show()
+```
+
+Five in six of our blobs are among COLMAP's features, and COLMAP finds four times as many. Its SIFT [@lowe2004distinctive, sec. 3] starts from the same differences. It doubles the image first to catch smaller blobs, fits a parabola around each extremum to place it between pixels, and works on ever smaller copies of the image to save time. On the whole image of 1,440 by 1,080 pixels it finds about 11,000 features. (The lab sets a limit of 8,192, which does not cap the count exactly: COLMAP drops whole levels of scale, so the count can end above it. `labs/ch33/diag_features.py` has the measurement.)
+
+## Can it be found again? {#repeat}
+
+That was the purpose, so test it with a transformation whose answer is known. Reduce the image, find the blobs again, and ask how many of the old ones have a partner at the right place *and* of the right size.
+
+```{python}
+for factor in (0.7, 0.5):
+    half = np.clip(zoom(gaussian_filter(gray, 0.5 / factor), factor, order=3), 0, 1)
+    again = blobs(half)
+    scale = np.array(half.shape[::-1]) / gray.shape[::-1]
+    place = (ours[:, :2] + 0.5) * scale - 0.5  # <1>
+    large = ours[:, 2] * factor > 2.0  # <2>
+    d, j = cKDTree(again[:, :2]).query(place)
+    size = again[j, 2] / (ours[:, 2] * factor)
+    right = (d < 2) & (np.abs(np.log(size)) < np.log(STEP) * 1.01)
+    print(
+        f"reduced to {factor:.0%}: of {large.sum()} blobs that are still large enough,"
+        f" {(d < 2)[large].mean():.0%} are found at their place and"
+        f" {right[large].mean():.0%} also at their size"
+    )
+```
+1. Pixel centres sit at whole numbers, so a scaling acts on coordinates counted from the corner
+2. The finest smoothing sees nothing smaller than this
+
+A fifth to a quarter do not come back. The later steps are built for that: RANSAC lives with missing and wrong pairs, and a track needs a feature in two images, not in all.
+
+## The description {#descriptor}
+
+Position and size are not enough to recognise a feature. SIFT describes the brightness gradients around it, in a 4 by 4 grid of cells with eight directions each, 128 numbers [@lowe2004distinctive, sec. 6]. Gradients do not change when the light grows by a constant, and scaling the 128 numbers to length one removes a change of contrast. The window is cut at the size of the blob and turned to its main gradient direction, which is why the size had to be right. [Section 32.5](../32-multi-view-geometry/32-05-ransac-in-practice.qmd#wrong-matches) wrote the matcher that compares two sets of them.
+
+Learned methods replace the hand-made description. SuperPoint [@detone2018superpoint] detects and describes in one pass of a network. SuperGlue [@sarlin2020superglue] and LightGlue [@lindenberger2023lightglue] replace the matcher: they look at both images' features together, so that the neighbourhood can settle what one description leaves open [@sarlin2020superglue, sec. 3.1]. The brick courses and equal windows of this quad would be a good test for that, because one window's description fits thirty others. We did not run it: none of them is installed on the course machine.
+
+## Which images to compare {#pairs}
+
+The lab reconstructs the walk from 1,005 images [@schonberger2016structure; @colmap-docs]. All pairs would be $n(n-1)/2$, more than half a million comparisons, nearly all between images with nothing in common. A walk is a sequence, so the natural choice is to compare each image with the next few. *Sequential* matching does that. It needs to know what "next" means, and with three cameras that is a trap. The lab names its images by instant and camera, so that in the sorted list the three cameras of one instant are neighbours:
+
+```{python}
+names = [f"{k:05d}_c{c}" for k in range(335) for c in range(3)]
+n = len(names)
+print("sorted:", names[:5])
+for name, steps in (
+    ("all pairs", range(1, n)),
+    ("next 15", range(1, 16)),
+    ("1, 2, 4, 8, ...", [2**k for k in range(15)]),
+):
+    P = [(i, i + s) for s in steps for i in range(n - s)]
+    same = sum(names[i][-1] == names[j][-1] for i, j in P)
+    print(f"{name:16s} {len(P):8,} pairs, {same:7,} of them within one camera")
+```
+
+The next 15 images reach five instants ahead and join every camera with itself. The third rule looks cleverer: with fewer pairs it reaches much further. But two images of one camera are always a multiple of 3 apart in this list, and no power of two is a multiple of 3. No camera is ever compared with itself. The front camera at one moment meets only the side cameras at the next.
+
+This is not a made-up example. COLMAP's option `quadratic_overlap` reads as if it added distant partners to the next 15. In version 4.2.1 it replaces them by the third rule, and the lab switched it on. The option's name did not say so, and neither did this section, until someone listed the pairs. The [engineering page](01-building-the-reconstruction.qmd#ch33-eng-pairing) measures the damage: on a window of 20 s one camera is lost without a message, and nine points in ten.
+
+When the walk comes back to a place after minutes, no neighbour rule helps. Then the images must be searched for one that looks similar, with a vocabulary tree for example [@szeliski2022computer, sec. 7.1.4]. The lab leaves that out. [Chapter 30](../30-loop-closure-and-pose-graph-optimisation/index.qmd) closes loops with the LiDAR.
