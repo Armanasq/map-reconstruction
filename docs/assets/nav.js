@@ -47,7 +47,7 @@
       else if (x.dataset.reach) { delete x.dataset.reach; x.removeAttribute("tabindex"); x.removeAttribute("aria-label"); x.removeAttribute("role"); }
     });
   }
-  window.cnEdges = edges; reach(); addEventListener("load", reach); addEventListener("resize", reach); if (document.fonts) document.fonts.ready.then(reach);
+  window.cnEdges = edges; reach(); addEventListener("load", reach); addEventListener("resize", reach); if (document.fonts) { document.fonts.ready.then(reach); document.fonts.addEventListener("loadingdone", reach); }
   var seenBy; if ("ResizeObserver" in window) { seenBy = new ResizeObserver(reach); main.querySelectorAll("table, .chart-scroll").forEach(function (x) { seenBy.observe(x.tBodies && x.tBodies[0] || x); }); }
 
   diagrams(); addEventListener("load", diagrams);

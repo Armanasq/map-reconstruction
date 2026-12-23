@@ -62,6 +62,7 @@
     var needs = box.dataset.needs.split(" "), size = needs.indexOf("scipy") >= 0 ? 35 : 11;
     var reach = function () { if (window.cnEdges) box.querySelectorAll(".b-code").forEach(window.cnEdges); box.querySelectorAll("pre, .b-wide").forEach(function (x) { if (window.cnEdges) window.cnEdges(x); if (x.scrollWidth > x.clientWidth + 1 || x.scrollHeight > x.clientHeight + 1) { x.tabIndex = 0; x.setAttribute("role", "group"); x.setAttribute("aria-label", x.tagName === "PRE" ? "Code or output, scrolls" : "Table, scrolls sideways"); } else { x.removeAttribute("tabindex"); x.removeAttribute("role"); x.removeAttribute("aria-label"); } }); };
     if (window.ResizeObserver) new ResizeObserver(reach).observe(box);     // what scrolls can be reached by keyboard
+    if (document.fonts) { document.fonts.ready.then(reach); document.fonts.addEventListener("loadingdone", reach); }   // a late font widens the lines, not the box
     if (!S[me.at]) me.at = 0;                                          // saved by an earlier edition with more steps
     box.classList.add("live"); addEventListener("resize", function () { fit(); });
     var rail = h("ol", { class: "b-rail", "aria-label": "Steps" }), left = h("div", { class: "b-left" }), right = h("div", { class: "b-right" }), after = h("div", { class: "b-left b-after" }), below = h("div", { class: "b-file" }), live = h("p", { class: "b-say", role: "status" });
