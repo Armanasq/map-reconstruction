@@ -8,373 +8,288 @@ subtitle: "Chapter 19 · VDBFusion on Spires"
 exec(open("../_setup.py").read())
 ```
 
-VDBFusion [@vizzo2022vdbfusion] is a TSDF library on a sparse OpenVDB grid [@museth2013vdb]. Its last release has wheels for Python 3.6 to 3.10 only, so the course runs it in a separate environment and talks to it through files. This page runs the library, checks it on the sphere of Chapter 2, and then has you write the library's two rules yourself in numpy: the signed distance it gives a voxel, and the running average it keeps. Your version is checked against the lab's on the same real returns, and its meshes are scored next to the library's. Every output was printed by the cell above it on the course machine.
+[Section 19.1](19-01-configuration-by-a-stated-rule.qmd) read the source of VDBFusion [@vizzo2022vdbfusion] and predicted what its settings do. Reading is not knowing. A library is understood when you can say what it will return before you call it, and the strictest form of that is to write a second program that returns the same thing. You have most of it already. Chapter 18 left you the straight-line distance, the running mean and the marching cubes [@lorensen1987marching]. What differs is one rule for the mesh.
 
-```{mermaid}
-flowchart LR
-  A["rays: P, O, G<br/>(npz)"] --> B["labs.ch19.integrate<br/>in the vdbfusion env"]
-  B --> C["mesh: V, T<br/>(npz) + stats (json)"]
-  C --> D["sphere:<br/>radial error"]
-  C --> E["real patch:<br/>vs Chapter 18 fusion"]
-  F["your update rule<br/>and running average"] --> E
-```
+Three things happen on this page: the library is checked on shapes with known answers, your own code is brought to agree with it vertex by vertex, and both go to a real wall.
 
-Start Python in the repository root, in the environment from [Setup](../setup/index.qmd), with these three lines. Every cell below assumes them.
+## Step 1. Known answers first {#ch19-step-sphere}
 
-```python
-import numpy as np
-import matplotlib.pyplot as plt
-from pathlib import Path
-```
-
-## Step 1. Write the wrapper that runs the library {#ch19-step-env}
-
-VDBFusion is a library the course does not reimplement, so what you write is the wrapper around it, and the wrapper holds every setting. It runs in the library's own environment (setup: `pip install vdbfusion==0.1.6` in a Python 3.10 environment), so it is a small script: rays in from a file, mesh out to a file. Point `VDB_PYTHON` at that environment's Python and check it answers:
+Start Python in the repository root, in the environment from [Setup](../setup/index.qmd). `VDB_PYTHON` is the Python 3.10 in which `vdbfusion==0.1.6` is installed. The function hands rays to the library through files, as in Section 19.1, and holds every setting.
 
 ```{python}
-import json, os, subprocess, tempfile
+import os
+import subprocess
+import tempfile
 from pathlib import Path
+import numpy as np
+import matplotlib.pyplot as plt
+from scipy.spatial import cKDTree
 
 VDB_PYTHON = os.environ.get(
     "VDB_PYTHON", str(Path.home() / "micromamba/envs/vdb310/bin/python")
 )
-print(
-    subprocess.run(
-        [
-            VDB_PYTHON,
-            "-c",
-            (
-                "import sys, vdbfusion, numpy; print(sys.version.split()[0],"
-                " numpy.__version__)"
-            ),
-        ],
-        capture_output=True,
-        text=True,
-    ).stdout.strip()
-)
-work = Path(tempfile.mkdtemp())
+
+def vdbfusion(o, p, voxel=0.05, min_weight=10, fill=True):
+    """Mesh of the rays o -> p (n, 3) by the library: vertices and triangles."""
+    with tempfile.TemporaryDirectory() as d:
+        np.savez(f"{d}/rays.npz", O=o, P=p)
+        subprocess.run(
+            [VDB_PYTHON, "-m", "labs.ch19.integrate", "--rays", f"{d}/rays.npz"]
+            + [f"{d}/mesh.npz", str(voxel), str(min_weight), str(int(fill))],
+            check=True,
+            capture_output=True,
+        )
+        z = np.load(f"{d}/mesh.npz")
+        return z["V"], z["T"]
 ```
 
-The script. Its settings are the stated rule of Section [19.1](19-01-configuration-by-a-stated-rule.qmd), the Newer College example of the library's repository [@vdbfusion-code], except where a parameter is passed in:
+The first shape is the sphere of [Chapter 2](../02-tools-and-environment/00-hands-on.qmd#ch02-step-scan), 1 m in radius, seen from twelve places 4 m away with exact rays. A mesh vertex should lie on it. The second is a floor at $z = 13$ mm seen from 3 m above, also without noise. For it Chapter 18 makes a sharper prediction. The straight-line distance pulls a surface towards the middle between two layers of voxel centres, and with the layers at $\pm 25$ mm that middle is $z = 0$, so the floor must come out too low. Chapter 18's own program found it 2.7 mm too low.
 
 ```{python}
-WRAPPER = r"""
-import json, sys, time
-import numpy as np
-from vdbfusion import VDBVolume
+from labs.ch02 import sphere
 
-rays, out = sys.argv[1], sys.argv[2]
-v, min_weight, fill_holes = float(sys.argv[3]), float(sys.argv[4]), sys.argv[5] == "1"
-z = np.load(rays); P, O, G = z["P"], z["O"], z["G"]
-vol = VDBVolume(voxel_size=v, sdf_trunc=3 * v, space_carving=False)          # <1>
-t0 = time.time()
-cut = np.r_[0, np.nonzero(np.diff(G))[0] + 1, len(G)]                         # <2>
-for c0, c1 in zip(cut[:-1], cut[1:]):
-    vol.integrate(np.ascontiguousarray(P[c0:c1]), np.ascontiguousarray(O[G[c0]]))   # <3>
-t1 = time.time()
-V, T = vol.extract_triangle_mesh(fill_holes=fill_holes, min_weight=min_weight)   # <4>
-np.savez(out, V=np.asarray(V, np.float64), T=np.asarray(T, np.int32))
-json.dump(dict(calls=len(cut) - 1, triangles=len(T), integrate_s=round(t1 - t0, 1)), open(out + ".json", "w"))
-"""
-(work / "vdb_wrap.py").write_text(WRAPPER)
+g = np.random.default_rng(0)
+parts = [sphere.scan(c, 40_000, g) for c in sphere.origins()]
+o_ball = np.concatenate([a[0] for a in parts])
+p_ball = np.concatenate([a[1] for a in parts])
+n = 200_000
+o_floor = np.c_[g.uniform(-2, 2, (n, 2)), np.full(n, 3.0)]
+p_floor = np.c_[g.uniform(-2, 2, (n, 2)), np.full(n, 0.013)]
 
-def vdb(P, O, v, min_weight, fill_holes, G=None):
-    G = np.arange(len(P)) if G is None else G  # <5>
-    np.savez(work / "rays.npz", P=P, O=O, G=G)
-    out = str(work / "mesh.npz")
-    r = subprocess.run(
-        [
-            VDB_PYTHON,
-            str(work / "vdb_wrap.py"),
-            str(work / "rays.npz"),
-            out,
-            str(v),
-            str(min_weight),
-            "1" if fill_holes else "0",
-        ],
-        capture_output=True,
-        text=True,
-    )
-    assert r.returncode == 0, r.stderr
-    z = np.load(out)
-    return z["V"], z["T"], json.loads(Path(out + ".json").read_text())
+v, f = vdbfusion(o_ball, p_ball, min_weight=0, fill=False)
+e = 1000 * (np.linalg.norm(v - sphere.C, axis=1) - sphere.R)
+print(f"sphere: {len(f):,} triangles, median error {np.median(np.abs(e)):.2f} mm")
+v, f = vdbfusion(o_floor, p_floor, min_weight=0, fill=False)
+e = 1000 * (v[np.all(np.abs(v[:, :2]) < 1.5, axis=1), 2] - 0.013)
+print(f"floor:  {len(f):,} triangles, median signed error {np.median(e):+.2f} mm")
 ```
-1. `voxel_size` in metres; the library stores it as a 32-bit float. `sdf_trunc` is the truncation $\tau$, three voxels as in the Newer College example and in Chapter 18. `space_carving=False`: the library updates only the voxels within $\tau$ of each end point, not the free space along the whole ray, as in Chapter 18
-2. The rays come sorted by group `G`; `cut` marks where each group starts. A group is the set of returns that share one sensor position
-3. `integrate(points, origin)` takes one origin per call: every point of the call is a ray from that origin. Both arrays must be contiguous float64, or the library refuses them. No weight is passed, so every update has weight 1, the Newer College setting
-4. `min_weight`: a voxel is meshed only if its accumulated weight reaches this. `fill_holes`: whether cubes with voxels no ray reached are meshed too, after the hole filling that @curless1996volumetric describe [@vizzo2022vdbfusion, sec. 4.6]. Step 2 shows what that second one does
-5. Without groups, every ray is its own group with its own origin, which is how the sphere's rays are given
 
-Nothing in `vdb` is the method: it writes rays to a file, runs your script in the library's environment, and reads the mesh back.
+Both come out as predicted. The sphere is right to 2.5 mm with voxels of 50. The floor is 2.7 mm too low, and that is not a fault of the installation. It is the property of the straight-line distance that you derived in [Section 18.2](../18-truncated-signed-distance-fusion/18-02-projective-and-non-projective-distance-along-a-r.qmd#what-each-gets-wrong), now found in a program you did not write.
 
-## Step 2. The sphere, with and without hole filling {#ch19-step-sphere}
+## Step 2. The library's mesh rule in NumPy {#ch19-step-update}
 
-The sphere of Chapter 2: radius 1 m, twelve scanner positions 4 m away, exact hits. `SPH.origins` and `SPH.scan` are the lab's copies of the scanner you wrote in [Chapter 2](../02-tools-and-environment/00-hands-on.qmd#ch02-step-scan), checked there to give the same rays. Each ray is its own group, with its own origin:
+`fuse` from `recon3d/tsdf.py` with the straight-line distance (`kind="line"`) should give the library's field. The mesh rule is the one quoted in Section 19.1: a cube of eight voxels counts only if each of them has been updated and has at least the minimum weight. Marching cubes [here in the version of @lewiner2003efficient] works on a dense block, so paste the voxels into one, mesh everything, and keep the triangles of the cubes that count.
+
+To find those cubes without a loop, look at an array of true and false, one per voxel, and shift it. A cube counts if its lowest corner is true and so are the seven other corners. `ok[1:, :-1, :-1]` is the array seen from the corner one step along the first axis, and the logical and of all eight views gives one answer per cube.
 
 ```{python}
-#| label: fig-ch19-hands-sphere
-#| fig-cap: "Radial error of the mesh vertices of the sphere fused by VDBFusion at 5 cm, with hole filling on and off (minimum weight 0). Hole filling adds vertices far inside the sphere."
-from labs.ch02 import sphere as SPH
+from skimage.measure import marching_cubes
+from recon3d.tsdf import fuse
+from recon3d.voxels import unpack
 
-rng = np.random.default_rng(0)
-o, p = map(np.concatenate, zip(*(SPH.scan(org, 40000, rng) for org in SPH.origins())))
-for fill in (True, False):
-    V, Tr, st = vdb(p, o, 0.05, 0.0, fill)
-    e = np.linalg.norm(V - SPH.C, axis=1) - SPH.R
+def full_cubes(ok):
+    """For each cube of a block, whether its eight corners are all true."""
+    out = np.ones(np.array(ok.shape) - 1, bool)
+    ends = (slice(None, -1), slice(1, None))
+    for a in ends:
+        for b in ends:
+            for c in ends:
+                out &= ok[a, b, c]
+    return out
+
+# by hand: 3 x 2 x 2 voxels make two cubes; one bad voxel at an end spoils one of them
+ok = np.ones((3, 2, 2), bool)
+ok[2, 1, 0] = False
+print("cubes that count:", full_cubes(ok).ravel())
+
+def mesh_cubes(key, D, W, min_weight=0, voxel=0.05):
+    """The library's mesh of a fused field: vertices (m, 3) and triangles (f, 3)."""
+    k = unpack(key)
+    lo = k.min(0) - 1
+    field = np.full(k.max(0) - lo + 2, 3 * voxel)
+    weight = np.zeros(field.shape)
+    at = tuple((k - lo).T)
+    field[at], weight[at] = D, W
+    v, f, _, _ = marching_cubes(field, 0.0)
+    good = full_cubes((weight > 0) & (weight >= min_weight))
+    # which cube a triangle belongs to: the whole part of its middle
+    cube = np.minimum(np.floor(v[f].mean(1)).astype(int), np.array(good.shape) - 1)
+    f = f[good[tuple(cube.T)]]
+    used, f = np.unique(f, return_inverse=True)
+    return (v[used] + lo + 0.5) * voxel, f.reshape(-1, 3)
+```
+
+Compare on a wall that is turned against the grid and has 4 cm of noise, few beams and slanted views. An easy scene would hide a difference.
+
+```{python}
+a = np.radians(17)
+R = np.array([[np.cos(a), -np.sin(a), 0], [np.sin(a), np.cos(a), 0], [0, 0, 1]])
+n = 60_000
+o = np.c_[g.uniform(-3, 3, n), np.zeros(n), g.uniform(-0.1, 0.1, n)]
+p = np.c_[g.uniform(-1, 1, n), np.full(n, 3.0), g.uniform(-1, 1, n)]
+p += g.normal(0, 0.04, (n, 1)) * (p - o) / np.linalg.norm(p - o, axis=1)[:, None]
+o, p = o @ R.T, p @ R.T
+
+def against(o, p, min_weight):
+    """Triangles of both programs and how far their vertices are apart."""
+    mine = mesh_cubes(*fuse(o, p, kind="line"), min_weight)
+    theirs = vdbfusion(o, p, min_weight=min_weight, fill=False)
+    apart = cKDTree(theirs[0]).query(mine[0])[0]
     print(
-        f"fill_holes={fill!s:5}: {st['triangles']:7,} triangles, median |e|"
-        f" {np.median(np.abs(e)) * 1000:.2f} mm, mean e {e.mean() * 1000:+.2f} mm, 99th"
-        f" pct |e| {np.percentile(np.abs(e), 99) * 1000:.1f} mm"
+        f"minimum weight {min_weight:2d}: triangles {len(mine[1]):,} mine,"
+        f" {len(theirs[1]):,} theirs; vertices {len(mine[0]):,} and {len(theirs[0]):,};"
+        f" {(apart > 1e-5).sum()} of mine more than 0.01 mm from any of theirs,"
+        f" at most {1000 * apart.max():.3f} mm"
     )
-    plt.hist(
-        np.clip(e * 1000, -60, 20),
-        bins=80,
-        alpha=0.6,
-        log=True,
-        label=f"fill_holes={fill}",
-    )
-plt.xlabel("radial error (mm, clipped to [-60, 20])")
-plt.ylabel("vertices")
-plt.legend()
-plt.show()
+    return mine, theirs
+
+for least in (0, 5, 10):
+    mine, theirs = against(o, p, least)
 ```
 
-Check your wrapper against the lab's (`labs/ch19/integrate.py`, which the full lab runs) on the same rays, with holes filled:
+Not equal, but close to it. The programs find the same number of vertices each time, and two of the 2,295 are up to 0.4 mm from their partners. At a minimum of 5 and 10 the triangles agree in number. At 0 they differ by two.
+
+### The last vertices {#the-last-vertices}
+
+A difference of a few vertices is easy to wave away, and it might be the only sign of a fault that matters elsewhere. It needs a cause and a test. The two programs do the same arithmetic, but the library stores its voxels in an OpenVDB tree [@museth2013vdb] and walks through them with that library's traversal in numbers of 32 bits, while your `ray_keys`, after @amanatides1987fast, uses 64. When a beam passes an edge between voxels within a micrometre, rounding decides on which side. If that is the cause, then the beams that pass close to an edge are to blame, and without them the two meshes agree everywhere. Find those beams by moving every beam by 2 µm in eight directions and asking whether it still visits the same voxels:
 
 ```{python}
-np.savez(work / "sph.npz", P=p, O=o)
-subprocess.run(
-    [
-        VDB_PYTHON,
-        "-m",
-        "labs.ch19.integrate",
-        "--rays",
-        str(work / "sph.npz"),
-        str(work / "lab.npz"),
-        "0.05",
-        "0.0",
-        "1",
-    ],
-    capture_output=True,
-    text=True,
-    check=True,
-)
-V_me, T_me, _ = vdb(p, o, 0.05, 0.0, True)
-z_lab = np.load(work / "lab.npz")
-print(
-    f"your wrapper: {len(T_me):,} triangles; the lab's: {len(z_lab['T']):,}; identical"
-    " vertices and triangles:"
-    f" {np.array_equal(V_me, z_lab['V']) and np.array_equal(T_me, z_lab['T'])}"
-)
+from recon3d.tsdf import updates
+from recon3d.voxels import pack
+
+def visited(o, p):
+    """One number per ray that changes when the set of its voxels changes."""
+    k, _, r = updates(o, p, kind="line")
+    return np.bincount(r, (pack(k) % 1_000_003).astype(float), len(p))
+
+close = np.zeros(len(p), bool)
+for step in 2e-6 * (2 * np.array(list(np.ndindex(2, 2, 2))) - 1):
+    close |= visited(o + step, p + step) != visited(o, p)
+print(f"{close.sum()} of {len(p):,} beams pass within 2 micrometres of an edge")
+mine, theirs = against(o[~close], p[~close], 0)
 ```
 
-Hole filling moves the median error from 2.46 to 4.11 mm, and the mean from +2.38 to −48.7 mm, with a 99th percentile of 164 mm against 7.6 mm. Hole filling meshes cubes that contain voxels no ray updated, which here are voxels inside the sphere, and their default value puts surface where there is none. The lab found this in its first smoke run and changed the setting of its comparison mesh to holes not filled before the full run.
+Without 99 of the 60,000 beams every vertex has its partner within 0.007 mm, which is the resolution of the library's 32-bit numbers. The rounding was the cause. It moved a few beams into the neighbouring voxel, and the vertices next to those voxels moved with them.
 
-## Step 3. Load a patch of real returns {#ch19-step-real}
-
-Plumbing again. Take a 10 m square around the middle of the path of Chapter 18's 100 sweeps, returns within the square and its 0.4 m halo, each placed with the pose at its own time. VDBFusion integrates one origin per call, so group the returns by timestamp; each group gets the sensor position at that time:
+The number of triangles still differs. Count them cube by cube and look at the signs in the cubes where the programs disagree:
 
 ```{python}
-from recon3d import spires as SP
-from labs.ch14.deskew import returns, world
-from labs.ch18 import fusion as F
+def per_cube(v, f, voxel=0.05):
+    """Triangles in each cube, as a dictionary from cube index to count."""
+    cube = np.floor(v[f].mean(1) / voxel - 0.5).astype(int)
+    keys, count = np.unique(pack(cube), return_counts=True)
+    return dict(zip(keys.tolist(), count.tolist()))
 
-ts, T = SP.tum(SP.seq_dir("kb04") / "processed/trajectory/gt-tum.txt")
-sw = SP.Sweeps("kb04")
-Pw, Ow, Tw = [], [], []
-for i in range(3000, 3100):
-    pp, t, r = returns(sw[i])
-    w = world(pp, t, ts, T, "point")
-    oo = (SP.interp(ts, T, t) @ SP.T_BASE_LIDAR)[:, :3, 3]
-    ok = np.isfinite(w[:, 0])
-    Pw.append(w[ok])
-    Ow.append(oo[ok])
-    Tw.append(t[ok])
-Pw, Ow, Tw = np.concatenate(Pw), np.concatenate(Ow), np.concatenate(Tw)
-c = SP.interp(ts, T, [sw.t[3050]])[0][:3, 3]
-lo_k = np.floor((c[:2] - 5) / F.V).astype(np.int64) // 20 * 20
-hi_k = lo_k + 200  # <1>
-m = np.all((Pw[:, :2] >= lo_k * F.V - F.HALO) & (Pw[:, :2] < hi_k * F.V + F.HALO), 1)
-P, O, tt = Pw[m], Ow[m], Tw[m]
-order = np.argsort(tt, kind="stable")
-P, O, tt = P[order], O[order], tt[order]
-_, G = np.unique(tt, return_inverse=True)
-O_g = np.zeros((G.max() + 1, 3))
-O_g[G] = O
-print(f"{len(P):,} returns in {G.max() + 1:,} groups of one timestamp")
+A, B = per_cube(*mine), per_cube(*theirs)
+differ = [k for k in A.keys() | B.keys() if A.get(k, 0) != B.get(k, 0)]
+key, D, W = fuse(o[~close], p[~close], kind="line")
+D_at = dict(zip(key.tolist(), D))
+
+def crossed(cube):
+    """Whether a face of the cube has different signs on its two diagonals."""
+    s = np.zeros((2, 2, 2), bool)
+    for c in np.ndindex(2, 2, 2):
+        s[c] = D_at[int(pack((cube + np.array(c))[None])[0])] < 0
+    faces = [s[0], s[1], s[:, 0], s[:, 1], s[:, :, 0], s[:, :, 1]]
+    return any(q[0, 0] == q[1, 1] != q[0, 1] == q[1, 0] for q in faces)
+
+cubes = unpack(np.array(differ))
+print(f"{len(A):,} cubes with surface, {len(differ)} differ in their triangles")
+print(f"of these, {sum(crossed(c) for c in cubes)} have an ambiguous face")
 ```
-1. The lower corner is rounded down to a multiple of 20 voxels. Your mesh in Step 5 is made by the lab's `F.mesh`, which meshes whole blocks of 20 voxels aligned to that grid; [Chapter 18, Step 5](../18-truncated-signed-distance-fusion/00-hands-on.qmd#ch18-step-real) found that on a square off the grid it leaves strips unmeshed
 
-## Step 4. Write VDBFusion's update {#ch19-step-update}
+Three cubes, and all three have an ambiguous face, the case of [Section 18.6](../18-truncated-signed-distance-fusion/18-06-extracting-a-mesh-marching-cubes-its-ambiguities.qmd): two diagonal corners in front of the surface, the other two behind it. Four corners do not say which pair is connected. The library uses one fixed table, scikit-image the rules of Lewiner, and they decide differently. Neither is wrong. Noise makes such faces, which is why they vanish when the minimum weight rises.
 
-For every return the library walks the voxels on the ray from $\tau$ before the end point $\mathbf p$ to $\tau$ beyond it, with the truncation $\tau$ three voxels (15 cm at 5 cm). At each voxel centre $\mathbf c$ it computes a signed distance (`ComputeSDF` in `VDBVolume.cpp`) [@vdbfusion-code]:
+There is nothing left to explain. You can now say what the library returns for any rays: the mean of straight-line distances, meshed where all eight voxels of a cube have enough weight, up to rounding and ambiguous faces.
 
-$$d = \operatorname{sign}\big((\mathbf c - \mathbf o)\cdot(\mathbf p - \mathbf c)\big)\;\lVert \mathbf p - \mathbf c\rVert .$$
+## Step 3. A real wall {#ch19-step-real}
 
-The size is the straight-line distance to the end point, not the distance along the ray. The sign is positive when $\mathbf c$ lies between the sensor and $\mathbf p$. A voxel with $d \le -\tau$ is skipped and $d$ is clipped at $+\tau$. Try it by hand first: sensor at the origin, end point 2 m along $x$, a voxel centre 10 cm short of it and 3 cm to the side. The distance is $\sqrt{0.1^2 + 0.03^2} = 0.1044$ m, positive because the centre is in front.
+Ten metres of the north range from 100 sweeps, each return with the sensor position of its own time. Your program and the library mesh the same returns, and the survey scores both.
 
 ```{python}
-def compute_sdf(o, p, c):
-    side = np.einsum("ij,ij->i", c - o, p - c)  # <1>
-    return np.sign(side) * np.linalg.norm(p - c, axis=1)
+from recon3d.observations import square_returns, survey_square
 
-print(
-    compute_sdf(np.zeros((1, 3)), np.array([[2.0, 0, 0]]), np.array([[1.9, 0.03, 0]]))
-)
+lo, SIZE = np.array([-30.0, 5.0]), 10
+o, p, s = square_returns("kb04", np.linspace(4100, 4498, 100).astype(int), lo, SIZE)
+survey = survey_square("kb04", lo, SIZE)
+tree = cKDTree(survey)
+target = survey[np.all((survey[:, :2] > lo) & (survey[:, :2] < lo + SIZE), axis=1)]
+target = target[target[:, 2] < o[:, 2].max() + 12][::20]
+print(f"{len(p):,} returns, {len(target):,} survey points to find")
+
+def sample(v, f, g, per_m2=2500):
+    """Points spread evenly over the triangles."""
+    a, b, c = v[f[:, 0]], v[f[:, 1]], v[f[:, 2]]
+    area = np.linalg.norm(np.cross(b - a, c - a), axis=1) / 2
+    t = g.choice(len(f), int(per_m2 * area.sum()), p=area / area.sum())
+    x, y = g.random((2, len(t), 1))
+    flip = x + y > 1
+    x, y = np.where(flip, 1 - x, x), np.where(flip, 1 - y, y)
+    return a[t] + x * (b[t] - a[t]) + y * (c[t] - a[t])
+
+def score(v, f):
+    x = sample(v, f, np.random.default_rng(1))
+    x = x[np.all((x[:, :2] > lo) & (x[:, :2] < lo + SIZE), axis=1)]
+    precision = np.mean(tree.query(x, workers=4)[0] < 0.05)
+    recall = np.mean(cKDTree(x).query(target, workers=4)[0] < 0.05)
+    return precision, recall
+
+field = fuse(o, p, kind="line")
+beam = fuse(o, p, kind="proj")
+print("program, distance, minimum weight        triangles   precision   recall")
+for name, m in (
+    ("library, straight line,  0", vdbfusion(o, p, min_weight=0, fill=False)),
+    ("yours,   straight line,  0", mesh_cubes(*field, 0)),
+    ("yours,   along the beam, 0", mesh_cubes(*beam, 0)),
+    ("library, straight line, 10", vdbfusion(o, p, min_weight=10, fill=True)),
+    ("yours,   straight line, 10", mesh_cubes(*field, 10)),
+    ("yours,   along the beam, 10", mesh_cubes(*beam, 10)),
+):
+    a, b = score(*m)
+    print(f"{name:38s}  {len(m[1]):10,}  {a:10.3f}  {b:7.3f}")
 ```
-1. The dot product of "sensor to centre" with "centre to end point" is positive if the centre is in front of the end point, negative if behind it. `einsum("ij,ij->i")` is a row-by-row dot product
 
-The walk through the voxels is Chapter 17's traversal [`ray_keys`, after @amanatides1987fast], which you wrote and checked [there](../17-occupancy-and-free-space/00-hands-on.qmd#ch17-step-rays); here it is reused for the segment from $\mathbf p - \tau\mathbf u$ to $\mathbf p + \tau\mathbf u$.
+On real returns the agreement carries over: precision and recall of the two programs differ by at most 0.001, and the triangles by a quarter of a per cent.
+
+Your program can do something the library cannot. It can swap the distance and leave everything else alone. The straight-line distance is worse on the floor of Step 1, by 2 mm. On the wall, at a tolerance of 5 cm, the choice of the distance is invisible, and the minimum weight moves both scores by twenty points or more. When you have an hour for a method, this table says where to spend it.
+
+## Step 4. Two ways to call it wrongly {#ch19-step-compare}
+
+The library checks the types of its inputs and nothing else. Both of these calls run, take the usual time and return a mesh.
 
 ```{python}
-from labs.ch17.carve import ray_keys
-
-VOX, TAU = 0.05, 0.15
-
-def vdb_updates(o, p):
-    u = (p - o) / np.linalg.norm(p - o, axis=1)[:, None]
-    a, b = p - TAU * u, p + TAU * u
-    k, r = ray_keys(a, b, VOX)  # <1>
-    k = np.r_[k, np.floor(b / VOX).astype(np.int64)]
-    r = np.r_[r, np.arange(len(p))]  # <2>
-    d = compute_sdf(o[r], p[r], (k + 0.5) * VOX)  # <3>
-    keep = d > -TAU  # <4>
-    return k[keep], np.minimum(d[keep], TAU), r[keep]
-```
-1. `k` holds the integer keys of the voxels the segment enters, `r` the index of the ray each key belongs to
-2. `ray_keys` stops before the last voxel, the one that holds `b`; it is added here for every ray
-3. Voxel `k` has its centre at `(k + 0.5) * VOX`
-4. Behind the surface by the full truncation or more: no update. In front, the distance is clipped at $\tau$
-
-The library keeps, per voxel, a weight $W$ and a distance $D$, and updates them with each new $d$ of weight $w$ [@curless1996volumetric, eqs. 3 and 4]:
-
-$$D \leftarrow \frac{W D + w\, d}{W + w}, \qquad W \leftarrow W + w .$$
-
-With the unit weights of the Newer College settings ($w = 1$), $D$ after $n$ updates is the mean of the $n$ distances and $W = n$, whatever their order. So the running average can be computed in one go: group the updates by voxel, sum and count.
-
-```{python}
-def integrate(o, p, lo_k, hi_k):
-    k, d, _ = vdb_updates(o, p)
-    inside = np.all((k[:, :2] >= lo_k) & (k[:, :2] < hi_k), 1)  # <1>
-    key, inv = np.unique(k[inside], axis=0, return_inverse=True)  # <2>
-    W = np.bincount(inv.ravel())
-    D = np.bincount(inv.ravel(), d[inside]) / W
-    return key, D, W
-
-key_y, D_y, W_y = integrate(O, P, lo_k - 1, hi_k + 1)
-print(
-    f"{len(key_y):,} voxels updated; median weight {np.median(W_y):.0f}, largest"
-    f" {W_y.max():,}"
-)
-```
-1. Keep the voxels of the square and a one-voxel border, the region Chapter 18's lab fuses for this square
-2. `inv` numbers each update by its voxel; `bincount` then sums per voxel, with weights `d` for $\sum d$ and without for the count
-
-Now check your fusion against the lab's straight-line fusion (`labs.ch18.fusion.fuse` with `"euclid"`), on the same returns:
-
-```{python}
-key_l, D_l, W_l, _ = F.fuse(O, P, "euclid", lo_k - 1, hi_k + 1)
-k_l = F.A.unpack(key_l)
-o_l = np.lexsort(k_l.T[::-1])
-k_l, D_l, W_l = k_l[o_l], D_l[o_l], W_l[o_l]  # <1>
-same = len(k_l) == len(key_y) and np.array_equal(k_l, key_y)
-print(
-    f"your voxels and the lab's: {len(key_y):,} and {len(k_l):,}, identical keys:"
-    f" {same}"
-)
-print(
-    f"weights equal in {(W_y == W_l).sum():,} of {len(W_y):,} voxels; largest distance"
-    f" difference {np.abs(D_y - D_l).max():.1e} m"
-)
-```
-1. The lab stores keys packed into one integer; unpack them and sort them the way `np.unique(axis=0)` does, so the two lists line up
-
-## Step 5. Your mesh, the library's mesh, and Chapter 18's {#ch19-step-compare}
-
-Now run the library on the same returns, once with minimum weight 0 and holes not filled, and once with the Newer College settings, and mesh your own grid with Chapter 18's marching cubes [@lorensen1987marching]. `F.mesh` is the lab's copy of the `mesh_field` you wrote in [Chapter 18](../18-truncated-signed-distance-fusion/00-hands-on.qmd#ch18-step-mesh), which gives the same triangles on a square on the block grid:
-
-```{python}
-meshes = {}
-V, Tr, st = vdb(P, O_g, 0.05, 0.0, False, G=G)
-meshes["VDBFusion, min weight 0, no filling"] = (V, Tr)
-print(f"VDBFusion: {st['triangles']:,} triangles in {st['integrate_s']} s")
-V10, T10, st10 = vdb(P, O_g, 0.05, 10.0, True, G=G)
-meshes["VDBFusion, Newer College settings"] = (V10, T10)
-print(f"VDBFusion with min weight 10 and holes filled: {st10['triangles']:,} triangles")
-Ve, Fe = F.mesh(F.A.pack(key_y), D_y, W_y, lo_k, hi_k)
-meshes["your fusion, Chapter 18's mesh"] = (Ve, Fe)
-print(f"your fusion, meshed with Chapter 18's rule: {len(Fe):,} triangles")
+# the trajectory gives the pose of the base; the beam starts at the LiDAR, 12.4 cm up
+base = o - np.array([0, 0, 0.124])
+print("origin of the base instead of the LiDAR: precision {:.3f}, recall {:.3f}".format(
+    *score(*vdbfusion(base, p, min_weight=0, fill=False))))
+# one fixed origin for the whole recording, as for a scanner on a tripod
+fixed = np.tile(o.mean(0), (len(o), 1))
+print("one origin for all sweeps:               precision {:.3f}, recall {:.3f}".format(
+    *score(*vdbfusion(fixed, p, min_weight=0, fill=False))))
 ```
 
-VDBFusion's mesh covers the whole volume it touched, halo included, while yours covers the square only, so compare them inside the square. One thing is known to differ, the meshing rule: VDBFusion meshes a cube only if all eight of its corner voxels were updated, Chapter 18 only if the two voxels of every edge the surface crosses were. The lab found this when its prediction of the triangle count failed.
+The first mistake cannot be seen in the scores at all. The end points are right, and a beam that starts 12 cm lower has nearly the same direction, the same argument as in [Section 19.4](19-04-runtime-and-memory-per-sweep.qmd). The second is worse by a hundredth, although the true origins are spread over 40 s of walking. A likely reason, not tested here, is that most of these surfaces face the middle of the path anyway, so that the sign of the distance is wrong only for the few that do not. A score that hardly moves when you break the input is no proof that the input was right. If you want to know that the origins are correct, test the origins: draw them on the trajectory, or count how many rays pass through a wall that they should end on.
 
-```{python}
-from scipy.spatial import cKDTree
-from recon3d.pcd import read_pcd, xyz
+## Step 5. Your turn: a filter for people? {#ch19-step-weight}
 
-# Chapter 16's sampler, which you wrote as sample_mesh
-from labs.ch16.surfaces import sample
+The authors found that a minimum weight "enables an out-of-the-box dynamic object removal" [@vizzo2022vdbfusion, sec. 4.6]. That is a claim about people and a claim about walls: people must stay below the threshold, and walls must get above it. Use the beam rate of [Section 19.1](19-01-configuration-by-a-stated-rule.qmd#what-a-weight-of-10-means) to say when both are true.
 
-# the survey: used here to score, never as input
-G_s = xyz(read_pcd(SP.tls_path("kb04")))
-in_sq = lambda X: np.all((X[:, :2] >= lo_k * F.V) & (X[:, :2] < hi_k * F.V), 1)
-ref = G_s[in_sq(G_s) & (G_s[:, 2] < c[2] + 15)]
-tg = cKDTree(G_s)
-rng = np.random.default_rng(19)
-for name, (V_, T_) in meshes.items():
-    X = sample(V_, T_, rng, spacing=0.02)
-    X = X[in_sq(X)]
-    prec = np.mean(tg.query(X, workers=-1)[0] < 0.05)
-    rec = np.mean(cKDTree(X).query(ref, workers=-1)[0] < 0.05)
-    print(
-        f"{name:36s} {len(X):9,} samples in the square  precision {prec:.3f}  recall"
-        f" {rec:.3f}"
-    )
-```
-
-Your fusion, meshed with Chapter 18's rule, scores precision 0.963 and recall 0.932 inside the square, and the library 0.964 and 0.931: the same to 0.001, despite the different meshing rule. The Newer College settings trade recall for precision: 0.845 and 0.984.
-
-An earlier version of this page placed the square off the 20-voxel block grid. There your mesh, made by `F.mesh`, lost two strips along the square's edges, and its recall came out below the library's. The page then suspected a half-voxel offset between the library's voxels and yours. There is no such offset ([the lab](the-lab.qmd) tests it), and on the aligned square there is no gap left to explain.
-
-## Step 6. Your turn: what a minimum weight of 10 removes {#ch19-step-weight}
-
-The Newer College settings mesh a voxel only once it has 10 updates. Your grid holds the weight of every voxel. Count, among the voxels that lie near the surface ($|D| < 2.5$ cm, half a voxel), the share with fewer than 10 updates, and the same share among all voxels.
-
-Predict first: is the share of near-surface voxels below 10 updates larger or smaller than the share of all voxels below 10?
+Someone 50 cm wide walks at 1.2 m/s past the sensor at 3 m and at 6 m. How many beams does a voxel on their front collect while they pass? And how long must the scanner look at a wall at 10, 20 and 30 m, seen at 45°, until its voxels have collected 10? Write the numbers down before you open the solution.
 
 ```python
-near = ...  # gap 1: voxels within half a voxel of the surface
-low = ...  # gap 2: voxels with fewer than 10 updates
-print(
-    f"near the surface: {low[near].mean():.1%} below 10 updates; all voxels:"
-    f" {low.mean():.1%}"
-)
+def beams_per_sweep(r, voxel, theta=0.0): ...  # Section 19.1
+
+passing = ...  # sweeps in which the person covers one voxel
 ```
 
 ::: {.callout-note collapse="true"}
 ## Solution and its output
 
 ```{python}
-near = np.abs(D_y) < VOX / 2
-low = W_y < 10
-print(
-    f"near the surface: {low[near].mean():.1%} below 10 updates ({near.sum():,}"
-    f" voxels); all voxels: {low.mean():.1%} ({len(W_y):,})"
-)
-print(
-    f"voxels below 10 updates: {(low & near).sum():,} near the surface, {low.sum():,}"
-    " in all"
-)
+def beams_per_sweep(r, voxel, theta=0.0):
+    step = np.radians(0.6) * np.radians(1.45)
+    return voxel**2 * np.cos(np.radians(theta)) / (r**2 * step)
+
+passing = 0.5 / 1.2 * 10  # the time the body covers a point, times 10 sweeps a second
+for r in (3, 6):
+    print(f"walker at {r} m: {passing * beams_per_sweep(r, 0.05):.1f} beams per voxel")
+print(f"someone who stands at 3 m for 10 s: {100 * beams_per_sweep(3, 0.05):.0f}")
+for r in (10, 20, 30):
+    seconds = 1 / beams_per_sweep(r, 0.05, 45)
+    print(f"wall at {r} m, 45 degrees: {seconds:.0f} s to reach 10")
 ```
 
-Only 5.0 % of the 18,715 voxels near the surface have fewer than 10 updates, against 22.5 % of all 210,359 voxels. So most of what a minimum weight of 10 removes lies away from the surface, in the front and back of the truncation band: 941 low-weight voxels near the surface against 47,354 in all. Yet the library's recall fell from 0.931 to 0.845 with the Newer College settings. Whether those near-surface voxels are the ones that carry the lost recall, or whether hole filling plays a part, is not tested on this page.
-
-:::
-
-::: {.callout-tip appearance="simple"}
-## Predict before you read the lab's table
-
-The Newer College settings require 10 updates per voxel before it is meshed. On the whole walk, half the returns are identical dual-return copies (Chapter 11). Will keeping or removing those copies change what that threshold lets through?
+A walker at 3 m leaves 4 beams in a voxel and passes below the threshold. So does the wall at 20 m, unless somebody looks at it for a minute, and the one at 30 m needs more than two. Someone who stops to talk leaves a hundred beams and stays in the map as firmly as a column. The threshold sorts surfaces by how many beams they caught, and being a person is only one way of catching few. The claim of the paper holds where walls are near and people keep moving.
 :::
 
 ## Run the full lab {#ch19-step-full}
@@ -383,7 +298,6 @@ The Newer College settings require 10 updates per voxel before it is meshed. On 
 export VDB_PYTHON=<python 3.10 with vdbfusion 0.1.6>
 python -m labs.ch19.vdb runs/ch19/vdb runs/ch01 runs/ch05/classify/full --smoke
 python -m labs.ch19.vdb runs/ch19/vdb runs/ch01 runs/ch05/classify/full
-python -m labs.ch19.diag_mesh runs/ch19/diag_mesh
 ```
 
-The full lab fuses every covered return at 5 and 10 cm, with all returns, with duplicates removed and with first returns only. Results: `results/ch19/vdb/full/vdb.json`.
+The full lab fuses every covered return of the walk at 5 and 10 cm, with all returns, with duplicates removed and with first returns only. [Section 19.3](19-03-results-at-5-and-10-cm-by-structure-class.qmd#the-whole-walk) reads its results.

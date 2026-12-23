@@ -3,6 +3,13 @@ title: "19.4 Runtime and memory per sweep"
 subtitle: "Chapter 19 · VDBFusion on Spires"
 ---
 
+```{python}
+#| include: false
+exec(open("../_setup.py").read())
+```
+
+The authors report that the library integrates scans of a 64-beam LiDAR at 20 frames per second on one core [@vizzo2022vdbfusion, abstract]. The sensor of this course turns at 10 Hz [@hesai2024qt64, sec. 1.4], so there should be time to spare. On the walk no setting keeps up with it:
+
 <!-- generated:runtime-table -->
 | Setting | returns per sweep (median) | seconds per sweep: median | 95th percentile | largest | integration (min) | extraction (s) | peak memory (GB) |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -15,7 +22,60 @@ subtitle: "Chapter 19 · VDBFusion on Spires"
 | 5 cm, duplicates removed, minimum weight 0, no hole filling | 29,060 | 0.168 | 0.264 | 0.489 | 20.8 | 24.7 | 4.77 |
 <!-- /generated:runtime-table -->
 
-The sensor turns at 10 Hz [@hesai2024qt64, sec. 1.4], so a sweep arrives every 0.1 s, and no setting keeps up: the median sweep takes 0.15 to 0.30 s. The cost follows the number of calls more than the voxel size. Nearly every return of this sensor carries its own timestamp, so the 202.7 million returns with duplicates removed need 198.7 million calls, one per group, nearly all of them with a single point. Integrating each sweep from one origin would need one call where this needs about 29,000, and would start each ray up to 0.1 s of walking away from where it was measured. The lab keeps the correct origins and reports the cost. Memory is small: the 5 cm volume of the whole walk peaked at 3.3 GB with duplicates removed, the 10 cm one at 1.0 GB. The figures are per process, measured inside the integration with two settings running at once on the course's compute server, in the run whose records are in `results/ch19`.
+
+The median sweep takes 0.15 to 0.30 s where 0.1 s are available. The table holds a hint: with voxels of 10 cm, an eighth as many, the time is the same. So the time does not go into voxels. It goes into calls. `integrate` takes many points but one origin, nearly every return of this sensor has a time stamp of its own, and the lab makes one call for each stamp. The 202.7 million returns need 198.7 million calls. One origin per sweep would need 6,825.
+
+The lab pays this price to be exact: each ray starts where the sensor was when it fired. Is that worth it? Chapter 18 says what an origin is for. It gives the direction $\mathbf u$ of the beam and nothing else, since the distance is measured from the end point. At 1.2 m/s the sensor moves 12 cm in a sweep. With one origin in the middle, a ray starts at most 6 cm from its true place, and at range $r$ its direction is off by at most $0.06/r$, which is 0.7° at 5 m. The end point does not move. A small turn of the band about the end point changes which voxels at the ends of the band are updated and hardly touches the ones at the surface. So the prediction is that the cheap way costs almost nothing, as long as the end points keep their own poses.
+
+```{python}
+import json
+import os
+import subprocess
+import tempfile
+from pathlib import Path
+import numpy as np
+from scipy.spatial import cKDTree
+from recon3d.observations import square_returns
+
+VDB_PYTHON = os.environ.get(
+    "VDB_PYTHON", str(Path.home() / "micromamba/envs/vdb310/bin/python")
+)
+
+def timed(p, origins, group):
+    """Integrate points p (n, 3), sorted by group (n,), with one origin per group.
+    Returns the vertices, the number of calls and the seconds they took."""
+    with tempfile.TemporaryDirectory() as d:
+        np.savez(f"{d}/rays.npz", P=p, O=origins, G=group)
+        subprocess.run(
+            [VDB_PYTHON, "-m", "labs.ch19.integrate", "--rays", f"{d}/rays.npz"]
+            + [f"{d}/mesh.npz", "0.05", "0", "0"],
+            check=True,
+            capture_output=True,
+        )
+        record = json.loads(Path(f"{d}/mesh.json").read_text())
+        return np.load(f"{d}/mesh.npz")["V"], record["calls"], record["integrate_s"]
+
+lo = np.array([-30.0, 5.0])
+o, p, s = square_returns("kb04", np.linspace(4100, 4498, 100).astype(int), lo, 10)
+sweep = np.unique(s, return_inverse=True)[1]
+middle = np.array([(o[s == i].min(0) + o[s == i].max(0)) / 2 for i in np.unique(s)])
+off = np.linalg.norm(o - middle[sweep], axis=1).max()
+print(f"{len(p):,} returns; an origin is off by {100 * off:.1f} cm at most")
+
+exact = timed(p, o, np.arange(len(p)))
+cheap = timed(p, middle, sweep)
+for name, (v, calls, seconds) in (("one per return", exact), ("one per sweep", cheap)):
+    print(f"{name:15s} {calls:9,} calls {seconds:6.1f} s {len(v):8,} vertices")
+d = 1000 * cKDTree(exact[0]).query(cheap[0], workers=4)[0]
+half, most = np.percentile(d, [50, 99])
+print(f"vertices moved by {half:.2f} mm in the median, 99 % by less than {most:.1f} mm")
+```
+
+The cheap map is made in about a sixth of the time and is the same map. Half of its vertices have not moved at all, and one in a hundred has moved by more than 3 mm, against a tolerance of 50. The exactness of the origins bought nothing here. That holds for a walking scanner with de-skewed end points. It would not hold for a car at 15 m/s, where the origin moves 1.5 m in a sweep, nor for points that all got the pose of one moment, because then the end points themselves are wrong ([Chapter 14](../14-motion-distortion-and-de-skewing/index.qmd)).
+
+The lab was not run again with one origin per sweep, so its table stands as it is, and it reports the cost of a precaution.
+
+Memory is small. The 5 cm volume of the whole walk peaked at 3.3 GB with duplicates removed, the 10 cm one at 1.0 GB. The figures of the table are per process, measured inside the integration with two settings running at once on the course's compute server, in the run whose records are in `results/ch19`.
 
 <figure>
 <img src="../assets/ch19/grow.webp" alt="An animation of the 10 cm VDBFusion mesh growing over the walk, seen from the south-west, coloured from light blue where it lies on the survey to dark blue where it is 25 cm or more away, with the path walked so far drawn in red.">

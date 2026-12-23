@@ -3,6 +3,165 @@ title: "19.3 Results at 5 and 10 cm, by structure class"
 subtitle: "Chapter 19 · VDBFusion on Spires"
 ---
 
+```{python}
+#| include: false
+exec(open("../_setup.py").read())
+```
+
+The published settings against the voxel means of the same returns: precision up from 0.553 to 0.838, recall down from 0.905 to 0.770. Is that better? The question has no answer yet. The two numbers trade against each other, and one setting, the minimum weight, moves along the trade. Before the table of the whole walk, look at what is being traded, on one wall.
+
+## Two kinds of mistake, in square metres {#two-kinds-of-mistake}
+
+A map can contain surface that is not there, and it can lack surface that is. Let $F(w)$ be the false area and $M(w)$ the missed area of the map with minimum weight $w$. Raising $w$ lowers $F$ and raises $M$. Suppose a square metre of false surface costs its user $c_F$ and a missed one $c_M$. The best threshold minimises $c_F F + c_M M$, and there the two changes balance:
+
+$$
+\frac{M'(w)}{-F'(w)} = \frac{c_F}{c_M} .
+$$ {#eq-ch19-trade}
+
+The left side is a property of the map: how many square metres are lost for each one cleaned. The right side is a property of the user. A robot that must not hit anything pays dearly for a missed railing and little for a ghost it drives around. Somebody who measures a facade for a window frame is in the opposite position. No table of scores can say who you are, and $F_1$, the usual way out, silently decides that both cost about the same.
+
+Load a stretch of the north range that is 10 m long, from 100 sweeps, and let the library mesh it at several thresholds. `square_returns` gives the rays that end in a square, and you have written it several times since Chapter 16.
+
+```{python}
+import os
+import subprocess
+import tempfile
+from pathlib import Path
+import numpy as np
+import matplotlib.pyplot as plt
+from scipy.spatial import cKDTree
+from recon3d.observations import square_returns, survey_square
+
+VDB_PYTHON = os.environ.get(
+    "VDB_PYTHON", str(Path.home() / "micromamba/envs/vdb310/bin/python")
+)
+
+def vdbfusion(o, p, voxel=0.05, min_weight=10, fill=True):
+    """Mesh of the rays o -> p (n, 3) by the library: vertices and triangles."""
+    with tempfile.TemporaryDirectory() as d:
+        np.savez(f"{d}/rays.npz", O=o, P=p)
+        subprocess.run(
+            [VDB_PYTHON, "-m", "labs.ch19.integrate", "--rays", f"{d}/rays.npz"]
+            + [f"{d}/mesh.npz", str(voxel), str(min_weight), str(int(fill))],
+            check=True,
+            capture_output=True,
+        )
+        z = np.load(f"{d}/mesh.npz")
+        return z["V"], z["T"]
+
+def sample(v, f, g, per_m2=2500):
+    """Points (n, 3) spread evenly over the triangles, and the mesh's area (m2)."""
+    a, b, c = v[f[:, 0]], v[f[:, 1]], v[f[:, 2]]
+    area = np.linalg.norm(np.cross(b - a, c - a), axis=1) / 2
+    t = g.choice(len(f), int(per_m2 * area.sum()), p=area / area.sum())
+    x, y = g.random((2, len(t), 1))
+    flip = x + y > 1
+    x, y = np.where(flip, 1 - x, x), np.where(flip, 1 - y, y)
+    return a[t] + x * (b[t] - a[t]) + y * (c[t] - a[t]), area.sum()
+
+lo, SIZE = np.array([-30.0, 5.0]), 10
+o, p, s = square_returns("kb04", np.linspace(4100, 4498, 100).astype(int), lo, SIZE)
+survey = survey_square("kb04", lo, SIZE, margin=0)
+survey = survey[survey[:, 2] < o[:, 2].max() + 12]
+tree = cKDTree(survey_square("kb04", lo, SIZE))
+# one survey point per 5 cm cell stands for 25 cm2 of wall
+first = np.unique(np.floor(survey / 0.05).astype(int), axis=0, return_index=True)[1]
+wall = survey[first]
+print(f"{len(p):,} returns; {len(wall) * 0.0025:.0f} m2 of surveyed surface")
+
+g = np.random.default_rng(0)
+LEAST = (0, 1, 2, 5, 10, 20, 50)
+maps, near = {}, {}
+print("minimum weight   mesh (m2)   false (m2)   missed (m2)   precision   recall")
+for w in LEAST:
+    v, f = vdbfusion(o, p, min_weight=w, fill=False)
+    x, _ = sample(v, f, g)
+    x = x[np.all((x[:, :2] > lo) & (x[:, :2] < lo + SIZE), axis=1)]
+    false = tree.query(x, workers=4)[0] >= 0.05
+    miss = cKDTree(x).query(wall, workers=4)[0] >= 0.05
+    maps[w], near[w] = (x, false), miss
+    print(
+        f"{w:14d}   {len(x) / 2500:9.1f}   {false.sum() / 2500:10.1f}  "
+        f" {miss.sum() * 0.0025:11.1f}   {1 - false.mean():9.3f}  "
+        f" {1 - miss.mean():6.3f}"
+    )
+```
+
+Follow the exchange from row to row. From 1 to 2 the map loses 15 m² of wall and gets rid of 25 m² of false surface, 0.6 for one. From 2 to 5 the price is 1.4 m² for one, from 5 to 10 it is 4.9, and from 10 to 20 it is 53. This is the left side of @eq-ch19-trade, and it says who should use which row. If a missed square metre costs you as much as a false one, stop at 2. The authors' 10 is right for somebody who would give nearly five square metres of wall to be rid of one of ghost. That is the choice of an engine for clean pictures, and nobody asks whether it is yours.
+
+Rows 0 and 1 are the same map up to the scatter of the samples, as they must be with unit weights: a voxel that was updated at all has a weight of at least 1.
+
+## Where it gains and where it loses {#where-it-gains}
+
+```{python}
+#| label: fig-ch19-trade
+#| fig-cap: "What a minimum weight of 10 changes on the north range. Left, the survey seen from the lawn: surface that both meshes have (grey), that only the mesh without a threshold has (orange), that neither has (light). Right, the false surface of the mesh without a threshold, from above: what a threshold of 10 removes (blue) and what stays (dark)."
+#| fig-alt: "Left, a four-storey facade with gables: the lower two storeys are grey, the upper storeys, the gables and the window frames orange, the roofs behind light. Right, a top view of the same place: blue patches in rooms behind the wall and along it, and five dark patches on the ground in front."
+along = np.array([np.cos(np.radians(17)), np.sin(np.radians(17))])
+lost = near[10] & ~near[0]
+never = near[0]
+fig, ax = plt.subplots(1, 2, figsize=(9, 4.4), layout="constrained")
+a = (wall[:, :2] - lo) @ along
+for m, c, name in (
+    (never, "#d9d5cc", "in neither"),
+    (~near[10], "#8a8780", "in both"),
+    (lost, "#f47230", "lost at 10"),
+):
+    ax[0].plot(a[m], wall[m, 2], ".", ms=1.2, c=c, label=name)
+ax[0].set(aspect="equal", xlabel="along the wall (m)", ylabel="height (m)")
+x, false = maps[0]
+x = x[false]
+gone = cKDTree(maps[10][0]).query(x, workers=4)[0] >= 0.05
+for m, c, name in ((~gone, "#4a4741", "stays"), (gone, "#257de0", "removed at 10")):
+    ax[1].plot(x[m, 0], x[m, 1], ".", ms=0.8, c=c, label=name)
+ax[1].set(aspect="equal", xlabel="east (m)", ylabel="north (m)")
+for a_ in ax:
+    a_.legend(
+        markerscale=8, fontsize=8, ncols=3, loc="lower center",
+        bbox_to_anchor=(0.5, 1), columnspacing=1, handletextpad=0.2,
+    )
+    a_.grid(False)
+plt.show()
+print(f"of the false surface, {gone.mean():.0%} is removed")
+print(f"of the surface that was found, {lost.sum() / (~near[0]).sum():.0%} is lost")
+```
+
+Now the numbers have places. The threshold takes the upper half of the building, the gables, the frames of the windows and what stands behind the shrub at the foot of the wall. It keeps the lower walls. On the other side of the bargain, nearly everything it removes lies behind the wall: the beams that went through the windows and hit something in the rooms, which the survey does not hold. The sparse spray along the wall itself goes too. What stays is a few patches on the ground next to the path, which many beams hit. The survey has no surface there within 5 cm, and a threshold on the weight will never find that out.
+
+So one setting removes two things that have nothing to do with each other, the rooms behind the glass and the top of the building. They have one property in common: few beams.
+
+[Section 19.1](19-01-configuration-by-a-stated-rule.qmd#what-a-weight-of-10-means) predicted the losses from geometry alone: too few beams. Test it. For each piece of surveyed wall, add up what its [formula](19-01-configuration-by-a-stated-rule.qmd#what-a-weight-of-10-means) promises over the 100 sweeps, from the distance to the sensor in each sweep and the angle at which it was seen, and sort the wall by the sum:
+
+```{python}
+from recon3d.observations import plane_offset
+
+places = np.array([o[s == i].mean(0) for i in np.unique(s)])
+some = g.choice(len(wall), 20_000, replace=False)
+q = wall[some]
+front = np.tile(places.mean(0), (len(q), 1))
+normal = plane_offset(q, survey, cKDTree(survey), front)[1]
+beams = np.zeros(len(q))
+step = np.radians(0.6) * np.radians(1.45)
+for c in places:
+    to = c - q
+    r = np.linalg.norm(to, axis=1)
+    cosine = np.abs(np.einsum("ni,ni->n", normal, to)) / r
+    beams += np.where(r > 1, 0.05**2 * cosine / (r**2 * step), 0)
+print("beams expected   share of the wall   found at 0   found at 10")
+for a, b in ((0, 3), (3, 10), (10, 30), (30, 1e9)):
+    m = (beams >= a) & (beams < b)
+    print(
+        f"{a:5.0f} to {b if b < 1e9 else 'more':>5}   {m.mean():17.0%}  "
+        f" {1 - near[0][some][m].mean():10.0%}   {1 - near[10][some][m].mean():11.0%}"
+    )
+```
+
+The prediction holds. Where geometry promises fewer than 3 beams, the threshold of 10 leaves 1 % of the wall; where it promises more than 30, both maps have nearly all of it. The step is not sharp, since the count of a voxel scatters about its expectation, neighbours in a cube must all pass, and things stand in the way that the formula does not see. But the losses are decided by range, angle and time, before the building is known. The 100 sweeps here are a sixtieth of the walk. With all sweeps each count is higher, and the edge of the loss moves up the building and away from the path without disappearing.
+
+A threshold cannot be chosen from the table above. It was made with the survey of this site, and to pick the best row would be tuning on the test. What can be chosen without it is the rule: how far away and at what angle a surface has to be found after how many seconds, which the formula of Section 19.1 turns into a weight. Or make the same table on another site and carry the threshold over.
+
+## The whole walk {#the-whole-walk}
+
 All eight maps are scored with Chapter 16's `score()` against the 5 cm voxel means of the same returns: precision is the share of mesh samples, one per 4 cm², within 5 cm of the survey, and recall the share of survey points within 15 m of the path that have a sample within 5 cm. Differences come from a paired block bootstrap [@kunsch1989jackknife] whose blocks are 10 m squares. From Chapter 18's records, computed before this lab was written, the minimum detectable effects were about 0.024 in precision and 0.014 in recall against the control, and about 0.0004 and 0.0003 between two fusions of the same returns.
 
 <figure>

@@ -3,7 +3,66 @@ title: "19.2 Input variants"
 subtitle: "Chapter 19 · VDBFusion on Spires"
 ---
 
-The sensor reports two returns per beam, the first and the last [@hesai2024qt64, sec. 3.1.2], and in about 96 % of pairs the two are the same point (Chapter 11). Chapters 16 to 18 removed one copy of each identical pair. Here the export keeps all of them, flags the copy that Chapters 16 to 18 removed and flags the later-stamped echo of every pair, which Chapter 11 found to be the farther one whenever the two differ. Three inputs are cut from one export:
+```{python}
+#| include: false
+exec(open("../_setup.py").read())
+```
+
+The QT64 reports two returns per beam, the first echo and the last [@hesai2024qt64, sec. 3.1.2], and in about 96 % of the pairs both are the same point (Chapter 11). Chapters 16 to 18 dropped one copy of each such pair. A user of the library would probably not. The driver delivers the points, the library takes points, and nothing complains.
+
+Does it matter? Chapter 18 answers half of it. A voxel that hears every distance twice has the mean
+
+$$
+\frac{2\,d_1 + \dots + 2\,d_n}{2n} = \frac{d_1 + \dots + d_n}{n},
+$$
+
+the same as before. Its weight is $2n$ instead of $n$. So the field is unchanged, and a mesh with a minimum weight of 0 is unchanged. With a threshold $w$ it is the mesh that the clean input would give with $w/2$. Doubling the input halves the setting. Nobody turned the knob, and it turned.
+
+That is a prediction about a library, exact enough to test to the last triangle. The wrapper is the one from [Section 19.1](19-01-configuration-by-a-stated-rule.qmd#run-it), kept in the repository as `labs/ch19/integrate.py`.
+
+```{python}
+import os
+import subprocess
+import tempfile
+from pathlib import Path
+import numpy as np
+
+VDB_PYTHON = os.environ.get(
+    "VDB_PYTHON", str(Path.home() / "micromamba/envs/vdb310/bin/python")
+)
+
+def vdbfusion(o, p, voxel=0.05, min_weight=10, fill=True):
+    """Mesh of the rays o -> p (n, 3) by the library: vertices and triangles."""
+    with tempfile.TemporaryDirectory() as d:
+        np.savez(f"{d}/rays.npz", O=o, P=p)
+        subprocess.run(
+            [VDB_PYTHON, "-m", "labs.ch19.integrate", "--rays", f"{d}/rays.npz"]
+            + [f"{d}/mesh.npz", str(voxel), str(min_weight), str(int(fill))],
+            check=True,
+            capture_output=True,
+        )
+        z = np.load(f"{d}/mesh.npz")
+        return z["V"], z["T"]
+
+g = np.random.default_rng(1)
+n = 20_000
+o = np.c_[g.uniform(-3, 3, n), np.zeros((n, 2))]
+p = np.c_[g.uniform(-1, 1, n), np.full(n, 3.01), g.uniform(-1, 1, n)]
+p += g.normal(0, 0.012, (n, 1)) * (p - o) / np.linalg.norm(p - o, axis=1)[:, None]
+twice_o, twice_p = np.repeat(o, 2, axis=0), np.repeat(p, 2, axis=0)
+
+for name, rays, least in (
+    ("each return once,  minimum 10", (o, p), 10),
+    ("each return twice, minimum 10", (twice_o, twice_p), 10),
+    ("each return once,  minimum 5", (o, p), 5),
+):
+    v, f = vdbfusion(*rays, min_weight=least)
+    print(f"{name:31s} {len(f):7,} triangles, {len(v):6,} vertices")
+```
+
+The second and the third mesh are the same, vertex for vertex and triangle for triangle, and the first is smaller. A setting of the library was changed by a setting of the scanner.
+
+On the walk the copies are not everywhere. Where the two echoes differ, at an edge or in a tree, each of them is a point of its own, and nothing is doubled. The threshold is then 5 on walls and 10 at edges, in one map, from one setting. The lab exports the walk once with every return, flags the copy that Chapters 16 to 18 removed, and flags the later echo of every pair, which Chapter 11 found to be the farther one whenever the two differ. It cuts three inputs from this:
 
 | Input | returns |
 |---|---:|
@@ -11,4 +70,4 @@ The sensor reports two returns per beam, the first and the last [@hesai2024qt64,
 | duplicates removed, the input of Chapters 16 to 18 | 202,706,152 |
 | first return only | 194,214,405 |
 
-Every return gives most surfaces two identical updates per beam, which a running average with unit weights cannot tell from two beams. It doubles the weights, so more voxels pass the minimum weight of 10, and it leaves the mean unchanged. First return only also drops the farther echo of each pair that differs, 8.5 million returns.
+The third also drops the farther echo of each pair that differs, 8.5 million returns. These are the ones at edges, where the farther echo is often the surface behind. Expect it to lose a little recall there. Whether it gains precision depends on how many of the farther echoes are real surfaces, which Chapter 18 does not tell.

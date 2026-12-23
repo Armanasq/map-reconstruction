@@ -3,10 +3,199 @@ title: "19.1 Configuration by a stated rule"
 subtitle: "Chapter 19 · VDBFusion on Spires"
 ---
 
-A method's settings can be chosen to look good on the data it is scored on, and nothing in a score shows that this happened. The settings here are therefore taken from one place, fixed before the first scored run, and changed only where the course's data require it. That place is the example configuration that VDBFusion's repository [@vdbfusion-code] gives for the Newer College dataset [@ramezani2020newer], a handheld lidar walk around an Oxford college like this one (`examples/python/config/newer_college.yaml`): voxels of 10 cm, a truncation of three voxels, no space carving, holes filled when the mesh is extracted, and a minimum weight of 10 before a voxel is meshed. It sets no weights, so every update has the library's default weight of 1. Two things change. Its ranges of 1 to 200 m become the course's 1 to 60 m, the ranges every chapter since Chapter 14 has used. And the walk is fused at 5 cm as well as 10 cm, since 5 cm is the voxel of the control and of Chapter 18. The truncation stays three voxels at both sizes.
+```{python}
+#| include: false
+exec(open("../_setup.py").read())
+```
 
-The library [@vizzo2022vdbfusion] is used as published, version 0.1.6 from PyPI, whose wheels stop at Python 3.10, so it runs in its own environment. Every return is placed with the pose at its own time (Chapter 14) and integrated with the sensor's position at that time as the ray's origin. VDBFusion takes one origin per call, so the returns are grouped by timestamp and each group is one call.
+You have written your own fusion. Now take over somebody else's. VDBFusion [@vizzo2022vdbfusion] is short, fast and published with its source, and like every library it comes with settings: a voxel size, a band, a minimum weight, two switches. Each of them can raise the score on your data, and nothing in a score shows that somebody turned them until it did.
 
-Tuned settings are not reported. Tuning them on this walk would mean scoring candidate settings against the Keble survey, and no tuning step of the course may read the survey. The other Spires sites have their own sequences and surveys, and tuning on one of them and scoring once here would be a fair test, but the course does not do it.
+So fix the settings by a rule before the first run, and know what each one will do before you see it do it. The first is a matter of discipline. The second takes an hour with the source code, and this page is that hour.
 
-One more mesh is made to connect this chapter with the last: 5 cm, minimum weight 0 and no hole filling. It is Chapter 18's straight-line fusion of the same returns, run by the library.
+## The rule {#the-rule}
+
+The settings come from one place, the example configuration that the library's repository [@vdbfusion-code] gives for the Newer College dataset [@ramezani2020newer], a handheld lidar walk around an Oxford college like this one (`examples/python/config/newer_college.yaml`):
+
+| Setting | Value there | Here |
+|---|---|---|
+| voxel size | 10 cm | 10 cm, and 5 cm as in Chapter 18 |
+| band (`sdf_trunc`) | 30 cm, three voxels | three voxels at both sizes |
+| space carving | off | off |
+| fill holes | on | on |
+| minimum weight | 10 | 10 |
+| weights | not set, so 1 per update | 1 |
+| ranges | 1 to 200 m | 1 to 60 m, as in every chapter since 14 |
+
+Tuned settings are not reported. Tuning them on this walk would mean scoring candidates against the Keble survey, and no tuning step of the course may read the survey. Tuning on another Spires site and scoring once here would be a fair test, which the course does not make.
+
+## What the band will do {#what-the-band-will-do}
+
+[Section 18.3](../18-truncated-signed-distance-fusion/18-03-truncation-and-weighting.qmd#too-wide-walls-grow) derived the thickness that a wall seen from both sides gets, $\max(T, 2\tau - T)$. With voxels of 10 cm the band is $\tau = 30$ cm, and every partition thinner than 30 cm will come out too thick: a door leaf of 5 cm becomes 55 cm. With voxels of 5 cm the limit is 15 cm. Against noise either band is generous, more than ten standard deviations of a reading. So expect the 10 cm map to lose precision on everything thin, and expect it to lose nothing on a facade seen from one side.
+
+## What a weight of 10 means {#what-a-weight-of-10-means}
+
+A voxel is used for the mesh once its weight is at least 10. With a weight of 1 per update that is ten beams through the voxel. How long does the scanner have to look at a wall for that?
+
+The QT64 fires every 0.6° of rotation with 64 lasers that stand 1.45° apart near the horizon [@hesai2024qt64, app. I and II]. At range $r$ neighbouring beams are $r\,\Delta_\alpha$ and $r\,\Delta_\beta$ apart, so one sweep sends $1/(r^2\Delta_\alpha\Delta_\beta)$ beams through a square metre held across them. The face of a voxel, of area $v^2$, turned by $\theta$ away from the beam, receives
+
+$$
+\mu = \frac{v^2\cos\theta}{r^2\,\Delta_\alpha\,\Delta_\beta}
+$$ {#eq-ch19-rate}
+
+beams per sweep. The weight is a count, but it does not count witnesses. It counts beams, and beams thin out with the square of the range.
+
+```{python}
+import numpy as np
+
+def beams_per_sweep(r, voxel, theta=0.0):
+    """Expected beams of one QT64 sweep through a voxel's face at range r (m),
+    seen at theta degrees from its normal."""
+    step = np.radians(0.6) * np.radians(1.45)
+    return voxel**2 * np.cos(np.radians(theta)) / (r**2 * step)
+
+print("range   seconds of looking until the weight is 10, at 10 sweeps per second")
+print("        5 cm head on   5 cm at 60 deg   10 cm head on   10 cm at 60 deg")
+for r in (3, 5, 10, 20, 40):
+    t = [1 / beams_per_sweep(r, v, a) for v in (0.05, 0.10) for a in (0, 60)]
+    print(f"{r:4d} m", *[f"{x:15.1f}" for x in t])
+```
+
+At 5 cm a wall 3 m away needs a second and a wall 20 m away three quarters of a minute, or a minute and a half if it is seen at a slant. Nobody who walks through a court looks at a gable for that long. With voxels of 10 cm each face catches four times as many beams, and the same setting is four times as lenient. A minimum weight of 10 is not one rule but a different one for every range, voxel size and walking speed. The authors chose it for 10 cm. At 5 cm it is four times as strict, and that is the setting this chapter was going to use for its main map.
+
+## What the source says about holes {#what-the-source-says-about-holes}
+
+The two last settings act where the mesh is made. These are the lines of the library that decide whether a cube of eight voxels is meshed (`MarchingCubes.cpp`, version 0.1.6 [@vdbfusion-code]):
+
+```cpp
+for (int i = 0; i < 8; i++) {
+    openvdb::Coord idx = voxel + openvdb::shift[i];
+    if (!fill_holes) {
+        if (weights_acc.getValue(idx) == 0.0f) {
+            cube_index = 0;
+            break;
+        }
+    }
+    if (weights_acc.getValue(idx) < min_weight) {
+        cube_index = 0;
+        break;
+    }
+    f[i] = tsdf_acc.getValue(idx);
+    if (f[i] < 0.0f) {
+        cube_index |= (1 << i);
+    }
+}
+```
+
+Read it with the question that each setting asks. When is a cube left out? Without hole filling, as soon as one of its eight voxels has never been updated. Then the second test: as soon as one of the eight has a weight below the minimum. It is all eight or nothing, which is stricter than the setting's name suggests. The cube needs ten beams in its emptiest voxel, not ten on average.
+
+Now put both settings together. A voxel that was never updated has the weight 0. If the minimum weight is 10, the second test throws its cube out, whatever the first one did. With any minimum weight above 0, `fill_holes` does nothing. The configuration file switches on two settings of which one cannot act.
+
+And if the minimum is 0? Then the cube with an unseen voxel is meshed, and the unseen voxel needs a value. The grid gives it its background, which the constructor sets to `sdf_trunc`, a full band in front of the surface. The paper says that holes are filled with the algorithm of Curless and Levoy [@vizzo2022vdbfusion, sec. 4.6]. That algorithm gives unseen voxels the value of the far side, behind the surface, and places a filler where unseen space meets space that a beam has crossed [@curless1996volumetric, sec. 4]. Here unseen space counts as crossed. So the filler will not close the hole in front of you. It will appear at the back of the band, where the last updated voxels behind a wall meet the first ones that no beam reached.
+
+Three predictions, then, before anything has run:
+
+1. With a minimum weight of 10, `fill_holes` on and off give the same mesh, to the last triangle
+2. With a minimum weight of 0, `fill_holes` adds a second surface one band behind the first
+3. On a facade, a minimum weight removes surface at the far end and along every edge of what was seen, not evenly
+
+## Run it {#run-it}
+
+The last release of the library has wheels for Python 3.6 to 3.10 only, so it runs in an environment of its own (`pip install vdbfusion==0.1.6` with Python 3.10) and is reached through files. The wrapper is the one place that holds the settings.
+
+```{python}
+import os
+import subprocess
+import tempfile
+from pathlib import Path
+
+VDB_PYTHON = os.environ.get(
+    "VDB_PYTHON", str(Path.home() / "micromamba/envs/vdb310/bin/python")
+)
+WRAPPER = """
+import sys
+import numpy as np
+from vdbfusion import VDBVolume
+
+rays, out, voxel, min_weight, fill = sys.argv[1:]
+z = np.load(rays)
+volume = VDBVolume(float(voxel), 3 * float(voxel), space_carving=False)
+for o, p in zip(z["o"], z["p"]):
+    volume.integrate(p[None].copy(), o.copy())
+v, f = volume.extract_triangle_mesh(fill == "1", float(min_weight))
+np.savez(out, v=np.asarray(v), f=np.asarray(f))
+"""
+
+def vdbfusion(o, p, voxel=0.05, min_weight=10, fill=True):
+    """Mesh of the rays o -> p (n, 3) by the library: vertices and triangles."""
+    with tempfile.TemporaryDirectory() as d:
+        d = Path(d)
+        (d / "wrap.py").write_text(WRAPPER)
+        np.savez(d / "rays.npz", o=o, p=p)
+        arguments = [voxel, min_weight, int(fill)]
+        subprocess.run(
+            [VDB_PYTHON, d / "wrap.py", d / "rays.npz", d / "mesh.npz"]
+            + [str(a) for a in arguments],
+            check=True,
+            capture_output=True,
+        )
+        z = np.load(d / "mesh.npz")
+        return z["v"], z["f"]
+```
+
+`integrate` takes a list of points and one origin for all of them. Here each ray is a call of its own, because on a moving scanner each return has its own origin. [Section 19.4](19-04-runtime-and-memory-per-sweep.qmd) asks what that costs.
+
+A wall of 2 m by 2 m at $y = 3.01$ m, seen from a sensor that moves 6 m along it. The beams are spread unevenly on purpose, many at the left end and few at the right, so that some voxels pass a threshold of 10 and others are never hit:
+
+```{python}
+g = np.random.default_rng(0)
+n = 12_000
+o = np.c_[g.uniform(-3, 3, n), np.zeros((n, 2))]
+p = np.c_[2 * g.random(n) ** 3 - 1, np.full(n, 3.01), g.uniform(-1, 1, n)]
+print("minimum weight   fill_holes   triangles   of them behind the wall")
+for least in (0, 1, 5, 10):
+    for fill in (False, True):
+        v, f = vdbfusion(o, p, min_weight=least, fill=fill)
+        back = (v[f].mean(1)[:, 1] > 3.06).sum() if len(f) else 0
+        print(f"{least:14d}   {fill!s:10s}   {len(f):9,}   {back:6,}")
+```
+
+Predictions 1 and 2 hold, to the triangle. As soon as the minimum weight is 1 or more, the two values of `fill_holes` give the same mesh. The Newer College configuration, and the ones for KITTI, nuScenes and Apollo beside it, all set a minimum weight of 5 or 10, so in every one of them the switch is idle, whichever way it stands. With a minimum of 0 it more than doubles the mesh, and most of the new triangles are behind the wall.
+
+## Where unseen space becomes a wall {#where-unseen-space-becomes-a-wall}
+
+```{python}
+#| label: fig-ch19-filling
+#| fig-cap: "Cut through the wall at half its height, seen from above, with the sensor below the picture. Left: only cubes whose eight voxels were all updated. Right: with hole filling and a minimum weight of 0. The dashed lines mark the wall and one band behind it."
+#| fig-alt: "Two cuts through a wall. Left, one blue line along the wall at 3.01 m. Right, the same blue line and an orange line parallel to it at 3.15 m, which bends towards the blue one at the right end."
+import matplotlib.pyplot as plt
+
+def cut(v, f, z=0.0):
+    """Segments (m, 2, 2) in x and y where the triangles cross the height z."""
+    out = []
+    for t in v[f]:
+        side = t[:, 2] > z
+        if side.all() or not side.any():
+            continue
+        ends = []
+        for a, b in ((0, 1), (1, 2), (2, 0)):
+            if side[a] != side[b]:
+                w = (z - t[a, 2]) / (t[b, 2] - t[a, 2])
+                ends.append((t[a] + w * (t[b] - t[a]))[:2])
+        out.append(ends)
+    return np.array(out)
+
+fig, ax = plt.subplots(1, 2, figsize=(8.4, 2.8), sharey=True, layout="constrained")
+for a_, fill in zip(ax, (False, True)):
+    for s in cut(*vdbfusion(o, p, min_weight=0, fill=fill)):
+        a_.plot(s[:, 0], s[:, 1], c="#f47230" if s[:, 1].mean() > 3.06 else "#257de0")
+    a_.axhline(3.01, ls="--", lw=0.8, c="#4a4741")
+    a_.axhline(3.16, ls="--", lw=0.8, c="#4a4741")
+    a_.set(xlim=(-1.1, 1.1), ylim=(2.9, 3.3), xlabel="along the wall (m)")
+    a_.set_title(f"fill_holes={fill}", fontsize=9, loc="left")
+ax[0].set_ylabel("away from the sensor (m)")
+plt.show()
+```
+
+There is the second surface, 14 cm behind the first, at the back end of the band. At the right end of the wall it bends round and closes up with the front. No hole was filled. The wall was turned into a slab. A whole building meshed with this setting gets an inner skin behind every wall that the scanner saw.
+
+The stated rule is kept all the same. A rule that is changed when its settings look odd is not a rule. But one more mesh is made to connect this chapter with the last: 5 cm voxels, a minimum weight of 0 and no hole filling, which should be Chapter 18's fusion with the straight-line distance, run by other people's code. The [hands-on page](00-hands-on.qmd) checks whether it is.
