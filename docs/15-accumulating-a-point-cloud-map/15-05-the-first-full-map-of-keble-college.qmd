@@ -3,7 +3,63 @@ title: "15.5 The first full map of Keble College"
 subtitle: "Chapter 15 · Accumulating a point-cloud map"
 ---
 
-Scored as Chapter 12 scores any map, the accumulated map has a precision of 0.807 at 5 cm against the whole survey, and a recall of 0.910 against the survey within 15 m of the path. Its median distance to the survey is 24.4 mm. The mean is 56.7 mm, pulled up by the far points of 15.4.
+```{python}
+#| include: false
+exec(open("../_setup.py").read())
+```
+
+The [build page](00-hands-on.qmd#ch15-step-map) drew the college by height. A map also has a history, and it says how far each part can be trusted: how many sweeps looked at it. Count them for every column of ground, 25 cm wide. A sweep counts once per column, however many of its returns fell there.
+
+```{python}
+import numpy as np
+import matplotlib.pyplot as plt
+from recon3d import spires as SP
+from recon3d.deskew import returns, place
+
+ts, T = SP.tum(SP.seq_dir("kb04") / "processed/trajectory/gt-tum.txt")
+sweeps = SP.Sweeps("kb04")
+start, end = SP.interp(ts, T, sweeps.t), SP.interp(ts, T, sweeps.t + 0.11)
+covered = np.nonzero(np.isfinite(start[:, 0, 0]) & np.isfinite(end[:, 0, 0]))[0]
+path = start[covered][:, :3, 3]
+cell, low = 0.25, path.min(0)[:2] - 60  # the sensor's returns end at 60 m
+shape = np.ceil((path.max(0)[:2] + 60 - low) / cell).astype(int)
+looks = np.zeros(shape, int)
+for i in covered[::5]:
+    p, t, _ = returns(sweeps[i])
+    W = place(p, SP.interp(ts, T, t))[:, :2]
+    ij = ((W[np.isfinite(W[:, 0])] - low) / cell).astype(int)
+    seen = np.unique(ij[:, 0] * shape[1] + ij[:, 1])
+    looks.ravel()[seen] += 1
+touched = looks[looks > 0]
+print(f"{len(covered[::5]):,} sweeps; {len(touched) * cell**2:,.0f} m^2 touched at all")
+print(f"half of the columns were seen by at most {np.median(touched):.0f} sweeps, "
+      f"{np.mean(touched <= 3):.0%} by three or fewer, "
+      f"{np.mean(touched > 100):.0%} by more than 100")
+```
+
+```{python}
+#| label: fig-ch15-looks
+#| fig-cap: "How many of every fifth sweep put a return in each 25 cm column of ground. The line is the walk."
+#| fig-alt: "A plan of the college coloured by the number of sweeps on a logarithmic scale. Two quadrangles are filled evenly and outlined by bright façades, seen by hundreds of sweeps. The middle of the lawns is darker. Behind every façade a dark fringe a few metres deep was seen by a few sweeps, and beyond it there is almost nothing."
+from matplotlib.colors import LogNorm
+
+fig, ax = plt.subplots(figsize=(8, 7))
+image = np.ma.masked_equal(looks, 0).T
+high = low + cell * shape
+s = ax.imshow(image, origin="lower", cmap="viridis", norm=LogNorm(1, looks.max()),
+              extent=(low[0], high[0], low[1], high[1]), interpolation="nearest")
+ax.plot(path[:, 0], path[:, 1], color="#f47230", lw=1)
+ax.set(xlabel="x (m)", ylabel="y (m)", xlim=(-110, 100), ylim=(-100, 60))
+ax.grid(False)
+fig.colorbar(s, label="sweeps", shrink=0.8)
+plt.show()
+```
+
+The map knows the college from the inside of its two quadrangles. The façades around them were seen by hundreds of these sweeps, the middle of the large lawn by about ten, and the streets outside hardly at all. No setting of a filter or a fusion will bring back what no beam reached. Behind every façade runs a dark fringe a few metres deep. It lies where the rooms are, and windows are the way in. Each was seen for a moment as the rig went past, and [Section 15.4](15-04-ghosts.qmd) met them as points far from the survey.
+
+## The scores {#ch15-scores}
+
+Scored as Chapter 12 scores any map, the accumulated map has a precision of 0.807 at 5 cm against the whole survey, and a recall of 0.910 against the survey within 15 m of the path. Its median distance to the survey is 24.4 mm. The mean is 56.7 mm, pulled up by the far points of 15.4. Every point counts once in these numbers. A 1 cm cube that three hundred returns agree on weighs as much as one that a single return fell into, and Section 15.3 has shown what that does to a wall.
 
 <!-- generated:threshold-table -->
 | Threshold | 3 cm | 5 cm | 10 cm | 20 cm |
@@ -12,6 +68,6 @@ Scored as Chapter 12 scores any map, the accumulated map has a precision of 0.80
 | recall | 0.856 | 0.910 | 0.934 | 0.945 |
 <!-- /generated:threshold-table -->
 
-Map A of Chapter 13 was built the same way from every 20th sweep. Using all of them raises recall from 0.715 to 0.910 and lowers precision from 0.824 to 0.807. Twenty times the data fills in surfaces and also adds more of what the survey does not contain. The lab did not compute a paired standard error for this difference, so it is reported, not tested. Chapter 20 measures error against the number of observations directly.
+Map A of Chapter 13 was built the same way from every 20th sweep. Using all of them raises recall from 0.715 to 0.910 and lowers precision from 0.824 to 0.807. Twenty times the data fills in surfaces and also adds more of what the survey does not contain. The two maps come from different sweeps, and the lab computed no standard error for their difference, so it is reported, not tested. Chapter 20 measures error against the number of observations directly.
 
 Removing every far point and nothing else would raise precision to 0.832. That is the most any cleaning of points more than 20 cm off could gain. The rest of the precision lost is in points 5 to 20 cm from the survey, 16.3 % of the map.

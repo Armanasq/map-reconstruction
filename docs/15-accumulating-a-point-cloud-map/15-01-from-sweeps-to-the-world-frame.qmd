@@ -3,4 +3,286 @@ title: "15.1 From sweeps to the world frame"
 subtitle: "Chapter 15 · Accumulating a point-cloud map"
 ---
 
-Chapter 14 settled how: each return gets the pose at its own time, with returns nearer than 1 m and beyond 60 m dropped. The only new question is scale. Keble College 04 has 6,825 sweeps with a pose and 202,706,152 returns after the filters. The lab places them in parallel, sweep by sweep, and sorts them into 25 m squares of ground on disk, as four float32 values per return: position and sweep number. That is 3.2 GB. Each square is then reduced on its own. A voxel grid with one origin for the whole site makes the squares fit together without seams.
+```{python}
+#| include: false
+exec(open("../_setup.py").read())
+```
+
+Chapter 14 settled how a sweep gets into the world: each return with the pose at its own time. Do that for a minute of the walk, put everything in one array, and there is a map.
+
+Start Python in the repository root, in the environment from [Setup](../setup/index.qmd).
+
+```{python}
+import numpy as np
+import matplotlib.pyplot as plt
+from recon3d import spires as SP
+from recon3d.deskew import returns, place
+
+ts, T = SP.tum(SP.seq_dir("kb04") / "processed/trajectory/gt-tum.txt")
+sweeps = SP.Sweeps("kb04")
+
+def world_points(i):
+    """The returns of sweep i in the world (n, 3), and their ranges."""
+    p, t, r = returns(sweeps[i])
+    W = place(p, SP.interp(ts, T, t))
+    ok = np.isfinite(W[:, 0])
+    return W[ok], r[ok]
+
+minute = range(3000, 3600)
+parts = [world_points(i) for i in minute]
+P = np.concatenate([W for W, _ in parts])
+R = np.concatenate([r for _, r in parts]).astype(np.float32)
+S = np.repeat(np.array(minute, np.int32), [len(r) for _, r in parts])
+del parts
+path = SP.interp(ts, T, sweeps.t[list(minute)])[:, :3, 3]
+walked = np.linalg.norm(np.diff(path, axis=0), axis=1).sum()
+print(f"{len(P):,} returns, {P.nbytes / 1e6:.0f} MB, from {walked:.0f} m of walking")
+```
+
+```{python}
+#| label: fig-ch15-minute
+#| fig-cap: "One minute of the walk from above. Brightness is the number of returns in each 10 cm column, on a logarithmic scale. Walls stand out because many returns lie on top of each other. The orange line is the path."
+#| fig-alt: "A plan of a college quadrangle in bright lines on black. Straight building fronts enclose a lawn that is covered by faint concentric arcs of ground returns around the path. Trees and bushes appear as bright patches."
+def from_above(ax, P, cell, box):
+    x0, x1, y0, y1 = box
+    edges = [np.arange(x0, x1 + cell / 2, cell), np.arange(y0, y1 + cell / 2, cell)]
+    H = np.histogram2d(P[:, 0], P[:, 1], bins=edges)[0].T  # <1>
+    return ax.imshow(np.log10(np.maximum(H, 0.5)), origin="lower", extent=box,
+                     cmap="inferno", interpolation="nearest")
+
+centre = path.mean(0)
+box = (centre[0] - 45, centre[0] + 45, centre[1] - 40, centre[1] + 40)
+fig, ax = plt.subplots(figsize=(7, 5.6))
+s = from_above(ax, P, 0.1, box)
+ax.plot(path[:, 0], path[:, 1], color="#f47230", lw=1.5)
+ax.set(xlabel="x (m)", ylabel="y (m)")
+ax.grid(False)
+fig.colorbar(s, label="log10 of the returns per column")
+plt.show()
+```
+1. `histogram2d` puts x along the first axis, an image wants it along the second, hence the transpose
+
+Nothing was estimated and nothing was left out. That makes this map the yardstick for all later ones, and its faults worth knowing. From above it looks sharp. Go closer.
+
+## A wall is not a line {#ch15-thick}
+
+Cut the minute into cubes of half a metre and look for those that hold a piece of flat wall. For each, fit a plane and measure every return's distance across it. The plane comes from the eigenvectors of the covariance, as in [Section 5.4](../05-geometry-of-3d-data/05-04-local-geometry.qmd), refitted a few times to the points near it so that a window sill does not tilt it.
+
+```{python}
+from recon3d.accumulate import voxel_keys
+
+def flat_patch(X, within=0.10):
+    """Plane through the points X (n, 3): centre, unit normal, and who lies near it.
+    None if they do not form a plane."""
+    near = np.ones(len(X), bool)
+    for _ in range(4):
+        c = X[near].mean(0)
+        lam, vec = np.linalg.eigh(np.cov((X[near] - c).T))
+        n = vec[:, 0]
+        near = np.abs((X - c) @ n) < within
+    if near.mean() < 0.9 or lam[0] > 0.04**2 or lam[1] < 0.10**2:  # <1>
+        return None
+    return c, n, near
+
+def wall_patches(P, least=800, size=0.5):
+    """The flat upright patches of the cloud, with the rows of their points."""
+    key = voxel_keys(P, size)
+    order = np.argsort(key, kind="stable")
+    first = np.r_[0, np.nonzero(np.diff(key[order]))[0] + 1, len(key)]  # <2>
+    found = []
+    for a, b in zip(first[:-1], first[1:]):
+        if b - a >= least:
+            rows = order[a:b]
+            fit = flat_patch(P[rows])
+            if fit and abs(fit[1][2]) < 0.2:
+                found.append((fit[0], fit[1], rows[fit[2]]))
+    return found
+
+walls = wall_patches(P)
+spread = np.array([((P[rows] - c) @ n).std() for c, n, rows in walls])
+print(f"{len(walls)} patches of wall; standard deviation across them: median "
+      f"{1000 * np.median(spread):.1f} mm, from {1000 * spread.min():.1f} "
+      f"to {1000 * spread.max():.1f}")
+```
+1. Nine tenths of the points near the plane, thinner than 4 cm, wider than 10 cm in the narrower of the two other directions
+2. In the sorted list a cube is a run of equal keys, and a run ends where the key changes
+
+A wall may really be rough. The survey, used here to judge and for nothing else, can say how rough: take its points in the same cubes and measure them across the same planes.
+
+```{python}
+from recon3d.pcd import read_pcd
+
+raw = read_pcd(SP.tls_path("kb04"))
+centres = np.array([c for c, _, _ in walls])
+inside = np.ones(len(raw), bool)
+for j, axis in enumerate("xyz"):
+    inside &= raw[axis] > centres[:, j].min() - 0.5
+    inside &= raw[axis] < centres[:, j].max() + 0.5
+survey = np.stack([raw[axis][inside] for axis in "xyz"], 1).astype(np.float64)
+key = voxel_keys(survey, 0.5)
+order = np.argsort(key, kind="stable")
+survey, key = survey[order], key[order]
+relief = np.full(len(walls), np.nan)
+for k, (c, n, rows) in enumerate(walls):
+    a, b = np.searchsorted(key, voxel_keys(P[rows[:1]], 0.5)[0] + np.array([0, 1]))
+    d = (survey[a:b] - c) @ n
+    d = d[np.abs(d) < 0.10]
+    if len(d) > 200:
+        relief[k] = d.std()
+print(f"{np.isfinite(relief).sum()} of the patches are in the survey; there the "
+      f"standard deviation is {1000 * np.nanmedian(relief):.1f} mm at the median")
+smooth = relief < 0.010
+print(f"{smooth.sum()} of them are flat to 10 mm in the survey; in our map those have "
+      f"{1000 * np.median(spread[smooth]):.1f} mm")
+del raw, survey, key, order
+walls = [wall for wall, flat in zip(walls, smooth) if flat]
+```
+
+```{python}
+#| label: fig-ch15-wall
+#| fig-cap: "The returns of one wall patch, seen along the wall from above: position along the wall against distance across it, which is stretched. Colour is the time of the sweep."
+#| fig-alt: "A cloud of dots half a metre long and about ten centimetres thick. Dark dots, from the first twenty seconds, fill a band from minus 40 to plus 40 millimetres. The lighter dots of later sweeps lie almost all between plus 20 and plus 90."
+c, n, rows = max(walls, key=lambda wall: len(wall[2]))  # the one with most returns
+along = np.cross(n, [0, 0, 1.0])
+along /= np.linalg.norm(along)
+some = np.random.default_rng(0).permutation(rows)[:6000]
+fig, ax = plt.subplots(figsize=(7, 3))
+s = ax.scatter((P[some] - c) @ along, 1000 * ((P[some] - c) @ n), s=3,
+               c=sweeps.t[S[some]] - sweeps.t[minute[0]], cmap="viridis")
+ax.set(xlabel="along the wall (m)", ylabel="across it (mm)")
+fig.colorbar(s, label="time (s)")
+plt.show()
+print(f"{len(rows):,} returns from {len(np.unique(S[rows]))} sweeps, "
+      f"at a median range of {np.median(R[rows]):.1f} m")
+```
+
+The brickwork accounts for part of it, a centimetre at the median. Keep the walls that the survey calls flat to 10 mm. In our map those are 23 mm thick, and that is not brick.
+
+A layer of early returns is spread about zero, and the later ones, green and yellow, stand off to one side by several centimetres. Remember them; they come last.
+
+Take the layer first. Two kinds of error could make it. The range of each return is noisy, by about 1.2 cm ([Section 6.8](../06-lidar-as-a-measuring-instrument/06-08-noise-models-for-range.qmd)), independently from return to return. And the pose of each sweep is off by a little, which shifts all of its returns together. They look alike in the total and are not alike at all: more returns average the first away, and leave the second as it is until there are more sweeps, or better poses.
+
+The returns know which sweep they came from, so the two can be separated. Write the distance of return $j$ of sweep $i$ as
+
+$$
+d_{ij} = s_i + e_{ij},
+$$ {#eq-ch15-parts}
+
+with an offset $s_i$ that all returns of the sweep share, of variance $\sigma_s^2$, and noise $e_{ij}$ of variance $\sigma_e^2$. Within one sweep $s_i$ is constant, so the scatter around the sweep's own mean shows $\sigma_e$ alone. The means of the sweeps scatter with $\sigma_s^2 + \sigma_e^2/m$, because each is an average over $m$ returns that still carries a remainder of the noise. Subtract that, and $\sigma_s$ is left. By hand: sweeps at $\{1, 3\}$ and $\{5, 7\}$ mm have means 2 and 6. Within, $\sigma_e^2 = (1 + 1 + 1 + 1)/(4 - 2) = 2$. Between, the variance of the means is 8, so $\sigma_s^2 = 8 - 2/2 = 7$.
+
+```{python}
+def split_spread(d, sweep, least=8, sweeps=20):
+    """Standard deviations (within a sweep, between sweeps) of the distances d.
+    NaN if fewer than `sweeps` sweeps have `least` returns each."""
+    _, row, m = np.unique(sweep, return_inverse=True, return_counts=True)
+    big = m >= least  # <1>
+    if big.sum() < sweeps:
+        return np.nan, np.nan
+    d, row = d[big[row]], np.cumsum(big)[row[big[row]]] - 1
+    m = m[big]
+    mean = np.bincount(row, d) / m
+    within = ((d - mean[row]) ** 2).sum() / (len(d) - len(m))
+    between = mean.var(ddof=1) - within * np.mean(1 / m)
+    return np.sqrt(within), np.sqrt(max(between, 0))
+
+w, b = split_spread(np.array([1.0, 3, 5, 7]), np.array([0, 0, 1, 1]), 2, 2)
+print(f"by hand: within^2 {w**2:.1f}, between^2 {b**2:.1f}")
+parts = np.array([split_spread((P[rows] - c) @ n, S[rows]) for c, n, rows in walls])
+enough = np.isfinite(parts[:, 0])
+walls, parts = [wall for wall, e in zip(walls, enough) if e], parts[enough]
+total = np.array([((P[rows] - c) @ n).std() for c, n, rows in walls])
+print(f"{len(parts)} patches with enough sweeps; spread of their returns "
+      f"{1000 * np.median(total):.1f} mm at the median")
+print("of which: "
+      f"within a sweep {1000 * np.median(parts[:, 0]):.1f} mm, "
+      f"between sweeps {1000 * np.median(parts[:, 1]):.1f} mm, "
+      f"together {1000 * np.median(np.hypot(*parts.T)):.1f} mm")
+```
+1. A sweep with one or two returns on the patch says nothing about its own scatter
+
+The spread within a sweep is that of a single range reading, measured in Chapter 6 by quite another route. The offsets between sweeps are nearly as large, and they are of the kind that more returns do not cure: a hundred returns from one sweep fix the wall no better than its pose allows. A sensor without any noise would thin this layer from 13.7 to 8.0 mm. For the rest you need better poses.
+
+Section 14.2 left a suspect. The poses inside a sweep come from slerp, and the gyroscope disagreed with it by millimetres to centimetres. If that is part of the offsets, poses shaped by the gyroscope must bring them down. By how much, for walls at 5 to 15 m? The two placements differ there by 4 to 8 mm in all three directions together, 2 to 5 across the wall, and taking that out of 8.0 in quadrature leaves about 7. That was the prediction before the next cell first ran.
+
+```{python}
+from recon3d.deskew import integrate, gyro_poses
+
+tg, _, rate = SP.imu("kb04")
+turned = integrate(tg, rate)
+P_gyro = []
+for i in minute:
+    p, t, _ = returns(sweeps[i])
+    W = place(p, gyro_poses(ts, T, turned, t))
+    P_gyro.append(W[np.isfinite(SP.interp(ts, T, t)[:, 0, 0])])
+P_gyro = np.concatenate(P_gyro)  # row for row the same returns as P
+better = np.array([split_spread((P_gyro[rows] - c) @ n, S[rows])
+                   for c, n, rows in walls])
+for name, x in (("slerp", parts), ("gyroscope", better)):
+    print(f"{name:10s} within a sweep {1000 * np.median(x[:, 0]):.1f} mm, "
+          f"between sweeps {1000 * np.median(x[:, 1]):.1f} mm")
+print(f"smaller offsets on {np.mean(better[:, 1] < parts[:, 1]):.0%} of the walls")
+del P_gyro
+```
+
+They do, and by more than predicted: from 8.0 to 5.4 mm, on nine walls in ten. The noise within a sweep stays where it was, as it must. So more than half of the variance between sweeps was the staircase of Section 14.2, and a wall in the map says so without any survey.
+
+## The same wall from far away {#ch15-range}
+
+The parts do not add up yet: 11 and 8 mm make 14, and the returns of these walls spread by more. The split left out every sweep with fewer than eight returns on the patch, and those are the sweeps that saw it from far away. They are the light dots in @fig-ch15-wall. Measure how far each return lies beyond the wall, away from the sensor, by the range it was taken at. The planes are refitted to the returns from nearer than 10 m.
+
+```{python}
+beyond, at_range = [], []
+for c, n, rows in walls:
+    near = R[rows] < 10
+    if near.sum() < 200:
+        continue
+    away = np.sign(n @ (c - np.median(path[S[rows] - minute[0]], axis=0)))
+    d = away * ((P[rows] - c) @ n)
+    beyond.append(d - d[near].mean())
+    at_range.append(R[rows])
+beyond, at_range = 1000 * np.concatenate(beyond), np.concatenate(at_range)
+print("range         returns   beyond the wall (mm, mean)")
+for lo, hi in ((1, 5), (5, 10), (10, 15), (15, 25), (25, 40), (40, 60)):
+    k = (at_range >= lo) & (at_range < hi)
+    if k.sum() > 100:
+        print(f"{lo:2d} to {hi:2d} m {k.sum():10,} {beyond[k].mean():12.1f}")
+```
+
+Up to 25 m a wall stands where it stood. Seen from 25 to 40 m it stands 3 cm nearer to the sensor, and from beyond 40 m nearly 6. That is an error which no number of returns removes, because they all share it. [Section 6.6](../06-lidar-as-a-measuring-instrument/06-06-systematic-effects.qmd) found the same against the survey, 3.2 cm in front of the surface beyond 25 m, and could not say whether the sensor or the trajectory is to blame. Neither can this table: the far sweeps are also later ones, taken from the other end of the quadrangle, at flatter angles. What it does say is where the map gets its thickness from. A wall is recorded where it is by many near returns, and in front of itself by a few far ones.
+
+## The same wall, on another pass {#ch15-passes}
+
+A minute is short. The walk lasts eleven, and it returns to places it has been. A trajectory drifts slowly, so two passes minutes apart may disagree by more than two sweeps in a row. Take the wall patches of this minute, find sweeps from other parts of the walk that came within 12 m of them, and see where those put the same wall. The planes stay those of the minute.
+
+```{python}
+G = SP.interp(ts, T, sweeps.t)[:, :3, 3]
+centres = np.array([c for c, _, _ in walls])
+normals = np.array([n for _, n, _ in walls])
+own = np.array([((P[rows] - c) @ n).mean() for c, n, rows in walls])
+away = np.r_[0:minute[0] - 300:10, minute[-1] + 300:len(sweeps):10]  # <1>
+near = [i for i in away if np.isfinite(G[i, 0])
+        and np.linalg.norm(centres - G[i], axis=1).min() < 12]
+offsets = []
+for i in near:
+    W, _ = world_points(i)
+    for k in np.nonzero(np.linalg.norm(centres - G[i], axis=1) < 12)[0]:
+        X = W[np.all(np.abs(W - centres[k]) < 0.25, axis=1)] - centres[k]
+        d = X @ normals[k]
+        d = d[np.abs(d) < 0.10]
+        if len(d) >= 10:
+            offsets.append((k, i, d.mean() - own[k]))
+offsets = np.array(offsets)
+if len(offsets):
+    k, i, d = offsets.T
+    pairs = np.unique(k)
+    shift = np.array([d[k == q].mean() for q in pairs if (k == q).sum() >= 5])
+    print(f"{len(near)} other sweeps, {len(np.unique(i))} of them saw one of the walls; "
+          f"{len(shift)} walls seen by at least five")
+    print(f"shift of a wall between passes: rms {1000 * np.sqrt(np.mean(shift**2)):.1f}"
+          f" mm, largest {1000 * np.abs(shift).max():.1f} mm")
+```
+1. Every tenth sweep, and none within half a minute of ours
+
+Two visits to a wall, half a minute to ten minutes apart, put it in places that differ by 8.5 mm rms and by up to 3 cm. Within the minute all sweeps shared most of the trajectory's error. Another pass brings another share of it.
+
+So a wall in the accumulated map is a stack of layers: a thin one for the noise of the sensor, repeated at slightly different depths by every sweep, with a fringe of far returns on the near side, and the whole repeated again by every visit. Averaging all of it gives a good wall if the layers scatter evenly about the true one. Section 15.3 tries the averaging, and Chapter 18 does it properly.

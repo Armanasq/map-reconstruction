@@ -3,8 +3,94 @@ title: "15.2 Counting a beam twice"
 subtitle: "Chapter 15 · Accumulating a point-cloud map"
 ---
 
-In dual-return mode the QT64 reports two echoes for each firing, the first and the last [@hesai2024qt64, sec. 3.1], and when a beam meets one surface both echoes are the same return. Chapter 11 counted them: 95.72 % of two-echo slots carry identical copies.
+```{python}
+#| include: false
+exec(open("../_setup.py").read())
+```
 
-Keeping both does not move a single point, but it changes every count. A wall hit squarely gets two returns per beam. The edge of a branch, where the beam splits and the echoes differ, gets one return on each surface. Any method that treats return counts as evidence, from a density threshold to the weight of a fused surface, then gives solid surfaces twice the say of edges and foliage for no physical reason. The course removes the second copy of identical pairs before anything else (`recon3d.spires.dual_duplicate_mask`).
+Print a few lines of a raw sweep in the order of ring and azimuth, and something looks wrong:
 
-The lab counts the identical copies again, over all 6,828 sweeps, with the function the course uses from here on, and compares the count with Chapter 11's, which came from separate code. Both give 189,860,073. That is 47.9 % of all the returns in the recording. With the copies gone, the range limits applied and the three sweeps the trajectory does not cover left out, 202,706,152 returns remain.
+```{python}
+import numpy as np
+import matplotlib.pyplot as plt
+from recon3d import spires as SP
+from recon3d.pcd import xyz
+
+sweeps = SP.Sweeps("kb04")
+a = sweeps[3000]
+p, ring = xyz(a).astype(np.float64), a["ring"].astype(int)
+r = np.linalg.norm(p, axis=1)
+az = np.degrees(np.arctan2(p[:, 1], p[:, 0])) % 360
+order = np.lexsort((r, az, ring))  # by ring, then azimuth, then range
+some = order[np.searchsorted(ring[order], 30) + 200:][:8]
+print("ring  azimuth (deg)  range (m)   time (ms)")
+for i in some:
+    ms = 1000 * (a["timestamp"][i] - a["timestamp"].min())
+    print(f"{ring[i]:4d} {az[i]:12.3f} {r[i]:11.4f} {ms:11.3f}")
+```
+
+Everything is there twice. The sensor runs in dual-return mode and reports two echoes for each firing, the first and the last [@hesai2024qt64, sec. 3.1]. A beam that meets one surface has one echo. It is first and last at once, and the sensor writes it down both times.
+
+Keeping both does not move a single point of the map. It changes every count, and later chapters live on counts. Two beams reach the same voxel, say. One meets the wall squarely and brings the wall's range twice. The other is split by the edge of a branch and brings one echo from the branch and one from the wall. Their mean gives the first beam twice the say of the second about where the wall is, for no physical reason. The harm is worse where a count stands for confidence. The mean of $n$ independent readings with standard deviation $\sigma$ is good to $\sigma/\sqrt n$. If they are $n/2$ readings written twice, it is good to $\sigma/\sqrt{n/2}$, and the formula with $n$ in it claims a precision $\sqrt2$ times better than the truth.
+
+## Find the second copies {#ch15-copies}
+
+The two copies carry the same coordinates but not the same time: the driver stamps them 167 µs apart (Chapter 6). So look for neighbours in the sorted list with the same ring, the same direction and the same range:
+
+```{python}
+def second_copies(p, ring, az_tol=0.05, r_tol=1e-4):
+    """True for the second of two returns with the same ring, azimuth (deg), range (m)."""
+    r = np.linalg.norm(p, axis=1)
+    az = np.degrees(np.arctan2(p[:, 1], p[:, 0])) % 360
+    order = np.lexsort((az, ring))  # <1>
+    ring_s, az_s, r_s = ring[order], az[order], r[order]
+    same = (np.diff(ring_s) == 0) & (np.diff(az_s) < az_tol)
+    same &= np.abs(np.diff(r_s)) < r_tol
+    copy = np.zeros(len(p), bool)
+    copy[order[1:][same]] = True  # <2>
+    return copy
+
+tiny = np.array([[5.0, 0, 0], [5.0, 0, 0], [5.0, 0.0523, 0], [7.0, 0.0733, 0]])
+print(second_copies(tiny, np.zeros(4, int)))
+copy = second_copies(p, ring)
+print(f"sweep 3000: {len(p):,} returns, {copy.sum():,} second copies ({copy.mean():.1%})")
+print("same as recon3d.spires:", np.array_equal(copy, SP.dual_duplicate_mask(a)))
+```
+1. The last key is the first to sort by: ring, then azimuth within the ring. Copies end up next to each other
+2. `np.diff` compares row $k+1$ with row $k$, so the mask belongs to rows 1 onwards of the sorted list, and `order` takes it back to the file's order
+
+The four points of the test are a wall hit once and written twice, then a beam 0.6° further on with two echoes, at 5 m and at 7. Only the second point is a copy. Two echoes at different ranges are two measurements and both stay.
+
+## What is left of a sweep {#ch15-copies-where}
+
+Sorting the firings of this sweep by what came back shows where the sensor saw one surface and where it saw two:
+
+```{python}
+#| label: fig-ch15-echoes
+#| fig-cap: "The firings of sweep 3000, one pixel each, by what came back: nothing, one surface (the same echo written twice), or two surfaces. The rows of small rectangles on the building fronts are windows."
+#| fig-alt: "An image of 64 rings by 600 firings in three shades. Ground and walls are uniformly in the shade for one surface. The shade for two surfaces forms rows of small upright rectangles on the façades, one per window, and a thin broken line where the walls meet the ground. The sky is empty."
+from matplotlib.colors import ListedColormap
+from recon3d.deskew import slots
+
+firing, _ = slots(p, ring)
+echoes, copies = np.zeros((64, 600), int), np.zeros((64, 600), int)
+np.add.at(echoes, (ring, firing), 1)
+np.add.at(copies, (ring, firing), copy)
+kind = np.where(echoes == 0, 0, np.where(copies > 0, 1, 2))
+up = p[ring == 63, 2].mean() > p[ring == 0, 2].mean()
+fig, ax = plt.subplots(figsize=(8, 2.4))
+s = ax.imshow(kind, aspect="auto", interpolation="nearest",
+              cmap=ListedColormap(["#ffffff", "#a9c8ee", "#d9541e"]),
+              origin="lower" if up else "upper")
+ax.set(xlabel="firing (0.6° each)", ylabel="ring")
+ax.grid(False)
+bar = fig.colorbar(s, ticks=[1 / 3, 1, 5 / 3])
+bar.ax.set_yticklabels(["nothing", "one surface", "two"])
+plt.show()
+for k, name in enumerate(("nothing", "one surface", "two surfaces")):
+    print(f"{name:13s} {np.mean(kind == k):6.1%} of the firings")
+```
+
+Hardly any beam on the ground or the brickwork has two echoes. The windows have them, floor by floor. A pulse that meets glass gives an echo on the glass and another from behind it or from what the glass reflects [@yun2018reflection, sec. 1 and fig. 1]; a beam that straddles an edge of the frame gives one from each side of it (Chapter 6). The thin line runs along the foot of the walls, where the cameras show a flower bed. These 2 % of the firings carry two different ranges, and it is worth remembering where they sit when [Section 15.4](15-04-ghosts.qmd) goes looking for points that are not on any surface.
+
+The lab counted the copies over all 6,828 sweeps with the function the course uses from here on, and compared the count with Chapter 11's, which came from separate code. Both give 189,860,073, which is 95.72 % of the firings with two echoes and 47.9 % of all the returns in the recording. With the copies gone, the range limits applied and the three sweeps left out that the trajectory does not cover, 202,706,152 returns remain. They are the map's raw material.

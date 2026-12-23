@@ -3,11 +3,71 @@ title: "14.5 One look at the survey"
 subtitle: "Chapter 14 · Motion distortion and de-skewing"
 ---
 
-Once the decision was in `decision.json`, the lab built four maps from every 20th sweep, 342 sweeps and 10.2 million returns, with the same returns placed four ways, and measured each return's distance to the survey. Two checks were written beforehand: the chosen method had to beat one pose per sweep (V1) and the same method with every time stamp 50 ms late (V2), each by more than 1.96 standard errors of the paired difference, from the block bootstrap of Chapter 13 over 10 m squares.
+```{python}
+#| include: false
+exec(open("../_setup.py").read())
+```
 
-Per-return de-skewing raises precision at 5 cm from 0.689 to 0.825, a difference of 0.136 with a standard error of 0.0058 (V1, $z = 23$). Against the late time stamps the difference is 0.253 ($z = 31$, V2). Both pass. Constant velocity, not part of either check, falls between them at 0.775. Every method loses precision with range, since a pose error of a fraction of a degree moves a distant return further, but per-return loses least: at 40–60 m it keeps 0.546 where one pose per sweep keeps 0.303.
+The decision is written down. Now the survey may be opened, once, to see what it is worth. First by eye, on the gateway sweep of [Section 14.1](14-01-a-sweep-taken-while-walking-is-not-a-snapshot.qmd). The survey of the college has 64.6 million points, so cut out the block around the sensor before turning anything into full precision:
 
-The standard error of the difference, 0.0058, is ten times the floor of 0.00059 that Chapter 13 measured for two maps made the same way. Chapter 13 expected this: two methods that place returns differently gain and lose in different blocks, and their own paired bootstrap is what counts. Even against that larger error, the gain is 23 standard errors.
+```{python}
+import numpy as np
+import matplotlib.pyplot as plt
+from scipy.spatial import cKDTree
+from recon3d import spires as SP
+from recon3d.pcd import read_pcd
+from recon3d.deskew import returns, place
+
+ts, T = SP.tum(SP.seq_dir("kb04") / "processed/trajectory/gt-tum.txt")
+p, t, r = returns(SP.Sweeps("kb04")[4003])
+middle = SP.interp(ts, T, [np.median(t)])[0]
+centre, box = middle[:3, 3], np.array([12, 12, 6])
+
+raw = read_pcd(SP.tls_path("kb04"))  # stays on disk until a field is read
+inside = np.ones(len(raw), bool)
+for axis, c, half in zip("xyz", centre, box):
+    inside &= np.abs(raw[axis] - c) < half
+survey = np.stack([raw[axis][inside] for axis in "xyz"], 1).astype(np.float64)
+print(f"{len(raw):,} survey points, {len(survey):,} of them in the block")
+```
+
+```{python}
+#| label: fig-ch14-gateway-survey
+#| fig-cap: "The gateway from above, a slice about half a metre over the sensor. Grey is the survey, colour the returns of one sweep, placed with one pose for the sweep (orange) and with a pose for every return (blue)."
+#| fig-alt: "Two plans of a narrow room in grey with coloured returns on top. With one pose the returns of the right-hand wall cross the surveyed wall at an angle and leave it by up to half a metre. With a pose per return they lie on the surveyed walls all the way round."
+tree = cKDTree(survey)
+fig, axes = plt.subplots(1, 2, figsize=(8, 5), sharey=True)
+for ax, poses, name, c in zip(axes, (middle, SP.interp(ts, T, t)),
+                              ("one pose", "a pose per return"),
+                              ("#f47230", "#257de0")):
+    W = place(p, poses)
+    k = np.all(np.abs(W - centre) < box - 1, axis=1)
+    d = tree.query(W[k])[0]
+    print(f"{name:18s} median {1000 * np.median(d):4.1f} mm from the survey, "
+          f"{np.mean(d < 0.05):.0%} within 5 cm")
+    thin = survey[np.abs(survey[:, 2] - centre[2] - 0.5) < 0.05] - centre
+    ax.plot(thin[:, 0], thin[:, 1], ".", ms=1, color="#8a8780")
+    W = W[np.abs(W[:, 2] - centre[2] - 0.5) < 0.3] - centre
+    ax.plot(W[:, 0], W[:, 1], ".", ms=2, color=c)
+    ax.set(aspect="equal", xlim=(-6, 6), ylim=(-5, 9), xlabel="x (m)", title=name)
+axes[0].set_ylabel("y (m)")
+plt.tight_layout()
+plt.show()
+```
+
+The survey was made with other instruments, standing still on tripods, and knows nothing of our timing. The wall that came out of the sweep in two pieces is one wall in it.
+
+## The whole walk {#ch14-validation}
+
+That sweep was chosen because it is extreme. For the walk, the lab built four maps from every 20th sweep, 342 sweeps and 10.2 million returns, with the same returns placed four ways, and measured each return's distance to the survey. The score is precision at 5 cm: the share of the returns that lie within 5 cm of a surveyed point ([Section 12.2](../12-evaluating-a-3d-reconstruction/12-02-the-metrics.qmd)).
+
+Two demands were written down beforehand. The chosen method had to beat one pose per sweep, and it had to beat itself with a wrong clock, every time stamp 50 ms late. And each win had to be larger than chance would give. How much a difference would change if the walk had led past other parts of the college can be estimated from this walk by drawing its 10 m squares again and again, with some twice and some not at all; the spread of the difference over such draws is its standard error (Chapter 13). A win counted if it was larger than 1.96 of them.
+
+A pose per return raises precision from 0.689 to 0.825. The difference is 0.136 and its standard error 0.0058: 23 standard errors, where 1.96 were asked for. Against the late clock the difference is 0.253, 31 standard errors. Constant velocity, about which nothing was demanded, falls between them at 0.775.
+
+Two rows of the table deserve a second look. The late one applies the right method with a clock that is half a sweep off, and it is worse than doing nothing. De-skewing is only as good as the time stamps. And one pose per sweep, which misplaces the median return at 10 to 20 m by 85 mm (Section 14.3), still gets half of that band to within 5 cm of the survey. The distance to a surface does not notice a return that slides along the surface, only one that leaves it.
+
+Every method loses precision with range, the pose per return least: at 40 to 60 m it keeps 0.546 where one pose per sweep keeps 0.303. Part of the loss is the pose, whose angular error moves far returns further; the gyroscope-shaped poses win back 0.036 of it at that range ([engineering page](01-a-pose-for-every-return.qmd#ch14-eng-system)). How the rest divides between the reference's own error, wider footprints and flatter angles was not measured.
 
 <!-- generated:validation-table -->
 | Method | median distance | precision at 5 cm | 1-5 m | 5-10 m | 10-20 m | 20-40 m | 40-60 m |

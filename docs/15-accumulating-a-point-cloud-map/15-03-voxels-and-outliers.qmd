@@ -3,13 +3,217 @@ title: "15.3 Voxels and outliers"
 subtitle: "Chapter 15 · Accumulating a point-cloud map"
 ---
 
-A 1 cm voxel filter replaces the returns in each cell with their mean. It makes the map smaller and caps its density at about one point per square centimetre of surface. A wall the operator walked past twenty times reaches the cap. A roof seen once stays as sparse as it was: a filter can remove points and cannot add any. Chapter 12 showed what coarser voxels cost, and the lab uses 1 cm, the choice of the dataset's evaluation code [@spires-tools].
+```{python}
+#| include: false
+exec(open("../_setup.py").read())
+```
 
-Statistical outlier removal is the next step in this lab. The method is that of @rusu2008towards, who keep a point if its mean distance to its neighbours lies within a band around the average of the cloud [@rusu2009semantic, eq. 4.5]. In the version of Open3D [@zhou2018open3d], used here, it takes for each point the mean distance to its 20 nearest neighbours, and removes the point if that mean is more than two standard deviations above the average over the cloud. This rule is one-sided [@open3d-docs]: points in unusually dense places are kept. It is meant for isolated noise, points in sparse areas [@rusu2009semantic, sec. 4.2]. What it actually removes on this map is a measurement, not an assumption.
+A minute of walking gave 15.7 million returns, and most of them say again what others have said. The usual remedy is a voxel grid: cut space into cubes and keep one point per cube, the mean of the returns in it. Then the stray points: remove those that have few neighbours. Both steps are a line of code in any library, and both change the map in ways that the line does not mention.
 
-The lab first checks the filter where the answer is known: on a 10 m square plane sampled every centimetre with 2 mm noise, plus 1 % of points scattered 0.3 to 1 m off it, it removes every scattered point and none of the plane's. It then runs the filter on the map, tile by tile with a 1 m margin so that no tile edge looks sparse.
+## One row per cube {#ch15-table}
 
-On the map it removes 2.8 % of the points, 4.87 million. A quarter of those lie more than 20 cm from the survey, against 3.0 % of the map as a whole, so the filter does prefer points that are wrong. It still leaves most of them: it removes 1.21 million of the 5.14 million far points. The other three quarters of what it removes are within 20 cm of the survey, real surface sampled thinly enough to look isolated. The two effects show in the scores, each with the paired block bootstrap of Chapter 13:
+A mean cannot be updated from another mean. A sum can. So do not store the mean of a cube but the sum of its returns' coordinates and their number. Two such rows for the same cube are added, and that one property carries the whole of this chapter: a map can be built in any order, in pieces, on several machines, and the pieces added up at the end.
+
+Every return needs the number of its cube. Three indices are packed into one integer by `pack` from Chapter 17, which is a matter of bookkeeping ($21$ bits each), so that sorting and comparing become one operation. Then two NumPy idioms do the summing. Watch them on five numbers:
+
+```{python}
+import numpy as np
+import matplotlib.pyplot as plt
+from recon3d.voxels import pack
+
+key = np.array([7, 3, 7, 7, 3])
+value = np.array([1.0, 10, 2, 3, 20])
+cube, row = np.unique(key, return_inverse=True)  # <1>
+print("cubes", cube, " row of each point", row)
+print("points per cube", np.bincount(row), " sums", np.bincount(row, value))
+```
+1. `cube` lists each key once, sorted. `row` says for every point at which place of that list its key stands
+
+```{python}
+def voxel_keys(p, size):
+    return pack(np.floor(p / size).astype(np.int64))  # <1>
+
+def add_up(key, count, total):
+    """One row per distinct key: summed counts and summed coordinates."""
+    key, row = np.unique(key, return_inverse=True)
+    count = np.bincount(row, count, len(key)).astype(np.int64)
+    total = np.stack([np.bincount(row, total[:, j], len(key)) for j in range(3)], 1)
+    return key, count, total
+
+def table(p, size):
+    """The points p (n, 3) sorted into cubes of side `size` (m)."""
+    return add_up(voxel_keys(p, size), np.ones(len(p)), p)
+
+def merge(a, b):
+    """The table of all points that went into a and b."""
+    return add_up(*(np.concatenate(pair) for pair in zip(a, b)))
+
+tiny = np.array([[0.002, 0, 0], [0.008, 0, 0], [-0.004, 0, 0], [0.012, 0, 0]])
+_, count, total = table(tiny, 0.01)
+print("counts", count, " means in x (mm)", 1000 * (total / count[:, None])[:, 0])
+```
+1. `floor`, not `int`. Cutting off the decimals would put −4 mm and +4 mm into the same cube, and the cube around the origin would be twice as wide as the others
+
+By hand: −4 mm lies in the cube from −10 to 0, 2 and 8 mm share the one from 0 to 10 and have the mean 5, and 12 mm has the next to itself. `recon3d/accumulate.py` holds these functions with the three arrays in a small class, `Table`.
+
+Now the minute of [Section 15.1](15-01-from-sweeps-to-the-world-frame.qmd), in cubes of 1 cm, once as a whole and once as two halves added:
+
+```{python}
+from recon3d import spires as SP, accumulate
+from recon3d.deskew import returns, place
+
+ts, T = SP.tum(SP.seq_dir("kb04") / "processed/trajectory/gt-tum.txt")
+sweeps = SP.Sweeps("kb04")
+P, R, S = [], [], []
+for i in range(3000, 3600):
+    p, t, r = returns(sweeps[i])
+    W = place(p, SP.interp(ts, T, t))
+    ok = np.isfinite(W[:, 0])
+    P.append(W[ok]), R.append(r[ok].astype(np.float32))
+    S.append(np.full(ok.sum(), i, np.int32))
+P, R, S = np.concatenate(P), np.concatenate(R), np.concatenate(S)
+
+whole = accumulate.table(P, 0.01)
+half = len(P) // 3
+pieces = accumulate.merge(accumulate.table(P[:half], 0.01),
+                          accumulate.table(P[half:], 0.01))
+apart = np.abs(whole.means() - pieces.means()).max()
+print(f"{len(P):,} returns in {len(whole.key):,} cubes; two pieces added: "
+      f"same cubes {np.array_equal(whole.key, pieces.key)}, "
+      f"same counts {np.array_equal(whole.count, pieces.count)}, "
+      f"means within {apart:.0e} m")
+print(f"cubes with a single return: {np.mean(whole.count == 1):.0%}; "
+      f"the fullest holds {whole.count.max():,}")
+```
+
+Ninety-four cubes in a hundred hold a single return. A centimetre is finer than one minute of this sensor samples most surfaces, so the filter had little to do. Over the whole walk, too, it takes the 202.7 million returns only to 172.4 million points. What it does is cap the density at about one point per square centimetre of surface: a wall passed twenty times reaches the cap, and a roof seen once stays as sparse as it was. A filter can remove points and cannot add any.
+
+## What the mean hides {#ch15-mean-hides}
+
+A mean of many readings is better than one, so a voxel filter ought to average the noise away. Look at a wall. Its returns lie in a layer several centimetres thick (Section 15.1), so with small cubes a column of several stands across it. A mean is taken inside each cube and never between two of them. Cubes in the middle of the layer hold many returns, cubes at its edge hold one or two, and in the new map each of them is one point. The bulk of the returns has been cut down, the stragglers have not. If that is right, small cubes make walls thicker. A cube of 10 cm is wider than the layer and takes it in from front to back, so there the average should at last do its work. Both were expectations before the run.
+
+```{python}
+from recon3d.accumulate import voxel_keys, lookup
+
+def across_walls(P, size=0.5, least=800):
+    """Centre, normal and rows of the points of each flat upright half-metre cube
+    (wall_patches of Section 15.1, shortened to one fit)."""
+    key = voxel_keys(P, size)
+    order = np.argsort(key, kind="stable")
+    first = np.r_[0, np.nonzero(np.diff(key[order]))[0] + 1, len(key)]
+    for a, b in zip(first[:-1], first[1:]):
+        if b - a < least:
+            continue
+        X = P[order[a:b]]
+        near = np.ones(len(X), bool)
+        for _ in range(4):
+            c = X[near].mean(0)
+            lam, vec = np.linalg.eigh(np.cov((X[near] - c).T))
+            near = np.abs((X - c) @ vec[:, 0]) < 0.10
+        n = vec[:, 0]
+        if near.mean() > 0.9 and lam[0] < 0.04**2 and lam[1] > 0.1**2 and abs(n[2]) < 0.2:
+            yield c, n, order[a:b][near]
+
+sizes = (0.01, 0.02, 0.03, 0.05, 0.10)
+before, after, weighted = [], [], []
+for c, n, rows in across_walls(P):
+    X = P[rows]
+    before.append(((X - c) @ n).std())
+    small = [accumulate.table(X, v) for v in sizes]
+    d = [(m.means() - c) @ n for m in small]
+    after.append([x.std() for x in d])
+    weighted.append([np.sqrt(np.cov(x, fweights=m.count, ddof=0))
+                     for x, m in zip(d, small)])
+before, after, weighted = map(np.array, (before, after, weighted))
+print(f"{len(before)} pieces of wall; standard deviation across them, median "
+      f"{1000 * np.median(before):.1f} mm for the returns")
+print("cubes   one vote each   larger than the returns' on   weighted by the count")
+for v, one, by_count in zip(sizes, after.T, weighted.T):
+    print(f"{100 * v:3.0f} cm {1000 * np.median(one):11.1f} mm {np.mean(one > before):17.0%}"
+          f" of the walls {1000 * np.median(by_count):13.1f} mm")
+```
+
+The first expectation held and the second did not. Small cubes make nearly every wall thicker, by a hair at 1 cm, where most cubes hold one return anyway. Larger cubes make it worse, not better, and at 10 cm the wall is half as thick again.
+
+The last column shows the reason. Give each mean the weight of its returns, and the spread falls with the size of the cube, as an average should. That has to be so: the spread of the returns is the weighted spread of the means plus the spread inside the cubes, and neither can be negative. What thickens the wall is therefore not the averaging but the vote. A real wall does not follow the grid. Many cubes are cut by it near a corner and catch only a few stragglers from one side, and their means count as much as those of the full ones.
+
+So keep the count with the mean. The number is there in the table, it costs eight bytes, and without it a cube that three hundred returns agree on looks the same as one with a single stray echo in it. A mean and a count per voxel is also the beginning of Chapter 18.
+
+## The outlier filter {#ch15-sor}
+
+Statistical outlier removal goes back to @rusu2008towards, who keep a point if its mean distance to its neighbours lies within a band around the average of the cloud [@rusu2009semantic, eq. 4.5]. PCL has it [@pcl-sor], and so has Open3D [@zhou2018open3d], whose version follows. For each point take the mean distance $\bar d_i$ to its $k = 20$ nearest points, the point itself counted as one of them. Over the whole cloud take the mean $\mu$ and the standard deviation $\sigma$ of these $\bar d_i$, and keep the point if
+
+$$\bar d_i < \mu + 2\sigma .$$
+
+The rule is one-sided [@open3d-docs]: points in unusually dense places are kept. It was meant for isolated noise, points in sparse areas [@rusu2009semantic, sec. 4.2].
+
+```{python}
+from scipy.spatial import cKDTree
+
+def neighbour_distance(X, k=20):
+    """For each point the mean distance to its k nearest points, itself included."""
+    tree = cKDTree(X)
+    return np.concatenate([tree.query(X[i:i + 500_000], k=k, workers=2)[0].mean(1)
+                           for i in range(0, len(X), 500_000)])  # <1>
+
+def keep_dense(X, k=20, ratio=2.0):
+    d = neighbour_distance(X, k)
+    ok = d > 0  # <2>
+    return ok & (d < d[ok].mean() + ratio * d[ok].std(ddof=1))
+```
+1. In portions, so that twenty distances per point never sit in memory for all points at once
+2. A point whose neighbours all lie exactly on it. Open3D leaves such points out of $\mu$ and $\sigma$ and removes them, and so does this function
+
+The text-book case first, a flat plate with a few stray points. Then the map: a 25 m square of it, so that the search stays quick.
+
+```{python}
+rng = np.random.default_rng(15)
+u = np.arange(0, 2, 0.02)
+plate = np.c_[np.repeat(u, 100), np.tile(u, 100), rng.normal(0, 0.002, 10_000)]
+stray = np.c_[rng.uniform(0, 2, (100, 2)),
+              rng.choice([-1, 1], 100) * rng.uniform(0.3, 1.0, 100)]
+kept = keep_dense(np.r_[plate, stray])
+print(f"plate: {np.mean(~kept[:10_000]):.1%} removed; stray points: "
+      f"{np.mean(~kept[10_000:]):.0%} removed")
+
+corner = np.floor(np.median(P[:, :2], axis=0) / 25) * 25
+square = np.all((P[:, :2] >= corner) & (P[:, :2] < corner + 25), axis=1)
+P, R, S = P[square], R[square], S[square]
+grid = accumulate.table(P, 0.01)
+X = grid.means()
+kept = keep_dense(X)
+print(f"map square: {len(X):,} points, {np.mean(~kept):.1%} removed")
+```
+
+On the plate it does what it was made for. What did it take from the map? Two properties of a point can be known without the survey: from how far away it was seen, and how many different sweeps put a return near it.
+
+```{python}
+cube = voxel_keys(P, 0.01)
+row = np.searchsorted(grid.key, cube)
+seen_from = np.bincount(row, R) / grid.count  # mean range of the voxel's returns
+near_key = voxel_keys(P, 0.10)
+pairs = np.unique(np.c_[near_key, S], axis=0)  # <1>
+wide, n_sweeps = np.unique(pairs[:, 0], return_counts=True)
+seen_by = lookup(wide, n_sweeps, voxel_keys(X, 0.10))
+
+print("share removed by the distance it was seen from")
+for lo, hi in ((1, 3), (3, 5), (5, 10), (10, 20), (20, 60)):
+    k = (seen_from >= lo) & (seen_from < hi)
+    print(f"  {lo:2d} to {hi:2d} m  {np.mean(~kept[k]):6.1%}  of {k.sum():,} points")
+print("share removed by the number of sweeps that saw its 10 cm cube")
+for lo, hi in ((1, 1), (2, 3), (4, 10), (11, 1000)):
+    k = (seen_by >= lo) & (seen_by <= hi)
+    print(f"  {lo:2d} to {hi:4d}  {np.mean(~kept[k]):6.1%}  of {k.sum():,} points")
+```
+1. Each pair of a 10 cm cube and a sweep once. Counting pairs per cube then counts sweeps, not returns
+
+Look at the first list again. Not one point in five hundred seen from nearer than 10 m was removed. Of those seen from 10 to 20 m, the filter took a quarter, and of the farther ones nearly half. It is called an outlier filter, and on a LiDAR map it is mostly a range filter. The reason is geometry. Beams spread, so the spacing of returns on a surface grows in proportion to the range, and the rule compares every spacing with one average for the whole cloud. That average is set by the dense surroundings of the path. The far façade is not wrong. It is thin.
+
+The second list says the same from another side: what was seen by one sweep went in three cases of four, what was seen by more than ten stayed. A stray echo is seen once. So is the ridge of a roof that came into view for a moment. The filter cannot know which is which, and neither can the count.
+
+## On the full map {#ch15-sor-full}
+
+The lab ran the filter on the map of the whole walk, 172 million points in 25 m squares, each with a margin of 1 m so that no edge looks sparse. It removed 2.8 % of the points, 4.87 million. Here the survey may judge. A quarter of what was removed lies more than 20 cm from any surveyed surface, against 3.0 % of the map as a whole, so the filter does prefer points that are wrong. It still leaves most of them: it removes 1.21 million of the 5.14 million far points. The other three quarters of what it removes are within 20 cm of the survey, real surface that was sampled thinly. Both show in the scores, each with the paired block bootstrap of Chapter 13:
 
 <!-- generated:scores-table -->
 | Map | points | precision at 5 cm | recall at 5 cm | median distance to the survey |
@@ -19,3 +223,5 @@ On the map it removes 2.8 % of the points, 4.87 million. A quarter of those lie 
 <!-- /generated:scores-table -->
 
 Precision rises by 0.018 (standard error 0.0012) and recall falls by 0.028 (0.0035). The filter trades one for the other, and the exchange rate depends on its two settings, which nothing in the data fixes. Later chapters start from the unfiltered map and say so whenever they filter.
+
+Coarser voxels cost something too; Chapter 12 measured how much. The lab uses 1 cm, the choice of the dataset's evaluation code [@spires-tools].

@@ -3,7 +3,97 @@ title: "15.4 Ghosts"
 subtitle: "Chapter 15 · Accumulating a point-cloud map"
 ---
 
-A walk through a college quad is not a walk through a static scene. People cross the path, doors open, a bicycle is moved. An accumulated map keeps all of it, and every such return counts against precision, since the survey was not taken at the moment of the walk.
+```{python}
+#| include: false
+exec(open("../_setup.py").read())
+```
+
+An accumulated map keeps everything that was ever there, all at once. Here is the corner in front of the college's gateway during the last eight seconds of the walk. Returns are drawn from above, coloured by the time of their sweep.
+
+```{python}
+import numpy as np
+import matplotlib.pyplot as plt
+from recon3d import spires as SP
+from recon3d.deskew import returns, place
+
+ts, T = SP.tum(SP.seq_dir("kb04") / "processed/trajectory/gt-tum.txt")
+sweeps = SP.Sweeps("kb04")
+corner = np.array([-34.4, 11.9, -3.8])  # in front of the gateway
+P, S = [], []
+for i in range(6740, 6826):
+    p, t, _ = returns(sweeps[i], farthest=15)
+    W = place(p, SP.interp(ts, T, t)) - corner
+    k = np.all(np.abs(W[:, :2]) < 8, axis=1) & (W[:, 2] > -1.3) & (W[:, 2] < 0.8)
+    P.append(W[k]), S.append(np.full(k.sum(), i))
+P, S = np.concatenate(P), np.concatenate(S)
+time = sweeps.t[S] - sweeps.t[S[0]]
+```
+
+```{python}
+#| label: fig-ch15-ghosts
+#| fig-cap: "Eight seconds in front of the gateway: all returns from 1.3 m below to 0.8 m above the sensor. Walls keep their place and mix all colours. Two smeared trails change colour along their length."
+#| fig-alt: "A plan with thin sharp wall lines. Beside the walls run two broad curved bands about half a metre wide and four metres long, whose colour changes steadily from blue to red from one end to the other."
+fig, ax = plt.subplots(figsize=(7, 5))
+mix = np.random.default_rng(0).permutation(len(P))  # <1>
+s = ax.scatter(P[mix, 0], P[mix, 1], c=time[mix], s=1, cmap="turbo")
+ax.set(aspect="equal", xlim=(-3, 6), ylim=(-7, 1), xlabel="x (m)", ylabel="y (m)")
+fig.colorbar(s, label="time (s)")
+plt.show()
+```
+
+1. Drawn in order of time, the last sweeps would hide all others
+
+The cameras were running too. Six seconds in, one of them saw this:
+
+```{python}
+#| label: fig-ch15-passers
+#| fig-cap: "The gateway six seconds into the plan above, from one of the rig's cameras."
+#| fig-alt: "A photograph of a brick gateway with a person walking on each side of the arch and the front of a parked van at the edge. Both faces are blurred."
+import io
+import zipfile
+from PIL import Image
+
+archive = zipfile.ZipFile(SP.seq_dir("kb04") / "raw/images.zip")
+names = [n for n in archive.namelist() if n.startswith("cam2/") and n.endswith(".jpg")]
+taken = np.array([float(n.split("/")[-1][:-4]) for n in names])
+nearest = names[int(np.argmin(np.abs(taken - sweeps.t[6800])))]
+photo = Image.open(io.BytesIO(archive.read(nearest))).convert("RGB")
+w, h = photo.size
+face = tuple(int(v) for v in (0.363 * w, 0.475 * h, 0.395 * w, 0.54 * h))
+size = (face[2] - face[0], face[3] - face[1])
+photo.paste(photo.crop(face).resize((4, 4)).resize(size), face[:2])  # <1>
+fig, ax = plt.subplots(figsize=(7, 3.9))
+ax.imshow(photo.crop((int(0.1 * w), int(0.3 * h), w, int(0.95 * h))))
+ax.axis("off")
+plt.show()
+```
+
+1. The dataset blurs faces and missed this one, so blur it here
+
+Two people walked by. In the map each of them is a barrier, half a metre thick and some four metres long, across ground that is free. A trail like that can be told from a wall by its colours: a place on it was occupied for a moment only. Take the columns of ground that few of the 86 sweeps saw anything in, follow the middle of what is left, and it should move at the pace of a person.
+
+```{python}
+column = np.floor(P[:, :2] / 0.1).astype(int) + 100
+column = column[:, 0] * 1000 + column[:, 1]
+pairs = np.unique(np.c_[column, S], axis=0)
+ids, seen = np.unique(pairs[:, 0], return_counts=True)
+brief = seen[np.searchsorted(ids, column)] < 0.2 * len(np.unique(S))
+for name, (x0, x1, y0, y1) in (("left trail", (-0.2, 0.7, -5.2, -2.0)),
+                               ("right trail", (1.6, 5.0, -4.1, -2.0))):
+    k = brief & (P[:, 0] > x0) & (P[:, 0] < x1) & (P[:, 1] > y0) & (P[:, 1] < y1)
+    half = np.floor(time[k] / 0.5).astype(int)  # half-second steps
+    steps = [h for h in np.unique(half) if (half == h).sum() >= 30]
+    way = np.array([np.median(P[k][half == h, :2], axis=0) for h in steps])
+    length = np.linalg.norm(np.diff(way, axis=0), axis=1).sum()
+    took = 0.5 * (steps[-1] - steps[0])
+    print(f"{name:12s} {length:.1f} m in {took:.1f} s: {length / took:.1f} m/s")
+```
+
+0.8 and 1.0 m/s: people strolling. The test works here because someone chose the two boxes by looking at the plot. The outline at the upper right changes colour along its length as well, and it has straight edges and a corner. A place that few sweeps saw may have held something that left, or it may have been in view for a moment only. The number of sweeps cannot tell these apart, and that question returns below.
+
+## Where the map and the survey disagree {#ch15-far}
+
+People are only one kind of disagreement. The survey was not taken at the moment of the walk, and whatever changed or moved in between counts against the map's precision.
 
 On this map, 5.14 million points, 3.0 %, lie more than 20 cm from the survey. Figure 15.1 shows where. They line the façades of the quads, among points seen often and points seen briefly alike. The points seen briefly also spread thinly over the lawns and along the walked path.
 
@@ -13,7 +103,9 @@ On this map, 5.14 million points, 3.0 %, lie more than 20 cm from the survey. Fi
 <figcaption><b>Figure 15.1.</b> Map points more than 20 cm from the survey, seen from above and counted in 0.5 m cells, split by how many sweeps put a return in their 10 cm voxel. The orange line is the walked path. Code: <code>labs/ch15/accumulate.py</code>, <code>chart.py</code>.</figcaption>
 </figure>
 
-The analysis written before the run joined far points into groups of touching 10 cm voxels and looked at the largest ones in the camera images. On the smoke run's 60 sweeps, the groups were small, and their crops fell on open doors, windows and an archway. On the full map the method does not work. Far points along a façade touch each other along its whole length, so the 20 largest of the 69,992 groups hold half of all far points, and their longest sides are 7 to 27 m. A crop centred on such a group shows a scene, not a cause: a wall with a climbing plant, an alley with a parked van, a lawn with trees in planters.
+## What are they? {#ch15-far-groups}
+
+The obvious way to find out is to gather neighbouring far points into objects and look at each in the camera images. The lab joined far points in touching 10 cm voxels. On a minute of the walk that gave small groups, and they turned out to be open doors, windows and an archway. On the full map it fails. Far points along a façade touch each other along its whole length, so the 20 largest of the 69,992 groups hold half of all far points, and the largest are 7 to 27 m long. A picture of such a group shows a scene and not a cause: a wall with a climbing plant, an alley with a parked van, a lawn with trees in planters.
 
 <!-- generated:groups-table -->
 | Group | far points | extent x × y × z (m) | height from the sensor path (m) | median sweeps | seen over (s) |
@@ -30,14 +122,16 @@ The analysis written before the run joined far points into groups of touching 10
 | 10 | 25,310 | 6 × 3 × 11 | -1.0 to +10.1 | 3 | 39 |
 <!-- /generated:groups-table -->
 
-Groups are ranked by the number of 10 cm voxels they occupy. Group 2 alone holds a quarter of all far points, in a block 24 m wide and 16 m tall at the east end of the site, and its points were seen by a median of 50 sweeps. No camera image showed its centre, so what it is remains unchecked. The heights in the table are measured from the median height of the sensor path, not from the ground. The sensor was carried, so the ground lies below zero on this scale.
+Groups are ranked by the number of 10 cm voxels they occupy, and heights are counted from the median height of the sensor's path. Group 2 alone holds a quarter of all far points, in a block 24 m wide and 16 m tall at the east end of the site, seen by a median of 50 sweeps. The lab found no image that showed its centre and left it open. The [map from above](00-hands-on.qmd#ch15-step-map) settles it: at that place stands the round crown of the tree in the second quadrangle, 24 m wide, and the cameras show it in passing, a large tree without leaves. Twigs move in the wind and change with the season, so two recordings of a crown need not agree to 20 cm. That is a likely reason, not a tested one. What is certain is that a quarter of all far points belong to one tree.
 
-How many sweeps saw a point says less than it seems to. 40 % of far points were seen by 10 sweeps or fewer, the median is 16, and a person walking past would be seen by few. So would any surface glimpsed once through a gap. Several large groups were seen over more than 500 s, which rules out a passer-by for them but says nothing about the rest.
+How many sweeps saw a point says less than one would like. 40 % of the far points were seen by 10 sweeps or fewer. A person walking past would be seen by few, and so would any surface glimpsed through a gap. Several large groups were seen over more than 500 s, which rules out a passer-by for them and says nothing about the rest.
 
-A second analysis, added after the full run (`labs/ch15/far.py`), asked a narrower question of a random sample of far points: does the survey have a surface between the point and the walked path? The voxel map keeps neither the beam nor the time of a return, so it used the nearest position on the path as the viewpoint. For 38.5 % of the sample the survey was in the way. A check written before it ran (K2) wanted at least four of six such points to land on a window, a door or another opening in the camera image. It failed twice. The cause tests found that the viewpoint was wrong: 95 % of these points have a clear line of sight from some other position on the path, so the test picked out points hidden from the nearest position, not points seen through anything. A mirror image in window glass, reflected back across the façade, landed no nearer the survey than a control did.
+## Ask the beam {#ch15-far-beams}
 
-The fix was to stop guessing the viewpoint. `labs/ch15/far_returns.py` goes back to the raw returns of every 100th sweep, 2,050,366 returns, where each one has its own time, sensor origin and echo order (Chapter 14's firing grid). It asks the same question along each return's own beam, with the segment test unchanged. 2.6 % of the sampled returns lie more than 20 cm from the survey, and 18 % of those lie behind a surveyed surface along their own beam. With the true viewpoint, K2 passes as written. Of the six sampled returns, one falls outside every camera image. Four of the other five land on openings (a leaded window, a pane, an archway and a window behind a tree), and the fifth on the edge of a buttress. In the smoke run all five crops fell on windows.
+A voxel map keeps neither the beam nor the time of a return. The raw returns have both. So go back to them, take every 100th sweep, 2,050,366 returns, and ask of each far one: along its own beam, from the sensor's position at its own time, is there a surveyed surface in front of it?
 
-A second check, written before this run, came from the way glass splits a pulse. A terrestrial scanner's pulse that meets a window gives an echo on the glass and further echoes from behind it or from what the glass reflects [@yun2018reflection, sec. 1 and fig. 1]. If the returns behind the façade come through openings, they should mostly be the last echo of a firing whose two echoes differ. They are: 85 % of them, against 4.2 % of all returns, twenty times as often (check E1). The first echo falls on the glass, the frame or the edge, and the last one in a room or a passage the survey never entered. A footprint that straddles a frame or an edge gives the same pattern, two echoes and the last one behind (Chapter 6, mixed pixels), and the crops do not tell the two apart.
+2.6 % of these returns lie more than 20 cm from the survey, and 18 % of those lie behind a surveyed surface. A beam does not go through brick, so there must be openings. Six of these returns were drawn at random and looked up in the camera images. One was outside every image. Of the other five, four fell on openings, a leaded window, a pane, an archway and a window behind a tree, and one on the edge of a buttress.
 
-Returns from behind the survey, through openings or past edges, are therefore about a fifth of the far returns. The other 82 % lie in front of the survey along their beams. Of those, 15 % are last echoes of split firings, more than three times the overall share, so edges explain some of them too. What the rest are, whether people, moved objects or plants that changed between the walk and the survey, these measurements do not separate. Chapter 17 carves free space along every beam, and a return that later beams pass through is evidence of a transient.
+Glass has a signature that can be tested on all of them. A pulse that meets a window gives an echo on the glass and further echoes from behind it or from what the glass reflects [@yun2018reflection, sec. 1 and fig. 1]. If these returns come through windows, they should be the last echo of a firing whose two echoes differ. That was written down before the count was made, and 85 % of them are, against 4.2 % of all returns. Section 15.2 showed the same thing from the other end: the firings with two echoes sit in the windows. A footprint that straddles a frame or an edge gives the same pattern, one echo in front and one behind (Chapter 6), and the images do not tell the two apart.
+
+So returns from behind the survey, through openings or past edges, are about a fifth of the far ones. The other 82 % lie in front of it. Of those, 15 % are last echoes of split firings, more than three times the overall share, so edges explain some of them too. What the rest are, people, moved objects or plants that changed between the walk and the survey, these measurements do not say. Chapter 17 has a better question for them. It follows every beam through the space it crossed, and a point that later beams pass through is not there any more.

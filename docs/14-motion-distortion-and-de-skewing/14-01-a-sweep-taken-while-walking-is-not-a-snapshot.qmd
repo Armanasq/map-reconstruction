@@ -3,6 +3,247 @@ title: "14.1 A sweep taken while walking is not a snapshot"
 subtitle: "Chapter 14 · Motion distortion and de-skewing"
 ---
 
-The QT64 turns once in about 100 ms, between 96 and 102 ms on this sequence (Chapter 11), and every return carries a time stamp. The operator walked at a median 1.22 m/s (Chapter 8) and turned the rig at a median 17.8° per second (Chapter 1). Between a sweep's first and last return the sensor moves about 12 cm and turns about 1.8°. At 20 m, 1.8° is 63 cm.
+```{python}
+#| include: false
+exec(open("../_setup.py").read())
+```
 
-Placing all of a sweep's returns with one pose ignores this. The return taken at the start of the sweep and the one taken at its end are put in the frame of a sensor that was in neither place. Walls come out bent, and where the sweep's last azimuth meets its first, at 82° on this sensor (Chapter 11), a single wall shows a step. Chapter 1 measured the effect on 20 sweeps: by range band, the median distance to the survey was 1.9 to 4.5 cm with a pose per return and 2.7 to 6.6 cm with one pose per sweep, the gap widest at long range.
+Late in the walk the operator stepped into the vaulted gateway of the college and swung round to look at it. The gateway has two long straight walls. Here they are in one sweep of the LiDAR, a tenth of a second of that turn.
+
+Start Python in the repository root, in the environment from [Setup](../setup/index.qmd). The first function turns a raw sweep into the three arrays the whole chapter works with. It drops the second copy of a return that was recorded twice ([Section 15.2](../15-accumulating-a-point-cloud-map/15-02-counting-a-beam-twice.qmd) shows why), and everything nearer than 1 m or beyond 60 m.
+
+```{python}
+import numpy as np
+import matplotlib.pyplot as plt
+from recon3d import spires as SP
+from recon3d.pcd import xyz
+from recon3d.se3 import apply
+
+def returns(sweep, nearest=1.0, farthest=60.0):
+    """Points (n, 3) in the LiDAR's axes, times (n,) and ranges (n,)."""
+    sweep = sweep[~SP.dual_duplicate_mask(sweep)]
+    p = xyz(sweep).astype(np.float64)
+    r = np.linalg.norm(p, axis=1)
+    use = np.isfinite(r) & (r >= nearest) & (r <= farthest)
+    return p[use], sweep["timestamp"][use].astype(np.float64), r[use]
+
+ts, T = SP.tum(SP.seq_dir("kb04") / "processed/trajectory/gt-tum.txt")
+sweeps = SP.Sweeps("kb04")
+p, t, r = returns(sweeps[4003])
+tau = 1000 * (t - t.min())  # milliseconds since the first return
+print(f"{len(p):,} returns, the last one {tau.max():.1f} ms after the first")
+```
+
+```{python}
+#| label: fig-ch14-gateway
+#| fig-cap: "Sweep 4003 as it was recorded, seen from above, at the height of the sensor and up to 1.2 m over it. The cloud was turned upright as one rigid piece and nothing else was done to it. The cross is the sensor, colour is the time of each return. On the right, where the sweep begins and ends, the long wall is broken."
+#| fig-alt: "Top view of a room about 11 by 4 m, seen by a sensor near one end. The left long wall is straight. The right long wall consists of two straight pieces that do not line up: the piece recorded in the first milliseconds stands further in than the end of the piece recorded last, and it points in a slightly different direction."
+G_mid = SP.interp(ts, T, [np.median(t)])[0] @ SP.T_BASE_LIDAR  # <1>
+W = apply(G_mid, p) - G_mid[:3, 3]
+
+def from_above(ax, W):
+    slab = (W[:, 2] > 0) & (W[:, 2] < 1.2)
+    s = ax.scatter(*W[slab, :2].T, c=tau[slab], s=2, cmap="plasma", zorder=2)
+    ax.plot(0, 0, "k+", ms=10)
+    ax.set(aspect="equal", xlim=(-6, 6), ylim=(-4.5, 9), xlabel="x (m)")
+    return s
+
+fig, ax = plt.subplots(figsize=(5.4, 4.8))
+s = from_above(ax, W)
+fig.colorbar(s, label="time since the first return (ms)")
+ax.set_ylabel("y (m)")
+plt.show()
+```
+1. One pose for the whole cloud, the one at the sweep's median return. It turns the picture so that walls stand upright, and it cannot bend anything
+
+The head turns once in about 100 ms. It starts on the right-hand side of the rig ([Section 11.5](../11-reading-the-data-correctly/11-05-firings-and-what-a-slot-can-be.qmd); azimuth 82° in the sensor's own axes, which point backwards on this rig), runs clockwise and ends where it began. The wall on the right of the picture was met twice, by the first beams and by the last ones. It is one straight wall. The sweep shows two.
+
+## Put a ruler on the break {#ch14-break}
+
+How far did the rig turn between the two pieces? The wall can say, without any trajectory. A plane fitted to the first piece has a normal in the sensor's axes, and so has a plane fitted to the last piece. The wall did not turn. If the two normals differ, the axes did.
+
+The wall has a bench, a door and notice boards on it, so the fit has to ignore a good part of the points. That is a job for the draws of [Section 3.5](../03-mathematical-toolkit/03-05-robust-estimation.qmd): three random points at a time, and the plane that the most points agree with wins.
+
+```{python}
+def wall_normal(P, rng, within=0.04, draws=1000):
+    """Unit normal, away from the sensor, of the plane that holds the most points."""
+    best = 0
+    for _ in range(draws):
+        a, b, c = P[rng.choice(len(P), 3, replace=False)]
+        n = np.cross(b - a, c - a)
+        if np.linalg.norm(n) < 0.05:  # <1>
+            continue
+        on = np.abs((P - a) @ n) < within * np.linalg.norm(n)
+        if on.sum() > best:
+            best, inliers = on.sum(), P[on]
+    centre = inliers.mean(0)
+    n = np.linalg.svd(inliers - centre, full_matrices=False)[2][2]  # <2>
+    return n * np.sign(n @ centre), best / len(P)
+
+near = (p[:, 2] > 0) & (p[:, 2] < 1.8) & (r < 8)
+first, last = near & (tau < 15), near & (tau > tau.max() - 15)
+rng = np.random.default_rng(0)
+n1, share1 = wall_normal(p[first], rng)
+n2, share2 = wall_normal(p[last], rng)
+gap = np.median(t[last]) - np.median(t[first])
+angle = np.degrees(np.arccos(n1 @ n2))
+print(f"first piece: {first.sum()} returns, {share1:.0%} on its plane")
+print(f"last piece:  {last.sum()} returns, {share2:.0%} on its plane")
+print(f"{angle:.1f} deg between them, {1000 * gap:.0f} ms apart: "
+      f"{angle / gap:.0f} deg/s")
+
+R1, R2 = SP.interp(ts, T, [np.median(t[first]), np.median(t[last])])[:, :3, :3]
+turned = SP.T_BASE_LIDAR[:3, :3].T @ R2.T @ R1 @ SP.T_BASE_LIDAR[:3, :3]
+expected = np.degrees(np.arccos(n1 @ turned @ n1))
+print(f"the reference trajectory turns that normal by {expected:.1f} deg")
+```
+1. Three points almost on a line fix no plane
+2. The direction in which the agreeing points spread least ([Section 5.4](../05-geometry-of-3d-data/05-04-local-geometry.qmd))
+
+So one sweep contains the evidence of its own motion. The two pieces of the wall stand at an angle of nine degrees, and the reference trajectory, which never saw this calculation, says ten and a half. The wall is a poor protractor: the second piece is seen at a flat angle, and a turn about the wall's own normal would leave no trace in it. As a sign of what is wrong it is good enough. The rig turned by some ten degrees between its first and its last look at the wall, and the recording is written as if it had stood still.
+
+A room of your own makes the rest easier to see. The rig stands in it, walks and turns, and the head starts on its right and goes round clockwise once in 100 ms. Every return is drawn where it would be put by a program that uses one pose for the sweep.
+
+```{=html}
+<div class="viz-sweep"><noscript>This figure needs JavaScript. The formula and the test below hold the same content as printed code.</noscript></div>
+```
+
+Set the turning to zero first. What walking alone does is small, and it is the same on every wall. Then turn left and right and watch the place where the sweep closes. Turning left, the head covers less than a full circle of the room and a strip is never seen; turning right, it covers more, and a strip of wall is drawn twice. Move the one pose through the sweep: the returns taken at that moment lie on their walls, and the damage moves to the others.
+
+## How far does one return move? {#ch14-displacement}
+
+Now without a picture. A return is taken at time $t$ and lies at $\mathbf p$ in the base's axes (metres, $x$ forward, $y$ left, $z$ up). The program places it with the pose of another moment $s$. Where it belongs is $\mathbf T(t)\mathbf p$, where it is put is $\mathbf T(s)\mathbf p$, and we want the difference.
+
+Let the base move with velocity $\mathbf v$ and turn with rate $\boldsymbol\omega$, both along its own axes. Over a short time $\delta = s - t$ it advances by $\mathbf v\,\delta$ and turns by the small rotation vector $\boldsymbol\omega\,\delta$. A point carried along by the base moves by both ([Section 4.4](../04-rotations-and-frames/04-04-lie-groups-for-practitioners.qmd)), so in the base's axes
+
+$$
+\mathbf e \;\approx\; \delta\,\big(\mathbf v + \boldsymbol\omega \times \mathbf p\big) .
+$$ {#eq-ch14-displacement}
+
+That is the whole theory of motion distortion. Everything it leaves out is of the size $\delta^2$: the bend of the path within the sweep, and any change of $\mathbf v$ and $\boldsymbol\omega$ during it.
+
+Take it apart. The rig turns about its vertical axis more than about the other two (13°, 5° and 6° per second at the median sweep), so for this paragraph let $\boldsymbol\omega = (0, 0, \omega)$, let it walk straight ahead at $v$, and write the point as $\mathbf p = (\rho\cos\alpha,\ \rho\sin\alpha,\ z)$, with $\alpha$ counted from straight ahead to the left. Then
+
+$$
+\mathbf v + \boldsymbol\omega\times\mathbf p = \begin{bmatrix} v - \omega\rho\sin\alpha \\ \omega\rho\cos\alpha \\ 0 \end{bmatrix},
+\qquad
+\lVert \mathbf e\rVert = |\delta|\,\sqrt{v^2 + \omega^2\rho^2 - 2 v\,\omega\rho\sin\alpha} .
+$$ {#eq-ch14-azimuth}
+
+Range enters through $\omega\rho$ and nowhere else. A rig that only walks shifts near and far points alike. A rig that turns throws the far ones furthest. At the walk's median, 1.22 m/s and 17.8° per second (0.31 rad/s), the two are equal at $\rho = v/\omega = 3.9$ m, and at 20 m turning wins by five to one.
+
+Azimuth enters twice. Under the root, walking and turning add on one side and cancel on the other. Turning left, the point with $\alpha = 90°$ and $\rho = v/\omega$ has $v - \omega\rho = 0$: it does not move at all. It is the centre about which the rig is turning at that moment, the small circle in the figure. The other way in is $\delta$. The head sweeps through azimuth as time passes, so where a return lies decides when it was taken, and with one pose from the middle of the sweep the returns opposite the seam are the good ones.
+
+The largest value over all azimuths is $|\delta|\,(v + \omega\rho)$. With a pose from the middle of the sweep, $|\delta|$ reaches 50 ms, and at the median motion a point at 20 m can be off by $0.05 \times (1.22 + 6.21) = 0.37$ m.
+
+## Test it, return by return {#ch14-test-displacement}
+
+The gateway sweep has 37,099 returns, and for each of them the true displacement can be computed: place it with the pose at its own time, place it with the pose of the median return, subtract. The formula has to predict that vector from six numbers, the mean $\mathbf v$ and $\boldsymbol\omega$ of the sweep.
+
+```{python}
+from scipy.spatial.transform import Rotation
+
+def mean_rates(ts, T, t0, t1):
+    """Constant v (m/s) and w (rad/s), base axes, from the pose at t0 to that at t1."""
+    G0, G1 = SP.interp(ts, T, [t0, t1])
+    half = Rotation.from_matrix(G0[:3, :3].T @ G1[:3, :3]).as_rotvec() / 2
+    middle = G0[:3, :3] @ Rotation.from_rotvec(half).as_matrix()  # <1>
+    v = middle.T @ (G1[:3, 3] - G0[:3, 3]) / (t1 - t0)
+    return v, 2 * half / (t1 - t0)
+
+def displacement(p, late, v, w, mount=SP.T_BASE_LIDAR):
+    """How far (base axes) a point moves if its pose is `late` s after its return."""
+    b = p @ mount[:3, :3].T + mount[:3, 3]  # <2>
+    return late[:, None] * (v + np.cross(w, b))
+
+# by hand: turning left at 1 rad/s while walking ahead at 2 m/s, pose 0.1 s late,
+# points 2 m to the left, 2 m to the right and 2 m ahead
+hand = np.array([[0, 2.0, 0], [0, -2.0, 0], [2.0, 0, 0]])
+print(displacement(hand, np.full(3, 0.1), np.array([2.0, 0, 0]),
+                   np.array([0, 0, 1.0]), mount=np.eye(4)))
+```
+1. The heading halfway through the turn. The path is a slight arc, and its chord points along the middle heading, not along the first one
+2. From the LiDAR's axes to the base's. The formula needs the point where the turning is measured
+
+The hand case checks the signs. The point 2 m to the left is the turning centre and stays, the one on the right moves by $0.1 \times 4$ m, the one ahead by 0.2 m forwards and 0.2 m to the left. Now the gateway:
+
+```{python}
+from recon3d.deskew import place  # <1>
+
+def one_pose_error(p, t):
+    """The measured displacement of each return (base axes), and the predicted one."""
+    s = np.median(t)
+    base = SP.interp(ts, T, [s])[0]
+    wrong = place(p, base)
+    right = place(p, SP.interp(ts, T, t))
+    v, w = mean_rates(ts, T, t.min(), t.max())
+    return (wrong - right) @ base[:3, :3], displacement(p, s - t, v, w), v, w
+
+def explained(measured, predicted):
+    return 1 - ((measured - predicted) ** 2).sum() / (measured ** 2).sum()
+
+e, e_hat, v, w = one_pose_error(p, t)
+size, size_hat = np.linalg.norm(e, axis=1), np.linalg.norm(e_hat, axis=1)
+left = np.linalg.norm(e - e_hat, axis=1)
+print("v", v.round(2), "m/s   w", np.degrees(w).round(1), "deg/s")
+print(f"measured displacement: median {100 * np.median(size):.1f} cm, 95 % below "
+      f"{100 * np.percentile(size, 95):.0f} cm, largest {size.max():.2f} m")
+print(f"left after the prediction: median {100 * np.median(left):.1f} cm, 95 % below "
+      f"{100 * np.percentile(left, 95):.1f} cm")
+print(f"share of the squared displacement explained: {explained(e, e_hat):.1%}")
+```
+1. Three lines that multiply a pose and a point; [Section 14.2](14-02-per-return-de-skewing.qmd) writes them
+
+Six numbers account for more than 99 % of it. Drawn against azimuth, the shape of @eq-ch14-azimuth is there to see:
+
+```{python}
+#| label: fig-ch14-azimuth
+#| fig-cap: "The displacement of the gateway's returns between 2 and 3 m and between 4 and 6 m range, when the whole sweep gets the pose of its median return. Dots are measured, lines are predicted from the mean velocity and turn rate. Time runs from right to left and starts at the dashed line."
+#| fig-alt: "Displacement in centimetres against azimuth from minus 180 to 180 degrees for two range bands. Both fall to zero near 85 degrees, where the median return was taken, and rise on either side towards minus 98 degrees, where the sweep begins and ends. The far band lies about twice as high. The predicted lines run through the dots."
+az = np.degrees(np.arctan2(-p[:, 1], -p[:, 0]))  # the base's axes, as in the formula
+fig, ax = plt.subplots(figsize=(7, 3.4))
+for (lo, hi), c in zip(((2, 3), (4, 6)), ("#257de0", "#f47230")):
+    band = np.nonzero((r > lo) & (r < hi))[0][::5]
+    ax.plot(az[band], 100 * size[band], ".", ms=3, color=c, alpha=0.4)
+    edges = np.arange(-180, 181, 6)
+    k = np.digitize(az[band], edges)
+    line = [np.median(100 * size_hat[band][k == j]) if (k == j).sum() > 9 else np.nan
+            for j in range(1, len(edges))]
+    ax.plot(edges[:-1] + 3, line, color=c, lw=2, label=f"{lo} to {hi} m, predicted")
+ax.axvline(-98, color="#8a8780", ls="--", lw=1)
+ax.set(xlabel="azimuth from straight ahead, to the left (degrees)",
+       ylabel="displacement (cm)", xticks=range(-180, 181, 60))
+ax.legend()
+plt.show()
+```
+
+A sweep at 164° per second is not a normal one. Does the formula hold for the walk as a whole? Take every hundredth sweep:
+
+```{python}
+bands = ((1, 5), (5, 10), (10, 20), (20, 40), (40, 60))
+start, end = SP.interp(ts, T, sweeps.t), SP.interp(ts, T, sweeps.t + 0.11)
+covered = np.nonzero(np.isfinite(start[:, 0, 0]) & np.isfinite(end[:, 0, 0]))[0]
+measured, predicted, ranges = [], [], []
+for i in covered[::100]:
+    p_i, t_i, r_i = returns(sweeps[i])
+    a, b, _, _ = one_pose_error(p_i, t_i)
+    measured.append(a), predicted.append(b), ranges.append(r_i)
+measured, predicted = np.concatenate(measured), np.concatenate(predicted)
+ranges = np.concatenate(ranges)
+print(f"{len(covered[::100])} sweeps, {len(ranges):,} returns; explained "
+      f"{explained(measured, predicted):.1%}")
+print("range        measured   predicted   left over   (medians, mm)")
+for lo, hi in bands:
+    k = (ranges >= lo) & (ranges < hi)
+    row = [1000 * np.median(np.linalg.norm(x[k], axis=1))
+           for x in (measured, predicted, measured - predicted)]
+    print(f"{lo:2d} to {hi:2d} m {row[0]:10.0f} {row[1]:11.0f} {row[2]:11.0f}")
+```
+
+It explains 93 % of the squared displacement, and its medians are at worst 7 % off. So a typical return, 1 to 5 m away, lands three centimetres from its spot, more than twice the ranging noise of [Section 6.8](../06-lidar-as-a-measuring-instrument/06-08-noise-models-for-range.qmd), and a return at 50 m lands a quarter of a metre from it. The survey agrees: placed with one pose per sweep, 69 % of the returns come within 5 cm of a surveyed point, and with a pose each, 83 % (Section 14.5).
+
+The last column is what six numbers per sweep cannot do, and it is not small. At 20 to 40 m it is 32 mm at the median. The formula took the rates as constant over a tenth of a second, and a walking person does not turn at a constant rate for even that long. That remainder is the subject of the next two sections.
+
+```{=html}
+<script src="../assets/viz/sweep.js" defer></script>
+```

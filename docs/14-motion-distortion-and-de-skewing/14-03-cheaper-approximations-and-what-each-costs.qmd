@@ -3,13 +3,102 @@ title: "14.3 Cheaper approximations, and what each costs"
 subtitle: "Chapter 14 · Motion distortion and de-skewing"
 ---
 
-An odometry pipeline is still estimating the trajectory when it de-skews a sweep, so it has no pose at every return's time and approximates. The simplest is one pose per sweep, which corrects nothing and is kept here as the control. Time bins cut the sweep into $K$ slices and give each slice the pose at its centre, so a return is at most half a slice from its bin's time, $\delta t \le \tau / 2K$ for a sweep of length $\tau$. Constant velocity interpolates between the poses at the sweep's first and last return and is exact if the motion is uniform over the 100 ms. LOAM assumes it within each sweep and estimates the motion from the sweep itself [@zhang2014loam, sec. V‑C]. KISS-ICP uses it too, with the velocity taken from the poses of the previous two scans [@vizzo2023kiss, eqs. 1 to 4]. LiDAR-inertial methods can drop the uniform-motion assumption: FAST-LIO [@xu2021fast, sec. III‑C] and FAST-LIO2 propagate the IMU's measurements backwards to "the sampling time of every single point in a scan" [@xu2022fast, sec. II‑A].
+```{python}
+#| include: false
+exec(open("../_setup.py").read())
+```
 
-For a time error $\delta t$, a return at range $r$ moves by at most $(v + \omega r)\,\delta t$ for speed $v$ and rotation rate $\omega$. With 25 bins, $\delta t \le 2$ ms, and at the walk's median motion a return at 20 m can be off by $(1.22 + 0.31 \cdot 20) \times 0.002 \approx 1.5$ cm. The lab measures the actual displacement of every return of the sequence instead of trusting the bound.
+Not every program has a pose for every return. One that works out the path from the LiDAR's own data, which is called odometry (Chapter 28), has to de-skew a sweep before it knows where the sweep was taken. It has a few poses and must guess the rest. All the guesses in use come down to two:
 
-The table gives, for each method, how far it puts a return from where the pose at the return's own time puts it: median and 99th percentile in millimetres, by range, over the 202.7 million returns between 1 and 60 m left after removing duplicates. The percentiles are read from a histogram with 100 bins per decade, so they are good to about 2 %. With one pose per sweep the median is 34 mm close to the sensor and 275 mm at 40–60 m. Each step in the number of bins cuts the error roughly in proportion, as $\delta t \propto 1/K$ says it should: 25 bins leave a median of 6.6 mm at 20–40 m and a 99th percentile of 46 mm. The second is above the 1.5 cm bound, which holds only at 20 m and at the median motion.
+- hold: take the nearest pose you know. One pose per sweep is a hold, and so is cutting the sweep into $K$ time bins and giving each bin the pose at its centre
+- line: take two poses you know and assume constant velocity between them. Slerp between the stored poses of a trajectory is a line as well
 
-Constant velocity does worse than five bins. In the lab it interpolates between the reference poses at the sweep's first and last return, so its only error is that the motion is not uniform over 100 ms, and the table measures exactly that: a median of 36 mm at 10–20 m. Chapter 1 found one sweep that turned at 64° per second in its first 50 ms and 31° per second in the next. KISS-ICP's version, which takes the velocity from the two previous poses, has to predict the motion as well, so its error should be larger still (Exercise 5).
+## Two laws {#ch14-laws}
+
+How wrong is a guess if you know a pose every $h$ seconds? Follow one return at $\mathbf p$ and write $\mathbf f(t)$ for the world point its pose would give it at time $t$. Holding the pose of time $s$ gives $\mathbf f(s)$ instead of $\mathbf f(t)$, and the [displacement formula](14-01-a-sweep-taken-while-walking-is-not-a-snapshot.qmd#ch14-displacement) of Section 14.1 says how far that is, $|s - t|$ times the speed of the point. If the return falls anywhere between two known poses with equal chance, its distance in time to the nearer one is anywhere from 0 to $h/2$, and $h/4$ at the median:
+
+$$
+\text{hold:}\qquad \lVert\mathbf e\rVert \;\approx\; \frac{h}{4}\,\lVert \mathbf v + \boldsymbol\omega\times\mathbf p\rVert .
+$$
+
+A line through the points at $t_0$ and $t_0 + h$ gets the constant speed right. What it misses is the bend. For a function with second derivative $\ddot{\mathbf f}$, the straight line between two of its values is off by $\tfrac12 (t - t_0)(t_0 + h - t)\,\ddot{\mathbf f}$, with $\ddot{\mathbf f}$ taken somewhere in the interval. (Check it on $f = t^2$ between 0 and $h$: the line is $ht$, the difference $t(h - t)$, and $\ddot f = 2$.) The second derivative of the point is the acceleration $\mathbf a$ of the rig plus what its angular acceleration $\dot{\boldsymbol\omega}$ does at arm's length, and the product of the two times is $\tfrac{3}{16}h^2$ at the median, so
+
+$$
+\text{line:}\qquad \lVert\mathbf e\rVert \;\approx\; \frac{3h^2}{32}\,\lVert \mathbf a + \dot{\boldsymbol\omega}\times\mathbf p\rVert .
+$$
+
+Halve $h$ and the hold is twice as good. The line is four times as good. The second law has a condition: the acceleration must stay about the same during $h$. Step and stride make this rig swing with periods down to 0.11 s ([engineering page](01-a-pose-for-every-return.qmd#ch14-eng-between)), so the law cannot hold for $h$ of that size and has to appear once $h$ is well below it.
+
+Test both. Take the gyroscope-shaped poses of [Section 14.2](14-02-per-return-de-skewing.qmd#ch14-gyro) as the motion, read them off every $h$ seconds, guess the rest by hold or by line, and see where the returns between 10 and 20 m land.
+
+```{python}
+import numpy as np
+import matplotlib.pyplot as plt
+from scipy.spatial.transform import Rotation
+from recon3d import spires as SP
+from recon3d.deskew import (returns, place, mean_rates, integrate, gyro_poses,
+                            bin_centres, constant_velocity)
+
+ts, T = SP.tum(SP.seq_dir("kb04") / "processed/trajectory/gt-tum.txt")
+sweeps = SP.Sweeps("kb04")
+tg, _, rate = SP.imu("kb04")
+turned = integrate(tg, rate)
+start, end = SP.interp(ts, T, sweeps.t), SP.interp(ts, T, sweeps.t + 0.11)
+covered = np.nonzero(np.isfinite(start[:, 0, 0]) & np.isfinite(end[:, 0, 0]))[0]
+sample = covered[::100]
+
+def hold(tk, Tk, t):
+    """The known pose (tk, Tk) nearest in time to each t."""
+    j = np.clip(np.searchsorted(tk, t), 1, len(tk) - 1)
+    return Tk[np.where(t - tk[j - 1] < tk[j] - t, j - 1, j)]
+
+data = []
+for i in sample:
+    p, t, r = returns(sweeps[i])
+    k = (r >= 10) & (r < 20)
+    data.append((p[k], t[k], place(p[k], gyro_poses(ts, T, turned, t[k]))))
+
+spacing = np.array([0.4, 0.2, 0.1, 0.05, 0.025, 0.0125])
+off = {"hold": [], "line": []}
+for h in spacing:
+    tk = np.arange(ts[0] + 0.2, ts[-1] - 0.2, h)
+    Tk = gyro_poses(ts, T, turned, tk)
+    tk, Tk = tk[np.isfinite(Tk[:, 0, 0])], Tk[np.isfinite(Tk[:, 0, 0])]
+    guesses = {"hold": lambda t: hold(tk, Tk, t),
+               "line": lambda t: SP.interp(tk, Tk, t, max_gap=1)}
+    for name, guess in guesses.items():
+        d = [np.linalg.norm(place(p, guess(t)) - w, axis=1) for p, t, w in data]
+        off[name].append(1000 * np.nanmedian(np.concatenate(d)))
+print("a pose every   " + "  ".join(f"{1000 * h:5.1f}" for h in spacing), "ms")
+for name, v in off.items():
+    v = np.array(v)
+    print(f"{name}, median   " + "  ".join(f"{x:5.1f}" for x in v), "mm")
+    print("  ratio" + " " * 17 + "  ".join(f"{x:5.2f}" for x in v[:-1] / v[1:]))
+```
+
+```{python}
+#| label: fig-ch14-laws
+#| fig-cap: "Median displacement of the returns between 10 and 20 m against the time between known poses, on every hundredth sweep. The dashed lines have slopes 1 and 2 and pass through the leftmost points."
+#| fig-alt: "Log-log plot. The hold's points follow a line of slope one from 12 millimetres at 12.5 ms to 320 at 400 ms. The line's points follow slope two from 0.8 millimetres at 12.5 ms to about 11 at 50 ms, then flatten and approach the hold's."
+fig, ax = plt.subplots(figsize=(6.4, 3.6))
+x = 1000 * spacing
+for (name, v), slope, c in zip(off.items(), (1, 2), ("#f47230", "#257de0")):
+    ax.loglog(x, v, "o", color=c, label=name)
+    ax.loglog(x, v[-1] * (x / x[-1]) ** slope, "--", color=c, lw=1)
+ax.set(xlabel="time between known poses (ms)", ylabel="median displacement (mm)",
+       ylim=(0.5, 2000), xticks=x, xticklabels=[f"{a:g}" for a in x])
+ax.minorticks_off()
+ax.legend()
+plt.show()
+```
+
+The hold follows its law over the whole range. The line follows its own up to about 50 ms and then falls behind it, as it must: 100 ms is longer than most swings of the rig, and from there on a line knows little more about what happened in between than a hold does.
+
+Read the figure across, at one height, and it tells you what to build. A line between two poses 100 ms apart, one sweep, is worth a hold with a pose every 50 ms. Poses every 50 ms joined by lines are worth a hold every 12 ms, eight per sweep. More knowledge about when is always better than a cleverer curve through what you have, and the gyroscope supplies it at 400 Hz.
+
+## Every return of the walk {#ch14-table}
+
+The lab ran the approximations over all 202.7 million returns between 1 and 60 m that are left after removing duplicates. The table gives, for each method, how far it puts a return from where the pose at its own time, by slerp, puts it: median and 99th percentile in millimetres. The percentiles are read from a histogram with 100 bins per decade, so they are good to about 2 %.
 
 <!-- generated:displacement-table -->
 | Method | 1-5 m | 5-10 m | 10-20 m | 20-40 m | 40-60 m |
@@ -21,3 +110,73 @@ Constant velocity does worse than five bins. In the lab it interpolates between 
 | 25 time bins | 1.3 / 6.9 | 2.0 / 12.6 | 3.5 / 24.0 | 6.6 / 45.7 | 10.7 / 74.1 |
 | constant velocity | 7.2 / 55.0 | 15.5 / 114.8 | 36.3 / 234.4 | 69.2 / 467.7 | 138.0 / 776.2 |
 <!-- /generated:displacement-table -->
+
+The bins follow the first law: from 2 to 25 bins the medians at 1 to 5 m fall by a factor of 13, and $25/2 = 12.5$. Constant velocity over the whole sweep is a line with $h = 100$ ms, and at 10 to 20 m it does worse than two bins, 36 mm against 32. It interpolates between the reference poses at the sweep's first and last return, so nothing is wrong with its two poses. All of the 36 mm is the turning that was not uniform.
+
+The table takes slerp as the answer. Section 14.2 found that slerp is itself off by a few centimetres at range. So measure the same methods from the gyroscope-shaped pose:
+
+```{python}
+names = ("one pose", "2 bins", "5 bins", "10 bins", "25 bins", "const. velocity",
+         "own pose, slerp")
+bands = ((1, 5), (5, 10), (10, 20), (20, 40), (40, 60))
+gaps, ranges = {n: [] for n in names}, []
+for i in sample:
+    p, t, r = returns(sweeps[i])
+    best = place(p, gyro_poses(ts, T, turned, t))
+    poses = [SP.interp(ts, T, [np.median(t)])[0]]
+    poses += [SP.interp(ts, T, bin_centres(t, K)) for K in (2, 5, 10, 25)]
+    poses += [constant_velocity(ts, T, t), SP.interp(ts, T, t)]
+    for name, G in zip(names, poses):
+        gaps[name].append(np.linalg.norm(place(p, G) - best, axis=1))
+    ranges.append(r)
+ranges = np.concatenate(ranges)
+print("median distance (mm) from the gyroscope-shaped placement")
+print(" " * 16 + "".join(f"{f'{a}-{b} m':>9}" for a, b in bands))
+for name in names:
+    d = 1000 * np.concatenate(gaps[name])
+    row = [np.nanmedian(d[(ranges >= a) & (ranges < b)]) for a, b in bands]
+    print(f"{name:16s}" + "".join(f"{x:9.1f}" for x in row))
+```
+
+`bin_centres` and `constant_velocity` are in `recon3d/deskew.py`, four lines each, and the [build page](00-hands-on.qmd) writes them. In the lab's table 25 bins leave 6.6 mm at 20 to 40 m, and the step from there to a pose per return looks like a step to zero. Measured from the better answer it goes from 21.0 to 19.2 mm. What is left is no longer the fault of the bins but of the stored poses, 50 ms apart. The coarse methods hardly change places: their own errors are the larger part.
+
+## Guessing from the past {#ch14-from-past}
+
+An online odometry cannot even use the pose at the sweep's end. When the sweep arrives it knows how the rig moved during the sweep before, and assumes that it went on like that. The registration that follows can move the whole sweep but not bend it, so what counts is the shape: put the median return where it belongs and look at the others.
+
+What should it cost? The assumed velocity is the mean of the previous sweep, $h$ earlier than the velocity in the middle of this one. With an acceleration $\ddot{\mathbf f}$ that lasts, it is off by $h\ddot{\mathbf f}$, and a return that is $\delta$ away from the middle is put $h\,\delta\,\ddot{\mathbf f}$ from its place, at the median $h^2\ddot{\mathbf f}/4$. The line between this sweep's own ends costs $3h^2\ddot{\mathbf f}/32$. The ratio is $8/3$: guessing from the past should be between two and three times as bad.
+
+```{python}
+def from_last_sweep(ts, T, t, h=0.1):
+    """Poses at t if the rig goes on as in the h seconds before the sweep, with the
+    pose of the median return taken as known."""
+    v, w = mean_rates(ts, T, t.min() - h, t.min())
+    s = np.median(t)
+    base = SP.interp(ts, T, [s])[0]
+    G = np.tile(base, (len(t), 1, 1))
+    G[:, :3, :3] = base[:3, :3] @ Rotation.from_rotvec((t - s)[:, None] * w).as_matrix()
+    G[:, :3, 3] += (t - s)[:, None] * (base[:3, :3] @ v)
+    return G
+
+past = []
+for i in sample[1:]:
+    p, t, r = returns(sweeps[i])
+    best = place(p, gyro_poses(ts, T, turned, t))
+    past.append(np.linalg.norm(place(p, from_last_sweep(ts, T, t)) - best, axis=1))
+past = 1000 * np.concatenate(past)
+line = 1000 * np.concatenate(gaps["const. velocity"][1:])
+R_ = ranges[-len(past):]
+for a, b in bands:
+    k = (R_ >= a) & (R_ < b)
+    x, y = np.nanmedian(past[k]), np.nanmedian(line[k])
+    print(f"{a:2d} to {b:2d} m: from the last sweep {x:5.1f} mm, within this one "
+          f"{y:5.1f} mm, ratio {x / y:.1f}")
+```
+
+The ratio is 2.0 to 2.5. The estimate of 2.7 assumed an acceleration that lasts for two sweeps, and @fig-ch14-laws has shown that this rig's does not.
+
+Set these numbers beside the first row of the table before. At 10 to 20 m the previous sweep's velocity leaves 94 mm, and no de-skewing at all leaves 89. Beyond 10 m, on this walk, assuming that the last tenth of a second repeats itself is no better than assuming that the rig stood still. Only near the sensor, where walking matters more than turning, does it help. The rates used here are the reference's; an odometry has to estimate them as well. @vizzo2023kiss [sec. III‑A] justify the model by the shortness of a sweep, in which deviations from constant velocity are in most cases "fairly small", and in their test on a car it did as well as velocities from an IMU (sec. IV‑D). A car does not swing at every step. Whether an odometry can live with the error on this walk is another question than how large it is.
+
+## Who does what {#ch14-systems}
+
+With the two guesses and their costs in hand, the published systems are easy to place. LOAM uses a line within each sweep, with a motion it estimates from the sweep itself [@zhang2014loam, sec. V‑C]. KISS-ICP uses a line with the velocity of the last two scans [@vizzo2023kiss, eqs. 1 to 4]. Methods that carry an IMU need no guess for the rotation: FAST-LIO [@xu2021fast, sec. III‑C] and FAST-LIO2 propagate the IMU's measurements back to "the sampling time of every single point in a scan" [@xu2022fast, sec. II‑A], as Section 14.2 did. Chapter 28 builds an odometry and runs KISS-ICP beside it, and Chapter 29 puts the gyroscope in.
