@@ -1,8 +1,9 @@
-"""Write the Chapter 4 charts (inline SVG + tables) into docs/04-rotations-and-frames/ and copy Figure 4.2.
+"""Write the Chapter 4 charts and tables into docs/04-rotations-and-frames/ and copy the picture of the frames.
 
     python labs/ch04/chart.py RUNS_CH04
 
-RUNS_CH04 holds extrinsic/full/, interp/, cov/ and frames.webp. Series colours are the validated categorical slots 1-2
+RUNS_CH04 holds extrinsic/full/, interp/, cov/ and frames.webp (left as it is when absent: results/ch04 has the numbers only).
+Figure 4.2 is drawn with matplotlib through docs/tools/figures.py; Figure 4.4 is an inline SVG. Series colours are the validated categorical slots 1-2
 of Chapters 1-3, every series is labelled directly and the values are in tables.
 """
 import json, math, shutil, sys
@@ -15,6 +16,8 @@ from labs.ch01.chart import put                                     # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from recon3d.docpages import ChapterDoc  # noqa: E402
+sys.path.insert(0, str(ROOT / "docs/tools"))
+import figures  # noqa: E402
 DOC = ChapterDoc("04-rotations-and-frames")
 
 
@@ -53,39 +56,37 @@ def yaw(r):
     return "\n".join(o), table
 
 
+ALT = ("Two panels to one scale, for 10 and 30 degrees of rotation uncertainty, with the sensor at the origin and a point 20 m ahead along the ray. "
+       "The 600 samples, seen from above, fill a thin crescent along the circle of radius 20 m at 10 degrees and most of the front half of the disc at 30 degrees. "
+       "The first-order ellipse is a straight bar across the ray through the point, 7 m and 21 m long to each side. The mean of the samples, a cross, "
+       "sits on the ray 0.6 m and 4.9 m short of the point.")
+
+
 def banana(c, s):
-    W, H, T, B, gap = 640, 330, 18, 40, 40
-    pw = (W - 2 * 40 - gap) / 2; o = [f'<svg class="chart" viewBox="0 0 {W} {H}" role="img" aria-labelledby="f42t f42d">',
-         '<title id="f42t">A point 20 m ahead seen from a pose with rotation uncertainty, Monte Carlo against first order</title>',
-         '<desc id="f42d">Two panels, 10 and 30 degrees of rotation uncertainty, each with 600 Monte Carlo samples of the point in the sensor frame. '
-         'The samples lie on an arc of radius 20 m around the sensor and their mean sits inside the arc. The first-order ellipse is a thin vertical bar at 20 m, '
-         'with no extent along the ray.</desc>']
-    for i, (key, span) in enumerate((("sr10", 14), ("sr30", 30))):
-        row = c["rows"][1 + i]; p = s[key]; x0 = 40 + i * (pw + gap); ph = H - T - B
-        # x axis: along the ray, from 20 - 1.6 span to 20 + 0.4 span; y axis: across, +- span; one scale for both
-        xa, xb = 20 - 1.6 * span, 20 + 0.4 * span; ya, yb = -span, span
-        sx = pw / (xb - xa); sy = ph / (yb - ya); k = min(sx, sy)
-        X = lambda a: x0 + (a - xa) * k; Y = lambda b: T + ph / 2 - b * k
-        o.append(f'<rect x="{x0:.1f}" y="{T}" width="{(xb - xa) * k:.1f}" height="{ph:.1f}" fill="none" class="grid"/>')
-        for g in range(int(math.ceil(xa / 5) * 5), int(xb) + 1, 5 if span < 20 else 10):
-            o.append(f'<text class="tick" x="{X(g):.1f}" y="{T + ph + 16:.1f}" text-anchor="middle">{g}</text>')
-        o.append(f'<text class="tick" x="{X((xa + xb) / 2):.1f}" y="{H - 6}" text-anchor="middle">along the ray (m), σ = {row["sr_deg"]}°</text>')
-        arc = " ".join(f"{X(20 * math.cos(t)):.1f},{Y(20 * math.sin(t)):.1f}" for t in np.linspace(-math.asin(min(1, span / 20)), math.asin(min(1, span / 20)), 80))
-        o.append(f'<polyline class="ref dotted" points="{arc}"/>')
-        for a, b in p[:, :2]:
-            if xa <= a <= xb and ya <= b <= yb:
-                o.append(f'<circle class="pt s1" cx="{X(a):.1f}" cy="{Y(b):.1f}" r="1.5"/>')
-        sd = row["sd_across_m"]["first_order"]
-        o.append(f'<ellipse class="line s2" cx="{X(20):.1f}" cy="{Y(0):.1f}" rx="{max(2 * 0.01 * k, 1.2):.1f}" ry="{2 * sd * k:.1f}" fill="none"/>')
-        mx = 20 - row["mean_shift_m"]
-        o.append(f'<circle class="dot s2" cx="{X(mx):.1f}" cy="{Y(0):.1f}" r="4.5"><title>Monte Carlo mean, {row["mean_shift_m"]:.2f} m inside the arc</title></circle>')
-        o.append(f'<circle class="dot s1" cx="{X(20):.1f}" cy="{Y(0):.1f}" r="3"><title>the point without noise, 20 m ahead</title></circle>')
-    o.append("</svg>")
+    """Figure 4.2: samples, first-order ellipse and mean for two uncertainties, both panels to one scale; and the table."""
+    import matplotlib; matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    plt.rcParams.update({"font.size": 9, "axes.spines.top": False, "axes.spines.right": False, "axes.grid": True, "grid.color": "#d9d9d6",
+                         "axes.titlelocation": "left", "axes.titlesize": 10})
+    fig, axes = plt.subplots(1, 2, figsize=(8.6, 4.4), sharex=True, sharey=True); lim = 23
+    for ax, key, row in zip(axes, ("sr10", "sr30"), c["rows"][1:]):
+        p = s[key]; t = np.linspace(-np.pi, np.pi, 361); two_sd = 2 * row["sd_across_m"]["first_order"]
+        if np.abs(p[:, :2]).max() > lim:
+            raise ValueError("a sample lies outside the drawing")
+        ax.plot(20 * np.cos(t), 20 * np.sin(t), "--", color="#636363", lw=1, label="20 m from the sensor")
+        ax.plot(p[:, 0], p[:, 1], ".", color="#1f6fc9", ms=4, alpha=.6, mew=0, label="samples")
+        ax.plot([20, 20], [-two_sd, two_sd], color="#d1551a", lw=2.5, solid_capstyle="round", label="first order, 2σ")
+        ax.plot(20 - row["mean_shift_m"], 0, "X", color="#0a8f73", ms=9, mec="w", mew=1, label="mean of the samples")
+        ax.plot(0, 0, "o", color="#161616", ms=4); ax.annotate("sensor", (0, 0), (0, -5), textcoords="offset points", ha="center", va="top")
+        ax.set_aspect("equal"); ax.set_xlim(-lim, lim); ax.set_ylim(-lim, lim); ax.set_xticks(range(-20, 21, 10)); ax.set_yticks(range(-20, 21, 10))
+        ax.set_title(f"σ = {row['sr_deg']}° per axis"); ax.set_xlabel("along the ray (m)")
+    axes[0].set_ylabel("across the ray (m)"); key = axes[0].legend(loc="center", bbox_to_anchor=(.46, .27), frameon=False)
+    key.legend_handles[1].set_markersize(8); key.legend_handles[1].set_alpha(1)
     body = "\n".join(f"| {r['sr_deg']}° | {r['sd_across_m']['first_order']:.3g} | {r['sd_across_m']['mc']:.3g} | {r['sd_along_m']['first_order'] * 100:.3g} | {r['sd_along_m']['mc'] * 100:.3g} | "
                      f"{r['mean_shift_pred_m'] * 100:.3g} | {r['mean_shift_m'] * 100:.3g} | {r['frob_rel'] * 100:.2g} % |" for r in c["rows"])
     table = ("| Rotation σ | across the ray, first order (m) | across, Monte Carlo (m) | along the ray, first order (cm) | along, Monte Carlo (cm) | "
              "mean shift, closed form (cm) | mean shift, Monte Carlo (cm) | covariance difference |\n|---:|---:|---:|---:|---:|---:|---:|---:|\n" + body)
-    return "\n".join(o), table
+    return fig, table
 
 
 def interp_table(r):
@@ -100,7 +101,8 @@ if __name__ == "__main__":
     run = Path(sys.argv[1]); doc = DOC.read_text()
     svg, tab = yaw(json.loads((run / "extrinsic/full/extrinsic.json").read_text())); doc = put(doc, "fig4-4-chart", svg); doc = put(doc, "fig4-4-table", tab)
     cv = json.loads((run / "cov/cov.json").read_text()); smp = np.load(run / "cov/samples.npz")
-    svg, tab = banana(cv, smp); doc = put(doc, "fig4-2-chart", svg); doc = put(doc, "fig4-2-table", tab)
+    fig, tab = banana(cv, smp); doc = put(doc, "fig4-2-chart", figures.save(fig, ROOT / "docs/assets/ch04/uncertainty", "../assets/ch04/uncertainty", ALT).rstrip()); doc = put(doc, "fig4-2-table", tab)
     doc = put(doc, "interp-table", interp_table(json.loads((run / "interp/interp.json").read_text())))
-    (ROOT / "docs/assets/ch04").mkdir(parents=True, exist_ok=True); shutil.copy(run / "frames.webp", ROOT / "docs/assets/ch04/frames.webp")
+    if (run / "frames.webp").exists():
+        shutil.copy(run / "frames.webp", ROOT / "docs/assets/ch04/frames.webp")
     DOC.write_text(doc); print("updated", DOC)

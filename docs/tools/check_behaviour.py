@@ -12,6 +12,10 @@ H10 a missing address, however deep, shows the page for it with the course's loo
 H12 with letters twice as large nothing is pushed out of the window, on a laptop and on a phone, and the head's controls do not overlap
 H11 a short formula in a line of text is not cut at the line end
 H13 the navigator shows the current page also when its letters arrive late and make the list longer
+H14 the navigator marks a heading or a bench when its top has passed the head of the page, not before, at every height; at the end it marks the last
+H15 a long page has a step bar: "next" leads to the next step, the step is remembered, offered on the next visit, and named on the front page; a short page has none
+H16 on a phone an exercise answers in this order: Run, verdict, result, Next, solution, for the eye and for the Tab key; no keyboard hint under a finger
+H17 the search shows no formula source and no heading twice, keeps titles and snippets 16 px from the edge, and puts the section that teaches a thing before hands-on pages
 """
 import collections, functools, re, sys, threading
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
@@ -75,6 +79,26 @@ with sync_playwright() as p:
                 seen = now; g.wait_for_timeout(700)
             cut += g.evaluate("""() => [...document.querySelectorAll('main p mjx-container:not([display])')].filter(e => { const r = [...e.getClientRects()], n = r.reduce((s, x) => s + x.width, 0); return n < 230 && Math.max(...r.map(x => x.top)) - Math.min(...r.map(x => x.top)) > 12 }).map(e => (e.querySelector('[data-latex]') || e).getAttribute('data-latex'))""")
     say("H11", not cut, f"cut: {cut[:5]}")
+    g.set_viewport_size({"width": 1366, "height": 800}); wrong = []
+    for u in ("06-lidar-as-a-measuring-instrument/06-04-multiple-returns.html", "27-point-cloud-registration/00-hands-on.html"):
+        go(u); wrong += g.evaluate("""async () => { const o = [], w = ms => new Promise(r => setTimeout(r, ms)), l = [...document.querySelectorAll('#cn #TOC a[data-scroll-target]')], h = l.map(a => document.getElementById(decodeURIComponent(a.hash.slice(1)))), end = () => document.documentElement.scrollHeight - innerHeight;
+          for (const y of [0, 300, 600, ...h.flatMap(e => [e.getBoundingClientRect().top + scrollY - 200, e.getBoundingClientRect().top + scrollY - 90]), end()].filter(y => y >= 0)) { scrollTo(0, y); await w(160); const at = scrollY >= end() - 2 ? h.length - 1 : h.reduce((s, e, i) => e.getBoundingClientRect().top <= 120 ? i : s, -1), a = l.findIndex(x => x.classList.contains('active'));
+            if (a !== at) o.push(`at ${Math.round(scrollY)}: marked ${a < 0 ? 'none' : l[a].textContent}, reached ${at < 0 ? 'none' : l[at].textContent}`); } return o; }""")
+    say("H14", not wrong, f"{len(wrong)} places: {wrong[:3]}")
+    try:
+        bars = []; go(P); bars.append(g.locator(".cn-steps:visible").count()); go(LONG); g.click(".cn-steps button[aria-label^=Next]"); g.wait_for_timeout(400); one = g.inner_text(".cn-steps b"); g.click(".cn-steps button[aria-label^=Next]"); g.wait_for_timeout(400); two = g.inner_text(".cn-steps b")
+        top = g.evaluate("() => { const e = document.activeElement; return [e.tagName, Math.round(e.getBoundingClientRect().top)] }"); g.wait_for_timeout(600); go("index.html"); front = g.inner_text(".cb-actions a:first-child"); go(LONG); offer = g.inner_text(".cn-steps .cn-jump"); g.click(".cn-steps .cn-jump"); g.wait_for_timeout(400); again = g.inner_text(".cn-steps b")
+        ok = bars == [0] and re.match(r"(Step|Part) 1 of", one) and re.match(r"(Step|Part) 2 of", two) and again == two and "2 of" in front and offer == "Continue at 2" and top[0] in ("H2", "H3") and 40 < top[1] < 125
+        say("H15", bool(ok), f"{one} | {two}, focus on {top} | {front} | {offer} | {again}")
+    except Exception as e:
+        say("H15", False, repr(e)[:160])
+    go("index.html"); g.keyboard.press("/"); order = []
+    for q in ("Kabsch", "ICP", "truncation"):
+        g.keyboard.press("Control+a"); g.keyboard.type(q, delay=40); g.wait_for_timeout(1800); order.append(g.locator(".search-result-title").all_inner_texts()[:6])
+    m = g.evaluate("""() => { const p = document.querySelector('.aa-Panel').getBoundingClientRect(), left = e => { const g = document.createRange(); g.selectNodeContents(e); return Math.round(g.getBoundingClientRect().left - p.left) }; return [[...document.querySelectorAll('.aa-Panel .search-result-title')].slice(0, 5).map(left), [...document.querySelectorAll('.aa-Panel .search-result-text')].slice(0, 5).map(left)] }""")
+    rows = __import__("json").loads((site / "search.json").read_text()); tex = [x["href"] for x in rows if re.search(r"\\(?:frac|mathbf|sum|sqrt|hat|sigma|Sigma|alpha|theta|top|text)\b", x["text"])]; twice = [x["href"] for x in rows if x["section"] and x["text"].startswith(x["section"] + "\n")]
+    named = lambda x: re.match(r"\d+\.\d+ ", x) is not None
+    say("H17", bool(named(order[0][0]) and order[0][0].startswith("27.1") and named(order[1][0]) and all(14 <= x <= 20 for y in m for x in y) and not tex and not twice), f"first for Kabsch: {order[0][:2]}, ICP: {order[1][:2]}; words start {m} px from the edge; {len(tex)} snippets with formula source {tex[:2]}, {len(twice)} with their heading twice")
     c.close(); c = b.new_context(viewport={"width": 1366, "height": 800}); c.add_init_script("""new MutationObserver((m, o) => { if (!document.head) return; o.disconnect(); const s = document.createElement('style');
       s.textContent = '#cn a { font-size: 12px !important }'; document.head.append(s); document.addEventListener('DOMContentLoaded', () => s.remove()) }).observe(document, {childList: true, subtree: true})""")
     g = c.new_page(); go("18-truncated-signed-distance-fusion/state-of-this-chapter.html")
@@ -85,12 +109,16 @@ with sync_playwright() as p:
     say("H4", lab == "Close" and home and "cn-open" in f and k > 5, f"label {lab}, home visible {home}, focus on {f}, {k} headings")
     g.emulate_media(media="print"); col = g.evaluate("() => ['main p', 'main h2', 'main .cell-output pre', 'main pre code span'].map(q => { const e = document.querySelector(q); return e ? getComputedStyle(e).color : null })")
     lum = [sum(map(float, re.findall(r"[\d.]+", x)[:3])) for x in col if x]; say("H8", max(lum) < 330, f"{col}")
+    c.close(); c = b.new_context(viewport={"width": 390, "height": 844}, has_touch=True, is_mobile=True); g = c.new_page(); go("06-lidar-as-a-measuring-instrument/06-04-multiple-returns.html")
+    m = g.evaluate("""() => { const B = document.querySelector('.bench'), q = ['.b-run', '.b-say', '.b-slot', '.b-next', '.b-sol'].map(s => B.querySelector(s)); q[3].hidden = false; const y = q.map(e => Math.round(e.getBoundingClientRect().top)), k = B.querySelector('.b-keys, .b-bar small');
+      return [y, y.every((v, i) => !i || v >= y[i - 1]), q.every((e, i) => !i || q[i - 1].compareDocumentPosition(e) & 4), !k || !k.getClientRects().length] }"""); say("H16", bool(m[1] and m[2] and m[3]), f"Run, verdict, result, Next, solution at {m[0]} px; in this order for Tab: {bool(m[2])}; keyboard hint hidden: {m[3]}")
     b.close(); b = p.chromium.launch(args=["--blink-settings=defaultFontSize=32"]); out = []
     for w in (1280, 390):
         g = b.new_page(viewport={"width": w, "height": 850})
-        for u in (P, "18-truncated-signed-distance-fusion/the-lab.html"):
+        for u in (P, "18-truncated-signed-distance-fusion/the-lab.html", LONG):
             go(u); out += g.evaluate("""() => { const o = [], W = document.documentElement; if (W.scrollWidth > innerWidth + 1) o.push(innerWidth + ': ' + (W.scrollWidth - innerWidth) + ' px too wide');
               const r = [...document.querySelectorAll('.cn-open, .cn-crumb li:last-child, .cb-head-nav > a, #quarto-search, .quarto-color-scheme-toggle')].map(e => e.getBoundingClientRect()).filter(x => x.width).sort((a, b) => a.left - b.left);
+              const s = [...document.querySelectorAll('.cn-steps button:not([hidden]), .cn-steps b')].map(e => e.getBoundingClientRect()).sort((a, b) => a.left - b.left); s.forEach((x, i) => { if (i && x.left < s[i - 1].right - 1) o.push(innerWidth + ': the step bar overlaps'); });
               r.forEach((x, i) => { if (i && x.left < r[i - 1].right - 1) o.push(innerWidth + ': controls overlap'); if (x.right > innerWidth + 1) o.push(innerWidth + ': control outside') }); return o }""")
         g.close()
     say("H12", not out, str(out)); b.close()

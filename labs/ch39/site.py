@@ -1,6 +1,6 @@
 """Chapter 39 lab: one map of Keble College from four sessions.
 
-    python -W error -m labs.ch39.site OUT_DIR [--smoke]
+    python -W error -m labs.ch39.site OUT_DIR [--smoke] [--all-clouds]
 
 Inputs per session (Keble 02, 03, 04, 05): the dataset's de-skewed VILENS-SLAM clouds (base frame, one per keyframe)
 placed with that session's own VILENS-SLAM trajectory, so each session map lives in its own frame. Nothing here reads
@@ -37,6 +37,29 @@ History: the first smoke run reported cycle closures of 1.7 to 15.3 m while ever
 reference transform, which the reference transforms (they compose to the identity exactly) rule out. Cause: the cycle
 was multiplied in the wrong order. get(a, b) maps frame a into frame b, so the loop a -> b -> c -> a is
 T_ca T_bc T_ab, not T_ab T_bc T_ca. Fixed; the cycle closure has no pass criterion, only the prediction below.
+Defect found 22 Dec 2026, in the published runs: 137 of the 2,944 clouds were left out (5, 9, 66 and 57 of walks 02 to 05), 9 % of
+walks 04 and 05, although every cloud's stamp is the stamp of a pose in its trajectory file. spires.interp gives NaN at a
+stored pose when the gap before it is longer than max_gap, 1 s here, and _cloud skips such clouds. K3 did not see it: it
+compares the clouds selected with the files in the archive, and `placed` only stands beside them. --all-clouds
+(interp's keep_exact) places every cloud; without it the code runs as published. What it
+costs, measured with the clouds placed by the reference transforms: the left-out clouds hold 0.5, 0.5, 6.0 and 4.2 % of each
+walk's voxels, and with them the recall at 10 cm rises from 0.5540 (as in the record) to 0.5620 for walk 04, by 0.0045 for
+walk 05, by less than 0.001 for 02 and 03, and by 0.0016 for the merged map. The registrations were not run again there.
+Check added 22 Dec 2026, after the published runs and with their outcome known:
+ K3b (accounting) every selected cloud is placed: the clouds that got a pose per session equal the clouds selected.
+     The published full run fails it (800, 760, 658, 589 of 805, 769, 724, 646). K3 stays as written
+Predictions for the full run with --all-clouds, written before it (registrations run again, from the fuller maps):
+ A1 recall at 10 cm of walk 04, the hub, which no registration moves: 0.5620 within 0.0005 (measured beforehand with
+    the clouds placed in the hub frame, so nearly a known answer)
+ A2 recall of walks 02 and 03 within 0.002 of the published 0.3794 and 0.3651; walk 05 between 0.603 and 0.611
+ A3 merged recall 0.7183 within 0.002 (published 0.7167)
+ A4 merged voxels up by 1 to 4 % on 23,789,418
+ A5 the distance of every pair from its reference transform changes by less than 3 cm, and the merge tree stays the same
+ A6 cycle 03-04-05 still closes above 20 cm
+ A7 the share of missed survey points within 5 m of a frontier cell stays below one half, between 24 and 30 %
+Result of that run (results/ch39/all_clouds/full): K1 K2 K3 K3b PASS and A1 to A7 all hold; the global step of 03 > 04 lands
+1.34 m from the reference (0.17 m in the first run) and ICP recovers it. The published record in results/ch39/full is unchanged.
+The survey is now thinned in blocks of 4 million points, which gives the same 10 cm points in the same order with less memory.
 SMOKE (--smoke): every 10th cloud of each session. Full: every cloud.
 """
 import json, os, re, resource, sys, time, zipfile
@@ -56,6 +79,7 @@ from recon3d.runrec import RunRecord
 
 KEYS = ("kb02", "kb03", "kb04", "kb05"); HUB = "kb04"
 VOX, VOXR, TILE, GRID, RMAX = 0.05, 0.2, 25.0, 1.0, 40.0
+ALL_CLOUDS = "--all-clouds" in sys.argv                                # see "Defect found" above
 W = int(os.environ.get("WORKERS", "8")); reg = o3d.pipelines.registration
 
 
@@ -87,7 +111,7 @@ def _cloud(job):
     tv, Tv = SP.tum(SP.seq_dir(key) / "processed/trajectory/vilens-slam-tum.txt"); out = []
     for n, t in zip(names, tq):
         p = xyz(read_pcd(z.read(n))).astype(np.float64); r = np.linalg.norm(p, axis=1); p = p[np.isfinite(r) & (r >= 1.0) & (r <= RMAX)]
-        G = SP.interp(tv, Tv, [t], max_gap=1.0)[0]
+        G = SP.interp(tv, Tv, [t], max_gap=1.0, keep_exact=ALL_CLOUDS)[0]
         if not np.isfinite(G).all():
             continue
         w = p @ G[:3, :3].T + G[:3, 3]; k = np.unique(pack(np.floor(w / VOX)))
@@ -168,9 +192,17 @@ def frontier(sessions, Tm, keys_m):
     return np.array(front, float) * GRID + GRID / 2, len(free), len(seen)
 
 
+def survey_10cm(Ah):
+    """Evaluation: the survey moved by Ah, one point per 10 cm voxel (its centre), sorted by voxel index x, y, z."""
+    a = read_pcd(SP.tls_path(HUB)); parts = []
+    for i in range(0, len(a), 4_000_000):
+        parts.append(np.unique(pack(np.floor((xyz(a[i:i + 4_000_000]).astype(np.float64) @ Ah[:3, :3].T + Ah[:3, 3]) / 0.1))))
+    return unpack(np.unique(np.concatenate(parts))) * 0.1 + 0.05
+
+
 def main(out, smoke):
     out = Path(out); out.mkdir(parents=True, exist_ok=True); every = 10 if smoke else 1
-    cfg = dict(keys=KEYS, hub=HUB, vox=VOX, vox_reg=VOXR, tile=TILE, grid=GRID, rmax=RMAX, every=every, smoke=smoke)
+    cfg = dict(keys=KEYS, hub=HUB, vox=VOX, vox_reg=VOXR, tile=TILE, grid=GRID, rmax=RMAX, every=every, smoke=smoke, all_clouds=ALL_CLOUDS)
     inputs = [SP.seq_dir(k) / f for k in KEYS for f in ("processed/vilens-slam/undist-clouds.zip", "processed/trajectory/vilens-slam-tum.txt", "processed/trajectory/gt-tum.txt")] + [SP.tls_path("kb04")]
     with RunRecord(out, cfg, inputs):
         res = dict(config=cfg); sessions = {}
@@ -178,6 +210,7 @@ def main(out, smoke):
             sessions[k] = session(k, every); log(k, "voxels", len(sessions[k]["keys"]), "clouds", sessions[k]["used"])
         res["K3"] = {k: dict(archive=s["archive"], selected=s["clouds"], placed=s["used"]) for k, s in sessions.items()}
         res["K3"]["PASS"] = bool(all(s["clouds"] == len(range(0, s["archive"], every)) for s in sessions.values()))
+        res["K3b"] = dict(not_placed={k: s["clouds"] - s["used"] for k, s in sessions.items()}, PASS=bool(all(s["used"] == s["clouds"] for s in sessions.values())))
         P = {k: centres(s["keys"]) for k, s in sessions.items()}
         # K1
         Tk = np.eye(4); c, sn = np.cos(np.radians(30)), np.sin(np.radians(30)); Tk[:2, :2] = [[c, -sn], [sn, c]]; Tk[:3, 3] = [5, -3, 0.5]
@@ -219,8 +252,7 @@ def main(out, smoke):
             d = cKDTree(centres(oth)).query(mine, distance_upper_bound=0.5, workers=W)[0]; d = d[np.isfinite(d)]
             res["overlap_residual_m"][k] = dict(median=float(np.median(d)), p90=float(np.percentile(d, 90)), share_in_overlap=float(len(d) / len(mine)))
         # 39.4 coverage, evaluation: survey in the hub frame, thinned to 10 cm
-        Gs = xyz(read_pcd(SP.tls_path("kb04"))).astype(np.float64); Ah = np.linalg.inv(A[HUB]); Gs = Gs @ Ah[:3, :3].T + Ah[:3, 3]
-        Gs = np.unique(np.floor(Gs / 0.1).astype(np.int64), axis=0) * 0.1 + 0.05; log("survey 10 cm", len(Gs))
+        Gs = survey_10cm(np.linalg.inv(A[HUB])); log("survey 10 cm", len(Gs))
         cov = {}
         for name, keys in [(k, transform_keys(sessions[k]["keys"], Tm[k])) for k in KEYS] + [("merged", km)]:
             d = cKDTree(centres(keys)).query(Gs, distance_upper_bound=0.1, workers=W)[0]; cov[name] = float(np.isfinite(d).mean())
@@ -230,7 +262,7 @@ def main(out, smoke):
         fr, nfree, nseen = frontier(sessions, Tm, km); dm = cKDTree(fr[:, :2]).query(missed[:, :2], workers=W)[0]
         res["frontier"] = dict(cells=int(len(fr)), free=nfree, seen=nseen, missed_survey=int(len(missed)), missed_within_5m=float((dm <= 5).mean()))
         np.save(out / "frontier.npy", fr.astype(np.float32))
-        res["PASS"] = bool(res["K1"]["PASS"] and res["K2"]["PASS"] and res["K3"]["PASS"])
+        res["PASS"] = bool(res["K1"]["PASS"] and res["K2"]["PASS"] and res["K3"]["PASS"] and res["K3b"]["PASS"])
         (out / "site.json").write_text(json.dumps(res, indent=1)); print(json.dumps(res, indent=1))
 
 

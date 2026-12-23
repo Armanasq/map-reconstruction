@@ -67,7 +67,7 @@ print(
 1. The offset of 2²⁰ makes every voxel index non-negative, so the three 21-bit fields cannot bleed into each other within ±52 km at 5 cm. An index outside that range would silently corrupt its neighbour's field; the third test row sits exactly on both limits
 2. A voxel's centre, not its corner: index $k$ covers $[kv, (k+1)v)$
 
-The cloud file names carry their time as seconds and nanoseconds. Each cloud's pose is the walk's own trajectory interpolated at that time; a cloud that falls in a gap of more than 1 s gets no pose and is skipped.
+The cloud file names carry their time as seconds and nanoseconds. Each of them is also the time of a pose in the walk's own trajectory, so a cloud's pose is read out of the file rather than interpolated between two others. The loader still counts what it places, because a cloud without a pose would leave the map without any error.
 
 ```{python}
 def session(key, every):
@@ -83,27 +83,38 @@ def session(key, every):
         p = xyz(read_pcd(z.read(names[i]))).astype(np.float64)
         r = np.linalg.norm(p, axis=1)
         p = p[np.isfinite(r) & (r >= 1.0) & (r <= RMAX)]
-        G = SP.interp(tv, Tv, [t[i]], max_gap=1.0)[0]  # <2>
+        G = SP.interp(tv, Tv, [t[i]], max_gap=1.0, keep_exact=True)[0]  # <2>
         if not np.isfinite(G).all():
             continue
         keys.append(np.unique(pack(np.floor((p @ G[:3, :3].T + G[:3, 3]) / VOX))))
         used += 1
-    return dict(keys=np.unique(np.concatenate(keys)), used=used, archive=len(names))
+    return dict(
+        keys=np.unique(np.concatenate(keys)),
+        used=used,
+        selected=len(range(0, len(names), every)),
+        archive=len(names),
+    )
 ```
 1. The walk's own SLAM trajectory, never `gt-tum.txt`: the point of this chapter is to merge walks that share no frame
-2. VILENS-SLAM writes a pose per keyframe, so its gaps are longer than the reference's; the lab allows 1 s
+2. VILENS-SLAM writes a pose per keyframe, and some keyframes are more than 1 s apart. With `keep_exact`, a time that is itself in the file gets the pose stored there. Without it, `interp` looks the time up in the interval that ends at it, finds that interval longer than `max_gap`, and returns NaN: the lab's first full run lost 137 of its 2,944 clouds this way, 66 of them from walk 04 ([Section 39.5](39-05-the-lab.qmd#ch39-lost))
 
 ```{python}
 #| label: fig-ch39-hands-frames
 #| fig-cap: "Walks 03 (orange) and 04 (blue), each placed with its own VILENS-SLAM trajectory, seen from above. Every 50th voxel is drawn."
 from labs.ch39 import site as C
 
+C.ALL_CLOUDS = True  # the lab's corrected loader, as with --all-clouds
 s3, s4 = session("kb03", 10), session("kb04", 10)
 P3, P4 = centres(s3["keys"]), centres(s4["keys"])
 print(
-    f"walk 03: {s3['used']} of {s3['archive']} clouds, {len(P3):,} voxels of 5 cm; walk"
-    f" 04: {s4['used']} of {s4['archive']} clouds, {len(P4):,} voxels"
+    f"walk 03: {s3['used']} of {s3['selected']} selected clouds placed"
+    f" ({s3['archive']} in the archive), {len(P3):,} voxels of 5 cm"
 )
+print(
+    f"walk 04: {s4['used']} of {s4['selected']} selected clouds placed"
+    f" ({s4['archive']} in the archive), {len(P4):,} voxels of 5 cm"
+)
+assert s3["used"] == s3["selected"] and s4["used"] == s4["selected"]
 print(
     "your session equals the lab's:",
     np.array_equal(s4["keys"], C.session("kb04", 10)["keys"]),
@@ -232,7 +243,7 @@ print(
 ```
 1. The reference interpolated at the VILENS times; outside the reference or across its gaps the pose is NaN and the time is left out
 
-The global step alone lands within 0.37 m and 1.2° of the reference transform, and point-to-plane ICP brings that to 0.17 m and 0.24°, with 83 % of 03's voxels within 0.3 m of 04's. The remaining 0.17 m is of the same size as the trajectories' own fit to the reference, 0.14 and 0.16 m, so this check cannot say whether the registration or the reference is off by that much.
+The global step alone lands within 0.29 m and 0.54° of the reference transform, and point-to-plane ICP brings that to 0.18 m and 0.25°, with 82.5 % of 03's voxels within 0.3 m of 04's. The remaining 0.18 m is of the same size as the trajectories' own fit to the reference, 0.14 and 0.16 m, so this check cannot say whether the registration or the reference is off by that much.
 
 ```{python}
 #| label: fig-ch39-hands-merged
@@ -254,6 +265,7 @@ Step 2 gave one transform, from 03 into 04. Register two more pairs, 04 into 05 
 s5 = session("kb05", 10)
 P5 = centres(s5["keys"])
 T34, T45, T35 = T, register(P4, P5)[0], register(P3, P5)[0]
+assert s5["used"] == s5["selected"]
 print(f"walk 05: {s5['used']} clouds, {len(P5):,} voxels; three pairs registered")
 ```
 
@@ -283,7 +295,7 @@ print(f"registered transforms: the cycle closes to {t * 100:.1f} cm, {ang:.3f} d
 2. The rotation angle from the trace, clipped because rounding can push the argument just past 1
 3. The reference transform of walk a into walk b, built from each walk's fit to its own reference trajectory. These compose to the identity by construction, which makes them the known answer for `closure`
 
-The reference transforms close to 4e-15 m, which is rounding: `closure` is right. The registered transforms leave 20.7 cm and 0.32° on every 10th cloud of each walk; the lab, with every cloud, finds 21.6 cm for the same cycle (Step 7). Each pair alone is within 0.18 m of its reference, but going round three of them adds their errors up, and nothing here needed the reference to see it.
+The reference transforms close to 4e-15 m, which is rounding: `closure` is right. The registered transforms leave 20.9 cm and 0.32° on every 10th cloud of each walk; the lab, with every cloud, finds 22.2 cm for the same cycle (Step 7). Each pair alone is within 0.18 m of its reference, but going round three of them adds their errors up, and nothing here needed the reference to see it.
 
 ## Step 4. Write the tiled merge {#ch39-step-tiles}
 
@@ -322,7 +334,7 @@ print(
 ```
 1. A voxel belongs to exactly one tile, because its tile is decided by the point that made it; merging per tile therefore cannot count a voxel twice
 
-The tiled merge holds exactly the voxels of the in-memory one, 3,246,432 of them in 35 tiles, and the largest tile holds 14 % of the map. With the tiles on disk, only that tile and one walk need to be in memory at once.
+The tiled merge holds exactly the voxels of the in-memory one, 3,396,884 of them in 36 tiles, and the largest tile holds 15 % of the map. With the tiles on disk, only that tile and one walk need to be in memory at once.
 
 ## Step 5. What the second walk adds {#ch39-step-recall}
 
@@ -352,14 +364,14 @@ print(f"survey thinned to 10 cm: {len(Gs):,} points")
 ```
 1. `pack` works for any voxel size: here 10 cm voxels of the survey, whose indices stay far inside the 21-bit range
 
-On every 10th cloud, walk 04 alone recalls 0.323 of the survey at 10 cm and walk 03 alone 0.219; merged they recall 0.412, more than either, so each walk reached survey points the other did not. Walk 03 holds 1,648,119 voxels after the move, against 1,663,494 in its own frame: rotated points fall into new voxels and some fall together. With every cloud the lab finds 0.554 for 04 alone, 0.365 for 03, and 0.717 for all four walks merged (Step 7).
+On every 10th cloud, walk 04 alone recalls 0.331 of the survey at 10 cm and walk 03 alone 0.218; merged they recall 0.417, more than either, so each walk reached survey points the other did not. Walk 03 holds 1,684,929 voxels after the move, against 1,700,928 in its own frame: rotated points fall into new voxels and some fall together. With every cloud the lab finds 0.562 for 04 alone, 0.365 for 03, and 0.719 for all four walks merged (Step 7).
 
 ## Step 6. Your turn: choose the merge order {#ch39-step-tree}
 
 With four walks there are six pairs, but merging needs only three: a tree that reaches every walk from walk 04. The lab grows it greedily, by Prim's algorithm [@prim1957shortest] with the largest overlap in place of the shortest link: start from 04, and at each step add the walk, not yet merged, that has the largest overlap with any walk already merged. The overlaps of the full run are in the lab's record. Write the tree, and compare it with the lab's. Predict first: which walk joins 04 first?
 
 ```python
-r = json.loads(Path("results/ch39/full/site.json").read_text())
+r = json.loads(Path("results/ch39/all_clouds/full/site.json").read_text())
 ov = {frozenset(k.split(">")): v["overlap"] for k, v in r["pairs"].items()}
 merged, tree = {"kb04"}, []
 while len(merged) < 4:
@@ -375,7 +387,7 @@ print(tree, "lab:", r["tree"])
 ```{python}
 import json
 
-r = json.loads(Path("results/ch39/full/site.json").read_text())
+r = json.loads(Path("results/ch39/all_clouds/full/site.json").read_text())
 ov = {frozenset(k.split(">")): v["overlap"] for k, v in r["pairs"].items()}
 walks4 = ["kb02", "kb03", "kb04", "kb05"]
 merged, tree = {"kb04"}, []
@@ -393,7 +405,7 @@ for e in tree:
     print(f"  {e}: overlap {ov[frozenset((a, b))]:.1%}")
 ```
 
-Your tree equals the lab's. Walk 05 joins 04 first, with 98.7 % overlap, and the other two join through 05 and 02 rather than through 04, whose overlaps with them are only about 90 %. The tree follows overlap, not distance from the reference: the 04 > 05 pair is 8.4 cm from its reference, while 03 > 05 is 6.0 cm, but no pipeline without a reference could know that.
+Your tree equals the lab's. Walk 05 joins 04 first, with 98.6 % overlap, and the other two join through 05 and 02 rather than through 04, whose overlaps with them are only about 90 %. The tree follows overlap, not distance from the reference: the 04 > 05 pair is 8.4 cm from its reference, while 03 > 05 is 6.0 cm, but no pipeline without a reference could know that.
 :::
 
 ## Step 7. Four walks {#ch39-step-records}
@@ -403,8 +415,8 @@ The lab (`labs/ch39/site.py`) registers all six pairs of walks 02 to 05, merges 
 ```{python}
 import json
 
-r = json.loads(Path("results/ch39/full/site.json").read_text())
-print("checks:", {k: r[k]["PASS"] for k in ("K1", "K2", "K3")})
+r = json.loads(Path("results/ch39/all_clouds/full/site.json").read_text())
+print("checks:", {k: r[k]["PASS"] for k in ("K1", "K2", "K3", "K3b")})
 for k, v in r["pairs"].items():
     print(
         f"{k:10s} overlap {v['overlap']:.0%}  {v['t_m'] * 100:5.1f} cm {v['r_deg']:.3f}"
@@ -413,7 +425,10 @@ for k, v in r["pairs"].items():
 print("merge tree:", ", ".join(r["tree"]))
 for k, v in r["cycles"].items():
     print(f"cycle {k}: closes to {v['t_m'] * 100:.1f} cm, {v['r_deg']:.3f} deg")
-print("recall at 10 cm:", {k: round(v, 3) for k, v in r["recall_10cm"].items()})
+old = json.loads(Path("results/ch39/full/site.json").read_text())
+print("recall at 10 cm, every cloud / the first run, 137 clouds short:")
+for k, v in r["recall_10cm"].items():
+    print(f"  {k:6s} {v:.3f} / {old['recall_10cm'][k]:.3f}")
 m = r["memory"]
 print(
     f"merged map {m['voxels']:,} voxels; largest tile {m['largest_tile_share']:.0%} of"
@@ -427,11 +442,12 @@ print(
 )
 ```
 
-With every cloud, all six pairs lie within 17.7 cm and 0.3° of the reference, and the four-walk map finds 0.717 of the survey at 10 cm, against 0.602 for the best single walk. Two cycles, both through walks 04 and 05, close at 18.8 and 21.6 cm. Of the 927,748 survey points the map misses, 27 % lie within 5 m of a frontier cell: most of what is missing is not at the edge of where the walks went. Section 39.5 compares each of these with its prediction.
+With every cloud, all six pairs lie within 18.2 cm and 0.3° of the reference, and the four-walk map finds 0.719 of the survey at 10 cm, against 0.609 for the best single walk. The first run, 137 clouds short, had given 0.717 and 0.602. Its checks K1 to K3 passed, because none of them compared the clouds placed with the clouds selected; K3b does, and was added once the loss was found. Two cycles, both through walks 04 and 05, close at 18.9 and 22.2 cm. Of the 920,609 survey points the map misses, 27 % lie within 5 m of a frontier cell: most of what is missing is not at the edge of where the walks went. Section 39.5 compares each of these with its prediction.
 
 ## Run the full lab {#ch39-step-full}
 
 ```bash
-python -W error -m labs.ch39.site runs/ch39 --smoke     # every 10th cloud of each walk
-python -W error -m labs.ch39.site runs/ch39             # every cloud
+# every 10th cloud of each walk, then every cloud
+python -W error -m labs.ch39.site runs/ch39/all_clouds/smoke --smoke --all-clouds
+python -W error -m labs.ch39.site runs/ch39/all_clouds/full --all-clouds
 ```

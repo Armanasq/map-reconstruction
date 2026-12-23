@@ -60,12 +60,12 @@
   document.querySelectorAll(".bench").forEach(function (box) {
     var D = JSON.parse(box.querySelector("script").textContent), S = D.steps, me = store(D.id) || { at: 0, done: {}, code: {}, asked: {} }, worker = null, state = "off", timer, runs = 0, job = null, fit = function () {};
     var needs = box.dataset.needs.split(" "), size = needs.indexOf("scipy") >= 0 ? 35 : 11;
-    var reach = function () { box.querySelectorAll("pre, .b-wide").forEach(function (x) { if (x.scrollWidth > x.clientWidth + 1 || x.scrollHeight > x.clientHeight + 1) { x.tabIndex = 0; x.setAttribute("role", "group"); x.setAttribute("aria-label", x.tagName === "PRE" ? "Code or output, scrolls" : "Table, scrolls sideways"); } else { x.removeAttribute("tabindex"); x.removeAttribute("role"); x.removeAttribute("aria-label"); } }); };
+    var reach = function () { if (window.cnEdges) box.querySelectorAll(".b-code").forEach(window.cnEdges); box.querySelectorAll("pre, .b-wide").forEach(function (x) { if (window.cnEdges) window.cnEdges(x); if (x.scrollWidth > x.clientWidth + 1 || x.scrollHeight > x.clientHeight + 1) { x.tabIndex = 0; x.setAttribute("role", "group"); x.setAttribute("aria-label", x.tagName === "PRE" ? "Code or output, scrolls" : "Table, scrolls sideways"); } else { x.removeAttribute("tabindex"); x.removeAttribute("role"); x.removeAttribute("aria-label"); } }); };
     if (window.ResizeObserver) new ResizeObserver(reach).observe(box);     // what scrolls can be reached by keyboard
     if (!S[me.at]) me.at = 0;                                          // saved by an earlier edition with more steps
     box.classList.add("live"); addEventListener("resize", function () { fit(); });
-    var rail = h("ol", { class: "b-rail", "aria-label": "Steps" }), left = h("div", { class: "b-left" }), right = h("div", { class: "b-right" }), below = h("div", { class: "b-file" }), live = h("p", { class: "b-say", role: "status" });
-    box.append(rail, h("div", { class: "b-body" }, [left, right, below]));
+    var rail = h("ol", { class: "b-rail", "aria-label": "Steps" }), left = h("div", { class: "b-left" }), right = h("div", { class: "b-right" }), after = h("div", { class: "b-left b-after" }), below = h("div", { class: "b-file" }), live = h("p", { class: "b-say", role: "status" });
+    box.append(rail, h("div", { class: "b-body" }, [left, right, after, below]));
     var save = function () { store(D.id, me); };
     function say(t, kind) { live.className = "b-say " + (kind || ""); live.innerHTML = t; if (/\\\(/.test(t)) maths(live); }
     function drawRail() {
@@ -103,7 +103,7 @@
       if (r.ok) { me.done[i] = 1; save(); drawRail(); say("<strong>Works.</strong> " + (r.say || ""), "good"); file(); next(); } else say(r.say, "bad");
       reach();
     }
-    function next() { var b = left.querySelector(".b-next"); if (b) b.hidden = !me.done[me.at]; }
+    function next() { var b = after.querySelector(".b-next"); if (b) b.hidden = !me.done[me.at]; }
     function file() {                                                  // the file so far; lines this step added are marked
       var last = -1; S.forEach(function (s, i) { if (s.file && me.done[i] && i <= me.at) last = i; }); var slot = below; if (last < 0) { slot.replaceChildren(); return; }
       var before = ""; S.forEach(function (s, i) { if (s.file && i < last) before = s.file; }); var old = before.split("\n"), text = S[last].file;
@@ -122,7 +122,7 @@
       var i = me.at, s = S[i], ed = h("textarea", { class: "b-code", spellcheck: "false", autocapitalize: "off", autocomplete: "off", "aria-label": "Your code for step " + (i + 1) });
       fit = function () { ed.style.height = "auto"; ed.style.height = ed.scrollHeight + ed.offsetHeight - ed.clientHeight + "px"; };
       var put = function (text, a, b) { ed.focus(); ed.setSelectionRange(a, b); if (!document.execCommand("insertText", false, text)) { ed.setRangeText(text, a, b, "end"); ed.dispatchEvent(new Event("input")); } };      // as if typed, so that Ctrl+Z brings the old code back
-      ed.value = me.code[i] == null ? s.start : me.code[i]; ed.addEventListener("input", function () { me.code[i] = ed.value; save(); fit(); });
+      ed.value = me.code[i] == null ? s.start : me.code[i]; ed.addEventListener("input", function () { me.code[i] = ed.value; save(); fit(); if (window.cnEdges) window.cnEdges(ed); });
       ed.addEventListener("keydown", function (e) {
         if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); run(); }
         else if (e.key === "Enter") { var a = ed.selectionStart, line = ed.value.slice(0, a).split("\n").pop(), ind = line.match(/^ */)[0] + (/:\s*(#.*)?$/.test(line) ? "    " : ""); if (ind) { e.preventDefault(); put("\n" + ind, a, ed.selectionEnd); } }
@@ -131,10 +131,11 @@
       var sol = h("details", { class: "b-sol" }, [h("summary", {}, "Show one solution"), h("pre", {}, s.solution), h("button", { type: "button", class: "b-link", onclick: function () { put(s.solution, 0, ed.value.length); } }, "Put it in the editor")]);
       var title = h("h4", { tabindex: "-1" }, "Step " + (i + 1) + " of " + S.length + ". " + s.title);
       left.replaceChildren.apply(left, [title, h("div", { class: "say", html: s.say }), ask(s, i), ed,
-        h("div", { class: "b-bar" }, [runBtn, h("button", { type: "button", class: "b-link", onclick: function () { put(s.start, 0, ed.value.length); delete me.code[i]; save(); ed.setSelectionRange(0, 0); ed.scrollLeft = 0; if (!job) say(""); } }, "Reset"), h("small", {}, "Ctrl+Enter runs")]), live, sol,
-        h("div", { class: "b-bar" }, [i ? h("button", { type: "button", class: "b-link", onclick: function () { me.at--; save(); show(true); } }, "← Back") : null, i < S.length - 1 ? h("button", { type: "button", class: "b-next", onclick: function () { me.at++; save(); show(true); } }, "Next: " + S[i + 1].title + " →") : h("span", { class: "b-next" }, "That was the last step.")])].filter(Boolean));
+        h("div", { class: "b-bar" }, [runBtn, h("button", { type: "button", class: "b-link", onclick: function () { put(s.start, 0, ed.value.length); delete me.code[i]; save(); ed.setSelectionRange(0, 0); ed.scrollLeft = 0; if (!job) say(""); } }, "Reset"), h("small", { class: "b-keys" }, "Ctrl+Enter runs")]), live].filter(Boolean));
+      // below the result, on a phone too: what the code returned comes before the way on and the way out
+      after.replaceChildren(h("div", { class: "b-bar" }, [i ? h("button", { type: "button", class: "b-link", onclick: function () { me.at--; save(); show(true); } }, "← Back") : null, i < S.length - 1 ? h("button", { type: "button", class: "b-next", onclick: function () { me.at++; save(); show(true); } }, "Next: " + S[i + 1].title + " →") : h("span", { class: "b-next" }, "That was the last step.")]), sol);
       right.replaceChildren(h("div", { class: "b-slot" }), h("details", { class: "b-exp" }, [h("summary", {}, "Expected result, for comparing with your own Python"), results(s.expect, "Recorded on the course machine")]));
-      if (!me.done[i]) say(""); else say("Done earlier. " + (s.done || ""), "good"); fit(); drawRail(); next(); file(); reach(); maths(left); if (focus) { title.focus({ preventScroll: true }); var t = box.getBoundingClientRect(); if (t.top < 0 || t.top > innerHeight / 2) window.scrollTo(0, t.top + scrollY - 60); }
+      if (!me.done[i]) say(""); else say("Done earlier. " + (s.done || ""), "good"); fit(); drawRail(); next(); file(); reach(); maths(left); maths(after); if (focus) { title.focus({ preventScroll: true }); var t = box.getBoundingClientRect(); if (t.top < 0 || t.top > innerHeight / 2) window.scrollTo(0, t.top + scrollY - 60); }
     }
     show(false);
   });

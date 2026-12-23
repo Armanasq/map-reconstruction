@@ -93,8 +93,29 @@ def entry(text, h, attr="", more=""):
     return f'<li{"" if m else " class=cn-named"}><a href="{esc(h)}"{attr}>{inner}</a>{more}</li>'
 
 
+def short_name(label, n):
+    """What the head of a phone says about this page: a name that is never cut. A title that does not fit beside its number is left out."""
+    m = re.match(r"(\d+\.\d+)\s+(.*)", label or ""); word = (label or "").split(":")[0]
+    words = (m[1], m[2]) if m else (f"Chapter {n}", "") if not label else (f"Chapter {n}", {"Results and open issues": "Results", "Run it yourself": "Run it"}.get(word, word))
+    return f'<span class="cn-short" aria-hidden="true"><span>{esc(words[0])}</span>' + (f" <span>{esc(words[1])}</span>" if words[1] else "") + "</span>"
+
+
+def contents(toc, t):
+    """The headings of this page, and between them the benches, which are what a reader does on it. Quarto's script would mark a
+    heading as current 200 px before it is reached; without the class it looks for, assets/nav.js does that."""
+    toc = re.sub(r'<h2 id="toc-title">.*?</h2>', "", toc); toc = re.sub(r'<div class="toc-actions">.*?</div>', "", toc, flags=re.S)
+    toc = re.sub(r'<nav id="TOC"[^>]*>', '<nav id="TOC" role="doc-toc" aria-label="On this page">', toc).replace(' class="collapse"', "").replace("nav-link active", "nav-link")
+    for m in re.finditer(r'<section class="bench"[^>]*?aria-labelledby="([^"]+)"[^>]*>\s*<h3[^>]*>(.*?)</h3>', t, re.S):
+        row = f'<li class="cn-bench"><a href="#{m[1]}" class="nav-link" data-scroll-target="#{m[1]}">{re.sub(r"<[^>]+>", "", m[2])}</a></li>'
+        toc = toc or '<nav id="TOC" role="doc-toc" aria-label="On this page"><ul></ul></nav>'
+        before = [a for a in re.finditer(r'<li[^>]*><a href="#([^"]+)"[^>]*>.*?</a>(</li>)?', toc, re.S) if 0 <= t.find(f' id="{a[1]}"') < m.start()]      # an entry with entries of its own has no </li> here
+        at = before[-1].end() if before else toc.index("<ul", 1); at = at if before and before[-1][2] else toc.index(">", at) + 1
+        toc = toc[:at] + row + toc[at:]
+    return toc
+
+
 def navigator(top, parts, here, toc):
-    chapters, k = find(parts, here); crumb, o = [], ['<div class="cn" id="cn"><nav aria-label="Course">', '<a class="cn-back" hidden></a>',
+    chapters, k = find(parts, here); phone = ""; crumb, o = [], ['<div class="cn" id="cn"><nav aria-label="Course">', '<a class="cn-back" hidden></a>',
                 '<p class="cn-quick">' + " ".join(f'<a href="{esc(h)}">{esc(t_)}</a>' for t_, h in top) + "</p>"]
     if k is not None:
         name, href, pages = chapters[k]; cur = here.endswith("/index.html"); n_, title = name.split(". ", 1)
@@ -110,7 +131,7 @@ def navigator(top, parts, here, toc):
         near = [(w, chapters[q]) for w, q in (("Previous", k - 1), ("Next", k + 1)) if 0 <= q < len(chapters)]
         o.append('<ul class="cn-pages cn-near">' + "".join(
             f'<li class="cn-named"><a href="{esc(c[1])}"><span><span class="cn-word">{w} chapter</span> {esc(c[0])}</span></a></li>' for w, c in near) + "</ul>")
-        crumb = [(name, None if cur else href)] + ([(label, None)] if label else [])
+        crumb = [(name, None if cur else href)] + ([(label, None)] if label else []); phone = short_name(label, n_)
     elif toc:
         o.append(toc)
     o.append(f'<details class="cn-all"{"" if k is not None else " open"}><summary>All chapters</summary><ul class="cn-top">')
@@ -125,7 +146,7 @@ def navigator(top, parts, here, toc):
         o.append("</ul>")
     o.append("</details></nav></div>")
     trail = '<nav class="cn-crumb" aria-label="Breadcrumb"><ol>' + "".join(
-        "<li>" + (f'<a href="{esc(h)}">{esc(t_)}</a>' if h else f"<span>{esc(t_)}</span>") + "</li>" for t_, h in crumb) + "</ol></nav>" if crumb else ""
+        "<li>" + (f'<a href="{esc(h)}">{esc(t_)}</a>' if h else f"<span>{esc(t_)}</span>") + "</li>" for t_, h in crumb) + f"</ol>{phone}</nav>" if crumb else ""
     return "\n".join(o), trail
 
 
@@ -223,8 +244,9 @@ def tables(t):
         x = re.sub(r"(<td[^>]*>\s*)-(?=\d)", "\\1\u2212", x)
         rows = [re.findall(r"<t([dh])\b([^>]*)>(.*?)</t\1>", r_, re.S) for r_ in re.findall(r"<tr[^>]*>(.*?)</tr>", x, re.S)]; body = [r_ for r_ in rows if r_ and r_[0][0] == "d"]
         if body and "colspan" not in x and "rowspan" not in x and len({len(r_) for r_ in rows if r_}) == 1:      # columns of numbers end under each other
-            plain = lambda c: html.unescape(re.sub(r"<[^>]+>", "", c)).strip(); number = re.compile(r"^[\u2212+±<>≈~]?\s*\d[\d,. \u00a0\u202f]*(?:[eE][-\u2212+]?\d+)?\s*(?:%|[a-zµ°/²³]{1,5})?$")
-            right = [sum(bool(number.match(plain(r_[c][2]))) for r_ in body) >= .7 * len(body) and len(body) > 1 and c > 0 for c in range(len(body[0]))]
+            plain = lambda c: html.unescape(re.sub(r"<[^>]+>", "", c)).strip(); one = r"[-\u2212+±<>≈~≤≥]?\s*\d[\d,. \u00a0\u202f]*(?:[eE][-\u2212+]?\d+)?\s*(?:%|°|[A-Za-zµ°/²³]{1,5})?"; number = re.compile(rf"^{one}(?:\s*(?:,|/|±|to|·|×|→)\s*{one})*$")
+            column = [[w for w in (plain(r_[c][2]) for r_ in body) if w not in ("", "-", "\u2013", "\u2212", "\u2014", "n/a", "none")] for c in range(len(body[0]))]      # cells with nothing to say do not count
+            right = [c > 0 and bool(w) and sum(bool(number.match(x_)) for x_ in w) >= .7 * len(w) for c, w in enumerate(column)]
             at = [0]
 
             def cell(m):
@@ -271,8 +293,17 @@ def flows(t):
             while path[-1] in nexts:
                 path.append(nexts[path[-1]][0])
             if len(path) == len(order):
-                say = lambda x: re.sub(r"\s*<br\s*/?>\s*", " ", label.get(x, x))
-                return '<ol class="cn-flow">' + "".join(f"<li>{esc(html.unescape(say(x)))}</li>" for x in path) + "</ol>"
+                say = lambda x: [esc(html.unescape(w)) for w in re.split(r"\s*<br\s*/?>\s*", label.get(x, x))]      # a label's second line stays one: joined, "images" and "3 cameras" made one phrase
+
+                def lines(ws):                                 # the name, then what is said about it; a sentence broken to fit a small box is one line again
+                    out = ws[:2]
+                    for w in ws[2:]:
+                        if out[-1].endswith((",", "-", ":")) or w[:1].islower():
+                            out[-1] += " " + w
+                        else:
+                            out.append(w)
+                    return "<br>".join(out)
+                return '<ol class="cn-flow">' + "".join(f"<li>{lines(say(x))}</li>" for x in path) + "</ol>"
         return m[0].replace("flowchart LR", "flowchart TB", 1) if len(order) >= 6 else m[0]
     return re.sub(r'<pre class="mermaid[^"]*"[^>]*>(.*?)</pre>', fix, t, flags=re.S)
 
@@ -283,6 +314,34 @@ def long_code(t):
         n = max(len(html.unescape(re.sub(r"<[^>]+>", "", l))) for l in m[2].split("\n"))
         return m[1].replace('class="', 'class="cn-wrap ', 1) + m[2] if n > 96 else m[0]
     return re.sub(r'(<pre class="sourceCode[^"]*"[^>]*>)(.*?</pre>)', fix, t, flags=re.S)
+
+
+def columns(lines):
+    """Which printed lines are rows of a table, whose columns must stay under each other. The others are sentences and may wrap."""
+    gaps = [{e for m in re.finditer(r"(?<=\S) {2,}(?=\S)", l) for e in (("end", m.start()), ("start", m.end()))} for l in lines]
+    shape = [re.sub(r"[-+]?\d[\d,.]*", "0", re.sub(r"\s+", " ", l.strip())) for l in lines]; many = [len(re.findall(r"\S {2,}\S", l)) > 1 for l in lines]; own = [False] * len(lines)
+    for i, l in enumerate(lines):
+        near = [j for j in (i - 1, i + 1) if 0 <= j < len(lines) and lines[j].strip()]
+        spaces = lambda j: [k for k, ch in enumerate(lines[j]) if ch == " "]
+        own[i] = bool(l.strip()) and (bool(re.search("[\u2500-\u259f|]", l)) and bool(near)                                    # rules and bars
+            or bool(re.match(r"\s*\[\s*(\[|[-\d.])", l)) and any(re.match(r"\s*\[", lines[j]) for j in near)                     # the rows of an array
+            or any(gaps[i] & gaps[j] or (many[i] and many[j]) or (shape[i] == shape[j] and spaces(i) == spaces(j) and len(spaces(i)) > 1) for j in near))
+    return own
+
+
+def outputs(t):
+    """What a cell printed, line by line: a sentence wraps with its second line set in, a row of a table keeps its columns and scrolls."""
+    def fix(m):
+        lines = m[2].split("\n")
+        while lines and not lines[-1].strip():
+            lines.pop()
+        own = columns([html.unescape(re.sub(r"<[^>]+>", "", l)) for l in lines]); return m[0] if "<span" in m[2] else m[1] + "".join(f'<span class="cn-l{" cn-row" if row else ""}">{l}\n</span>' for l, row in zip(lines, own)) + m[3]
+    return re.sub(r'(<div class="cell-output[^"]*"[^>]*>\s*<pre[^>]*><code>)(.*?)(</code></pre>)', fix, t, flags=re.S)
+
+
+def narrative(t):
+    """"Barfoot (2024)" is one link: Pandoc links the year alone, four digits for a thumb to hit."""
+    return re.sub(r'(<span class="citation" data-cites="[^" ]+">)([^<>()]+ \()(<a [^>]*role="doc-biblioref"[^>]*>)([^<]*)</a>([^<>()]*\))(</span>)', r"\1\3\2\4\5</a>\6", t)
 
 
 def plates(t):
@@ -319,9 +378,7 @@ def rewrite(path, missing):
         e = element(t, m.start()); toc = t[m.start():e]
         if m.start() > j or e < i:                             # outside the sidebar: take it out of the page as well
             t = t[:m.start()] + t[e:]; i = t.index('<nav id="quarto-sidebar"'); j = element(t, i); side = t[i:j]
-        toc = re.sub(r'<h2 id="toc-title">.*?</h2>', "", toc)
-        toc = re.sub(r'<div class="toc-actions">.*?</div>', "", toc, flags=re.S)
-    here = path.relative_to(SITE).as_posix()
+    toc = contents(toc, t); here = path.relative_to(SITE).as_posix()
     top, parts = course(side); chapters, k = find(parts, here)
     nav, trail = navigator(top, parts, here, toc)
     tools = re.search(r'<div class="sidebar-tools-main">.*?</div>', side, re.S)
@@ -358,7 +415,7 @@ def rewrite(path, missing):
     # scripts are set aside while the text is worked on: a bench keeps its steps, with their markup, in one
     held = []
     t = re.sub(r"<script\b[^>]*>.*?</script>", lambda m: held.append(m[0]) or f"<script data-held={len(held) - 1}></script>", t, flags=re.S)
-    t = cited(long_code(plates(flows(t)))); t = describe(tables(text_pass(t, here, targets_of(parts), missing)))
+    t = narrative(outputs(cited(long_code(plates(flows(t)))))); t = describe(tables(text_pass(t, here, targets_of(parts), missing)))
     t = re.sub(r"<code>(?=[^<]*[ -])([^<\n]{3,22})</code>", r'<code class="cn-keep">\1</code>', t)          # a short expression stays in one piece
     t = re.sub(r"<script data-held=(\d+)></script>", lambda m: held[int(m[1])], t)
     head = f'<link rel="stylesheet" href="{root}assets/nav.css"><script>document.documentElement.classList.add("cn-js")</script>'
@@ -378,6 +435,17 @@ def page_name(parts, here):
     return f"Chapter {n_}: {title}" if text is None else text if re.match(r"\d+\.\d+ ", text) else f"{text}, Chapter {n_}: {title}"
 
 
+GREEK = dict(zip("alpha beta gamma delta epsilon varepsilon theta kappa lambda mu nu pi rho sigma tau phi varphi chi psi omega Delta Sigma Omega Phi Lambda times cdot leq geq le ge approx pm infty top circ in".split(),
+                 "α β γ δ ε ε θ κ λ μ ν π ρ σ τ φ φ χ ψ ω Δ Σ Ω Φ Λ × · ≤ ≥ ≤ ≥ ≈ ± ∞ ᵀ ° ∈".split()))
+
+
+def readable(tex):
+    """A short formula as a person would type it, a long one as an ellipsis: a snippet of the search has room for neither source."""
+    x = re.sub(r"\\(?:mathbf|mathrm|text|hat|bar|tilde|mathbb|mathcal|boldsymbol|operatorname)\s*\{?(\w+)\}?", r"\1", tex); x = re.sub(r"\\([A-Za-z]+)", lambda m: GREEK.get(m[1], m[0]), x); x = re.sub(r"\\[,;! ]", " ", x)
+    x = re.sub(r"\^\{?([^{}]*)\}?", lambda m: m[1] if m[1] in ("°", "ᵀ") else "^" + m[1], x); x = re.sub(r"[{}]", "", x).strip()
+    return x if len(x) <= 16 and "\\" not in x and "\n" not in x else "…"
+
+
 def search_index(names):
     """The search shows and matches the page's own name, and not the words of the page head."""
     f = SITE / "search.json"
@@ -389,13 +457,18 @@ def search_index(names):
         r_["title"] = names.get(r_["href"].split("#")[0], r_["title"])
         r_["text"] = re.sub(r"^\s*3D Map Reconstruction\s*(Road map|Course map)\s*", "", r_["text"])
         r_["text"] = re.sub(r"\s*Back to top\s*$", "", r_["text"])
-        r_["text"] = re.sub(r"\\\(|\\\)|\\\[|\\\]", "", r_["text"])
+        r_["text"] = re.sub(r"\\\((.*?)\\\)|\\\[(.*?)\\\]", lambda m: readable(m[1] or m[2] or ""), r_["text"], flags=re.S)
+        if r_["section"] and r_["text"].startswith(r_["section"]):          # the heading stands above the snippet already
+            r_["text"] = r_["text"][len(r_["section"]):]
+        r_["text"] = re.sub(r"\n\s*\n+", "\n", r_["text"]).strip()
     f.write_text(json.dumps(rows, indent=1, ensure_ascii=False), encoding="utf-8")
 
 
 def main():
     given = [Path(p) for p in (sys.argv[1:] or os.environ.get("QUARTO_PROJECT_OUTPUT_FILES", "").split("\n")) if p]
     files = [(p if p.is_absolute() else Path.cwd() / p) for p in given] or list(SITE.rglob("*.html"))
+    import numbering                                           # one number for every figure of a chapter, before links are made from them
+    numbering.main(SITE)
     missing, done = [], 0
     for f in files:
         if f.suffix == ".html" and "site_libs" not in f.parts:

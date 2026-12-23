@@ -3,6 +3,7 @@
 import os, sys, warnings
 from pathlib import Path
 
+page = Path(os.environ.get("QUARTO_DOCUMENT_PATH", ".")).resolve() / os.environ.get("QUARTO_DOCUMENT_FILE", "page.qmd")
 root = Path.cwd()
 while not (root / "recon3d").is_dir():
     root = root.parent
@@ -21,3 +22,8 @@ plt.rcParams.update({"figure.dpi": 110, "savefig.dpi": 150, "figure.figsize": (7
                      "font.size": 9})
 import numpy as np
 np.set_printoptions(precision=4, suppress=True, linewidth=110)
+
+# A figure is shown four times over: for the text column and for a phone, in light and in dark (docs/tools/figures.py).
+sys.path.insert(0, str(root / "docs/tools"))
+import figures
+figures.install(page)

@@ -1,22 +1,24 @@
 """Figure 20.1 and the Chapter 20 tables.
 
     python labs/ch20/chart.py RUNS_DIR
+    python labs/ch20/chart.py --figure RECORDS STEM      only the figure, from results/ch20 say, to STEM.webp and its variants
 
-RUNS_DIR holds ch20/obs/full/obs.json and pairs.json. Writes docs/assets/ch20/obs.webp and obs-dark.webp (left: median error over
-the fixed footprint against the number of sweeps for the five conditions; right: the same for the real returns and
-the four methods) and fills the tables of docs/20-error-against-the-number-of-observations/. Colours: the
-course's three validated categorical slots in fixed order, then the secondary and muted inks; every series also has
-its own marker shape.
+RUNS_DIR holds ch20/obs/full/obs.json and pairs.json. Writes docs/assets/ch20/slopes.webp (and -dark, -narrow, -narrow-dark;
+docs/tools/figures.py) and fills the tables of docs/20-error-against-the-number-of-observations/. Left, median error over the
+fixed footprint against the number of sweeps for the five conditions; right, the four methods minus the baseline, because on
+the axis of the left panel four of its five lines fall on each other. One hue per condition, every line named at its end.
 """
 import json, sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
-from labs.ch01.chart import put, themed                                      # noqa: E402
+from labs.ch01.chart import put                                              # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from recon3d.docpages import ChapterDoc  # noqa: E402
+sys.path.insert(0, str(ROOT / "docs/tools"))
+import figures  # noqa: E402
 DOC = ChapterDoc("20-error-against-the-number-of-observations")
 CONDS = dict(static="1 static", walkers="2 walkers", bias="3 range bias", pose="4 pose error", real="5 real returns")
 METHODS = dict(real="baseline (duplicates removed)", every="every return", keyframes="keyframes only", huber="Huber weights",
@@ -24,40 +26,40 @@ METHODS = dict(real="baseline (duplicates removed)", every="every return", keyfr
 LEVELS = (32, 16, 8, 4, 2, 1)
 
 
-def figure(c, dst):
+# hue of a condition, from the four that stay apart for colour-blind readers on both grounds; walkers and static are one line
+HUE = dict(real="#1f6fc9", bias="#d1551a", pose="#6a4ce2", static="#0a8f73")
+METHOD_HUE = dict(huber="#d1551a", every="#6a4ce2", countfilter="#0a8f73", keyframes="#161616")
+
+
+def figure(c):
+    """Left, error against sweeps, named and with its slope at the end of each line. Right, methods minus the baseline."""
     import matplotlib; matplotlib.use("Agg")
     import matplotlib.pyplot as plt
-    for T, out, rc in themed(dst):
-        with plt.rc_context(rc):
-            _figure(plt, T, c, out)
-
-
-def _series(ax, T, c, names, cols):
-    from matplotlib.ticker import FixedLocator, NullFormatter, NullLocator, ScalarFormatter
-    for (n, lab), col, mk in zip(names.items(), cols, "osD^v"):           # marker shape as a second encoding
-        cv = c["curves_footprint"][n]; x = c["sweeps"][n]; y = cv["medians_mm"]
-        pts = [(a, b) for a, b in zip(x, y) if a and b == b]
-        ls = "--" if n == "walkers" else "-"                                # walkers coincide with static: dashed on top
-        ax.plot([p[0] for p in pts], [p[1] for p in pts], ls, marker=mk, color=col, lw=2, ms=4, mec=T["bg"], mew=1,
-                label=f"{lab} (slope {cv['slope']:+.2f})".replace("-", "−"))
-    ax.set_xscale("log"); ax.set_yscale("log"); ax.set_xlabel("sweeps fused")
-    ax.xaxis.set_major_locator(FixedLocator([50, 100, 200, 500, 1000, 2000, 5000])); ax.xaxis.set_minor_locator(NullLocator())
-    ax.yaxis.set_major_locator(FixedLocator([2, 3, 5, 10, 20])); ax.yaxis.set_minor_locator(NullLocator())
-    for a in (ax.xaxis, ax.yaxis):
-        f = ScalarFormatter(); f.set_scientific(False); a.set_major_formatter(f); a.set_minor_formatter(NullFormatter())
-    for sp in ("top", "right"):
-        ax.spines[sp].set_visible(False)
-    ax.grid(color=T["rule"], lw=0.8); ax.set_axisbelow(True)
-
-
-def _figure(plt, T, c, dst):
-    fig, (a, b) = plt.subplots(1, 2, figsize=(12.5, 4.8), dpi=150, sharey=True)
-    _series(a, T, c, CONDS, [T["s1"], T["s2"], T["s3"], T["ink2"], T["muted"]])
-    a.set_ylabel("median |error| over the fixed footprint (mm)"); a.legend(frameon=False, fontsize=8, loc="lower left")
-    a.set_title("Five conditions", fontsize=10, loc="left")
-    _series(b, T, c, METHODS, [T["muted"], T["s1"], T["s2"], T["s3"], T["ink2"]])
-    b.legend(frameon=False, fontsize=8, loc="lower left"); b.set_title("Real returns: simple explanations as methods", fontsize=10, loc="left")
-    fig.tight_layout(); fig.savefig(dst, format="webp", pil_kwargs=dict(quality=85)); plt.close(fig)
+    from matplotlib.ticker import FixedLocator, FuncFormatter, NullFormatter, NullLocator
+    minus = lambda t: t.replace("-", "\u2212")
+    plt.rcParams.update({"font.size": 9, "axes.spines.top": False, "axes.spines.right": False, "axes.grid": True, "grid.color": "#d9d9d6",
+                         "axes.titlelocation": "left", "axes.titlesize": 10})
+    fig, (a, b) = plt.subplots(1, 2, figsize=(9.2, 4.3), gridspec_kw=dict(width_ratios=[1.15, 1]))
+    cv = c["curves_footprint"]
+    if cv["walkers"]["medians_mm"] != cv["static"]["medians_mm"]:
+        raise ValueError("static and walkers no longer coincide: draw both")
+    for n, name, mk in (("real", "real returns", "o"), ("bias", "range bias", "s"), ("pose", "pose error", "D"),
+                        ("static", "static, the same\nwith walkers", "^")):
+        a.plot(c["sweeps"][n], cv[n]["medians_mm"], marker=mk, ms=5, mec="w", mew=.8, lw=2, color=HUE[n], label=minus(f"{name} {cv[n]['slope']:+.2f}"))
+    a.set_xscale("log"); a.set_yscale("log"); a.set_xlabel("sweeps fused"); a.set_ylabel("median error (mm)"); a.set_title("Five conditions, slope at the end")
+    a.xaxis.set_major_locator(FixedLocator([200, 500, 1000, 2000, 5000])); a.yaxis.set_major_locator(FixedLocator([2, 3, 5, 10, 20]))
+    for ax in (a.xaxis, a.yaxis):
+        ax.set_minor_locator(NullLocator()); ax.set_minor_formatter(NullFormatter()); ax.set_major_formatter(FuncFormatter(lambda v, _: f"{v:,.0f}"))
+    base = cv["real"]["medians_mm"]; k = range(len(LEVELS))
+    b.plot(k, [0] * len(LEVELS), color=HUE["real"], lw=2, label="baseline")
+    for n, name, mk in (("huber", "Huber weights", "v"), ("every", "every return", "s"), ("countfilter", "count filter", "^"),
+                        ("keyframes", "keyframes only", "D")):
+        b.plot(k, [m - r for m, r in zip(cv[n]["medians_mm"], base)], marker=mk, ms=5, mec="w", mew=.8, lw=2, color=METHOD_HUE[n], label=name)
+    b.set_xticks(list(k), ["1/32", "1/16", "1/8", "1/4", "1/2", "all"]); b.set_xlabel("share of the sweeps"); b.set_ylabel("median error minus baseline (mm)")
+    b.set_title("Real returns, four methods"); b.set_ylim(-4, 1)
+    b.yaxis.set_major_formatter(FuncFormatter(lambda v, _: minus(f"{v:+.0f}") if v else "0"))
+    figures.label_ends(a); figures.label_ends(b)
+    return fig
 
 
 def curves(c, names):
@@ -92,8 +94,10 @@ def attribution(c):
 
 
 if __name__ == "__main__":
+    if sys.argv[1] == "--figure":
+        print(figures.save(figure(json.loads((Path(sys.argv[2]) / "obs/full/obs.json").read_text())), sys.argv[3])); sys.exit()
     runs = Path(sys.argv[1]); c = json.loads((runs / "ch20/obs/full/obs.json").read_text())
-    dst = ROOT / "docs/assets/ch20"; dst.mkdir(parents=True, exist_ok=True); figure(c, dst / "obs.webp")
+    dst = ROOT / "docs/assets/ch20"; dst.mkdir(parents=True, exist_ok=True); figures.save(figure(c), dst / "slopes")
     doc = DOC.read_text()
     p = json.loads((runs / "ch20/obs/full/pairs.json").read_text())
     for name, body in (("conditions-table", curves(c, CONDS)), ("methods-table", curves(c, METHODS)), ("pairs-table", pairs(p)),
