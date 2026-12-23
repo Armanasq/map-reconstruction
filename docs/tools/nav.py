@@ -229,7 +229,8 @@ def tables(t):
 
             def cell(m):
                 c = at[0] % len(right); at[0] += 1
-                return f'<t{m[1]} class="num"{re.sub(r" (?:class|style)=.[^>]*?[\"]", "", m[2])}>' if right[c] else m[0]
+                kept = re.sub(r' (?:class|style)="[^"]*"', "", m[2])
+                return f'<t{m[1]} class="num"{kept}>' if right[c] else m[0]
             x = re.sub(r"<t([dh])\b([^>]*)>", cell, x)
         return x.replace("<table", '<table data-long="1"', 1) if x.count("<tr") > 13 else x
     return re.sub(r"<table\b(?:(?!<table\b).)*?</table>", fix, t, flags=re.S)

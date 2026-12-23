@@ -3,16 +3,89 @@ title: "41.3 Reporting a negative result"
 subtitle: "Chapter 41 · Reading, reproducing and comparing published results"
 ---
 
-A negative result is worth reporting when it is as well measured as a positive one: the question stated before the run, a detectable effect computed from the data in hand, and a check that the instrument can see an effect of that size. Without these, "no improvement" cannot be told apart from "could not have seen one".
+```{python}
+#| include: false
+exec(open("../_setup.py").read())
+```
 
-This course has several, and they follow one pattern: prediction, measurement, cause test.
+"We found no significant improvement" is said of two situations that have nothing in common. In one the method does not help. In the other the experiment could not have noticed. A reader needs to know which, and the significance test does not tell.
 
-- Mixture and Student-t models of the signed distances (Chapter 21) were predicted to change precision by less than 0.01. They lowered it by 0.011 to 0.10 on 713 million distances, where differences of 0.0006 were detectable.
-- De-skewing was the suspected cause of the LiDAR odometry's jumps (Chapter 28). A control de-skewed with the reference itself jumped too, 16.4 m: the cause is elsewhere, and the chapter says that it is still open.
-- Refining a trajectory against its own map (Chapter 31) was predicted to halve injected pose errors. It made them worse, 3.0 → 4.7 cm, while the map got thinner. Started at the true poses, it moved them 4.4 cm away: the cost it minimises is not minimal at the truth. A scene whose truth is exact later showed why. The cost had no robust loss, and the sensor was assumed to move at a constant rate during a sweep. With both corrected the poses are recovered in that scene (Section 31.5).
-- The occlusion test of Chapter 37 was predicted to make the views of a point agree better. They agree worse, in the smoke run and in the full one. Against the survey's colours the smoke run showed no benefit beyond noise (−0.10 ± 0.19 at the median), and the full run a clear one (−0.96 ± 0.18).
+Start Python in the repository root, in the environment from [Setup](../setup/index.qmd), with these three lines. Every cell below assumes them.
 
-Two habits make such results usable by others:
+```python
+import numpy as np
+import matplotlib.pyplot as plt
+from pathlib import Path
+```
 
-1. State the scope. Chapter 31's result holds for point-to-plane registration against a map of 10 s blocks, three rounds, on one walk, without a robust loss. It does not show that map-based refinement cannot work: with its two faults corrected, the same method recovers the poses where the truth is exact.
-2. Keep the failed check. A criterion edited after the run turns a negative result into a positive one that no-one can trust: freedom in the analysis after the data are seen raises the rate of false positives far above its nominal level [@simmons2011false]. Every failed check of this course is reported as written, with the test that found its cause or the statement that none did.
+## Three readings of an interval {#ch41-readings}
+
+What does tell is the interval of the difference, laid beside the smallest difference anybody would care about. Call that $\delta$. It comes from the use of the result, and it has to be on paper before the run. Then the interval has these possibilities:
+
+- it lies entirely inside $\pm\delta$. Whatever the effect is, it is too small to matter. This is a negative result, and a strong one
+- it lies entirely outside. There is an effect that matters, for better or worse
+- it contains both zero and $\delta$. The experiment cannot say. This is no result about the method at all
+- it excludes zero but straddles $\delta$. There is an effect, and whether it is large enough to matter is open
+
+```{python}
+def reading(difference, se, smallest):
+    low, high = difference - 1.96 * se, difference + 1.96 * se
+    if -smallest < low and high < smallest:
+        return "too small to matter"
+    if low >= smallest or high <= -smallest:
+        return "an effect that matters"
+    if low <= 0 <= high:
+        return "cannot say"
+    return "an effect; its importance is open"
+
+# (difference, standard error, smallest difference of interest)
+cases = {
+    "fast pose errors removed (42)": (0.0044, 0.0022, 0.02),
+    "mixture against average (21)": (-0.0178, 0.0011, 0.01),
+    "Student-t against average (21)": (-0.0109, 0.0006, 0.01),
+    "two walks, points of change (38)": (-0.001, 0.72, 1.0),
+}
+for name, case in cases.items():
+    print(f"{name:34s} {reading(*case)}")
+```
+
+```{python}
+#| label: fig-ch41-readings
+#| fig-cap: "Four differences measured in this course with their 95 % intervals, each in units of the smallest difference that was declared to matter before its run. Shaded: too small to matter."
+#| fig-alt: "Four horizontal intervals over a shaded band from minus one to one. The interval for fast pose errors is short and inside the band. The mixture's is short and outside at about minus 1.8. The Student-t's is very short and crosses the edge at minus one. The one for the two walks is wide, centred on zero and reaches beyond both edges."
+fig, ax = plt.subplots(figsize=(8, 2.6))
+ax.axvspan(-1, 1, color="#8a8780", alpha=0.25)
+ax.axvline(0, color="#8a8780", lw=1)
+for row, (name, (d, se, smallest)) in enumerate(cases.items()):
+    ax.errorbar(d / smallest, -row, xerr=1.96 * se / smallest, fmt="o", capsize=4)
+ax.set_ylim(-len(cases) + 0.5, 0.5)
+ax.set_yticks(-np.arange(len(cases)), list(cases))
+ax.set_xlabel("difference / smallest difference that matters")
+plt.tight_layout()
+plt.show()
+```
+
+The first and the last case both have a point estimate near zero, and a table of significance stars might treat them alike. The first closes a line of work: a refinement that reaches only 10 s is not worth its hours for this measure ([Chapter 42](../42-open-problems-and-how-to-extend-this-work/01-from-a-number-to-a-question.qmd) derives it). The last closes nothing. Its interval reaches 1.4 percentage points to both sides, and a rule written before the run said that one point would matter.
+
+The two models of Chapter 21 show the other trap. The lab had predicted that robust models would change precision by less than 0.01, because a robust loss had left it unchanged in Chapter 20. The mixture lowers it by more than that, with certainty. The Student-t lowers it with certainty too, and its interval, from −0.0121 to −0.0097, lies across the limit. "Significant" would be true of both and would not separate them.
+
+A small standard error does not cure a missing $\delta$. Chapter 37's occlusion test changes the median colour residual by −0.96 ± 0.18 on the whole walk. That is an effect beyond doubt, and since nobody wrote down beforehand how many grey levels matter, the chapter cannot say whether it is a useful one.
+
+## What a negative result has to carry {#ch41-carry}
+
+Take the refinement of Chapter 31, which was built to recover pose errors and made them worse, 3.0 to 4.7 cm. Reported as "refinement did not work", it would have been useless and also wrong. These pieces made it usable:
+
+- the question and the criterion as they stood before the run: at least halve the injected error
+- a check that the instrument can see success. The errors were injected, so the truth was known, and rotation did halve in the same run
+- the test of the cause. Started at the true poses the method moved them 4.4 cm away, so the fault was not the search but what was being minimised
+- the scope: point-to-plane distances without a robust loss, sweeps straightened with a constant velocity, three rounds, one walk
+
+The last item paid off. A scene with exact truth later showed that two of the conditions in that list were the causes. With a robust loss, and with the gyroscope for the motion inside a sweep, the same refinement recovers the poses there (Section 31.5). A report that had said "map-based refinement does not work" would have hidden the way out.
+
+The failed check stayed failed. Its criterion was not adjusted to what the method can do. Freedom to adjust such things after seeing the data raises the rate of false positives dramatically above its nominal level, as @simmons2011false [abstract] show with simulations.
+
+::: {.callout-tip appearance="simple"}
+## Before you write "no difference"
+
+Compute the interval. If you have no $\delta$ from before the run, say so, print the interval, and leave the reading to the reader. Do not choose a $\delta$ that fits.
+:::

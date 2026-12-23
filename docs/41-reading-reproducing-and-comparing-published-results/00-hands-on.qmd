@@ -8,16 +8,7 @@ subtitle: "Chapter 41 · Reading, reproducing and comparing published results"
 exec(open("../_setup.py").read())
 ```
 
-This page takes the dataset's VILENS-SLAM trajectory [@wisth2023vilens; @tao2025oxford], for which a published number exists, and scores it the ways papers do. You write the alignment, with and without scale, and each of the seven scoring variants as a small function; the alignment is first checked on a case whose answer is known by hand, and every variant against the lab's `labs/ch41/protocol.py`. Then your functions score five trajectories and reproduce the lab's table. Every output was printed by the cell above it on the course machine.
-
-```{mermaid}
-flowchart LR
-  E["estimate"] --> A["associate<br/>interpolate / nearest"]
-  R["reference"] --> A
-  A --> L["align<br/>SE(3) / Sim(3) / first pose"]
-  L --> S["statistic<br/>RMSE / median"]
-  S --> N["one number"]
-```
+Section 41.1 split the absolute trajectory error into parts that can be exchanged. Here you test the parts, exchange them one at a time on a number that is in print, and see which exchanges change the winner among five trajectories. You also build one variant that contains a mistake, to learn why this score cannot show it.
 
 Start Python in the repository root, in the environment from [Setup](../setup/index.qmd), with these three lines. Every cell below assumes them.
 
@@ -27,262 +18,205 @@ import matplotlib.pyplot as plt
 from pathlib import Path
 ```
 
+::: {.callout-tip appearance="simple"}
 ## Predict before you run
 
-- VILENS-SLAM gives a pose about once a second on this walk, the reference twenty times a second. Which variant would you expect to change most if the reference were not interpolated?
+- VILENS-SLAM has an error of 0.16 m on this walk. What will it be if the first pose alone is placed on the reference, instead of fitting all of them?
 - Loop closure removes large errors and leaves small ones. Which statistic shows its benefit, and which hides it?
+- Five trajectories are ranked by their RMS error. How many of six other ways to score them will change the order?
+:::
 
-## Step 1. Write the alignment, and check it by hand {#ch41-step-p2}
+## Step 1. A case with a known answer {#ch41-step-p2}
 
-Every variant but one fits the estimate to the reference before measuring. Given paired positions $\mathbf a_i$ (reference) and $\mathbf b_i$ (estimate), the fit minimises $\sum_i \lVert \mathbf a_i - (sR\,\mathbf b_i + \mathbf t)\rVert^2$. You wrote the rigid case, $s = 1$, on the [Chapter 10 page](../10-the-oxford-spires-dataset/00-hands-on.qmd#ch10-step-align). @umeyama1991least [eqs. 40-43] also gives the best scale: with the cross-covariance $\Sigma = \frac1n\sum_i (\mathbf a_i - \bar{\mathbf a})(\mathbf b_i - \bar{\mathbf b})^\top = U S V^\top$ and $D = \operatorname{diag}(1, 1, \operatorname{sign}\det UV^\top)$,
+Take the reference itself, scale it by 1.01 about its centroid $\bar{\mathbf g}$, turn it by 30° and shift it. The rigid fit can undo the turn and the shift, and it has to leave the scale. Every point then stays displaced by 1 % of its distance from the centroid, which gives
 
-$$R = U D V^\top, \qquad s = \frac{\operatorname{tr}(SD)}{\frac1n\sum_i \lVert\mathbf b_i - \bar{\mathbf b}\rVert^2}, \qquad \mathbf t = \bar{\mathbf a} - sR\,\bar{\mathbf b}.$$
+$$\text{ATE} = 0.01\,\sqrt{\tfrac1n\textstyle\sum_i \lVert \mathbf g_i - \bar{\mathbf g}\rVert^2}.$$
+
+With a free scale nothing may be left.
 
 ```{python}
-from recon3d import spires as SP
 from scipy.spatial.transform import Rotation
+from recon3d import spires as SP
+from recon3d.metrics import (
+    ate, first_pose, fitted, interpolated, nearest, rms
+)  # Section 41.1
+from recon3d.register import kabsch  # Section 27.1
 
-def align(a, b, scale=False):
-    ma, mb = a.mean(0), b.mean(0)
-    A, B = a - ma, b - mb
-    U, Sv, Vt = np.linalg.svd(A.T @ B / len(a))  # <1>
-    D = np.diag([1, 1, np.sign(np.linalg.det(U @ Vt))])  # <2>
-    R = U @ D @ Vt
-    s = np.trace(np.diag(Sv) @ D) / (B**2).sum(1).mean() if scale else 1.0  # <3>
-    return s, R, ma - s * R @ mb
+def fitted_scale(G, T):
+    return fitted(G, T, scale=True)
 
-def rmse(e):
-    return float(np.sqrt((e**2).sum(1).mean()))
+reference = SP.tum(SP.seq_dir("kb04") / "processed/trajectory/gt-tum.txt")
+ref_t, ref_T = reference
+centre = ref_T[:, :3, 3].mean(0)
+
+copy = ref_T.copy()
+copy[:, :3, 3] = centre + 1.01 * (ref_T[:, :3, 3] - centre)
+move = np.eye(4)
+move[:3, :3] = Rotation.from_euler("z", 30, degrees=True).as_matrix()
+move[:3, 3] = [5.0, -3.0, 1.0]
+copy = move @ copy
+
+by_hand = 0.01 * np.sqrt(((ref_T[:, :3, 3] - centre) ** 2).sum(1).mean())
+print(f"rigid fit  {ate(reference, (ref_t, copy))[0]:.6f} m, by hand {by_hand:.6f} m")
+print(f"free scale {ate(reference, (ref_t, copy), align=fitted_scale)[0]:.1e} m")
 ```
-1. `A.T @ B / n` is $\Sigma$: rows are points, so the product sums the outer products of all pairs
-2. Without $D$ a nearly flat set of positions, like a walk on level ground, can give a reflection
-3. The denominator is the spread of the estimate, not of the reference: the scale multiplies $\mathbf b$
 
-The known answer is the lab's check P2. Take the reference itself, scale it by 1.01 about its centroid, turn it 30° about $z$ and shift it by (5, −3, 1) m. The similarity fit must undo all of it, to rounding. The rigid fit can undo the turn and the shift but not the scale; its best is to leave every point displaced by 1 % of its distance from the centroid, so its RMSE is exactly 0.01 times the RMS distance of the reference's positions from their centroid.
+The rigid fit leaves what the formula says to the last printed digit, and the free scale leaves rounding error. Had the scale been divided by the spread of the wrong trajectory, an easy slip in `fitted`, this test would have caught it: the ratio of the two spreads is 1.02.
+
+## Step 2. Seven protocols {#ch41-step-variants}
+
+Protocol A is the course's own. Each other one changes a single part. Two need a function that Section 41.1 did not write.
 
 ```{python}
-ref = SP.tum(SP.seq_dir("kb04") / "processed/trajectory/gt-tum.txt")
-g = ref[1][:, :3, 3]
-c = g.mean(0)
-x = (
-    (1.01 * (g - c)) @ Rotation.from_euler("z", 30, degrees=True).as_matrix().T
-    + c
-    + [5.0, -3.0, 1.0]
-)
-s, R, t = align(g, x, scale=True)
-s1, R1, t1 = align(g, x)
-expect = 0.01 * np.sqrt(((g - c) ** 2).sum(1).mean())
-print(
-    f"Sim(3): scale {s:.9f} (1/1.01 = {1 / 1.01:.9f}), residual"
-    f" {rmse(g - (s * x @ R.T + t)):.1e} m"
-)
-print(
-    f"SE(3):  residual {rmse(g - (x @ R1.T + t1)):.6f} m, hand calculation"
-    f" {expect:.6f} m"
-)
-```
+def at_reference_times(reference, estimate):
+    """Pairs at the reference's times, with the estimate interpolated."""
+    t, G = reference
+    T = SP.interp(*estimate, t, max_gap=1.0)  # <1>
+    known = np.isfinite(T[:, 0, 0])
+    return t[known], G[known], T[known]
 
-The lab's check P2 computes the same three numbers with its own code:
+def lidar_wrong_side(reference, estimate):
+    """The LiDAR's path instead of the base's, with a mistake in the estimate."""
+    t, G, T = interpolated(reference, estimate)
+    return t, G @ SP.T_BASE_LIDAR, SP.T_BASE_LIDAR @ T  # <2>
+
+protocols = {
+    "A interpolated, rigid, RMS": {},
+    "B free scale": dict(align=fitted_scale),
+    "C nearest within 10 ms": dict(pair=nearest),
+    "D at the reference's times": dict(pair=at_reference_times),
+    "E first pose": dict(align=first_pose),
+    "F median": dict(statistic=np.median),
+    "G LiDAR, wrong side": dict(pair=lidar_wrong_side),
+}
+```
+1. VILENS-SLAM has a pose about once a second, so gaps of up to one second are bridged. That gives each of the reference's 20 poses a second a partner
+2. A pose of the LiDAR in the world is $T_{wb}T_{b\ell}$. The reference has the factors in this order, the estimate in the other
 
 ```{python}
-from labs.ch41 import protocol as PR
-
-p2 = PR.check_p2(ref)
-print(
-    f"lab: Sim(3) {p2['B_m']:.1e} m, SE(3) {p2['A_m']:.6f} m against"
-    f" {p2['A_expected_m']:.6f} m; PASS {p2['PASS']}"
-)
+vilens = SP.tum(SP.seq_dir("kb04") / "processed/trajectory/vilens-slam-tum.txt")
+print("VILENS-SLAM on Keble College 04, in the paper: 0.16 m")
+for name, choice in protocols.items():
+    value, e, _ = ate(reference, vilens, **choice)
+    print(f"{name:28s} {value:6.3f} m   {len(e):6d} pairs")
 ```
 
-## Step 2. Write the seven variants {#ch41-step-variants}
+A gives 0.155 m, the paper's 0.16 m to its two printed digits. On this walk the pairing hardly matters, because the estimate's time stamps coincide with the reference's. On Blenheim Palace 05 it moved the same system by 10 cm. How much a choice matters is a property of the choice and the data together, so it cannot be looked up once and for all.
 
-Each published way of scoring a trajectory is a choice at one of three places: how estimate and reference poses are paired in time, how the estimate is aligned, and which statistic summarises the errors. The course's own score is A: the reference interpolated at the estimate's times (the pose interpolation of the [Chapter 14 page](../14-motion-distortion-and-de-skewing/00-hands-on.qmd#ch14-step-interp)), a rigid fit, the RMSE. Each other variant changes one thing.
+E is fourteen times A. And G contains an error in a frame, yet scores 0.154 m. The next two steps look at these.
 
-```{python}
-# reference at the estimate's times; keep times it covers
-def paired(ref, te, Te):
-    G = SP.interp(ref[0], ref[1], te)
-    ok = np.isfinite(G[:, 0, 0])
-    return G, ok
+## Step 3. What one pose can do {#ch41-step-time}
 
-def score_A(ref, te, Te):  # interpolate, SE(3), RMSE
-    G, ok = paired(ref, te, Te)
-    g, x = G[ok, :3, 3], Te[ok, :3, 3]
-    _, R, t = align(g, x)
-    return rmse(g - (x @ R.T + t)), int(ok.sum())
-
-# Sim(3): scale free, as for monocular methods
-def score_B(ref, te, Te):
-    G, ok = paired(ref, te, Te)
-    g, x = G[ok, :3, 3], Te[ok, :3, 3]
-    s, R, t = align(g, x, scale=True)
-    return rmse(g - (s * x @ R.T + t)), int(ok.sum())
-
-# nearest reference time stamp within 10 ms, no interpolation
-def score_C(ref, te, Te, tol=0.01):
-    j = np.clip(np.searchsorted(ref[0], te), 1, len(ref[0]) - 1)
-    j = np.where(np.abs(ref[0][j - 1] - te) < np.abs(ref[0][j] - te), j - 1, j)  # <1>
-    m = np.abs(ref[0][j] - te) <= tol
-    g, x = ref[1][j[m], :3, 3], Te[m, :3, 3]
-    _, R, t = align(g, x)
-    return rmse(g - (x @ R.T + t)), int(m.sum())
-
-# the estimate interpolated at the reference's times
-def score_D(ref, te, Te):
-    X = SP.interp(te, Te, ref[0], max_gap=1.0)
-    k = np.isfinite(X[:, 0, 0])  # <2>
-    g, x = ref[1][k, :3, 3], X[k, :3, 3]
-    _, R, t = align(g, x)
-    return rmse(g - (x @ R.T + t)), int(k.sum())
-
-# no fit: the first common pose placed on the reference's
-def score_E(ref, te, Te):
-    G, ok = paired(ref, te, Te)
-    i0 = int(np.nonzero(ok)[0][0])
-    A0 = G[i0] @ np.linalg.inv(Te[i0])  # <3>
-    y = np.einsum("ij,njk->nik", A0, Te[ok])[:, :3, 3]
-    return rmse(G[ok, :3, 3] - y), int(ok.sum())
-
-# as A, median of the error lengths instead of RMSE
-def score_F(ref, te, Te):
-    G, ok = paired(ref, te, Te)
-    g, x = G[ok, :3, 3], Te[ok, :3, 3]
-    _, R, t = align(g, x)
-    return float(np.median(np.linalg.norm(g - (x @ R.T + t), axis=1))), int(ok.sum())
-
-# as A, in the LiDAR frame, with the estimate's transform on the wrong side
-def score_G(ref, te, Te):
-    G, ok = paired(ref, te, Te)
-    GL = G[ok] @ SP.T_BASE_LIDAR
-    XL = SP.T_BASE_LIDAR @ Te[ok]  # <4>
-    _, R, t = align(GL[:, :3, 3], XL[:, :3, 3])
-    return rmse(GL[:, :3, 3] - (XL[:, :3, 3] @ R.T + t)), int(ok.sum())
-
-VARIANTS = dict(
-    A=score_A, B=score_B, C=score_C, D=score_D, E=score_E, F=score_F, G=score_G
-)
-```
-1. `searchsorted` gives the first reference time after each estimate time; this picks whichever of it and the one before is nearer
-2. The estimate gives a pose about once a second, so interpolating it across gaps of up to 1 s is allowed; the reference's 20 Hz poses then each get a partner
-3. $A_0$ maps the estimate's first pose onto the reference's: one rigid transform from a single pose, applied to all
-4. The LiDAR pose in the world is $T_{wb}T_{b\ell}$; `T_BASE_LIDAR @ Te` multiplies on the left instead, a frame-convention mistake on purpose
-
-## Step 3. Reproduce the published number, then score seven ways {#ch41-step-p1}
-
-@tao2025oxford [Table 3] give 0.16 m for VILENS-SLAM on this sequence.
-
-```{python}
-te, Te = SP.tum(SP.seq_dir("kb04") / "processed/trajectory/vilens-slam-tum.txt")
-print(
-    f"VILENS-SLAM: {len(te)} poses at {1 / np.median(np.diff(te)):.1f} Hz; reference:"
-    f" {len(ref[0])} poses at {1 / np.median(np.diff(ref[0])):.1f} Hz"
-)
-lab = PR.variants(ref, te, Te)
-names = dict(
-    A="reference interpolated, SE(3), RMSE",
-    B="Sim(3) alignment",
-    C="nearest timestamp within 0.01 s",
-    D="estimate interpolated at reference times",
-    E="first pose only, no fit",
-    F="median instead of RMSE",
-    G="LiDAR frame instead of base",
-)
-for k, n in names.items():
-    v, npos = VARIANTS[k](ref, te, Te)
-    print(
-        f"{k}  {n:42s} {v:6.3f} m  ({npos} poses)   lab: {lab[k]['ate_m']:.3f} m,"
-        f" |difference| {abs(v - lab[k]['ate_m']):.1e}"
-    )
-```
-
-Variant A gives 0.155 m, the published 0.16 m to the two digits the paper prints. Five of the other six choices stay within 1.4 cm of it. One does not: placing the first pose instead of fitting all of them gives 2.227 m, fourteen times more. The median, 0.142 m, is lower than the RMSE because a few large errors weigh more in a mean of squares.
-
-## Step 4. Where the errors are {#ch41-step-time}
+Section 41.1 predicts the pattern of E. A first pose with a heading error of $\varepsilon$ displaces a position at distance $d$ from the start by about $\varepsilon d$, and nothing accumulates: when the walker comes home, the error goes home too. Fit the one number $\varepsilon$ and compare.
 
 ```{python}
 #| label: fig-ch41-hands-time
-#| fig-cap: "Position error of VILENS-SLAM along the walk after least-squares alignment (A) and after placing the first pose only (E)."
-G, ok = paired(ref, te, Te)
-g, x = G[ok, :3, 3], Te[ok, :3, 3]
-_, R, t = align(g, x)
-eA = np.linalg.norm(g - (x @ R.T + t), axis=1)
-i0 = int(np.nonzero(ok)[0][0])
-A0 = G[i0] @ np.linalg.inv(Te[i0])
-eE = np.linalg.norm(g - np.einsum("ij,njk->nik", A0, Te[ok])[:, :3, 3], axis=1)
-plt.plot(te[ok] - te[ok][0], eA, lw=1.2, label="A: least squares")
-plt.plot(te[ok] - te[ok][0], eE, lw=1.2, label="E: first pose")
-plt.yscale("log")
-plt.xlabel("s")
+#| fig-cap: "Position error of VILENS-SLAM after placing its first pose only, the distance from the first pose times one fitted angle, and the error after the fit to all poses."
+#| fig-alt: "Two curves rise together to about four metres and fall back towards zero four times. A third curve stays close to zero throughout."
+_, e_first, t = ate(reference, vilens, align=first_pose)
+_, e_fit, _ = ate(reference, vilens)
+_, G, _ = interpolated(reference, vilens)
+d = np.linalg.norm(G[:, :3, 3] - G[0, :3, 3], axis=1)
+angle = (d * e_first).sum() / (d**2).sum()  # <1>
+plt.figure(figsize=(8, 3.4))
+plt.plot(t - t[0], e_first, label="first pose only")
+plt.plot(t - t[0], angle * d, "--", label="angle × distance from the start")
+plt.plot(t - t[0], e_fit, label="fit to all poses")
+plt.xlabel("time since the first pose (s)")
 plt.ylabel("position error (m)")
-plt.legend(fontsize=8)
+plt.ylim(0, 5.6)
+plt.legend(ncol=3, fontsize=8, loc="upper center")
 plt.show()
-print(
-    f"E: error {eE[0]:.3f} m at the first pose, {eE[-1]:.2f} m at the last; A: median"
-    f" {np.median(eA):.3f} m, largest {eA.max():.3f} m"
-)
+print(f"fitted angle {np.degrees(angle):.2f} deg;"
+      f" it leaves {rms(e_first - angle * d):.2f} m RMS of {rms(e_first):.2f} m")
+_, G, T = interpolated(reference, vilens)
+best = kabsch(T[:, :3, 3], G[:, :3, 3])  # the fit to all poses, as a matrix
+one = G[0] @ np.linalg.inv(T[0])  # the placement by the first pose
+apart = Rotation.from_matrix((one @ np.linalg.inv(best))[:3, :3]).magnitude()
+print(f"rotation between the two placements: {np.degrees(apart):.2f} deg")
+```
+1. Least squares for a line through the origin
+
+One angle explains most of a curve that looked complicated. The angle fitted to it is 2.65°, and the rotation by which the two placements differ, computed without the curve, is 3.17°. They need not be equal, because a tilt about a horizontal axis moves the path less than a turn about the vertical. The first pose of this trajectory is wrong by about three degrees, and E charges that single pose to all 724. It says nothing about the quality of the others. A user who starts the system and drives off by its first heading would still care.
+
+## Step 4. A mistake this score cannot see {#ch41-step-blind}
+
+In G the reference describes the path of the LiDAR and the estimate something else: $T_{b\ell}T_{wb}$ is the path of the *base*, seen from a world that has been turned and shifted. The alignment removes any turn and shift of the world. So G compares the path of the base with the path of the LiDAR, two paths a constant 12.4 cm apart in the device.
+
+```{python}
+offset = SP.T_BASE_LIDAR[:3, 3]
+print("LiDAR in the base frame:", offset, "m")
+G_lidar = (ref_T @ SP.T_BASE_LIDAR)[:, :3, 3]
+apart = G_lidar - ref_T[:, :3, 3]
+left = np.linalg.norm(apart - apart.mean(0), axis=1)
+print(f"the two paths lie {np.linalg.norm(apart, axis=1).mean():.3f} m apart;"
+      f" after removing the mean, {rms(left):.4f} m")
 ```
 
-After least squares the error stays between about 2 cm and 33 cm along the whole walk. Placed on its first pose, the trajectory starts exact, rises to about 4 m four times, and falls back between the rises, ending 0.16 m off. Before reading on, think about which kind of error at the first pose would produce that pattern on a walk that loops around a quadrangle; Exercise 3 tests one answer.
+The two paths are 12.4 cm apart, but almost always in the same direction, straight up, because a walker keeps the backpack upright. The alignment removes the constant part and leaves 1.5 cm. Such a mistake would show on a robot that rolls and pitches. On this walk ATE cannot tell whose path it is scoring, and neither can a reader. It has to be said.
 
 ## Step 5. Your turn: five trajectories {#ch41-step-table}
 
-The course produced four more trajectories of this walk: KISS-ICP [@vizzo2023kiss] and the constant-velocity odometry of Chapter 28, the LiDAR-inertial odometry of Chapter 29, and the same after loop closure in Chapter 30. Score all five with your seven variants and rank them under each. Predict first: will the ranking under A survive every variant?
+The course made four more trajectories of this walk: KISS-ICP [@vizzo2023kiss] and the constant-velocity odometry of Chapter 28, the LiDAR-inertial odometry of Chapter 29, and the same after Chapter 30's loop closure. Score all five under the seven protocols, and rank them under each.
 
 ```python
-TRAJ = {
-    "VILENS-SLAM": SP.seq_dir("kb04") / "processed/trajectory/vilens-slam-tum.txt",
-    "KISS-ICP": "results/ch28/full/kiss-tum.txt",
-    "cv odometry": "results/ch28/full/cv-tum.txt",
-    "LiDAR-inertial": "results/ch29/full/lio-tum.txt",
-    "LiDAR-inertial + loops": "results/ch30/full/lio/gnc-tum.txt",
+trajectories = {
+    "VILENS-SLAM": vilens,
+    "KISS-ICP": SP.tum("results/ch28/full/kiss-tum.txt"),
+    "cv odometry": SP.tum("results/ch28/full/cv-tum.txt"),
+    "LiDAR-inertial": SP.tum("results/ch29/full/lio-tum.txt"),
+    "with loop closure": SP.tum("results/ch30/full/lio/gnc-tum.txt"),
 }
-table = {}
-for name, f in TRAJ.items():
-    te_, Te_ = SP.tum(f)
-    # gap 1: {variant: score} for the seven variants
-    table[name] = ...
-# gap 2: for each variant, the names sorted by score
-rank = ...
+table = ...    # table[trajectory][protocol] = score
+ranking = ...  # ranking[protocol] = names, best first
 ```
 
 ::: {.callout-note collapse="true"}
 ## Solution and its output
 
 ```{python}
-import json
-
-TRAJ = {
-    "VILENS-SLAM": SP.seq_dir("kb04") / "processed/trajectory/vilens-slam-tum.txt",
-    "KISS-ICP": "results/ch28/full/kiss-tum.txt",
-    "cv odometry": "results/ch28/full/cv-tum.txt",
-    "LiDAR-inertial": "results/ch29/full/lio-tum.txt",
-    "LiDAR-inertial + loops": "results/ch30/full/lio/gnc-tum.txt",
+trajectories = {
+    "VILENS-SLAM": vilens,
+    "KISS-ICP": SP.tum("results/ch28/full/kiss-tum.txt"),
+    "cv odometry": SP.tum("results/ch28/full/cv-tum.txt"),
+    "LiDAR-inertial": SP.tum("results/ch29/full/lio-tum.txt"),
+    "with loop closure": SP.tum("results/ch30/full/lio/gnc-tum.txt"),
 }
-table = {}
-for name, f in TRAJ.items():
-    te_, Te_ = SP.tum(f)
-    table[name] = {k: fn(ref, te_, Te_)[0] for k, fn in VARIANTS.items()}
-rank = {k: sorted(table, key=lambda n: table[n][k]) for k in VARIANTS}
-print(f"{'trajectory':24s}" + "".join(f"{k:>8s}" for k in VARIANTS))
-for name, v_ in table.items():
-    print(f"{name:24s}" + "".join(f"{v_[k]:8.3f}" for k in VARIANTS))
-r = json.loads(Path("results/ch41/protocol.json").read_text())
-diff = max(
-    abs(table[n][k] - r["trajectories"][n][k]["ate_m"]) for n in table for k in VARIANTS
-)
-print(
-    f"largest difference from the lab's recorded table: {diff:.1e} m; rankings equal:"
-    f" {rank == r['rankings']}"
-)
-for k in "AEF":
-    print(k, "ranking:", " < ".join(rank[k]))
+table = {
+    name: {p[0]: ate(reference, x, **choice)[0] for p, choice in protocols.items()}
+    for name, x in trajectories.items()
+}
+print(" " * 18 + "".join(f"{p:>8s}" for p in "ABCDEFG"))
+for name, row in table.items():
+    print(f"{name:18s}" + "".join(f"{v:8.3f}" for v in row.values()))
+ranking = {p: sorted(table, key=lambda name: table[name][p]) for p in "ABCDEFG"}
+for p in "ABCDEFG":
+    changed = "" if ranking[p] == ranking["A"] else "   changed"
+    print(p, " < ".join(ranking[p]) + changed)
 ```
 
-Your table equals the lab's record. The order of the five trajectories is the same under every variant but two. Placing the first pose (E) puts the LiDAR-inertial trajectory ahead of VILENS-SLAM, and the median (F) puts it ahead of itself after loop closure: the two have the same median, 0.112 m, and loop closure only removed the large errors. A paper that reports one of these numbers without the protocol leaves its reader unable to tell which ranking it is.
+Two of the six exchanges change the order. With the first pose only, the LiDAR-inertial trajectory overtakes VILENS-SLAM. With the median it even overtakes its own version after loop closure, by less than the third decimal, although loop closure cut the RMS error to a third. The typical pose was never the problem. Loop closure repaired the bad stretches, and the median does not look at those.
 
+The prediction written before the lab's first run was that no statistic would change the ranking. It failed on that pair. A second one, that E would more than double every LiDAR-only error, failed for the constant-velocity odometry, whose error is large everywhere already.
 :::
 
-## Run the full lab {#ch41-step-full}
+## Step 6. Outside code {#ch41-step-lab}
+
+The course's lab `labs/ch41/protocol.py` computed the same table before this page existed, with its own functions. Its record is the second opinion.
+
+```{python}
+import json
+
+record = json.loads(Path("results/ch41/protocol.json").read_text())["trajectories"]
+theirs = {"with loop closure": "LiDAR-inertial + loops"}
+gap = max(
+    abs(table[n][p] - record[theirs.get(n, n)][p]["ate_m"])
+    for n in table for p in "ABCDEFG"
+)
+print(f"largest difference over {len(table) * 7} scores: {gap:.1e} m")
+```
+
+Agreement with the lab says the arithmetic is the same. What says that the arithmetic is right is Step 1, and that it is the paper's is Section 41.1.
 
 ```bash
 python -W error -m labs.ch41.protocol runs/ch41

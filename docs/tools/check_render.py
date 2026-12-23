@@ -176,6 +176,8 @@ if __name__ == "__main__":
     base = f"http://localhost:{srv.server_port}"                  # Quarto's scripts treat 127.0.0.1 as another site
     pages = sorted(str(f.relative_to(site)) for f in site.rglob("*.html") if "site_libs" not in f.parts and o.only in str(f.relative_to(site)))
     pages = [p for p in pages if 'http-equiv="refresh"' not in (site / p).read_text(errors="replace")[:3000] and "window.location.replace" not in (site / p).read_text(errors="replace")[:3000]]
+    if not pages:
+        sys.exit(f"no page matches {o.only!r}")
     k, n = map(int, o.shard.split("/")); pages = pages[k - 1::n]
     axe = Path(o.axe).read_text() if o.axe else None
     with ProcessPoolExecutor(o.workers) as ex:

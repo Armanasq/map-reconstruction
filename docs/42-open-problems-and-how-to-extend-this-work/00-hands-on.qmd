@@ -8,16 +8,7 @@ subtitle: "Chapter 42 · Open problems and how to extend this work"
 exec(open("../_setup.py").read())
 ```
 
-The labs of this course wrote their checks before their scored runs, with a few exceptions that the chapters name, and kept their results as JSON records in `results/`. This page reads all of them at once. You write the reader yourself, count what passed and what failed, and then test the count against a list of failures written by hand from the chapters' state pages. Every output below was printed by the cell above it on the course machine.
-
-```{mermaid}
-flowchart LR
-  R["results/chNN/**/*.json"] --> W["walk each record<br/>find {name: {PASS: ...}}"]
-  W --> T["table: chapter x<br/>smoke / full / diagnostic"]
-  H["failures listed by hand<br/>from the state pages"] --> K{"every listed<br/>failure found?"}
-  T --> K
-  T --> F["failures in full runs<br/>missing from the list"]
-```
+A list of open questions should come from evidence and not from memory. The labs of this course stored their checks as JSON records in `results/`, so the evidence can be read by a program: which checks passed, which failed, and which failures nobody listed. You write that program here. It is short, and two versions of it are wrong in ways that print nothing unusual.
 
 Start Python in the repository root, in the environment from [Setup](../setup/index.qmd), with these three lines. Every cell below assumes them.
 
@@ -29,8 +20,6 @@ from pathlib import Path
 
 ## Step 1. What a check looks like in a record {#ch42-step-look}
 
-Plumbing first: list the records and look inside one.
-
 ```{python}
 import json, re
 
@@ -39,28 +28,29 @@ files = [
     for f in sorted(Path("results").glob("ch*/**/*.json"))
     if not f.name.startswith("run") and not f.name.endswith("run.json")
 ]
+records = {f: json.loads(f.read_text()) for f in files}
 print(f"{len(files)} records in {len({f.parts[1] for f in files})} chapter folders")
-r = json.loads(Path("results/ch38/full/change.json").read_text())
+r = records[Path("results/ch38/full/change.json")]
 print("Chapter 38, check K2:", r["K2"])
 print("Chapter 38, check K3 sits deeper:", list(r["38.1"]["K3"].items())[-1])
 ```
 
-A check is a dictionary that holds a boolean `PASS`, stored under a short name of one or two capital letters and a number (K1, C1b, PB2). It can sit at any depth of the record, and the same name can occur more than once, for instance once per camera.
+In this record a check is a dictionary that holds a boolean `PASS`, stored under a short name of one or two capital letters and a number (K1, C1b, PB2). It can sit at any depth of the record, and the same name can occur more than once, for instance once per camera.
 
 ## Step 2. Write the walker {#ch42-step-walk}
 
 ```{python}
 NAME = re.compile(r"[A-Z]{1,2}\d+[a-z]?")
 
-def find_checks(d, out, path=()):
+def find_checks(d, out, key=""):
     if isinstance(d, dict):
-        if path and NAME.fullmatch(path[-1]) and isinstance(d.get("PASS"), bool):  # <1>
-            out[path[-1]] = out.get(path[-1], True) and d["PASS"]  # <2>
+        if NAME.fullmatch(key) and isinstance(d.get("PASS"), bool):  # <1>
+            out[key] = out.get(key, True) and d["PASS"]  # <2>
         for k, v in d.items():
-            find_checks(v, out, path + (str(k),))
+            find_checks(v, out, str(k))
     elif isinstance(d, list):
         for v in d:
-            find_checks(v, out, path)  # <3>
+            find_checks(v, out, key)
     return out
 
 toy = {
@@ -73,112 +63,172 @@ toy = {
 print("tiny input:", find_checks(toy, {}))
 print("Chapter 38's full record:", find_checks(r, {}))
 ```
-1. A dictionary counts only if its own key looks like a check name and it holds a real boolean `PASS`; a key such as `PASS` inside a table of numbers does not
-2. A check that occurs several times in one record fails if any of its instances fails. The lab's first version kept the last value instead, and missed a failure of Chapter 9 that passed for one camera and failed for another
-3. Lists are walked too, keeping the path of the dictionary that holds them
+1. A dictionary counts only if its own key looks like a check name and it holds a real boolean `PASS`
+2. A check that occurs several times in one record fails if any of its instances fails
 
-By hand, the tiny record holds two checks: K1 fails under `cams` and passes at the top, so it fails; C2 sits inside a list and passes. `table` is not a check name and its `PASS` is not a boolean, and `X12`'s `PASS` is a string, so neither counts. The walker returns exactly that.
+By hand, the tiny record holds two checks: K1 fails under `cams` and passes at the top, so it fails; C2 sits inside a list and passes. `table` is not a check name, and `X12`'s `PASS` is a string. The walker returns exactly that.
 
-Annotation 2 is the mistake the lab made first. Write the walker the obvious way, keeping whatever value it saw last, and run both versions over every record:
+The second annotation is a mistake this course's lab made. Its first version kept whatever value it saw last:
 
 ```{python}
-def find_checks_last(d, out, path=()):
+def find_checks_last(d, out, key=""):
     if isinstance(d, dict):
-        if path and NAME.fullmatch(path[-1]) and isinstance(d.get("PASS"), bool):
-            # the last instance wins
-            out[path[-1]] = d["PASS"]
+        if NAME.fullmatch(key) and isinstance(d.get("PASS"), bool):
+            out[key] = d["PASS"]  # the last instance wins
         for k, v in d.items():
-            find_checks_last(v, out, path + (str(k),))
+            find_checks_last(v, out, str(k))
     elif isinstance(d, list):
         for v in d:
-            find_checks_last(v, out, path)
+            find_checks_last(v, out, key)
     return out
 
 print("tiny input, last value kept:", find_checks_last(toy, {}))
-hidden = [
-    (f, k)
-    for f in files
-    for k, v in find_checks(json.loads(f.read_text()), {}).items()
-    if not v and find_checks_last(json.loads(f.read_text()), {})[k]
-]
-print(
-    f"failures the last-value walker reports as passes: {len(hidden)}",
-    [f"{f.relative_to('results')}: {k}" for f, k in hidden],
-)
+for f, d in records.items():
+    kept = find_checks_last(d, {})
+    for k, ok in find_checks(d, {}).items():
+        if not ok and kept[k]:
+            print("hidden failure:", f.relative_to("results"), k)
 ```
 
-On the tiny record the last-value walker reports K1 as passed, because the passing instance comes last. On the course's records it hides two real failures, check P2 of Chapter 9 in both the smoke and the full record: P2 is stored once per camera, and the camera that passed is written after the one that failed.
+Chapter 9 stores its check P2 once per camera, and the camera that passed is written after the one that failed. Keeping the last value turns that failure into a pass, in the smoke run, in the full run and in one of its cause tests.
 
-Now run your walker over every record and compare it with the lab's.
+## Step 3. A record it was not written for {#ch42-step-shape}
+
+The lab has its own walker, `labs/ch42/ledger.py`. Comparing the two looks like a test:
 
 ```{python}
 from labs.ch42 import ledger as LG
 
-same = sum(
-    find_checks(json.loads(f.read_text()), {})
-    == LG.checks(json.loads(f.read_text()), {})
-    for f in files
-)
-print(f"your walker and the lab's agree on {same} of {len(files)} records")
+same = sum(find_checks(d, {}) == LG.checks(d, {}) for d in records.values())
+print(f"your walker and the lab's agree on {same} of {len(records)} records")
 ```
 
-Your walker and the lab's agree on all 232 records. Yours also looks inside lists, which the lab's does not; since the two agree everywhere, no check in the course sits inside a list.
+They agree everywhere, and both are wrong. The walker was written after looking at Chapter 38's record. The lab's was written by someone who had looked at similar ones. Two programs that share an assumption agree about what it hides. The way to find out is a record neither was written for, and the ones to try first are those where the walker finds nothing:
 
-## Step 3. Count per chapter {#ch42-step-table}
+```{python}
+def bare(d, key=""):
+    """Every True or False stored directly under a check name."""
+    if isinstance(d, bool):
+        return [(key, d)] if NAME.fullmatch(key) else []
+    items = d.items() if isinstance(d, dict) else []
+    items = [(key, v) for v in d] if isinstance(d, list) else items
+    return [x for k, v in items for x in bare(v, str(k))]
+
+empty = [f for f, d in records.items() if not find_checks(d, {})]
+print(f"records in which the walker finds no check: {len(empty)}")
+for f in empty:
+    found = bare(records[f])
+    if found:
+        names, bad = {k for k, _ in found}, {k for k, v in found if not v}
+        print(f"  {str(f.relative_to('results')):42s} {', '.join(sorted(names)):15s}"
+              f" failed: {', '.join(sorted(bad)) or 'none'}")
+```
+
+Some records store a check as a bare `true` or `false` under its name. Nothing warned about them, because a walker that does not recognise a check has nothing to say. Accept both shapes:
+
+```{python}
+def find_checks(d, out, key=""):
+    named = NAME.fullmatch(key)
+    ok = d.get("PASS") if isinstance(d, dict) else d  # <1>
+    if named and isinstance(ok, bool):
+        out[key] = out.get(key, True) and ok
+    if isinstance(d, dict):
+        for k, v in d.items():
+            find_checks(v, out, str(k))
+    elif isinstance(d, list):
+        for v in d:
+            find_checks(v, out, key)
+    return out
+
+old = {f: LG.checks(d, {}) for f, d in records.items()}
+new = {f: find_checks(d, {}) for f, d in records.items()}
+added = [(f, k, v) for f in files for k, v in new[f].items() if k not in old[f]]
+changed = [(f, k) for f in files for k in old[f] if old[f][k] != new[f][k]]
+print(f"{sum(map(len, old.values()))} check values before, "
+      f"{sum(map(len, new.values()))} now; verdicts changed: {len(changed)}")
+print("failures that were missing:")
+for f, k, v in added:
+    if not v:
+        print("  ", f.relative_to("results"), k)
+```
+1. The verdict is the dictionary's `PASS`, or the value itself
+
+Failures come to light that no count had shown. The one that matters most is S2 of Chapter 2, because it failed in a run of record. It was never a secret: Chapter 2 discusses it. The published count of this page left it out all the same, and the comparison of two walkers could not have found it. Counting the records in which nothing was found would have, had this page printed that number and asked for an explanation of it. Most of the records in the count above hold no check at all, for good reasons (a table for a figure, a list of settings), and that is how the others stayed unnoticed among them.
+
+The lab's ledger still counts the first shape alone, as published, and lists the second apart. Test your walker against that list:
+
+```{python}
+import contextlib, io
+
+with contextlib.redirect_stdout(io.StringIO()):  # its own report comes in Step 5
+    lab = LG.main()
+theirs = {(p["file"], p["check"], p["PASS"]) for p in lab["plain_booleans"]}
+mine = {(f.as_posix(), k, v) for f, k, v in added}
+print(f"bare checks: yours {len(mine)}, the lab's {len(theirs)},"
+      f" equal: {mine == theirs}")
+```
+
+## Step 4. Count per chapter {#ch42-step-table}
+
+A chapter keeps several kinds of record. A smoke run is a rehearsal. A cause test asks why something failed, and its checks judge a hypothesis and not the method. A repair is a second attempt. Only what is left is a run of record, and only those runs say what the method did.
 
 ```{python}
 from collections import defaultdict
 
-kind = lambda f: (
-    "diag" if f.name.startswith("diag") else "smoke" if "smoke" in str(f) else "full"
-)
+def kind(f):
+    if any(p.startswith(("diag", "fix")) for p in f.parts):  # <1>
+        return "diag"
+    return "smoke" if "smoke" in str(f) else "full"
+
 table = defaultdict(lambda: defaultdict(lambda: {"pass": set(), "fail": set()}))
-n_values = 0
 for f in files:
     ch = int(re.match(r"ch(\d+)", f.parts[1]).group(1))
-    for name, ok in find_checks(json.loads(f.read_text()), {}).items():
+    for name, ok in new[f].items():
         table[ch][kind(f)]["pass" if ok else "fail"].add(name)
-        n_values += 1
-print(f"{n_values} check values in {len(files)} records")
-print(f"{'ch':>3s} {'full: pass':>10s} {'fail':>5s}  failed in a full run")
+print("records of each kind:", {k: sum(kind(f) == k for f in files)
+                                for k in ("full", "smoke", "diag")})
+print("in the runs of record:")
+print(f"{'ch':>3s} {'pass':>5s} {'fail':>5s}  failed")
 for ch in sorted(table):
     v = table[ch]["full"]
     if v["pass"] or v["fail"]:
         print(
-            f"{ch:3d} {len(v['pass']):10d} {len(v['fail']):5d} "
-            f" {', '.join(sorted(v['fail']))}"
+            f"{ch:3d} {len(v['pass']):5d} {len(v['fail']):5d}  "
+            f"{', '.join(sorted(v['fail']))}"
         )
 ```
-
-The records hold 453 check values. Chapter 25 has no full-run row because it was not built, and Chapter 26 has no separate lab. Chapter 31's only full-run check is F2; its F1 was a smoke-run check with injected error, and it failed there. Chapter 42's one check is the ledger's own K1, from its record of a previous run. Every other chapter but one has at least one check that passed on its full run; Chapter 7's only full-run check, C2, failed.
+1. Folder names count, not only file names: a file called `project.json` inside `diag_twist/` is a cause test
 
 ```{python}
 #| label: fig-ch42-hands-ledger
-#| fig-cap: "Distinct check names that passed and failed in each chapter's full-run records."
+#| fig-cap: "Distinct check names that passed and failed in each chapter's runs of record."
+#| fig-alt: "Stacked bars over the chapters. Most chapters have between one and eight passed checks. Failures, drawn on top, are spread over about half of the chapters, mostly one or two each."
 chs = [c for c in sorted(table) if table[c]["full"]["pass"] or table[c]["full"]["fail"]]
 p = [len(table[c]["full"]["pass"]) for c in chs]
 fl = [len(table[c]["full"]["fail"]) for c in chs]
 plt.figure(figsize=(10, 3.6))
 x = np.arange(len(chs))
-plt.bar(x, p, color="#4c78a8", label="passed", zorder=3)
-plt.bar(x, fl, bottom=p, color="#e45756", label="failed", zorder=3)
+plt.bar(x, p, color="#257de0", label="passed", zorder=3)
+plt.bar(x, fl, bottom=p, color="#f47230", hatch="//", label="failed", zorder=3)
 plt.xticks(x, chs, fontsize=8)
 plt.xlabel("chapter")
-plt.ylabel("check names in full runs")
+plt.ylabel("check names in runs of record")
 plt.legend(fontsize=8)
 plt.show()
-print(f"full runs: {sum(p)} passed, {sum(fl)} failed, in {len(chs)} chapters")
+print(f"runs of record: {sum(p)} passed, {sum(fl)} failed, in {len(chs)} chapters")
 ```
 
-## Step 4. Your turn: test the count against the hand list {#ch42-step-k1}
+Do not read the bars as a mark for each chapter. A chapter that asks little fails little. The share of failures would tell something about the course only if every check had been equally hard to pass, and they were not.
 
-`LG.EXPECTED` lists, per chapter, the failed checks that the chapters' state pages report. It was written by hand before the ledger first ran, which makes it the ledger's known answer. Find (a) the expected failures that no record shows as failed, and (b) the failures in full-run records that the hand list does not name. Predict first: which of the two lists will be empty?
+## Step 5. Your turn: test the count against the hand list {#ch42-step-k1}
+
+`LG.EXPECTED` lists, per chapter, the failed checks that the chapters' state pages report. It was written by hand before the ledger first ran, which makes it the ledger's known answer. Find (a) the expected failures that no record shows as failed, and (b) the failures in runs of record that the hand list does not name. Predict first which of the two lists will be empty.
 
 ```python
 failed_any = {ch: set().union(*(v["fail"] for v in table[ch].values())) for ch in table}
 # expected, not found failed
 missing = {ch: ... for ch, names in LG.EXPECTED.items()}
-# failed in a full run, not expected
+# failed in a run of record, not expected
 extra = {ch: ... for ch in table}
 print("missing:", {k: v for k, v in missing.items() if v})
 print("extra:", {k: v for k, v in extra.items() if v})
@@ -197,19 +247,20 @@ extra = {
     ch: sorted(table[ch]["full"]["fail"] - set(LG.EXPECTED.get(ch, []))) for ch in table
 }
 missing = {k: v for k, v in missing.items() if v}
-extra = {k: v for k, v in extra.items() if v}
 print("expected but not found failed:", missing or "none")
-print("failed in a full run but not in the hand list:", extra)
+print("failed but not in the hand list:", {k: v for k, v in extra.items() if v})
+print("the lab's own report:")
 res = LG.main()
-print(
-    "the lab's ledger agrees:",
-    missing == res["expected_not_found"]
-    and extra == res["failed_in_full_not_expected"],
-)
 ```
 
-Every failure the hand list names is in the records, so the ledger's known answer holds. The other list is not empty: three checks failed in full runs that the hand list leaves out, F1 of Chapter 1, E3 of Chapter 2 and B2 of Chapter 23. All three are reported on their own chapters' pages; it was the hand list that was incomplete.
+Every failure the hand list names is in the records. The other list is not empty. The failures it shows are reported on their own chapters' pages, so nothing was hidden from a reader. It was the list that was incomplete. The lab's report names fewer of them than your table, because it leaves the bare checks out, and S2 of Chapter 2 is one of those.
+
+Notice what this test could do and what it could not. The hand list caught the last-value mistake of Step 2, since it named Chapter 9's P2. It was silent about the bare checks, since whoever wrote it had forgotten S2 too. A known answer protects against the errors its author did not share.
 :::
+
+## What the ledger is good for {#ch42-step-use}
+
+It answers one question: which statements of the course were tested and how did the tests end. It cannot say why a check failed, and it cannot see a number that nobody turned into a check. Both kinds of gap are where research questions come from. The [next page](01-from-a-number-to-a-question.qmd) takes one such number and follows it to a verdict.
 
 ## Run it yourself {#ch42-step-run}
 
