@@ -1,6 +1,6 @@
 # Data
 
-The course uses the [Oxford Spires dataset](https://dynamic.robots.ox.ac.uk/datasets/oxford-spires/) (Tao et al., 2025),
+The course uses the [Oxford Spires dataset](https://dynamic.robots.ox.ac.uk/datasets/oxford-spires/) (Tao et al., 2026),
 licensed [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/) by its authors. It is not part of this
 repository. Download the files each chapter needs into this folder, which keeps the dataset's own layout:
 
