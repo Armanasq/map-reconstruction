@@ -3,10 +3,55 @@ title: "5.1 Point clouds"
 subtitle: "Chapter 5 · Geometry of 3D data"
 ---
 
-A point cloud is an unordered array of positions, usually with something attached to each one. The survey file of Chapter 1, `tls.npz`, holds three things per point: a position as three `float32`, a colour as three `uint8`, and nothing else. The positions are stored relative to a site offset of (−129.44, −133.29, −14.27) m. [Section 3.6](../03-mathematical-toolkit/03-06-floating-point-arithmetic-at-map-scale.qmd) explains the reason: neighbouring `float32` values are 0.008 mm apart at 100 m from the origin and 8 mm apart at 100 km.
+```{python}
+#| include: false
+exec(open("../_setup.py").read())
+```
 
-Other clouds carry more: intensity, return number, ring index, a timestamp per point, a normal. The LiDAR sweeps of Chapter 1 [@tao2025oxford] have a timestamp per return, and Chapter 4 needed it to place each return at its own pose. Whatever a pipeline drops at load time cannot be recovered later, so the course loaders keep every field and the analysis chooses.
+A point cloud is an unordered array of positions, usually with something attached to each one. The survey file of Chapter 1, `tls.npz`, holds a position as three `float32` and a colour as three `uint8` per point. The positions are stored relative to a site offset of (−129.44, −133.29, −14.27) m, because neighbouring `float32` values are 0.008 mm apart at 100 m from the origin and 8 mm apart at 100 km ([Section 3.6](../03-mathematical-toolkit/03-06-floating-point-arithmetic-at-map-scale.qmd)).
 
-Density is points per unit area of surface, not per unit volume, because almost every point lies on a surface. The survey was thinned to one point per 4 cm voxel in Chapter 1. A wall facing the scanner therefore holds at most about 625 points per m², and a wall seen obliquely holds fewer per m² of wall even though every voxel it crosses is filled. Raw terrestrial scans are far denser near each scanner position than far from it. A voxel grid caps that difference, which is one reason to thin a survey before using it as a reference.
+Other clouds carry an intensity, a return number, a ring index, a timestamp or a normal for each point. The LiDAR sweeps of Chapter 1 [@tao2025oxford] have a timestamp per return, and Chapter 4 needed it to place each return at its own pose. A field dropped at load time cannot be recovered later, so the course loaders keep every field.
 
-A spinning LiDAR does the opposite. Its returns are spread evenly in angle, so the spacing on a surface grows in proportion to range and with the obliquity of the surface. Near the sensor the ground is covered densely, while a wall 30 m away gets a few rings. Any statistic pooled over returns is therefore weighted towards what was close. Chapter 1's 2.1 cm median already avoided this by keeping 2 to 10 m. Chapter 6 reports this sensor's noise by range band for the same reason.
+## How dense is a wall? {#ch05-density}
+
+Density is counted per area of surface and not per volume, because almost every point lies on a surface. A raw terrestrial scan is far denser near the scanner than far from it. Chapter 1 therefore thinned the survey to one point per voxel of 4 cm.
+
+Look first at a wall that is parallel to the voxels' faces. One square metre of it is covered by $25\times25 = 625$ squares of 4 cm, so it keeps 625 points. Now turn the wall by 45° about the vertical, like the diagonal of a checkerboard. In each layer of 4 cm height, one metre of wall crosses $\cos45°/0.04 = 17.7$ boundaries in $x$ and as many in $y$, and each crossing leads into a new voxel. That makes 35.4 voxels per layer and $35.4\times25 = 884$ per square metre. An oblique wall keeps more points.
+
+In general a plane with unit normal $\mathbf n$ and an area of 1 m² casts a shadow of $|n_x|$ m² along the $x$ axis, and crosses a face of a voxel there $|n_x|/v^2$ times. The crossings along the three axes add up to
+
+$$\rho(\mathbf n) = \frac{|n_x| + |n_y| + |n_z|}{v^2}$$
+
+voxels per square metre. The sum is 1 for a wall along the grid and at most $\sqrt3$, when all three are equal. Fill a square patch densely with points in four directions and count:
+
+```{python}
+import numpy as np
+
+v, side, rng = 0.04, 3.0, np.random.default_rng(1)
+for name, n in (
+    ("along the grid", (1, 0, 0)),
+    ("turned by 20 deg", (np.cos(0.349), np.sin(0.349), 0)),
+    ("turned by 45 deg", (1, 1, 0)),
+    ("across the diagonal", (1, 1, 1)),
+):
+    n = np.array(n) / np.linalg.norm(n)
+    e1 = np.cross(n, [0, 0, 1])
+    e1 /= np.linalg.norm(e1)
+    e2 = np.cross(n, e1)  # e1 and e2 span the plane
+    s, t = rng.uniform(0, side, (2, 4_000_000))
+    p = 0.013 * n + s[:, None] * e1 + t[:, None] * e2  # <1>
+    k = np.floor(p / v).astype(np.int64) + 1000
+    kept = len(np.unique(k @ [1, 10_000, 100_000_000]))  # <2>
+    print(
+        f"{name:19s} {kept / side**2:4.0f} per m^2,"
+        f" formula {np.abs(n).sum() / v**2:4.0f}"
+    )
+```
+1. 4 million points on 9 m², 700 in a voxel. The 1.3 cm keep the first wall off a voxel boundary
+2. The three indices of a voxel packed into one number
+
+The counts lie up to 3 % above the formula, because the rim of the patch cuts through voxels that are only partly covered. In the thinned survey the same stone wall can thus hold 1.7 times as many points in one direction as in another. A share "of all survey points" is weighted by that. Where it matters, count area instead.
+
+## The density of a LiDAR sweep {#ch05-sweep-density}
+
+The returns of a spinning LiDAR are spread evenly in angle, so their spacing on a surface grows with range and with the obliquity of the surface. The ground near the sensor is covered densely, while a wall 30 m away gets a few rings. Any statistic pooled over returns is therefore weighted towards what was close. For this reason Chapter 1 gives its median distance to the survey, 2.1 cm, for returns at 2 to 10 m only, and Chapter 6 reports the sensor's noise by range.

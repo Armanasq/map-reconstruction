@@ -14,7 +14,9 @@ diag_k2b.py cannot see it, and the comparison with the reference can. Two tests 
    3 x 3 matrix (scale and mounting) and a time offset, 13 numbers, are fitted once to the reference over the whole walk. If
    the errors of reference, gyroscope and registration are independent, their three differences give three variances:
    var(ref) = (|ref-gyro|^2 + |ref-reg|^2 - |reg-gyro|^2) / 2, and so on. Not quite independent here: clouds A were
-   de-skewed with the reference and clouds C with the gyroscope, so both are reported.
+   de-skewed with the reference and clouds C with the gyroscope, so both are reported. Nor is the gyroscope
+   independent of the reference: it was fitted to it, and the program that made the reference may have read it. An error they
+   share is charged to the registration. Negative variances (printed with a minus sign) show that the assumption fails.
 
 Both for sweeps 1 and 10 apart, with the lab's normals (Open3D, up to 20 neighbours within 1 m) and the 20 nearest, 40
 triples over the walk, recon3d.register.icp from the reference start. The covariance test divides each loop's error

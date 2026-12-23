@@ -8,6 +8,9 @@ a branch or a mixed edge touched once also counts once, so equal weighting gives
 sweeps are added. Predictions: (a) unweighted precision falls as sweeps are added (every 100th, 20th, 4th, all);
 (b) precision weighted by each voxel's return count stays at or above 0.80 on all sweeps.
 Also reported: the share of voxels holding a single return, and their precision.
+Outcome: (a) and (b) held, which shows that the way of counting lowers the precision. What the voxels with few returns
+hold (people, branches, mixed edges, range noise, pose error) was not tested. Of all voxels that miss the survey, 53 %
+lie 5 to 10 cm from it (labs/ch16/units.py).
 """
 import json, sys
 import numpy as np

@@ -1,5 +1,5 @@
 ---
-title: "Hands-on: which range errors can the walk itself measure?"
+title: "Hands-on: estimate a range error without a survey"
 subtitle: "Chapter 24 · Range error and identifiability"
 ---
 
@@ -8,433 +8,213 @@ subtitle: "Chapter 24 · Range error and identifiability"
 exec(open("../_setup.py").read())
 ```
 
-A lidar's range can be off by a scale (a fraction of the range), an offset (the same at every range) and a term that grows at grazing incidence. Can these be estimated from the returns alone, with no survey, by asking that returns from the same flat surface agree? On this page you write the instrument yourself: find flat patches in real sweeps, build the design matrix, remove each patch's offset, find the rank, and fit. Each piece is checked against the lab's on the same returns. Along the way one of the three terms turns out to be inseparable from another, and a bias hides in the obvious regressor. Every output was printed by the cell above it on the course machine.
+This page estimates the range error of the sensor from ten seconds of the walk. It finds flat surfaces in the returns, calculates which errors they can reveal, tests the program with a known error, and then checks whether the estimate is a property of the sensor.
 
 ```{mermaid}
 flowchart LR
-  R["returns<br/>(100 sweeps)"] --> P["flat 0.5 m patches:<br/>normal n, centre c"]
-  P --> Y["residual along the normal<br/>y = n·(p − c)"]
-  Y --> X["design: scale κ, offset b,<br/>incidence c, one offset per patch"]
-  X --> K{"rank?"}
-  K -- "2 of 3" --> F["fit κ and b − c"]
+  R["returns of<br/>100 sweeps"] --> P["flat patches"]
+  P --> I["information:<br/>what can be found?"]
+  I --> K["known answer"]
+  K --> F["fit and its<br/>standard error"]
+  F --> S["same on walls<br/>and ground?"]
 ```
 
-Start Python in the repository root, in the environment from [Setup](../setup/index.qmd), with these three lines. Every cell below assumes them.
+Run from the repository root, in the [course environment](../setup/index.qmd).
 
-```python
+## Step 1. Write the residual and the design {#ch24-step-model}
+
+The distance of a return from its patch, measured along the normal, contains the range error times the cosine $\nu$ between beam and normal ([Section 24.2](24-02-surfaces-from-the-data-and-the-residual-along-th.qmd#ch24-residual)). Take a beam that comes down at 60° from the normal onto level ground from a height of 2 m. The cosine is $\nu = -0.5$ and the range 4 m. If the measured range is 4.02 m, the return lies $0.5\times2 = 1$ cm below the ground, so $y = -1$ cm, and the columns for $\kappa$, $b$ and $c$ are $-0.5\times4 = -2$, $-0.5$ and $-0.5\,(1/0.5 - 1) = -0.5$.
+
+```{python}
 import numpy as np
-import matplotlib.pyplot as plt
-from pathlib import Path
+
+def design(p, o, patch, normal, centre):
+    """Residual along the normal (n,), the columns of kappa, b and c (n, 3), and
+    the cosine between beam and normal (n,)."""
+    n, c = normal[patch], centre[patch]
+    d = p - o
+    nu = np.einsum("ij,ij->i", n, d) / np.linalg.norm(d, axis=1)
+    y = np.einsum("ij,ij->i", n, p - c)
+    rho = np.einsum("ij,ij->i", n, c - o) / nu  # the range to the plane
+    return y, np.c_[nu * rho, nu, nu * (1 / np.abs(nu) - 1)], nu
+
+down = np.array([np.sin(np.radians(60)), 0, -np.cos(np.radians(60))])
+o = np.array([[0, 0, 2.0]])
+y, X, nu = design(o + 4.02 * down, o, [0], np.array([[0, 0, 1.0]]), np.zeros((1, 3)))
+print("residual", y.round(4), "columns", X.round(3), "cosine", nu.round(3))
 ```
 
-## Step 1. The model {#ch24-step-model}
+## Step 2. Find flat patches {#ch24-step-patches}
 
-A return at range $\rho$ along unit direction $\mathbf u$ from origin $\mathbf o$ is reported at $\rho + \kappa\rho + b + c\,(1/|\cos\theta| - 1)$, where $\theta$ is the angle between the beam and the surface normal $\mathbf n$. Its distance from the patch's plane, measured along the normal, is then
-
-$$
-y = h_s + (\mathbf n\cdot\mathbf u)\left(\kappa\rho + b + c\left(\frac{1}{|\mathbf n\cdot\mathbf u|} - 1\right)\right) + \varepsilon ,
-$$ {#eq-ch24-hands-model}
-
-with $h_s$ a free offset for patch $s$, since the plane is fitted to the same returns.
-
-Expand the incidence term by hand: $c\,(\mathbf n\cdot\mathbf u)(1/|\mathbf n\cdot\mathbf u| - 1) = c\,\operatorname{sign}(\mathbf n\cdot\mathbf u) - c\,(\mathbf n\cdot\mathbf u)$. A patch seen from one side has a constant sign, so the first part is absorbed by $h_s$. The second part is the offset's column, $(\mathbf n\cdot\mathbf u)\,b$, with the opposite sign. Only $b - c$ can be estimated.
-
-## Step 2. Flat patches in real returns {#ch24-step-patches}
-
-Plumbing first: 100 sweeps, each return placed with the pose at its own time, with the sensor position at that time as its origin (the placement you wrote in [Chapter 14](../14-motion-distortion-and-de-skewing/00-hands-on.qmd#ch14-step-interp); `returns` and `world` are the lab's copies). Each return also keeps the number of its sweep, which Step 7 needs. Nothing in this cell is the method.
+Space is cut into cubes of 0.5 m, and a cube is a patch if its returns lie close to a plane. The function is tried on two made-up cubes first. One holds a ramp whose normal is known, the other a cloud of points, which must not be taken for a patch.
 
 ```{python}
-from recon3d import spires as SP
-from labs.ch14.deskew import returns, world
-from labs.ch24 import rangeerr as RE
+from recon3d.observations import square_returns
 
-ts, T = SP.tum(SP.seq_dir("kb04") / "processed/trajectory/gt-tum.txt")
-sw = SP.Sweeps("kb04")
-Ps, Os, Ss = [], [], []
-for i in range(3000, 3100):
-    pp, t, r = returns(sw[i])
-    w = world(pp, t, ts, T, "point")
-    oo = (SP.interp(ts, T, t) @ SP.T_BASE_LIDAR)[:, :3, 3]
-    ok = np.isfinite(w[:, 0])
-    Ps.append(w[ok])
-    Os.append(oo[ok])
-    Ss.append(np.full(ok.sum(), i))
-P, O, Sw = np.concatenate(Ps), np.concatenate(Os), np.concatenate(Ss)
-print(f"{len(P):,} returns")
+def flat_patches(p, size=0.5, thick=0.025, wide=0.10):
+    """Cubes of `size` whose returns lie on a plane: the patch of every return p
+    (n, 3), -1 if none, and the normal and centre of every patch (m, 3)."""
+    cube = np.floor(p / size).astype(np.int64)
+    _, cell, count = np.unique(cube, axis=0, return_inverse=True, return_counts=True)
+    cell = cell.ravel()
+
+    def mean(x):
+        return np.bincount(cell, x, len(count)) / count
+
+    centre = np.stack([mean(p[:, a]) for a in range(3)], axis=1)
+    q = p - centre[cell]
+    C = np.array([[mean(q[:, a] * q[:, b]) for b in range(3)] for a in range(3)])
+    variance, axes = np.linalg.eigh(np.moveaxis(C, 2, 0))
+    ok = (count >= 50) & (variance[:, 0] < thick**2) & (variance[:, 1] > wide**2)
+    number = np.where(ok, np.cumsum(ok) - 1, -1)
+    return number[cell], axes[ok][:, :, 0], centre[ok]
+
+g = np.random.default_rng(0)
+xy = g.uniform(0.05, 0.45, (200, 2))
+ramp = np.c_[xy, 0.25 + 0.1 * xy[:, 0] + g.normal(0, 0.002, 200)]
+cloud = g.uniform(0.55, 0.95, (200, 3))
+patch, normal, _ = flat_patches(np.r_[ramp, cloud])
+print("ramp and cloud:", patch.max() + 1, "patch, normal", normal[0].round(3))
+hand = np.array([-0.1, 0, 1]) / np.hypot(0.1, 1)
+print("normal by hand", hand.round(3), "or its negative")
+
+corner = np.array([-80.0, -80.0])
+o, p, sweep = square_returns("kb04", np.arange(3000, 3100), corner, 160)
+patch, normal, centre = flat_patches(p)
+up = np.abs(normal[:, 2])
+print(f"{len(p):,} returns, {np.mean(patch >= 0):.0%} of them on patches:", end=" ")
+print(f"{np.sum(up > 0.95)} level, {np.sum(up < 0.3)} upright")
 ```
 
-A patch is a 0.5 m voxel whose returns lie on a plane. Group the returns by voxel, and for each voxel compute the centre $\bar{\mathbf p}$ and the scatter matrix $C = \frac1n\sum (\mathbf p - \bar{\mathbf p})(\mathbf p - \bar{\mathbf p})^\top$. Its eigenvalues $\lambda_0 \le \lambda_1 \le \lambda_2$ are the variances along its axes: the voxel is planar if it holds at least 50 returns, is thinner than 1.5 cm ($\sqrt{\lambda_0}$) and spreads more than 10 cm in both in-plane directions ($\sqrt{\lambda_1}$). The normal is the eigenvector of $\lambda_0$.
+## Step 3. Calculate what can be found {#ch24-step-rank}
+
+The columns of the design alone show which unknowns the returns can separate. If the scaled information matrix has an eigenvalue of zero, some combination of them cannot be found.
 
 ```{python}
-def find_patches(P, vox=0.5, minpts=50, thick=0.015, spread=0.10):
-    k = np.floor(P / vox).astype(np.int64)
-    key = (k[:, 0] * 1_000_003 + k[:, 1]) * 1_000_003 + k[:, 2]  # <1>
-    _, inv, cnt = np.unique(key, return_inverse=True, return_counts=True)
-    inv = inv.ravel()
-    nv = len(cnt)
-    ctr = np.stack([np.bincount(inv, P[:, a], nv) for a in range(3)], 1) / cnt[:, None]
-    Q = P - ctr[inv]
-    C = (
-        np.stack(
-            [
-                np.stack([np.bincount(inv, Q[:, a] * Q[:, b], nv) for b in range(3)], 1)
-                for a in range(3)
-            ],
-            1,
-        )
-        / cnt[:, None, None]
-    )
-    lam, vec = np.linalg.eigh(C)  # <2>
-    ok = (
-        (cnt >= minpts)
-        & (np.sqrt(np.maximum(lam[:, 0], 0)) < thick)
-        & (np.sqrt(np.maximum(lam[:, 1], 0)) > spread)
-    )
-    pid = np.full(nv, -1)
-    pid[ok] = np.arange(ok.sum())
-    return pid[inv], vec[ok][:, :, 0], ctr[ok]  # <3>
+def center(x, group):
+    """x (n,) or (n, k) minus the mean of its group."""
+    x2 = x.reshape(len(x), -1)
+    count = np.bincount(group)
+    mean = np.stack([np.bincount(group, col) / count for col in x2.T], axis=1)
+    return (x2 - mean[group]).reshape(x.shape)
 
-rt = np.random.default_rng(0)
-xy = rt.uniform(0.05, 0.45, (200, 2))
-# the plane z = 0.25 + 0.1 x, 2 mm noise
-flat = np.c_[xy, 0.25 + 0.1 * xy[:, 0] + rt.normal(0, 0.002, 200)]
-# 200 points filling the next voxel
-blob = rt.uniform(0.55, 0.95, (200, 3))
-pt, nt, ct = find_patches(np.r_[flat, blob])
-print(
-    f"tiny test: {pt.max() + 1} patch; normal {np.round(nt[0] * np.sign(nt[0, 2]), 4)}"
-    f" (by hand {np.round(np.array([-0.1, 0, 1]) / np.hypot(0.1, 1), 4)}); blob points"
-    f" on a patch: {(pt[200:] >= 0).sum()}"
-)
+def prepare(p, o, thick=0.025):
+    """Patches, residuals and columns of the returns within 80 degrees of a normal:
+    which returns, y, X (n, 3), nu, the group of each, and its patch's normal."""
+    patch, normal, centre = flat_patches(p, thick=thick)
+    use = np.flatnonzero(patch >= 0)
+    y, X, nu = design(p[use], o[use], patch[use], normal, centre)
+    steep = np.abs(nu) > 0.17
+    use, y, X, nu = use[steep], y[steep], X[steep], nu[steep]
+    group = np.unique(2 * patch[use] + (nu > 0), return_inverse=True)[1].ravel()
+    return use, y, X, nu, group, normal[patch[use]]
 
-pid_y, n_y, c_y = find_patches(P)
-pid, n, c, vs = RE.patches(P)
-dots = np.abs((n_y * n).sum(1))
-print(
-    f"your patches: {pid_y.max() + 1:,}; the lab's: {vs['planar']:,} of"
-    f" {vs['voxels']:,} voxels"
-)
-print(
-    f"same patch for {np.sum(pid_y == pid):,} of {len(P):,} returns; normals parallel"
-    f" to 1e-9 in {np.sum(dots > 1 - 1e-9):,} of {len(n):,}; largest centre difference"
-    f" {np.abs(c_y - c).max():.1e} m"
-)
-on = pid >= 0
-print(f"returns on patches: {on.sum():,} ({on.mean():.0%})")
+use, y, X, nu, group, n = prepare(p, o)
+Xc = center(X, group)
+F = Xc.T @ Xc / 0.012**2
+size = np.sqrt(np.diag(F))
+scaled = F / np.outer(size, size)
+print("eigenvalues of the scaled information", np.linalg.eigvalsh(scaled))
+se = np.sqrt(np.diag(np.linalg.inv(F[:2, :2])))
+print(f"without c, for independent returns: kappa {se[0]:.5f},", end=" ")
+print(f"b - c {100 * se[1]:.4f} cm")
 ```
-1. One integer per voxel, so that `np.unique` can group the returns. The large prime multipliers keep keys of different voxels apart for the coordinates of this site
-2. `eigh` on a stack of 3 x 3 matrices: eigenvalues ascending, eigenvectors in the columns
-3. `vec[ok][:, :, 0]` is the eigenvector of the smallest eigenvalue, the normal. Its sign is arbitrary, which is why the check compares $|\mathbf n_\text{yours}\cdot\mathbf n_\text{lab}|$ with 1
 
-The tiny test first: the 200 points on the plane $z = 0.25 + 0.1x$ make one patch, whose normal matches the hand value $(-0.1, 0, 1)/\sqrt{1.01}$ to within 0.004 in every component, and none of the 200 points filling the next voxel lies on a patch. On the real returns your patches are the lab's.
+Because of the zero eigenvalue $b$ and $c$ cannot be separated, so $c$ is left out and the second column measures $b - c$ ([Section 24.2](24-02-surfaces-from-the-data-and-the-residual-along-th.qmd#ch24-two-of-three)). If every return brought independent information, the error of $b - c$ would be 0.1 mm. Step 5 draws whole patches instead and finds seven times that.
 
-## Step 3. Write the design and find its rank {#ch24-step-rank}
+## Step 4. Test with a known error, and with a wrong column {#ch24-step-eiv}
 
-For each return on a patch: the unit beam $\mathbf u$, the cosine $\nu = \mathbf n\cdot\mathbf u$, the residual along the normal $y = \mathbf n\cdot(\mathbf p - \bar{\mathbf p})$, and the three columns of @eq-ch24-hands-model: $\nu\rho$, $\nu$ and $\nu(1/|\nu| - 1)$. For $\rho$ use the range to the patch's plane along this beam, $\rho_\text{plane} = \mathbf n\cdot(\bar{\mathbf p} - \mathbf o)/\nu$; Step 4 shows why not the measured range.
+The returns are moved onto their patches and then given a scale of −0.2 %, an offset of 1 cm and 1.2 cm of noise along the beam. The fit has to find these two numbers again. A second fit has the measured range in the column of $\kappa$, as in [Section 24.3](24-03-a-regressor-that-carries-the-noise.qmd).
 
 ```{python}
-def build_design(P, O, pid, n, c):
-    u = (P - O) / np.linalg.norm(P - O, axis=1)[:, None]
-    nn, cc = n[pid], c[pid]
-    nu = (nn * u).sum(1)
-    y = (nn * (P - cc)).sum(1)
-    rp = (nn * (cc - O)).sum(1) / nu  # <1>
-    return y, np.stack([nu * rp, nu, nu * (1 / np.abs(nu) - 1)], 1), nu
+def fit(y, X, group, draws=200, seed=24):
+    """Least squares with one free position per group: the estimate (k,) and its
+    standard error (k,) from resampled groups."""
+    yc, Xc = center(y, group), center(X, group)
+    k, m = X.shape[1], group.max() + 1
+    A = np.array([[np.bincount(group, Xc[:, i] * Xc[:, j], m) for j in range(k)]
+                  for i in range(k)]).transpose(2, 0, 1)
+    b = np.stack([np.bincount(group, Xc[:, i] * yc, m) for i in range(k)], axis=1)
+    rng = np.random.default_rng(seed)
 
-yt, Xt, nut = build_design(
-    np.array([[0.0, 0.0, -0.01]]),
-    np.array([[0.0, 0.0, 2.0]]),
-    np.array([0]),
-    np.array([[0.0, 0.0, 1.0]]),
-    np.array([[0.0, 0.0, 0.0]]),
-)
-print(
-    f"one beam straight down onto z = 0, ending 1 cm below it: y {yt[0]:+.3f}, columns"
-    f" {Xt[0]}, cosine {nut[0]:+.1f}"
-)
+    def solve(s):
+        return np.linalg.solve(A[s].sum(0), b[s].sum(0))
 
-y, X, nu = build_design(P[on], O[on], pid[on], n, c)
-y_lab, X_lab, _, _ = RE.design(P[on], O[on], pid[on], n, c)
-print(
-    f"largest difference from the lab's design: y {np.abs(y - y_lab).max():.1e} m, X"
-    f" {np.abs(X - X_lab).max():.1e}"
-)
+    again = [solve(rng.integers(0, m, m)) for _ in range(draws)]
+    return solve(np.arange(m)), np.std(again, axis=0, ddof=1)
+
+def show(name, beta, se):
+    print(f"{name:20s} kappa {beta[0]:+.5f} ({se[0]:.5f}),", end=" ")
+    print(f"b - c {100 * beta[1]:+.3f} cm ({100 * se[1]:.3f})")
+
+d = p[use] - o[use]
+beam = d / np.linalg.norm(d, axis=1, keepdims=True)
+g = np.random.default_rng(24)
+false = X[:, 0] / nu * (1 - 0.002) + 0.01 + g.normal(0, 0.012, len(use))
+moved = o[use] + false[:, None] * beam
+again, y2, X2, nu2, group2, _ = prepare(moved, o[use])
+print(f"{'true':20s} kappa -0.00200,           b - c +1.000 cm")
+show("range to the plane", *fit(y2, X2[:, :2], group2))
+measured = np.linalg.norm(moved - o[use], axis=1)[again]
+show("measured range", *fit(y2, np.c_[nu2 * measured, nu2], group2))
 ```
-1. Where the beam meets the fitted plane. It carries no range noise of its own
 
-By hand, for the beam straight down from 2 m: $\mathbf u = (0, 0, -1)$, so $\nu = -1$, $y = -0.01$ m, $\rho_\text{plane} = (0 - 2)/(-1) = 2$ m, and the columns are $\nu\rho = -2$, $\nu = -1$ and $\nu(1/|\nu| - 1) = 0$: at normal incidence the incidence term vanishes.
+With the range to the plane both numbers come out within two standard errors. With the measured range the scale is off by 5 % of its value, nine standard errors. The error is small here because the walk of ten seconds sees each patch at many ranges. Over one second the scale even gets the wrong sign ([Section 24.3](24-03-a-regressor-that-carries-the-noise.qmd#ch24-known)).
 
-The free offset $h_s$ of each patch is removed by subtracting, within each group, the group's mean from $y$ and from every column. A group is one patch seen from one side ($\nu > 0$ or $\nu < 0$), because the sign in the incidence term changes with the side. Returns at more than 80° incidence ($|\nu| < 0.17$) are left out.
+## Step 5. Fit the real returns {#ch24-step-real}
 
 ```{python}
-def center(v, g):
-    ng = g.max() + 1
-    cnt = np.bincount(g, minlength=ng)
-    if v.ndim == 1:
-        return v - (np.bincount(g, v, ng) / cnt)[g]
-    return np.stack([center(v[:, j], g) for j in range(v.shape[1])], 1)
-
-print(
-    "center([1, 2, 3, 10, 20], groups [0, 0, 0, 1, 1]) =",
-    center(np.array([1.0, 2, 3, 10, 20]), np.array([0, 0, 0, 1, 1])),
-)
-
-use = np.abs(nu) >= 0.17
-y, X, nu, pp = y[use], X[use], nu[use], pid[on][use]
-# one group per patch and side
-gs = np.unique(pp * 2 + (nu > 0), return_inverse=True)[1].ravel()
-yc, Xc = center(y, gs), center(X, gs)
-print(
-    f"{len(y):,} returns in {gs.max() + 1:,} groups; largest difference from the lab's"
-    f" centring {np.abs(Xc - RE.center(X, gs, gs.max() + 1)).max():.1e}"
-)
-sv = np.linalg.svd(Xc / np.linalg.norm(Xc, axis=0), compute_uv=False)  # <1>
-print(
-    "singular values of the scaled design (kappa, b, c):",
-    np.array2string(sv, precision=3),
-)
-print(
-    "largest |b column + c column| after centring:"
-    f" {np.abs(Xc[:, 1] + Xc[:, 2]).max():.1e}"
-)
-```
-1. Each column is scaled to unit length first, so that the singular values compare directions, not units
-
-Your patches, design and centring are the lab's to the last bit: the same 1,763 patches, every return in the same patch, differences of 0. The third singular value is zero to the printed precision, and after centring the $b$ and $c$ columns add up to at most $2.8 \times 10^{-15}$ on any return: they are the same column with opposite signs, as the expansion in Step 1 said. No amount of data of this kind fixes that. Only a surface whose position along its normal is known from elsewhere could ([Exercise 5](exercises.qmd)).
-
-::: {.callout-tip appearance="simple"}
-## Predict before you run step 4
-
-The regressor for $\kappa$ needs the range. The measured range is at hand. If the returns carry 1.5 cm of noise along the beam, will a fit that uses the measured range recover a true $\kappa = -0.002$?
-:::
-
-## Step 4. A hidden bias in the obvious regressor {#ch24-step-eiv}
-
-With the third column dropped, the fit is ordinary least squares on the centred design:
-
-```{python}
-def ls_fit(y, X, g):
-    return np.linalg.lstsq(center(X, g), center(y, g), rcond=None)[0]
+show("ten seconds of Keble", *fit(y, X[:, :2], group))
 ```
 
-Build returns with a known answer on the real geometry: move each return onto its patch's plane along its own beam, then add a scale error $\kappa = -0.002$, an offset $b = 1$ cm and 1.5 cm of range noise. Fit with the measured range as regressor, and with the range to the plane:
+The program finds an offset of 5 cm with an error of less than a millimetre, and a scale of −0.2 % that lies 27 standard errors from zero. Other parts of the walk give other values:
 
-```{python}
-rng = np.random.default_rng(24)
-Pu, Ou = P[on][use], O[on][use]
-u = (Pu - Ou) / np.linalg.norm(Pu - Ou, axis=1)[:, None]
-nn, cc = n[pp], c[pp]
-# range to the plane along this beam
-rp = (nn * (cc - Ou)).sum(1) / (nn * u).sum(1)
-kappa, b = -0.002, 0.01
-rho_meas = rp * (1 + kappa) + b + rng.normal(0, 0.015, len(rp))
-ysyn = (nn * (Ou + rho_meas[:, None] * u - cc)).sum(1)
-for name, reg in (("measured range", rho_meas), ("range to the plane", rp)):
-    beta = ls_fit(ysyn, np.stack([nu * reg, nu], 1), gs)
-    print(
-        f"{name:19s}: kappa {beta[0]:+.5f}, b {beta[1] * 100:+.3f} cm   truth -0.00200,"
-        " +1.000 cm"
-    )
-```
+| Returns | $\kappa$ | $b - c$ |
+|---|---:|---:|
+| ten seconds, this page | −0.0019 (0.00007) | 5.05 cm (0.07) |
+| 10 m square, five visits ([Section 24.2](24-02-surfaces-from-the-data-and-the-residual-along-th.qmd#ch24-estimate)) | +0.0002 (0.0001) | 3.40 cm (0.10) |
+| 50 m block ([Section 24.4](24-04-fixed-poses-and-free-poses.qmd#ch24-region)) | +0.0010 (0.0004) | 3.66 cm (0.03) |
 
-With the measured range the fit returns $\kappa = -0.00181$ instead of $-0.00200$. The noise sits in both $y$ and the regressor, with the same sign and the same factor $\nu$. The bias is therefore positive whatever the sign of $\kappa$: it pulls the slope upwards, not towards zero as noise in the regressor alone would. This is the bias of Section 24.3, from measurement error in a regressor [@fuller1987measurement, sec. 1.1.1]. The lab's first smoke run fell into it, and its cause test `labs/ch24/diag_eiv.py` predicted the size of the bias before measuring it (Section 24.3). With the range to the plane, $\kappa = -0.00202$ and $b = 1.004$ cm come back.
+: Three fits with the same model and the same sensor. Patches are at most 2.5 cm thick, in the block 1.5 cm {#tbl-ch24-three}
 
-## Step 5. The real fit {#ch24-step-real}
+If scale and offset belonged to the sensor, the three rows would agree within their errors. Something enters that the model leaves out, and the standard errors do not contain it.
 
-Now the real residuals, with the range to the plane. The lab's `RE.fit` adds a standard error from resampling patches (Step 6):
+For the scale one possibility is known. The fit takes the poses as exact, and ranges that are 0.2 % too short leave the same residuals as a trajectory that is 0.2 % too long, 2 cm on 10 m of path ([Section 24.4](24-04-fixed-poses-and-free-poses.qmd#ch24-gauge)). These returns cannot tell which of the two it is, or whether it is a third cause. So the −0.0019 must not be used to correct the ranges, however small its error. That it lies close to the −0.0020 of Step 4 is chance, because the made-up ranges are not used in this fit.
 
-```{python}
-beta = ls_fit(y, X[:, :2], gs)
-beta_lab, se, sig, cond, _ = RE.fit(
-    y, X[:, :2], gs, gs.max() + 1, 100, np.random.default_rng(2400)
-)
-print(
-    f"yours: kappa {beta[0]:+.6f}, b - c {beta[1] * 100:+.4f} cm; the lab's:"
-    f" {beta_lab[0]:+.6f}, {beta_lab[1] * 100:+.4f} cm"
-)
-print(
-    f"kappa {beta_lab[0]:+.4f} (se {se[0]:.4f}); b - c {beta_lab[1] * 100:+.2f} cm (se"
-    f" {se[1] * 100:.2f}); residual {sig * 100:.2f} cm; condition number {cond:.2f}"
-)
-```
+## Step 6. Is it the sensor? {#ch24-step-surface}
 
-Your fit and the lab's agree to every printed digit: $\kappa = -0.0015$ and $b - c = 4.78$ cm on these 100 sweeps, with a residual of 1.03 cm.
-
-## Step 6. Your turn: a standard error from resampling patches {#ch24-step-boot}
-
-Returns on one patch share its plane, so they are not independent, and the textbook standard error of least squares would be too small. Resample whole groups instead, a bootstrap [@efron1993introduction] over patches: draw as many groups as there are, with replacement, refit, repeat 100 times, and take the standard deviation of the fits. Refitting is cheap if each group's normal equations are summed once: $A_g = \sum_{i \in g} \mathbf x_i \mathbf x_i^\top$ and $\mathbf b_g = \sum_{i \in g} \mathbf x_i y_i$ (centred), so a resample solves $\big(\sum_{g \in s} A_g\big)\boldsymbol\beta = \sum_{g \in s} \mathbf b_g$.
-
-Predict first: will the standard error of $b - c$ be larger or smaller than 1 mm?
-
-```python
-Xc2, ng = Xc[:, :2], gs.max() + 1
-A = np.zeros((ng, 2, 2))
-bv = np.zeros((ng, 2))
-for i in range(2):
-    bv[:, i] = ...  # gap 1: per-group sum of x_i * y
-    for j in range(2):
-        A[:, i, j] = np.bincount(gs, Xc2[:, i] * Xc2[:, j], ng)
-rng = np.random.default_rng(2400)
-draws = []
-for _ in range(100):
-    s = rng.integers(0, ng, ng)
-    # gap 2: solve the resampled normal equations
-    draws.append(...)
-print(np.std(draws, axis=0, ddof=1))
-```
+A constant offset of the sensor is the same on every surface. Split the returns into ground and walls with the normals `n`, fit both, and compare the difference with its standard error.
 
 ::: {.callout-note collapse="true"}
-## Solution and its output
+## Solution
 
 ```{python}
-Xc2, ng = Xc[:, :2], gs.max() + 1
-A = np.zeros((ng, 2, 2))
-bv = np.zeros((ng, 2))
-for i in range(2):
-    bv[:, i] = np.bincount(gs, Xc2[:, i] * yc, ng)
-    for j in range(2):
-        A[:, i, j] = np.bincount(gs, Xc2[:, i] * Xc2[:, j], ng)
-rng = np.random.default_rng(2400)
-draws = []
-for _ in range(100):
-    s = rng.integers(0, ng, ng)
-    draws.append(np.linalg.solve(A[s].sum(0), bv[s].sum(0)))
-se_y = np.std(draws, axis=0, ddof=1)
-print(
-    f"your se: kappa {se_y[0]:.5f}, b - c {se_y[1] * 100:.3f} cm; the lab's:"
-    f" {se[0]:.5f}, {se[1] * 100:.3f} cm"
-)
-res = yc - Xc2 @ beta
-naive = np.sqrt(np.diag(np.linalg.inv(Xc2.T @ Xc2)) * np.mean(res**2))
-print(
-    f"textbook se, every return independent: kappa {naive[0]:.6f}, b - c"
-    f" {naive[1] * 100:.4f} cm"
-)
+result, up = {}, np.abs(n[:, 2])
+for name, which in (("ground", up > 0.95), ("walls", up < 0.3)):
+    own = np.unique(group[which], return_inverse=True)[1].ravel()
+    result[name] = fit(y[which], X[which, :2], own)
+    show(name, *result[name])
+(a, sa), (b, sb) = result["ground"], result["walls"]
+gap, se = a[1] - b[1], np.hypot(sa[1], sb[1])
+print(f"difference {100 * gap:.2f} cm, {abs(gap) / se:.0f} standard errors")
 ```
 
-Your bootstrap gives the lab's standard errors, 0.00005 for $\kappa$ and 0.062 cm for $b - c$, because it draws the same resamples from the same seed. The standard error of $b - c$ is 0.6 mm, under the 1 mm of the question. The textbook standard errors, which treat each of the 1.2 million returns as independent, are three to seven times smaller (0.0085 cm against 0.062 cm for $b - c$). The resampling is what makes the standard error honest about returns that share a plane.
-
+The two surfaces disagree by 3.9 cm. The estimate rests mostly on the ground, which has three times as many patches as the walls. Wrong poses, a range error that changes with the distance or the surface itself could be the reason, so the estimate must not be used to correct the ranges ([Section 24.6](24-06-comparison-with-the-survey.qmd)).
 :::
 
-::: {.callout-tip appearance="simple"}
-## Predict before you run step 7
+## Step 7. The whole walk {#ch24-step-region}
 
-Before its full run the lab predicted that freeing the poses would inflate the variance of both $\kappa$ and $b - c$ more than tenfold. Which of the two do you expect a pose error to mimic more closely?
-:::
-
-## Step 7. What free poses would do {#ch24-step-poses}
-
-Every estimate above trusts the reference poses. If each sweep's pose were estimated together with $\kappa$ and $b$, a sweep shifted along its own viewing direction would look like an offset, and a sweep scaled about its origin like $\kappa$. How much would that cost? Give every sweep six pose parameters, a small translation $\mathbf t$ and rotation $\boldsymbol\omega$ about the sensor. To first order they move a return's residual by
-
-$$
-\Delta y = \mathbf n\cdot\mathbf t + (\mathbf r\times\mathbf n)\cdot\boldsymbol\omega, \qquad \mathbf r = \mathbf p - \mathbf o ,
-$$
-
-so each return adds a row with $\mathbf n$ and $\mathbf r \times \mathbf n$ in the six columns of its own sweep. The variance of a term's estimate is $\sigma^2$ divided by the part of its column that no other column explains. With the patch offsets already removed by centring, that part is the column's sum of squares; with the poses free too, it is what remains after projecting the column onto the centred pose columns as well. Their ratio is the variance inflation:
-
-$$
-\text{VIF}_a = \frac{\lVert \tilde{\mathbf x}_a\rVert^2}{\lVert \tilde{\mathbf x}_a - \tilde J\,\hat{\boldsymbol\gamma}_a\rVert^2}, \qquad \hat{\boldsymbol\gamma}_a = \arg\min_{\boldsymbol\gamma} \lVert \tilde{\mathbf x}_a - \tilde J\boldsymbol\gamma\rVert .
-$$
-
-Write it for a random sample of 100,000 returns, small enough for a dense least-squares solve with 600 pose columns:
+[A separate page](the-lab.qmd) fits the 50 m block of the table in Step 5, with 19 million returns on patches. Its functions are those of this page, with patches of at most 1.5 cm thickness:
 
 ```{python}
-def pose_inflation(Xc, P, O, sw, pp, n, g, i, free=slice(0, 6)):
-    sid = np.unique(sw[i], return_inverse=True)[1].ravel()
-    ns = sid.max() + 1
-    nn = n[pp[i]]
-    r = P[i] - O[i]
-    J = np.zeros((len(i), 6 * ns))
-    rows = np.arange(len(i))[:, None]
-    J[rows, sid[:, None] * 6 + np.arange(6)] = np.c_[nn, np.cross(r, nn)]  # <1>
-    # free: which of the six
-    J = J.reshape(len(i), ns, 6)[:, :, free].reshape(len(i), -1)
-    gi = np.unique(g[i], return_inverse=True)[1].ravel()
-    Jt, Xt = center(J, gi), center(Xc[i], gi)  # <2>
-    gamma = np.linalg.lstsq(Jt, Xt, rcond=None)[0]  # <3>
-    res = Xt - Jt @ gamma
-    return (Xt**2).sum(0) / (res**2).sum(0), ns
+from labs.ch24 import rangeerr as lab
 
-i_s = np.sort(np.random.default_rng(7).choice(len(y), 100_000, replace=False))  # <4>
-Pu, Ou, Su = P[on][use], O[on][use], Sw[on][use]
-vif, ns = pose_inflation(Xc[:, :2], Pu, Ou, Su, pp, n, gs, i_s)
-vif_lab, m_lab, ns_lab = RE.inflation(
-    Xc[:, :2], Pu, Ou, Su, pp, n, np.random.default_rng(7), 100_000, gs
-)
-print(
-    f"{ns} sweeps, {len(i_s):,} returns: variance inflation kappa {vif[0]:.0f}x, b - c"
-    f" {vif[1]:.2f}x"
-)
-print(
-    f"the lab's inflation on the same sample: kappa {vif_lab[0]:.0f}x, b - c"
-    f" {vif_lab[1]:.2f}x; largest relative difference"
-    f" {np.max(np.abs(np.array(vif_lab) / vif - 1)):.1e}"
-)
+where, normal, centre, _ = lab.patches(p)
+on = where >= 0
+y1, X1, _, nu1 = lab.design(p[on], o[on], where[on], normal, centre)
+steep = np.abs(nu1) > 0.17
+_, y0, X0, *_ = prepare(p, o, thick=0.015)
+for name, a, b in (("residual", y0, y1[steep]), ("columns", X0, X1[steep])):
+    gap = np.abs(np.abs(a) - np.abs(b)).max()  # the sign of a normal is arbitrary
+    print(f"{name}: largest difference {gap:.0e}")
 ```
-1. Each row gets $\mathbf n$ (translation) and $\mathbf r\times\mathbf n$ (rotation) in its own sweep's six columns; the other sweeps' columns stay 0
-2. Centring within each patch and side removes the patch offsets from every column at once, the same step as before the fit, by the theorem of @frisch1933partial that @lovell1963seasonal extended
-3. The pose columns are rank-deficient: a translation of every sweep at once is absorbed by the patch offsets. `lstsq` solves through the SVD and returns the projection anyway; the residual is the same for any solution
-4. The same seed as the lab's call below, so both use the same 100,000 returns
-
-Your inflation and the lab's agree to $3 \times 10^{-12}$ on the same sample. Freeing the poses multiplies the variance of $\kappa$ by about 37,000 on these 100 sweeps: all but a few hundred-thousandths of the $\kappa$ column's sum of squares is reproduced by the pose columns. The variance of $b - c$ grows by 1.75 times only. The lab's prediction, more than tenfold for both, fails here for $b - c$, as it did on the full region below.
-
-Which of the six does it, the translation or the rotation? Free three at a time:
-
-```{python}
-for name, free in (
-    ("translation only", slice(0, 3)),
-    ("rotation only", slice(3, 6)),
-    ("both", slice(0, 6)),
-):
-    v, _ = pose_inflation(Xc[:, :2], Pu, Ou, Su, pp, n, gs, i_s, free)
-    print(f"{name:17s} variance of kappa x {v[0]:9.2f}, of b - c x {v[1]:.2f}")
-```
-
-The translation does nearly all of it. The reason is exact, and one line of algebra shows it. A scale error moves the return at $\mathbf p$, seen from $\mathbf o$, along its beam by $\kappa(\mathbf p - \mathbf o)$. Along the patch's normal that is
-
-$$
-\kappa\,\mathbf n\cdot(\mathbf p - \mathbf o) = \underbrace{\kappa\,\mathbf n\cdot\mathbf p}_{\text{the same for the whole patch}} - \;\mathbf n\cdot\underbrace{(\kappa\,\mathbf o)}_{\text{the same for the whole sweep}} .
-$$
-
-The patch's free offset absorbs the first term, and moving the sweep by $-\kappa\mathbf o$ absorbs the second. Scale every range by $1 + \kappa$ and scale the trajectory by the same factor, and every residual stays as it was. It is the scale of a map that nobody measured with a ruler. The variance is finite here only because the sensor moves a little during a sweep, so one translation per sweep cannot follow $\kappa\mathbf o$ exactly.
-
-## Step 8. The lab's region {#ch24-step-region}
-
-```{python}
-import json
-
-r = json.loads(Path("results/ch24/rangeerr/full/rangeerr.json").read_text())
-print(
-    f"region: {r['C2']['on_patches'] / 1e6:.1f} million returns on"
-    f" {r['patches']['planar']:,} patches; three-term rank"
-    f" {r['three_term_design']['rank']}"
-)
-print(
-    f"kappa {r['kappa']:+.4f} (se {r['se']['kappa']:.4f}); b - c"
-    f" {r['b_minus_c_m'] * 100:.2f} cm (se {r['se']['b_minus_c_m'] * 100:.2f})"
-)
-print(
-    f"checks: C1 {r['C1']['PASS']}, C1b {r['C1b']['PASS']}, C1c {r['C1c']['PASS']}, C2"
-    f" {r['C2']['PASS']}"
-)
-f = r["inflation_free_poses"]
-print(
-    f"variance inflation with free poses ({f['returns']:,} returns, {f['sweeps']:,}"
-    f" sweeps): kappa {f['kappa']:.0f}x, b - c {f['b_minus_c']:.1f}x"
-)
-```
-
-On Chapter 20's 50 m region the lab measured $\kappa = 0.0010$ (se 0.0004) and $b - c = 3.66$ cm (se 0.03 cm). Its synthetic known answers C1b and C1c came back within their criteria, and C1, written for three terms before the rank was known, is recorded as failed. On these 100 sweeps the fit gave $\kappa = -0.0015$ and $b - c = 4.78$ cm. The two fits disagree by many times their standard errors, so the estimate depends on which part of the walk it is fitted to: something the model leaves out varies along the walk. Pose error is one candidate; this page does not test it, and the next paragraph shows why it would be hard to separate.
-
-On the full region, with 2 million sampled returns, the lab measured the variance inflation with free poses at 3,752 times for $\kappa$ and 3.1 times for $b - c$. The scale error cannot be told apart from pose error on this walk.
-
-## Run the full lab {#ch24-step-full}
-
-```bash
-python -W error -m labs.ch24.rangeerr runs --smoke
-python -W error -m labs.ch24.rangeerr runs
-python -m labs.ch24.diag_eiv runs
-python -m labs.ch24.diag_refit runs
-```
-
-Results: `results/ch24/rangeerr/full/rangeerr.json`.

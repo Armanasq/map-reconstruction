@@ -32,7 +32,7 @@ History: smoke (60 sweeps, k = 1, 520 s, no warnings): J3 PASS (1,121,370 return
 sweeps the draws have std 0.0199-0.0202 m (white) and 0.0200 m (slow), lag-1 < 0.01 and 0.990-0.992. J1: diag_j's
 H_n refuted (20 seeds, mean 1.055); diag_j1's decomposition named the rotation term (mean 1.041, per-seed sd 0.075);
 H_n2 with 200 seeds: mean 1.012 (inside 1 +- 0.02) but the smoke seed's 0.8082 lies just below the 1st percentile
-(0.8083), so refuted by its rule. J1 stays failed and this line stops here until the owner decides; the full run has
+(0.8083), so refuted by its rule. J1 stays failed and this line stops here until the author decides; the full run has
 not been started.
 Predictions (not checks): precision falls with s for every method and both types; at the same s, slow errors cost
 less precision than white (neighbouring sweeps agree, so surfaces stay thin); Huber loses less than TSDF under

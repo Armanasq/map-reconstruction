@@ -3,27 +3,145 @@ title: "24.4 Fixed poses and free poses"
 subtitle: "Chapter 24 · Range error and identifiability"
 ---
 
-Under the reference poses, the trajectory is treated as exact. Any error in it then appears in the residuals. Suppose a patch is seen from 3 m early in the walk and from 8 m later, and the trajectory has drifted by 1 cm between the two visits. The residuals then change with range, and the fit attributes that change to $\kappa$.
+```{python}
+#| include: false
+exec(open("../_setup.py").read())
+```
 
-When the poses are free, each sweep has six more parameters: a translation and a rotation. A translation moves every return of the sweep by the same vector, so it changes $y_i$ by $\mathbf n \cdot \delta\mathbf t$. A small rotation $\boldsymbol\omega$ about the sensor changes it by $\boldsymbol\omega \cdot ((\mathbf p_i - \mathbf o_i) \times \mathbf n)$. The variance inflation of a term is the factor by which its variance grows when these columns are added. The lab computes it by projecting each term's column onto the patch offsets alone, and then onto the patch offsets and every sweep's pose columns; what a column keeps after such a projection is all that the fit can use of it [@frisch1933partial; @lovell1963seasonal]. The inflation is the ratio of the two residual sums of squares.
+So far the reference trajectory was treated as exact. If a wall is seen from 3 m early in the walk and from 8 m later, and the trajectory has drifted by 1 cm in between, the returns disagree by 1 cm, and the fit takes this for a scale error. How much of the estimate survives can be calculated by giving every sweep a pose error of its own.
 
-On the full region, 19.1 million returns on 3,379 patch sides, the fixed-pose estimates are
+## A scale error hides in the trajectory {#ch24-gauge}
 
-| term | estimate | standard error |
-|---|---|---|
-| scale $\kappa$ | 0.0010 | 0.0004 |
-| $b - c$ | 3.66 cm | 0.03 cm |
-
-with a residual standard deviation along the normal of 1.02 cm. The standard errors come from a bootstrap [@efron1993introduction] over patches (200 resamples), so they allow for errors shared within a patch. A scale of 0.0010 is 1 cm at 10 m and lies 2.4 standard errors from zero. The two columns are nearly orthogonal after the patch offsets are removed: the condition number of the scaled design is 1.03.
-
-With every sweep's pose free, on a sample of 2 million returns from 3,344 sweeps, the variance of $\kappa$ grows 3,752-fold. Its standard error grows 61-fold, to about 2.6 % of range, so the scale is not identifiable at all. The variance of $b - c$ grows only 3.1-fold. The lab had predicted that both would grow more than tenfold. The scale part came true by a wide margin, and the offset part failed.
-
-The scale is lost to the translations. A scale error moves the return at $\mathbf p_i$, measured from $\mathbf o_i$, by $\kappa(\mathbf p_i - \mathbf o_i)$, and along the normal of its patch by
+A scale error moves the return at $\mathbf p$, measured from $\mathbf o$, by $\kappa(\mathbf p - \mathbf o)$. Along the normal of its patch this is
 
 $$
-\kappa\,\mathbf n\cdot\mathbf p_i - \mathbf n\cdot(\kappa\,\mathbf o_i) .
+\kappa\,\mathbf n\cdot(\mathbf p - \mathbf o) = \kappa\,\mathbf n\cdot\mathbf p - \mathbf n\cdot(\kappa\,\mathbf o) .
+$$ {#eq-ch24-gauge}
+
+On a plane $\mathbf n\cdot\mathbf p$ has one value, so the first term is absorbed by the free position of the patch. The second is the effect of moving the sweep by $-\kappa\mathbf o$. If every range is too long by a factor $1+\kappa$ and the trajectory is larger by the same factor, all returns agree perfectly on a map that is too large. A freedom of this kind, which changes the solution without changing any residual, is called a gauge, and [Chapter 30](../30-loop-closure-and-pose-graph-optimisation/index.qmd) meets others.
+
+```{python}
+#| label: fig-ch24-gauge
+#| fig-cap: "A room measured from four places with ranges 10 % too long. First panel: with the true positions the walls disagree. Second panel: with positions that are 10 % too far apart as well, they agree again, in a room that is 10 % too large. Large markers are the positions, small ones of the same colour and shape their returns."
+#| fig-alt: "Two plans of a rectangular room, 10 by 6 m, drawn in grey. Four scan positions and their returns have a colour and a marker each. In the first plan the returns of the four fall outside the walls on four different lines. In the second, the positions are spread out by 10 per cent and all returns lie on one rectangle larger than the grey one."
+import numpy as np
+import matplotlib.pyplot as plt
+
+room = np.array([5.0, 3.0])  # half of the length and of the width, in metres
+spots = np.array([[-3.0, -1.5], [-1, 1.5], [1.5, -1], [3.5, 1.2]])
+turn = np.radians(np.arange(3, 360, 6))
+beam = np.c_[np.cos(turn), np.sin(turn)]
+looks = [("#257de0", "o"), ("#f47230", "s"), ("#00b894", "^"), ("#6a4ce2", "D")]
+fig, ax = plt.subplots(1, 2, figsize=(9, 3.6), layout="constrained")
+for a, stretch, title in zip(ax, (1.0, 1.1), ("true positions", "positions × 1.1")):
+    a.plot(*(room * [[1, 1], [-1, 1], [-1, -1], [1, -1], [1, 1]]).T, c="#4a4741")
+    for o, (color, mark) in zip(spots, looks):
+        r = np.min((np.sign(beam) * room - o) / beam, axis=1)  # to the nearest wall
+        a.plot(*(o * stretch + 1.1 * r[:, None] * beam).T, mark, c=color, ms=2.5)
+        a.plot(*(o * stretch), mark, c=color, ms=9)
+    a.set(title=title, aspect="equal", xlim=(-6.2, 6.2), ylim=(-4, 4),
+          xlabel="x (m)", ylabel="y (m)")
+plt.show()
+```
+
+## Variance inflation {#ch24-inflation}
+
+On real data the effect can be measured. Give every sweep six unknowns of its own, a small translation $\mathbf t$ and a small rotation $\boldsymbol\omega$ about the sensor. They change the residual of a return by
+
+$$
+\Delta y = \mathbf n\cdot\mathbf t + \big((\mathbf p - \mathbf o)\times\mathbf n\big)\cdot\boldsymbol\omega ,
 $$
 
-On a plane $\mathbf n\cdot\mathbf p_i$ is one constant, which the patch's free offset absorbs. The second term is what a translation of the sweep by $-\kappa\mathbf o_i$ does. So a world and a trajectory that are both larger by the factor $1 + \kappa$ fit the returns exactly as well: an exact freedom of the problem, of the kind Chapter 30 calls a gauge. Only the sensor's motion within a sweep, which one translation per sweep cannot follow, keeps the variance finite. The [hands-on page](00-hands-on.qmd#ch24-step-poses) frees the two parts of the pose separately: translation alone inflates the variance of $\kappa$ about 21,700-fold on 100 sweeps, rotation alone 1.07-fold. An earlier version of this page blamed the rotation, because its effect grows with range as a scale error does. That resemblance was never tested, and the test refutes it.
+which adds six columns per sweep to the design. What a column of $\kappa$ or $b$ still has after its best imitation by the pose columns is subtracted is all that the fit can use [@frisch1933partial]. The ratio of its sum of squares before and after is the factor by which the variance of the estimate grows.
 
-The offset survives because no such freedom reproduces it: it moves every return of a sweep by the same distance along its own beam, and the beams of one sweep point in every direction. The practical rule is that a scale error cannot be calibrated from a trajectory that was itself estimated from the same returns, while a range offset can.
+::: {.callout-tip appearance="simple"}
+## Predict
+
+A range offset $b$ pushes every return of a sweep away from the sensor. A scale error does the same in proportion to the range. Which of the two can six pose parameters per sweep imitate better?
+:::
+
+```{python}
+from recon3d.observations import square_returns
+from labs.ch24 import rangeerr as lab
+
+lab.THICK = 0.025  # as in Section 24.2
+VISITS = [(1, 210), (1789, 2016), (3787, 4099), (4100, 4498), (6594, 6827)]
+ids = np.concatenate([np.linspace(a, b, 60).astype(int) for a, b in VISITS])
+o, p, sweep = square_returns("kb04", ids, np.array([-30.0, 5.0]), 10)
+patch, normal, centre, _ = lab.patches(p)
+
+use = np.flatnonzero((patch >= 0) & np.isin(sweep, np.unique(sweep)[::3]))
+use = np.sort(np.random.default_rng(24).choice(use, 100_000, replace=False))
+y, X, _, nu = lab.design(p[use], o[use], patch[use], normal, centre)
+steep = np.abs(nu) > 0.17
+use, y, X, nu = use[steep], y[steep], X[steep, :2], nu[steep]
+group = np.unique(2 * patch[use] + (nu > 0), return_inverse=True)[1].ravel()
+m = group.max() + 1
+
+number = np.unique(sweep[use], return_inverse=True)[1].ravel()
+n = normal[patch[use]]
+six = np.c_[n, np.cross(p[use] - o[use], n)]  # translation, rotation
+
+def without_poses(columns, which, rows=slice(None)):
+    """The columns (n, k) after removing what the pose parameters `which` of every
+    sweep and one position per patch can imitate, using only the returns `rows`."""
+    g, j = group[rows], number[rows]
+    J = np.zeros((len(g), number.max() + 1, len(which)))
+    J[np.arange(len(g)), j] = six[rows][:, which]
+    J = lab.center(J.reshape(len(g), -1), g, m)
+    columns = lab.center(columns[rows], g, m)
+    return columns - J @ np.linalg.lstsq(J, columns, rcond=None)[0]
+
+fixed = lab.center(X, group, m)
+print(f"{len(use):,} returns, {number.max() + 1} sweeps, {m} patches")
+for name, which in (("translation", [0, 1, 2]), ("rotation", [3, 4, 5]),
+                    ("both", [0, 1, 2, 3, 4, 5])):
+    left = without_poses(np.c_[X, y], which)
+    grow = np.sum(fixed**2, axis=0) / np.sum(left[:, :2]**2, axis=0)
+    print(f"{name:12s} variance of kappa x {grow[0]:8.2f}, of b - c x {grow[1]:.2f}")
+```
+
+The scale is lost, and the translations take it, as the equation says. The variance is finite only because the scanner moves a few centimetres during a sweep, which one translation per sweep cannot follow. The offset survives with six times the variance. It moves every return of a sweep along its own beam, and since the beams point in all directions, no motion of the whole sweep does the same.
+
+How much of the scale there is to lose depends on the surface:
+
+```{python}
+up = np.abs(n[:, 2])
+for name, rows in (("level", up > 0.95), ("upright", up < 0.3)):
+    rest = without_poses(X, [0, 1, 2, 3, 4, 5], rows)
+    before, after = (np.sqrt(np.mean(c[:, 0] ** 2)) for c in (fixed[rows], rest))
+    grow = (before / after) ** 2
+    print(f"{name:7s} patches: column of kappa {100 * before:5.1f} cm,", end=" ")
+    print(f"{100 * after:.2f} cm with free poses, variance x {grow:,.0f}")
+```
+
+On level ground the column of $\kappa$ is the height of the sensor, which varies by only 10 cm in this square. The distance from a wall varies by 2.2 m. The free poses leave 1.4 and 3.7 mm of them, so the scale loses far more on walls.
+
+## Estimates with free poses {#ch24-free}
+
+The columns left over with translation and rotation free can be used directly to fit $\kappa$ and $b - c$ with all poses free.
+
+```{python}
+for name, yy, XX in (("poses fixed", y, X), ("poses free", left[:, 2], left[:, :2])):
+    beta, se, scatter, *_ = lab.fit(yy, XX, group, m, 200, np.random.default_rng(1))
+    print(f"{name}: kappa {beta[0]:+.4f} ({se[0]:.4f}),", end=" ")
+    print(f"b - c {100 * beta[1]:.2f} cm ({100 * se[1]:.2f})", end="")
+    print(f", scatter {100 * scatter:.2f} cm")
+```
+
+With free poses the scale comes out at 6 % with an error of 3 %. At 10 m that would be 60 cm, so the number is useless. The offset rises from 3.5 to 4.1 cm. It would have vanished if errors in the poses of single sweeps had produced it.
+
+The printed errors grow by other factors than the variances above. The factors 6 and 233,899 assume that every return has an independent error of the same size. The printed errors come from drawing whole patches at random, and patches differ by more than such noise. For the offset the error grows 1.5-fold, a factor of 2.4 in the variance.
+
+## The whole region {#ch24-region}
+
+On a block of 50 m with 19.1 million returns on 3,378 patches we found the values below. These patches are at most 1.5 cm thick, and with this limit nearly all of them lie on the ground. The factor for the scale is therefore close to that of the level patches above. The scale is lost all the same.
+
+| Unknown | Estimate | Standard error | Variance with free poses |
+|---|---:|---:|---:|
+| scale $\kappa$ | 0.0010 | 0.0004 | × 3,752 |
+| $b - c$ | 3.66 cm | 0.03 cm | × 3.1 |
+
+: Range error of the 50 m block with the poses of the reference trajectory {#tbl-ch24-region}
+
+A scale error cannot be measured with a trajectory that was estimated from the same ranges alone. It needs a distance known from elsewhere. The reference trajectory contains one, because its sweeps were registered to the survey ([Section 10.4](../10-the-oxford-spires-dataset/10-04-trajectories.qmd)). The fits with fixed poses therefore use the survey indirectly, through the poses, although they read none of its points. An offset can be measured. Whether the 3.66 cm are an offset of the sensor is the subject of [Section 24.6](24-06-comparison-with-the-survey.qmd).

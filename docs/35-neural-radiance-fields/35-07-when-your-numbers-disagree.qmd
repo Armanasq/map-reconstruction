@@ -3,25 +3,49 @@ title: "35.7 When your numbers disagree"
 subtitle: "Chapter 35 · Neural radiance fields"
 ---
 
-## The field fits its training images and not the test images {#train-test-gap}
+## Training photographs at 24 dB, test photographs at 18 {#train-test-gap}
 
-The last training steps fitted their ray batches at about 24 dB, the in-sequence test images came out at 18.23 dB. A gap like this has at least three readings: the evaluation path renders differently from the training path (a bug), the test images differ in appearance in a way the mean code cannot express, or the field has learned its training views without the scene between them. `labs/ch35/diag_gap.py` separated them, with rules written first, on 12 training and 12 test images.
+The last training steps of the lab fitted their rays at about 24 dB, and the test photographs taken between the training ones came out at 18.23 dB. Three causes are possible. The program may render differently when it is scored than when it is trained, the test photographs may be brighter or darker than the field expects, or the field may have learned its views without the scene between them, as in [Section 35.3](35-03-neural-surfaces-and-extracting-geometry.qmd#ambiguity). `labs/ch35/diag_gap.py` separates them on 12 training and 12 test photographs by changing one thing at a time.
 
-| Rendering | PSNR |
+| Rendered | PSNR |
 |---|---|
-| training images, whole, with their own appearance codes | 24.09 dB |
-| training images, with the mean code | 22.51 dB |
-| in-sequence test images, mean code (as in the lab) | 18.26 dB |
-| in-sequence test images, code of the nearest training image | 20.50 dB |
+| training photographs, whole, each with its own appearance code | 24.09 dB |
+| training photographs with the mean code | 22.51 dB |
+| test photographs in sequence with the mean code, as in the lab | 18.26 dB |
+| test photographs in sequence with the code of the nearest training photograph | 20.50 dB |
 
-The first row rules out a broken evaluation path: whole images rendered by the evaluation code match the training fit. The appearance hypothesis needed both a loss of more than 2 dB on training images with the mean code and a gain of more than 2 dB on test images with a neighbour's code; the first was 1.57 dB and the second 2.24 dB, so by its rule it is not supported, though appearance clearly accounts for about 2 dB on the test images. What remains is about 4 dB lost between views that the field does not explain. Chapter 36's splatting model reached 24.77 dB on the same in-sequence test images from the same training images, so those views are enough for some model to interpolate between them.
+Whole training photographs sent through the scoring path reach the same 24 dB as the rays in training, which rules out the first cause. The right code is worth 1.6 dB on a training photograph, and the code of a neighbour 2.2 dB on a test photograph. Brightness therefore explains about 2 of the 6 dB, and the other 4 are unexplained. The photographs do contain enough for a better result, because the model of Chapter 36 reaches 24.77 dB on the same test views from the same training views.
 
-The method transfers: before trusting a test score, render training data through the test path, and change one ingredient at a time between the two.
+## Better pictures without better geometry {#geometry}
 
-## A good image score and poor geometry {#geometry}
+The field's points lie a median of 30.2 cm from the survey, with 10.7 % of them within 5 cm, against 41.8 % for nerfacto [@tao2025oxford, Table 4]. The scoring chain is not the cause, since the benchmark's own sparse points pass through it and arrive 3.9 cm from the survey. Better pictures need not bring a better shape either: those of Chapter 36 are 6.5 dB better, and its precision is 0.108.
 
-The field's depth is a median 30.2 cm from the survey and 10.7 % of its points lie within 5 cm, against 41.8 % for the paper's nerfacto [@tao2025oxford, Table 4]. Better images would not necessarily close that gap: Chapter 36's model, 6.5 dB better in sequence, has the same precision at 5 cm, 0.108. Section 35.3 gives the reason in principle: the loss asks only for the right colours. Measuring geometry separately is the only way to see this; check N5 makes sure the gap is in the field and not in the scoring, because the benchmark's own sparse points come through the same chain a median 3.9 cm from the survey.
+Two candidates are untested on the lab's field. The first is the kind of depth. The lab takes the mean depth, which was off by 12 cm on the [hands-on page](00-hands-on.qmd#ch35-step-fit) where the half depth was off by 6 cm. The second is the length of the bins. The first sampling pass puts 64 samples on each ray, evenly spaced in $1/t$ between 0.02 and 1,000 units of the scene. Since $dt=t^2\,d(1/t)$, the bins grow with the square of the distance:
+
+```{python}
+#| include: false
+exec(open("../_setup.py").read())
+```
+
+```{python}
+import numpy as np
+
+unit = 37.3  # metres per unit of the scene
+t = unit / np.linspace(1 / 0.02, 1 / 1000, 65)
+print("rays run from", t[0].round(2), "m to", (t[-1] / 1000).round(1), "km")
+for r in (5.5, 10, 20):
+    k = np.searchsorted(t, r) - 1
+    print(
+        f"at {r:4.1f} m the bin runs from {t[k]:5.2f} to {t[k + 1]:5.2f} m,"
+        f" {t[k + 1] - t[k]:.2f} m long"
+    )
+print(f"the last bin: {t[-2]:.0f} m to {t[-1] / 1000:.1f} km")
+```
+
+Most of the survey is seen from 5 to 20 m, where the first pass meets a wall with bins of 0.7 to 8 m. The second pass places its samples by the weights of the first, so it can only refine what the first has noticed. [Step 6 of the hands-on page](00-hands-on.qmd#ch35-step-bins) gives no sign that long bins are the cause. Fitted to photographs alone, the depth was wrong by about 0.9 m with bins of half a metre and with bins of 8 cm. That was one wall, and the lab's bins at these distances are longer. Deciding it would take a run with bins suited to this scene, and we have not made that run.
 
 ## Where this stops {#where-this-stops}
 
-The lab's field is below the paper's nerfacto by 2.87 dB in sequence and 6.41 dB out of sequence. It has no proposal network, no distortion loss and no camera-pose refinement, all of which nerfacto has [@tancik2023nerfstudio, sec. 5; @nerfstudio-docs, source of nerfacto], and none of them was tested here as the cause. Its geometry is 30 cm from the survey at the median. The next step that this dataset invites is LiDAR depth supervision (Section 35.4, Exercise 4).
+The lab's field stays 2.87 dB below nerfacto in sequence and 6.41 dB out of sequence. Nerfacto has a second network that proposes where to sample, a loss against density smeared along the ray, and a correction of the camera poses during the fit [@tancik2023nerfstudio, sec. 5; @nerfstudio-docs, source of nerfacto]. The lab has none of these, and we tested none as the reason.
+
+The lab also does not use the LiDAR. On the hands-on page eight sweeps improve both the shape and the unseen photograph, for one wall seen from eight places a metre apart.

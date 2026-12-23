@@ -1,4 +1,5 @@
-"""Local geometry of point clouds (Chapter 5): neighbourhood PCA, a four-way structure label, point-to-triangle distance.
+"""Local geometry of point clouds and meshes (Chapter 5): neighbourhood PCA, a four-way structure label, point-to-triangle
+distance, the edges and connected pieces of a triangle mesh.
 
 Labels: 0 unlabelled (fewer than MIN_N neighbours), 1 planar, 2 edge, 3 thin, 4 vegetated. They are stored as uint8
 next to the points they describe and reused by every evaluation in the course.
@@ -25,7 +26,7 @@ def local_pca(x, tree, k=K, radius=RADIUS, chunk=500_000):
     return lam, nrm, cnt
 
 
-def label(lam, n, flat, thin, scatter):
+def label(lam, n, flat=0.004, thin=0.02, scatter=0.4):
     """Four-way structure label from neighbourhood eigenvalues. Thresholds in metres (standard deviations) except
     `scatter`, a ratio: thin if the cross-section sd s2 < thin and s1 >= 2.5 s2; planar if s3 < flat; vegetated if
     lam3 / lam1 >= scatter; edge otherwise."""
@@ -69,3 +70,21 @@ def point_triangle(p, a, b, c):
         e = np.stack([_on_segment(p, a, b), _on_segment(p, b, c), _on_segment(p, c, a)])
         out[flat] = e[((e - p) ** 2).sum(2).argmin(0), np.arange(len(flat))]
     return out
+
+
+def mesh_edges(f):
+    """The distinct edges (m, 2) of the triangles f (n, 3), the smaller index first, and how many triangles use each."""
+    e = np.sort(np.concatenate([f[:, [0, 1]], f[:, [1, 2]], f[:, [2, 0]]]), axis=1); return np.unique(e, axis=0, return_counts=True)
+
+
+def mesh_components(f):
+    """For each triangle the number of its piece, 0, 1, ...; triangles that share an edge are in one piece (union-find)."""
+    e = np.sort(np.concatenate([f[:, [0, 1]], f[:, [1, 2]], f[:, [2, 0]]]), axis=1); parent = list(range(len(f))); seen = {}
+
+    def root(a):
+        while parent[a] != a:
+            parent[a] = parent[parent[a]]; a = parent[a]
+        return a
+    for k, side in enumerate(map(tuple, e.tolist())):
+        t = k % len(f); parent[root(t)] = root(seen.setdefault(side, t))
+    return np.unique([root(t) for t in range(len(f))], return_inverse=True)[1]

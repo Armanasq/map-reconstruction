@@ -8,9 +8,9 @@ subtitle: "Chapter 29 · LiDAR–inertial odometry"
 exec(open("../_setup.py").read())
 ```
 
-Between two sweeps, 0.1 s apart, the IMU of the rig delivers 40 samples [@tao2025oxford, p. 844]. [Chapter 8](../08-inertial-sensing/08-03-integrating-and-why-it-drifts.qmd) added them up to a motion. That sum began with a known orientation and velocity, and an odometry does not know those. It estimates them, changes its mind, and would have to add the 40 samples again after every change. This section separates what the samples say from what the estimator believes, so that they need to be added only once.
+Between two sweeps, 0.1 s apart, the IMU of the rig delivers 40 samples [@tao2025oxford, p. 844]. [Chapter 8](../08-inertial-sensing/08-03-integrating-and-why-it-drifts.qmd) added such samples up to a motion, starting from a known orientation and velocity. An odometry only has estimates of these two, and it changes them with every new sweep. If the sum depended on them, all 40 samples would have to be added again after every change. The sum can be arranged so that it does not.
 
-Start Python in the repository root, in the environment from [Setup](../setup/index.qmd), with these three lines. Every cell below assumes them.
+Run from the repository root, in the [course environment](../setup/index.qmd):
 
 ```python
 import numpy as np
@@ -18,11 +18,11 @@ import matplotlib.pyplot as plt
 from pathlib import Path
 ```
 
-## What belongs to the samples and what to the start {#ch29-split}
+## Separating the samples from the starting state {#ch29-split}
 
-The gyroscope reads the angular rate $\tilde{\boldsymbol\omega}$ in the IMU's own axes. The accelerometer reads specific force, the acceleration minus gravity, also in its own axes: $\tilde{\mathbf a} = R^\top(\mathbf a - \mathbf g)$ plus bias and noise [@forster2017manifold, eq. 28]. In a world whose $z$ axis points up, $\mathbf g = (0, 0, -9.81)$ m/s², and a sensor at rest reads $+9.81$ on whatever axis points up. That sign is where most first versions go wrong.
+The gyroscope reads the angular rate $\tilde{\boldsymbol\omega}$ in the IMU's own axes. The accelerometer reads specific force, the acceleration minus gravity, also in its own axes: $\tilde{\mathbf a} = R^\top(\mathbf a - \mathbf g)$ plus bias and noise [@forster2017manifold, eq. 28]. In a world whose $z$ axis points up, $\mathbf g = (0, 0, -9.81)$ m/s², so a sensor at rest reads $+9.81$ on the axis that points up.
 
-Hold each sample for the time $\Delta t$ until the next one, take away the present estimate of the biases, and write $\mathbf f_k = \tilde{\mathbf a}_k - \mathbf b_a$. One sample moves the state by
+Hold each sample for the time $\Delta t$ until the next one, subtract the present estimate of the biases, and write $\mathbf f_k = \tilde{\mathbf a}_k - \mathbf b_a$. One sample then moves the state by
 
 $$
 \begin{aligned}
@@ -32,13 +32,13 @@ R_{k+1} = R_k \operatorname{Exp}\big((\tilde{\boldsymbol\omega}_k - \mathbf b_g)
 \end{aligned}
 $$ {#eq-ch29-step}
 
-Follow $R$ through all samples from $i$ to $j$. The first orientation stays in front, $R_k = R_i\,\Delta R_{ik}$, where $\Delta R_{ik}$ is the product of the small rotations alone. Put that into the velocity and add up:
+After several samples the rotation is $R_k = R_i\,\Delta R_{ik}$, the first orientation times the product $\Delta R_{ik}$ of the small rotations. With that, the velocity steps add up to
 
 $$
 \mathbf v_j = \mathbf v_i + \mathbf g\,\Delta t_{ij} + R_i \sum_k \Delta R_{ik}\,\mathbf f_k\,\Delta t .
 $$
 
-Gravity came out of the sum because it is the same at every sample. $R_i$ came out because it is a common factor on the left. What remains inside depends on nothing but the samples and the biases. The position works in the same way, and the three remainders are
+Gravity is the same at every sample and $R_i$ is a common factor on the left, so both stand outside the sum. What is left inside depends only on the samples and the biases. The position works in the same way, and the three sums are
 
 $$
 \begin{aligned}
@@ -48,7 +48,7 @@ $$
 \end{aligned}
 $$ {#eq-ch29-preint}
 
-Comparing them with two states brings the start back in:
+Together with the state at $i$ they give the state at $j$:
 
 $$
 \begin{aligned}
@@ -58,15 +58,17 @@ R_j &= R_i\,\Delta R_{ij}, \\
 \end{aligned}
 $$ {#eq-ch29-relate}
 
-@lupton2012visual introduced this separation, and @forster2017manifold [sec. VI] wrote it with rotation matrices, as here. Note what $\Delta\mathbf v$ is not. It is no change of velocity. It is the change that a free-falling observer would see, with gravity still missing.
+@lupton2012visual introduced this separation, called preintegration, and @forster2017manifold [sec. VI] wrote it with rotation matrices, as here. $\Delta\mathbf v$ is not the change of velocity, because gravity is still missing from it. It is the change that a free-falling observer would see.
 
-## By hand, then by loop {#ch29-loop}
+## The sums in code {#ch29-loop}
 
-Two samples of half a second each. The sensor lies level and still, so $\mathbf f = (0, 0, 9.81)$ and no rotation. $\Delta\mathbf v = (0, 0, 9.81)$ after one second, $\Delta\mathbf p = (0, 0, 4.905)$. A velocity of 9.81 m/s for a sensor that did not move looks absurd until @eq-ch29-relate adds $\mathbf g\,\Delta t$ and $\tfrac12\mathbf g\,\Delta t^2$: both become zero.
+Take two samples of half a second each from a sensor that lies level and still. Then $\mathbf f = (0, 0, 9.81)$, there is no rotation, and after one second $\Delta\mathbf v = (0, 0, 9.81)$ and $\Delta\mathbf p = (0, 0, 4.905)$. Only when @eq-ch29-relate adds $\mathbf g\,\Delta t$ and $\tfrac12\mathbf g\,\Delta t^2$ do both become zero, as they should for a sensor that did not move.
 
-The interval between two sweeps does not begin or end at a sample. The sample before the start still holds there, so the first step is cut to begin at $t_0$ and the last to end at $t_1$:
+The interval between two sweeps does not begin or end exactly at a sample. The sample before the start still holds there, so the first step is cut to begin at $t_0$ and the last to end at $t_1$:
 
 ```{python}
+# recon3d/inertial.py: steps
+import numpy as np
 from recon3d import spires as SP
 from recon3d.se3 import exp_so3, log_so3, skew  # Chapter 4
 
@@ -86,7 +88,7 @@ print("steps begin at", begin, "last", dt, "with samples", a.ravel())
 ```
 1. `searchsorted(t, t0, "right")` counts the samples at or before `t0`, so the last of them has that number minus one
 
-By hand: from 0.5 to 1 sample 0 holds, from 1 to 2 sample 1, from 2 to 2.5 sample 2.
+Sample 0 holds from 0.5 to 1, sample 1 from 1 to 2, and sample 2 from 2 to 2.5.
 
 ```{python}
 def add_up(a, w, dt, bg=np.zeros(3), ba=np.zeros(3)):
@@ -103,9 +105,9 @@ g = np.array([0, 0, -9.81])
 R, v, p = add_up(np.tile(-g, (2, 1)), np.zeros((2, 3)), np.array([0.5, 0.5]))
 print("still and level, 1 s:", v, p, "| with gravity:", v + g, p + g / 2)
 ```
-1. The order matters: the position needs the velocity and the rotation from before the sample, the velocity needs the rotation from before it
+1. The position uses the velocity and the rotation from before the sample, and the velocity the rotation from before it, so the updates must come in this order
 
-Now a real interval, 100 s into the walk, for two different opinions about the start. The samples are added once:
+Now a real interval, 100 s into the walk. The samples are added once, and the sum is used with two different guesses of the starting state:
 
 ```{python}
 imu = SP.imu("kb04")  # t, specific force, angular rate
@@ -130,13 +132,13 @@ for tilt, speed in ((0.0, 1.2), (2.0, 1.1)):
     )
 ```
 
-## How sure is the summary? {#ch29-covariance}
+## The covariance of the sums {#ch29-covariance}
 
-An estimator needs to know how much to trust the three quantities. Their errors come from the noise of every sample, carried through all later steps. Let the sum be off by a small rotation $\delta\boldsymbol\theta$ on the right of $\Delta R$, and by $\delta\mathbf v$ and $\delta\mathbf p$. What does one more sample do to these?
+An estimator also needs the covariance of the three sums. Every sample has noise, and its error is carried through all later steps. Let the sum so far be off by a small rotation $\delta\boldsymbol\theta$ on the right of $\Delta R$, and by $\delta\mathbf v$ and $\delta\mathbf p$. One more sample changes these errors as follows.
 
-The rotation: with $E = \operatorname{Exp}\big((\tilde{\boldsymbol\omega}-\mathbf b_g)\Delta t\big)$, the new error sits behind $E$ and the old one before it, and $\operatorname{Exp}(\delta\boldsymbol\theta)\,E = E \operatorname{Exp}(E^\top\delta\boldsymbol\theta)$. So the old error is turned by $E^\top$. An error $\mathbf n_g$ of this sample's rate adds $J_r\,\mathbf n_g\,\Delta t$, where the right Jacobian $J_r$ says how $\operatorname{Exp}$ moves when its argument does ([Section 4.4](../04-rotations-and-frames/04-04-lie-groups-for-practitioners.qmd)); for a hundredth of a degree it is close to the identity.
+For the rotation, write $E = \operatorname{Exp}\big((\tilde{\boldsymbol\omega}-\mathbf b_g)\Delta t\big)$ for the turn of this sample. The old error stands before $E$ and has to be moved behind it, which the rule $\operatorname{Exp}(\delta\boldsymbol\theta)\,E = E \operatorname{Exp}(E^\top\delta\boldsymbol\theta)$ does: the old error is turned by $E^\top$. An error $\mathbf n_g$ of this sample's rate adds $J_r\,\mathbf n_g\,\Delta t$, where the right Jacobian $J_r$ says how $\operatorname{Exp}$ changes with its argument ([Section 4.4](../04-rotations-and-frames/04-04-lie-groups-for-practitioners.qmd)). For the twentieth of a degree that this sensor usually turns between two samples, it is close to the identity.
 
-The velocity: $\Delta R\,\mathbf f$ with a rotation error is $\Delta R\,(I + [\delta\boldsymbol\theta]_\times)\,\mathbf f = \Delta R\,\mathbf f - \Delta R\,[\mathbf f]_\times\,\delta\boldsymbol\theta$, because swapping the factors of a cross product changes its sign. This term is worth a look. $\mathbf f$ is mostly gravity, so a rotation error makes a velocity error of 9.81 m/s² times the angle times the time. In matrix form, with $\mathbf n_a$ the error of the specific force,
+For the velocity, a rotation error turns $\Delta R\,\mathbf f$ into $\Delta R\,(I + [\delta\boldsymbol\theta]_\times)\,\mathbf f = \Delta R\,\mathbf f - {\Delta R\,[\mathbf f]_\times\,\delta\boldsymbol\theta}$, because swapping the factors of a cross product changes its sign. Since $\mathbf f$ is mostly gravity, a rotation error causes a velocity error of 9.81 m/s² times the angle times the time. In matrix form, with $\mathbf n_a$ the error of the specific force,
 
 $$
 \begin{pmatrix}\delta\boldsymbol\theta\\ \delta\mathbf v\\ \delta\mathbf p\end{pmatrix} \leftarrow
@@ -148,9 +150,10 @@ $$ {#eq-ch29-noise}
 
 This is the motion step of [Section 26.3](../26-state-estimation/26-03-one-measurement-at-a-time.qmd#ch26-predict), and the covariance follows it: $C \leftarrow F C F^\top + G\,\Sigma\,G^\top$. The noise of one sample comes from the densities in the calibration file. A density $N$ per $\sqrt{\text{Hz}}$ means that the average over a time $\Delta t$ has a standard deviation $N/\sqrt{\Delta t}$ ([Section 8.2](../08-inertial-sensing/08-02-error-models.qmd)), so $\Sigma$ has $N^2/\Delta t$ on its diagonal.
 
-One more thing comes for free. A bias is an error too, the same one at every sample and with the opposite sign: with $\mathbf b$ too large by $\delta\mathbf b$, every corrected sample is too small by it. So the change of the summary with the biases obeys the same recursion, $J \leftarrow F J - G$. @forster2017manifold [eq. 44] use this Jacobian to correct the summary when the bias estimate moves a little, instead of adding again. (The [engineering page](01-building-the-inertial-path.qmd#ch29-eng-jac) finds out how much "a little" is.)
+The same matrices also give the effect of the biases. A bias is an error that is the same at every sample, with the opposite sign: if $\mathbf b$ is too large by $\delta\mathbf b$, every corrected sample is too small by it. So the change of the sums with the biases follows $J \leftarrow F J - G$. @forster2017manifold [eq. 44] use this Jacobian to correct the sums when the bias estimate moves a little, instead of adding the samples again. The [engineering page](01-building-the-inertial-path.qmd#ch29-eng-jac) measures how far the bias may move before that becomes too inaccurate.
 
 ```{python}
+# recon3d/inertial.py: Noise, Summary, right_jacobian, preintegrate
 from dataclasses import dataclass
 
 @dataclass
@@ -208,7 +211,7 @@ s = preintegrate(a, w, dt)
 print("same sums as before:", np.allclose(s.p, dp) and np.allclose(s.R, dR))
 ```
 
-Two checks that do not trust the derivation. Repeat the noise: add random errors of the stated size to the 40 samples, a thousand times, and compare the spread of the summaries with $C$. And shift the bias by a small known amount and add the samples again:
+To test the derivation, add random errors of the stated size to the 40 samples, a thousand times, and compare the spread of the results with $C$. Then shift the bias by a small known amount and add the samples again:
 
 ```{python}
 def error(s, r):
@@ -250,11 +253,11 @@ print(
     f" {np.abs(numeric - s.J).max():.0e}"
 )
 ```
-1. The squared error of each repeat, weighted by the inverse covariance. For nine errors with exactly this covariance its mean is 9. A single wrong off-diagonal entry in $C$ would show here and not in the standard deviations
+1. The squared error of each repeat, weighted by the inverse covariance. For nine errors with exactly this covariance its mean is 9. A wrong off-diagonal entry in $C$ would show here but not in the standard deviations
 
 ## Against gtsam {#ch29-gtsam}
 
-The library gtsam [@dellaert2012factor] has an implementation of its own. It orders the nine errors as rotation, position, velocity:
+The library gtsam [@dellaert2012factor] has its own implementation, which orders the nine errors as rotation, position, velocity:
 
 ```{python}
 import gtsam
@@ -285,8 +288,17 @@ for seconds in (0.1, 1.0):
 ```
 1. gtsam adds a third noise for the integration itself. It must not be zero, so it is made negligible
 
-Over one sweep the two programs agree to nine digits or more. Over a second they part in the seventh digit, far below the noise. The [engineering page](01-building-the-inertial-path.qmd#ch29-eng-jac) meets the same small floor; where in gtsam it arises was not looked into.
+Over one sweep the two programs agree to nine digits or more. Over a second they differ in the seventh digit, far below the noise.
 
-## What the numbers mean for an odometry {#ch29-size}
+## Which errors matter over one sweep {#ch29-size}
 
-Over one sweep the noise of this IMU makes an error of about 0.004° in rotation and 0.02 mm in position. The registration of the last chapter was wrong by centimetres. In 0.1 s the IMU is, in effect, exact, except for two things that are not noise. The biases: an accelerometer bias of 0.2 m/s² gives 1 mm in 0.1 s, a gyroscope bias of 0.0047 rad/s gives 0.03°. And the start: a velocity that is wrong by 0.1 m/s moves the prediction by 1 cm, a tilt that is wrong by 1° by 0.9 mm. Those are for the estimator to find, and the rest of the chapter is about how.
+Over one sweep the noise of this IMU causes an error of about 0.004° in rotation and 0.02 mm in position. The registration of Chapter 28 was wrong by centimetres, so noise can be neglected over 0.1 s. Errors of the biases and of the starting state cost more:
+
+| Error | Size | Effect after 0.1 s |
+|---|---|---|
+| Accelerometer bias | 0.2 m/s² | 1 mm |
+| Gyroscope bias | 0.0047 rad/s | 0.03° |
+| Velocity at the start | 0.1 m/s | 1 cm |
+| Tilt at the start | 1° | 0.9 mm |
+
+Over one sweep only the velocity matters. The other three add up over many sweeps, so Section 29.2 estimates all four.

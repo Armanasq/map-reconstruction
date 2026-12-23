@@ -11,6 +11,8 @@ H9 the 3D model of Chapter 2 is drawn
 H10 a missing address, however deep, shows the page for it with the course's look and a working way back
 H12 with letters twice as large nothing is pushed out of the window, on a laptop and on a phone, and the head's controls do not overlap
 H11 a short formula in a line of text is not cut at the line end
+H19 code in a solution shows that it goes on as soon as the solution is opened
+H20 in the dark theme an empty radio button is dark, so that only the chosen one is filled
 H18 an exercise shows that its code goes on also when the letters arrive late
 H13 the navigator shows the current page also when its letters arrive late and make the list longer
 H14 the navigator marks a heading or a bench when its top has passed the head of the page, not before, at every height; at the end it marks the last
@@ -113,6 +115,11 @@ with sync_playwright() as p:
     c.close(); c = b.new_context(viewport={"width": 390, "height": 844}, color_scheme="dark"); g = c.new_page(); go(LONG)
     g.click(".cn-open"); lab = g.inner_text(".cn-open"); home = g.locator(".cn-quick a").first.is_visible(); g.keyboard.press("Escape"); f = g.evaluate("document.activeElement.className"); g.click(".cn-here summary"); k = g.locator(".cn-here a").count()
     say("H4", lab == "Close" and home and "cn-open" in f and k > 5, f"label {lab}, home visible {home}, focus on {f}, {k} headings")
+    go("24-range-error-and-identifiability/00-hands-on.html"); g.evaluate("() => document.querySelectorAll('main .callout-header[data-bs-toggle]').forEach(s => s.click())"); g.wait_for_timeout(1200)
+    box = g.evaluate("() => [...document.querySelectorAll('main .callout-collapse pre')].map(e => [e.scrollWidth - e.clientWidth, getComputedStyle(e).maskImage !== 'none']).filter(x => x[0] > 1)")
+    say("H19", bool(box) and all(f for w, f in box), f"{len(box)} boxes that scroll, without a sign: {[w for w, f in box if not f]}")
+    go("27-point-cloud-registration/27-02-iterating-icp-and-its-variants.html"); g.wait_for_timeout(500); rad = g.evaluate("() => [...document.querySelectorAll('main input[type=radio]')].map(e => getComputedStyle(e).colorScheme)")
+    say("H20", bool(rad) and set(rad) == {"dark"}, f"{len(rad)} buttons, colour scheme {sorted(set(rad))}"); go(LONG)
     g.emulate_media(media="print"); col = g.evaluate("() => ['main p', 'main h2', 'main .cell-output pre', 'main pre code span'].map(q => { const e = document.querySelector(q); return e ? getComputedStyle(e).color : null })")
     lum = [sum(map(float, re.findall(r"[\d.]+", x)[:3])) for x in col if x]; say("H8", max(lum) < 330, f"{col}")
     c.close(); c = b.new_context(viewport={"width": 390, "height": 844}, has_touch=True, is_mobile=True); g = c.new_page(); go("06-lidar-as-a-measuring-instrument/06-04-multiple-returns.html")

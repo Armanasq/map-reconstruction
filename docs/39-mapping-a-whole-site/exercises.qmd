@@ -3,14 +3,342 @@ title: "Exercises"
 subtitle: "Chapter 39 · Mapping a whole site"
 ---
 
-1. The merge tree follows the largest overlaps. Merge instead along the pairs closest to the reference that still reach walk 04 (03 > 05, 02 > 05 and 04 > 05 in the lab's table). Which walks move, by how much, and why is that choice not open to a pipeline without a reference?
+1. The merge tree follows the largest overlaps. Merge instead along the pairs closest to the reference that still reach walk 04 (03 > 05, 02 > 05 and 04 > 05 in the lab's table). Which walks move, by how much, and why can a pipeline without a reference not choose this tree?
 
-2. The cycle 03-04-05 closes at 22.2 cm. Remove one pair at a time from the three and re-register it from a different start (the identity, or the other pair's composition). Which pair changes the closure most?
+2. The cycle 03-04-05 closes at 22.2 cm. Remove one pair at a time from the three and re-register it by ICP from a different start, the composition of the other two registrations. Which pair changes the closure most?
 
 3. The overlap residual is 0 for three walks at 5 cm voxels. Recompute it on the voxels' point means instead of their centres. Does it then separate the walks that the reference says are placed worst?
 
-4. Only 27 % of the missed survey lies within 5 m of a frontier cell. Plot the missed points coloured by their distance to the nearest frontier cell and to the nearest walk position. What kind of place holds most of them?
+4. [Figure 39.4](39-05-the-lab.qmd) colours the missed survey by its distance to the nearest frontier cell. Colour the same points by their height, and by their distance to the nearest walk position. Which of them could another walk on the ground see?
 
-5. The tiled build holds at most 107 MB. Write the cost of the in-memory build and the tiled build as a function of the number of walks, assuming each new walk covers new ground and adds as many voxels as the largest walk holds, 10,401,187. At how many walks does the in-memory build need 8 GB?
+5. The tiled build holds at most 107 MB. Assume that each new walk covers new ground and adds as many voxels as the largest walk holds, 10,401,187. How does the memory of the in-memory build and of the tiled build grow with the number of walks? At how many walks does the in-memory build need 8 GB?
 
-   <details><summary>Answer</summary>at 8 bytes a voxel, $n$ walks need $83.2\,n$ MB in memory, which reaches 8 GB at 97 walks. The tiled build holds one tile and one walk, $(2{,}918{,}065 + 10{,}401{,}187) \times 8$ bytes = 107 MB, however many walks there are, as long as no tile grows.</details>
+   <details><summary>Solution</summary>At 8 bytes a voxel, $n$ walks need $83.2\,n$ MB in memory, which reaches 8 GB at 97 walks. The tiled build holds one tile and one walk, $(2{,}918{,}065 + 10{,}401{,}187) \times 8$ bytes = 107 MB, for any number of walks, as long as no tile grows.</details>
+
+## Programming {#programming}
+
+Paste a test under your function in one file and run it. No dataset is needed, but `recon3d` has to be importable.
+
+### 6. Eight corners picked by hand {#picked-corners}
+
+When two walks overlap too little for FPFH, someone marks the same corners of buildings in both maps, eight of them for example. Some of the marks are wrong, because one bay of a college looks like the next. With so few there is no need to draw random triples as in Chapter 27, since eight matches have only 56.
+
+Write the function that finds the transform most of the marks agree on. It also has to say when the marks do not decide. That happens in two ways: the marks that agree lie on one line, so the map can still turn about it, or another transform explains just as many of them. The second is no rare case in a square quadrangle.
+
+```{.python .starter}
+import itertools
+import numpy as np
+from recon3d.register import kabsch
+
+def place(p, q, tolerance=0.5, line=1.0):
+    """The transform (4, 4) that takes the marks p (n, 3) to q (n, 3), n up to 15.
+
+    A mark agrees if it lands within `tolerance` metres of its partner. Returns the
+    transform fitted to all agreeing marks, and which ones agree (n,) bool. Returns
+    None if fewer than four agree, if all that agree lie within `line` metres of one
+    straight line, or if a transform that moves some mark to a place more than
+    2 x tolerance away from there has as many agreeing marks."""
+    ...
+```
+
+```{.python .test}
+from scipy.spatial.transform import Rotation
+
+g = np.random.default_rng(39)
+T = np.eye(4)
+T[:3, :3] = Rotation.from_rotvec([0.01, -0.02, 2.0]).as_matrix()
+T[:3, 3] = [31.0, -12.0, 0.4]
+
+def move(T, p):
+    return p @ T[:3, :3].T + T[:3, 3]
+
+def marks(p, wrong=()):
+    """The partners of p, 10 cm off, those in `wrong` tens of metres away."""
+    q = move(T, p) + g.normal(0, 0.1 / np.sqrt(3), p.shape)
+    q[list(wrong)] += g.uniform(8, 25, (len(wrong), 3)) * [1, -1, 0.1]
+    return q
+
+corners = np.array([[0, 0, 0], [42, 3, 0], [40, 35, 8], [-3, 30, 8], [12, 0, 11],
+                    [20, 36, 3], [-2, 14, 5], [41, 17, 0.0]])
+for wrong in ((), (1, 4), (0, 2, 5, 7)):
+    q = marks(corners, wrong)
+    out, agree = place(corners, q)
+    off = np.linalg.norm(move(out, corners) - move(T, corners), axis=1).max()
+    print(f"{len(wrong)} of 8 marks wrong: corners at most {100 * off:.0f} cm off")
+    assert set(np.flatnonzero(~agree)) == set(wrong) and off < 0.35
+    assert np.allclose(out, kabsch(corners[agree], q[agree]))
+
+# seven marks along one wall with shallow bays, and three wrong ones: the turn about
+# the wall is not decided
+wall = np.c_[np.linspace(0, 40, 7), [0, 0.3, 0, 0.3, 0, 0.3, 0], np.zeros(7)]
+row = np.r_[wall, corners[:3] + 5]
+assert place(row, marks(row, (7, 8, 9))) is None
+# a square court: four marks right, and four that were set one corner further on
+square = np.array([[0, 0, 0], [40, 0, 0], [40, 40, 0], [0, 40, 0.0]])
+both = np.r_[square, square]
+q = move(T, np.r_[square, np.roll(square, -1, axis=0)])
+assert place(both, q) is None
+# a fifth mark decides
+out, agree = place(np.r_[both, corners[[4]]], np.r_[q, move(T, corners[[4]])])
+assert agree.tolist() == [True] * 4 + [False] * 4 + [True] and np.allclose(out, T)
+# only three agree
+assert place(corners, marks(corners, (0, 1, 2, 3, 4))) is None
+```
+
+<details><summary>Hint</summary>Every triple proposes one transform. Three marks on a line propose none worth having, and `kabsch` refuses only those that lie on it exactly. When you compare two transforms, compare where they put the marks and not their matrices, and do so after each has been fitted to all marks that agree with it.</details>
+
+<details><summary>Solution</summary>
+
+```{.python .solution}
+import itertools
+import numpy as np
+from recon3d.register import kabsch
+
+def place(p, q, tolerance=0.5, line=1.0):
+    def on_a_line(x):
+        x = x - x.mean(0)
+        along = np.linalg.svd(x, full_matrices=False)[2][0]
+        away = x - np.outer(x @ along, along)
+        return np.linalg.norm(away, axis=1).max() < line
+
+    def moved(T):
+        return p @ T[:3, :3].T + T[:3, 3]
+
+    found = []
+    for three in itertools.combinations(range(len(p)), 3):
+        agree = np.isin(np.arange(len(p)), three)
+        if on_a_line(p[agree]) or on_a_line(q[agree]):
+            continue
+        for _ in range(5):  # fit, collect, fit again
+            T = kabsch(p[agree], q[agree])
+            new = np.linalg.norm(moved(T) - q, axis=1) < tolerance
+            if new.sum() < 4 or on_a_line(p[new]) or np.array_equal(new, agree):
+                break
+            agree = new
+        if new.sum() >= 4 and not on_a_line(p[new]):
+            found.append((new.sum(), moved(T), T, new))
+    if not found:
+        return None
+    most, there, T, agree = max(found, key=lambda f: f[0])
+    for count, other, _, _ in found:
+        apart = np.linalg.norm(other - there, axis=1).max()
+        if count == most and apart > 2 * tolerance:
+            return None
+    return T, agree
+```
+
+With four of eight marks wrong the corners land within 8 cm of their places. The loop over triples takes about 0.6 ms for each, 56 of them here and 455 for fifteen marks, so nothing has to be random and the answer is the same every time.
+
+A transform has to be compared by where it puts the marks. Two triples of right marks give matrices that differ in every digit and place the corners a few centimetres apart, and they must not count as two answers. After the refit they become one.
+
+In the square court eight marks propose two transforms, a quarter turn apart, with four marks each. The number of marks is no help, and neither is the residual, since both fit exactly. One mark at a chimney or a gate decides. When marks are picked for a registration, some of them should be taken where the building is not regular, and off the line of the others.
+
+</details>
+
+### 7. Which registration could be the wrong one? {#accused-pair}
+
+Two of the four cycles in [Section 39.5](39-05-the-lab.qmd) close to 4 cm and two miss by about 20 cm. A single cycle does not tell which of its three registrations is wrong. Several cycles do, if only one is: it is part of every cycle that fails and of none that closes.
+
+Write a function that forms all cycles of three walks and names the pairs that could be the only cause.
+
+```{.python .starter}
+import itertools
+import numpy as np
+from recon3d.se3 import inv
+
+def suspects(pairs, metres=0.1, degrees=0.2):
+    """Cycles that do not close, and the pairs that could be the one cause of that.
+
+    pairs: {(a, b): T (4, 4)}, T takes points from walk a's frame to walk b's. Each
+    pair is stored in one direction only, some pairs may be missing.
+    Returns a list of failed cycles (a, b, c), a < b < c, and a sorted list of keys
+    of `pairs` that are in every failed cycle and in no cycle that closes."""
+    ...
+```
+
+```{.python .test}
+from scipy.spatial.transform import Rotation
+
+g = np.random.default_rng(3)
+
+def motion(turn, shift):
+    T = np.eye(4)
+    T[:3, :3] = Rotation.from_rotvec(np.radians(turn)).as_matrix()
+    T[:3, 3] = shift
+    return T
+
+def registrations(walks):
+    """Exact transforms between walks whose frames lie anywhere."""
+    frame = {w: motion(g.uniform(-90, 90, 3), g.uniform(-50, 50, 3)) for w in walks}
+    stored = [(a, b) if (a + b) % 2 else (b, a)
+              for a, b in itertools.combinations(walks, 2)]
+    return {(a, b): inv(frame[b]) @ frame[a] for a, b in stored}
+
+error = motion([0, 0, 0.3], [0.15, 0.1, 0])
+exact = registrations([2, 3, 4, 5])
+assert suspects(exact) == ([], [])
+
+for key in exact:  # one wrong pair among six is always named
+    failed, names = suspects(exact | {key: exact[key] @ error})
+    assert names == [key] and len(failed) == 2
+    assert all(set(key) <= set(c) for c in failed)
+# with three walks there is one cycle, and it names all of its pairs
+three = {k: T for k, T in exact.items() if 5 not in k}
+wrong = (2, 3) if (2, 3) in three else (3, 2)
+assert suspects(three | {wrong: three[wrong] @ error}) == ([(2, 3, 4)], sorted(three))
+# two wrong pairs of five walks: no single one explains the cycles
+five = registrations([1, 2, 3, 4, 5])
+first, second = [k for k in five if set(k) in ({1, 2}, {3, 4})]
+failed, names = suspects(
+    five | {first: five[first] @ error, second: five[second] @ error})
+assert len(failed) == 6 and names == []
+# a cycle needs all three of its pairs
+missing = {k: T for k, T in exact.items() if set(k) != {2, 3}}
+assert suspects(missing) == ([], [])
+# a pair that is also in a cycle that closes is not named
+missing = {k: T for k, T in exact.items() if set(k) != {4, 5}}
+wrong = (3, 4) if (3, 4) in exact else (4, 3)
+failed, names = suspects(missing | {wrong: exact[wrong] @ error})
+assert failed == [(2, 3, 4)] and {frozenset(k) for k in names} == {
+    frozenset((3, 4)), frozenset((2, 4))}
+# either too far or turned too much is a failure
+same = {(1, 2): np.eye(4), (2, 3): np.eye(4)}
+for turn, shift, fails in ((0, 0.15, 1), (0.3, 0, 1), (0.1, 0.05, 0)):
+    last = motion([0, 0, turn], [shift, 0, 0])
+    assert len(suspects(same | {(1, 3): last})[0]) == fails
+
+# walk 4's map is bent, so all three registrations with it are off by one error
+shifted = {k: T @ inv(error) if k[0] == 4 else error @ T if k[1] == 4 else T
+           for k, T in exact.items()}
+print("every registration with walk 4 is wrong by 18 cm; failed cycles:",
+      suspects(shifted)[0])
+assert suspects(shifted) == ([], [])
+# only two of the three are off by it: the third one is named
+key = (4, 5) if (4, 5) in exact else (5, 4)
+print("two of them are wrong; named:", suspects(shifted | {key: exact[key]})[1])
+assert suspects(shifted | {key: exact[key]})[1] == [key]
+```
+
+<details><summary>Hint</summary>A pair stored as (4, 2) has to be inverted where the cycle needs 2 to 4. Check the order of the three factors with exact transforms before you look at any closure.</details>
+
+<details><summary>Solution</summary>
+
+```{.python .solution}
+import itertools
+import numpy as np
+from recon3d.se3 import inv
+
+def suspects(pairs, metres=0.1, degrees=0.2):
+    def get(a, b):
+        return pairs[a, b] if (a, b) in pairs else inv(pairs[b, a])
+
+    def key(a, b):
+        return (a, b) if (a, b) in pairs else (b, a)
+
+    failed, bad, good = [], [], set()
+    known = {frozenset(k) for k in pairs}
+    walks = sorted({w for k in pairs for w in k})
+    for a, b, c in itertools.combinations(walks, 3):
+        sides = (a, b), (b, c), (c, a)
+        if not all(frozenset(s) in known for s in sides):
+            continue
+        around = get(c, a) @ get(b, c) @ get(a, b)
+        sine = np.linalg.norm(around[:3, :3] - around[:3, :3].T) / np.sqrt(8)
+        angle = np.degrees(np.arctan2(sine, (np.trace(around[:3, :3]) - 1) / 2))
+        names = {key(*s) for s in sides}
+        if np.linalg.norm(around[:3, 3]) > metres or angle > degrees:
+            failed.append((a, b, c))
+            bad.append(names)
+        else:
+            good |= names
+    return failed, sorted(set.intersection(*bad) - good) if bad else []
+```
+
+Applied to the closures of Section 39.5, with failure above 10 cm, the cycles 02-04-05 and 03-04-05 fail and the other two close. The only pair in both is 04 > 05, and it is in none that closes, so the function names it.
+
+Measured against the reference, 04 > 05 is the good one, at 8 cm, and 02 > 04 and 03 > 04 are 18 cm off. The last two cases of the test show that both findings fit together. If all three registrations with walk 4 contained the same error, every cycle would close. If only two of them do, the closures are exactly those of a single wrong third pair. A cycle compares registrations with each other, and it cannot see anything that amounts to moving one walk's frame.
+
+For a site without a reference, the closures therefore tell whether the registrations agree and which one disagrees with the rest. The rest may be wrong together, for example because one walk's map is bent and all others were fitted to the bent part.
+
+</details>
+
+### 8. The clouds that fall into a gap {#lost-clouds}
+
+This is the fault of [Section 39.5](39-05-the-lab.qmd#ch39-lost) in twelve lines. A SLAM system writes a pose for every keyframe, and the clouds carry the times of these poses. The program places a cloud at the pose of its time, interpolated between the two poses around it unless they are more than a second apart. It returns NaN for a cloud without a pose, and in walks with pauses it does so for clouds whose pose stands in the file.
+
+```{.python .starter}
+import numpy as np
+
+def positions_at(t, x, when, max_gap=1.0):
+    """Positions (m, 3) at the times `when` (m,), from positions x (n, 3) at the
+    ascending times t (n,). NaN outside of t and inside gaps longer than max_gap."""
+    j = np.clip(np.searchsorted(t, when), 1, len(t) - 1)
+    i = j - 1
+    ok = (when >= t[0]) & (when <= t[-1]) & (t[j] - t[i] <= max_gap)
+    w = (when - t[i]) / (t[j] - t[i])
+    out = x[i] + w[:, None] * (x[j] - x[i])
+    out[~ok] = np.nan
+    return out
+```
+
+Repair it. The repaired version gives the stored position at a stored time, on either side of a gap and at both ends of the file, and still refuses to interpolate across a gap. One thing makes a comparison with `==` unreliable: the time in the name of a cloud is computed from whole seconds and nanoseconds, and the one in a trajectory file is read from a decimal number, often with fewer digits.
+
+```{.python .test}
+# keyframes at 0, 0.8, 1.6 s, a pause, then 5.0 and 5.5 s
+t = np.array([0, 0.8, 1.6, 5.0, 5.5])
+x = np.c_[t, 10 * t, 0 * t]
+assert np.allclose(positions_at(t, x, t), x)
+out = positions_at(t, x, np.array([0.4, 1.7, 3.0, 4.9, 5.25, -0.1, 5.6]))
+assert np.array_equal(np.isnan(out[:, 0]), [False, True, True, True, False, True, True])
+assert np.allclose(out[[0, 4]], [[0.4, 4, 0], [5.25, 52.5, 0]])
+# a single pose, and a file in which every gap is long
+assert np.allclose(positions_at(t[:1], x[:1], t[:1]), x[:1])
+assert np.allclose(positions_at(10 * t, x, 10 * t), x)
+
+# times of March 2024: from nanoseconds, and printed with six decimals
+g = np.random.default_rng(12)
+pause = g.random(3000) < 0.05
+step = np.where(pause, g.uniform(1.1, 6, 3000), g.uniform(0.3, 0.95, 3000))
+nano = np.cumsum((step * 1e9).astype(np.int64)) + 1_710_250_000_000_000_000
+sec, nsec = nano // 10**9, nano % 10**9
+name = sec + nsec * 1e-9
+file = np.array([float(f"{s}.{n // 1000:06d}") for s, n in zip(sec, nsec)])
+walk = np.cumsum(g.normal(0, 0.3, (3000, 3)), axis=0)
+print(f"{np.sum(name != file)} of 3000 pairs of times differ,"
+      f" by at most {1e6 * np.abs(name - file).max():.1f} microseconds")
+placed = positions_at(file, walk, name)
+print(f"placed {np.isfinite(placed[:, 0]).sum()} of 3000 clouds")
+assert np.isfinite(placed).all() and np.abs(placed - walk).max() < 1e-4
+# half a millisecond into a gap is inside the gap
+into = file[:-1][np.diff(file) > 1] + 5e-4
+assert np.isnan(positions_at(file, walk, into)).all()
+```
+
+<details><summary>Hint</summary>Which interval does `searchsorted` give for a time that is itself in `t`? A time close to a stored one needs no interval at all. To choose what "close" means, look up how far apart two neighbouring double-precision numbers are at $1.7\times10^9$.</details>
+
+<details><summary>Solution</summary>
+
+```{.python .solution}
+import numpy as np
+
+def positions_at(t, x, when, max_gap=1.0):
+    right = np.clip(np.searchsorted(t, when), 0, len(t) - 1)
+    left = np.maximum(right - 1, 0)
+    near = np.where(np.abs(when - t[left]) < np.abs(when - t[right]), left, right)
+    gap = t[right] - t[left]
+    inside = (when > t[left]) & (when < t[right]) & (gap <= max_gap)
+    w = np.where(inside, (when - t[left]) / np.where(gap > 0, gap, 1), 0)
+    out = x[left] + w[:, None] * (x[right] - x[left])
+    out[~inside] = np.nan
+    stored = np.abs(when - t[near]) <= 1e-5
+    out[stored] = x[near[stored]]
+    return out
+```
+
+`searchsorted` returns the first index whose time is not before the asked one. For a stored time that is the index itself, so the interval examined is the one that ends there. When the walker paused before this pose, that interval is a gap.
+
+At $1.7\times10^9$ s neighbouring double-precision numbers are $2.4\times10^{-7}$ s apart, and a file with six decimals adds up to a microsecond, so 2,664 of the 3,000 pairs of times are not equal. The solution accepts 10 µs. A walker moves about 0.01 mm in that time, and the poses of a keyframe system are hundreds of milliseconds apart, so any tolerance between a few microseconds and a millisecond gives the same result. In the recordings of this course the two sources give the same numbers: `recon3d.spires.interp` with `keep_exact=True` compares with `==` and places every cloud.
+
+The first version is not wrong in its formula, and a test at times between the poses passes. The fault was found by counting: the number of clouds placed has to equal the number selected.
+
+</details>

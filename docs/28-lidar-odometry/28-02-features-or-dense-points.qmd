@@ -8,9 +8,9 @@ subtitle: "Chapter 28 · LiDAR odometry"
 exec(open("../_setup.py").read())
 ```
 
-A sweep has about thirty thousand points and a pose has six numbers. How many points does one registration need, and which ones? LOAM keeps a few hundred chosen for their shape [@zhang2014loam, sec. V.A]. Later systems register raw points, because a feature extractor throws slight structure away [@xu2022fast]. Both work. This section measures what the choice buys, and finds that the number of points is not what limits the pose.
+A sweep has about thirty thousand points and a pose has six numbers. LOAM keeps at most six points from each quarter of a scan line, chosen for their shape [@zhang2014loam, sec. V.A]. Later systems register raw points, because a feature extractor throws slight structure away [@xu2022fast]. This section builds LOAM's rule and then measures how much additional points improve a pose. Beyond a thousand they hardly help.
 
-Start Python in the repository root, in the environment from [Setup](../setup/index.qmd), with these three lines. Every cell below assumes them.
+Run from the repository root, in the [course environment](../setup/index.qmd):
 
 ```python
 import numpy as np
@@ -20,19 +20,19 @@ from pathlib import Path
 
 ## Choosing points by their neighbours {#ch28-curvature}
 
-One laser of the scanner draws a line of returns as the head turns. LOAM asks of every return on it how far it lies from the middle of its neighbours on the same line. With $S$ the five returns before and the five after point $i$ [@zhang2014loam, eq. 1]:
+One laser of the scanner draws a line of returns as the head turns. LOAM measures for every return how far it lies from the middle of its neighbours on the same line. With $S$ the five returns before and the five after point $i$ [@zhang2014loam, eq. 1]:
 
 $$
 c_i = \frac{1}{|S|\,\lVert\mathbf p_i\rVert}\,\Big\lVert \sum_{j\in S} (\mathbf p_i - \mathbf p_j) \Big\rVert .
 $$ {#eq-ch28-curvature}
 
-On a straight line of evenly spaced points every step to the left has a partner to the right, the differences cancel, and $c = 0$. At a corner both sides fall on the same side of the point and add up. Work out how large that gets for this scanner. It fires every $\Delta = 0.6°= 0.0105$ rad, so at range $r$ its points are about $r\Delta$ apart. At a right-angled corner facing the sensor, each arm leaves at 45°, so the $k$-th neighbour on either side is $k\,r\Delta\sqrt2$ away along the wall and $k\,r\Delta$ nearer to the sensor, or further from it if the corner points at it. The sideways parts cancel. What remains is $2(1+2+3+4+5)\,r\Delta = 30\,r\Delta$, and
+On a straight line of evenly spaced points the differences to the left and right cancel, and $c = 0$. At a corner they add up. This scanner fires every $\Delta = 0.6°= 0.0105$ rad, so at range $r$ its points are about $r\Delta$ apart. At a right-angled corner facing the sensor, each arm leaves at 45°, and the $k$-th neighbour on either side is $k\,r\Delta\sqrt2$ away along the wall and $k\,r\Delta$ further from the sensor, or nearer to it if the corner points away. The sideways parts cancel. What remains is $2(1+2+3+4+5)\,r\Delta = 30\,r\Delta$, and
 
 $$
 c_{\text{corner}} = \frac{30\,r\Delta}{10\,r} = 3\Delta \approx 0.03 ,
 $$
 
-whatever the range. A flat wall is not exactly zero, for two reasons. Seen at a slant its points are not evenly spaced, which gives about $11\,\Delta^2\tan\theta/\cos\theta$ at incidence $\theta$: 0.0024 at 45°. And the ranges are noisy: 2 cm of noise at 10 m gives about 0.002. So there is a factor of ten between a wall and a corner, and a threshold near 0.01 should separate them.
+at any range. A flat wall is not exactly zero. Seen at a slant its points are not evenly spaced, which gives about $11\,\Delta^2\tan\theta/\cos\theta$ at incidence $\theta$, 0.0017 at 45°, and 2 cm of range noise at 10 m gives about 0.002. Corners are ten times above that, so a threshold near 0.01 should separate them.
 
 ```{python}
 from recon3d import spires as SP
@@ -70,26 +70,29 @@ print(
 print(f"corner {curvature(corner)[30]:.4f}; by hand 3 x {step:.4f} = {3 * step:.4f}")
 ```
 1. Sort by column, and within a column by range, so that the first of each column is the nearest of the two echoes
-2. The sum of @eq-ch28-curvature for all points at once: shift the line by 0, 1, … 10 places and subtract. The shift by five gives zero and does no harm
-3. In polar form, the two walls $x + |y| = 10$ meeting at a right angle that points at the sensor's far side: the corner is the furthest point, 10 m ahead
+2. The sum of @eq-ch28-curvature for all points at once, by shifting the line by 0, 1, … 10 places and subtracting. The shift by five gives zero
+3. In polar form, the two walls $x + |y| = 10$ meet at a right angle that points away from the sensor. The corner is the furthest point, 10 m ahead
 
-Now a real line. The colour is the answer of the rule, corner above 0.01 and flat below 0.004:
+On a real line, points above 0.01 are called corners and points below 0.004 flat:
 
 ```{python}
 #| label: fig-ch28-curvature
-#| fig-cap: "One laser's line from above (left) and its curvature along the turn (right). Orange: above 0.01. Blue: below 0.004."
-#| fig-alt: "A long wall on the right is mostly blue, with orange gaps. A corner below it is orange. The other half of the line is broken into short orange pieces. Orange values run from 0.01 up to 1."
+#| fig-cap: "One laser's line from above, and the curvature of its points along the turn. Orange: above 0.01. Blue: below 0.004. Grey: in between, or too close to the end of the line for a value. The cross is the sensor."
+#| fig-alt: "From above, a long wall on the right is mostly blue, with orange gaps. A corner below it is orange. The other half of the line is broken into short orange pieces. Orange values run from 0.01 up to 1."
 sweeps = SP.Sweeps("kb04")
 L = line_of(sweeps[1040], 32)
 c = curvature(L)
 angle = np.degrees(np.arctan2(L[:, 1], L[:, 0]))
 fig, ax = plt.subplots(1, 2, figsize=(9, 3.9))
 ax[0].plot(L[:, 0], L[:, 1], ".", ms=3, color="#8a8780")
+ax[1].semilogy(angle, c, ".", ms=3, color="#8a8780")
 for use, colour in ((c < 0.004, "#257de0"), (c > 0.01, "#d9541e")):
     ax[0].plot(L[use, 0], L[use, 1], ".", ms=4, color=colour)
     ax[1].semilogy(angle[use], c[use], ".", ms=4, color=colour)
 ax[0].plot(0, 0, "+", color="#4a4741")
 ax[0].set_aspect("equal")
+ax[0].set_title("from above")
+ax[1].set_title("along the turn")
 ax[0].set_xlim(-36, 24)
 ax[0].set_ylim(-26, 18)
 ax[0].set_xlabel("x (m)")
@@ -104,15 +107,15 @@ print(
 )
 ```
 
-The rule finds the long wall on the right and its corner. It also calls more than half of the line edges, and most of those are no corners. Look at the values: a right-angled corner gives 0.03, and many points lie at 0.1 to 1. There the line jumps from one object to another further away, and the sum measures the size of the gap. Such an "edge" is the outline of whatever stands in front, it moves when the sensor moves, and matching it to the last sweep pulls the pose along. This is why LOAM leaves out points at the edge of something that hides what is behind it, and also points on surfaces nearly parallel to the beam [@zhang2014loam, sec. V.A].
+The rule finds the long wall on the right and its corner. It also calls more than half of the line edges, and most of those are no corners. A right-angled corner gives 0.03, and many points lie at 0.1 to 1, where the line jumps from one object to another further away. Such an "edge" is only the outline of what stands in front. It moves when the sensor moves, and matching it to the last sweep pulls the pose along. LOAM therefore leaves out points at the edge of something that hides what is behind it, and also points on surfaces nearly parallel to the beam [@zhang2014loam, sec. V.A].
 
-From what remains it keeps at most two edge points and four planar points in each quarter of a line, which would be $64 \times 4 \times 6 = 1{,}536$ of our thirty thousand. Edges are matched to lines and planar points to planes. The scanner in this course is coarser along the line than the one LOAM was written for, and a wall has to be some eleven points long before the rule can call it flat.
+From the rest it keeps at most two edge points and four planar points in each quarter of a line, which would be $64 \times 4 \times 6 = 1{,}536$ of our thirty thousand. Edges are matched to lines and planar points to planes. Our scanner is coarser along the line than the one LOAM was written for, and a wall has to be some eleven points long before the rule can call it flat.
 
-## How much does one more point help? {#ch28-count}
+## Scatter and the number of points {#ch28-count}
 
-The answer of [Section 26.2](../26-state-estimation/26-02-all-measurements-at-once.qmd#ch26-covariance) needs no experiment. If every residual has the same independent noise $\sigma$, the pose has covariance $\sigma^2(A^\top A)^{-1}$. $A^\top A$ is a sum over points, so with four times the points the standard deviation is halved, for ever.
+If every residual has the same independent noise $\sigma$, the pose has the covariance $\sigma^2(A^\top A)^{-1}$ ([Section 26.2](../26-state-estimation/26-02-all-measurements-at-once.qmd#ch26-covariance)). $A^\top A$ is a sum over points, so four times the points halve the standard deviation.
 
-That "if" can be tested without any reference. Split the points of a sweep at random into two halves and register each half to the same map. The two poses share the map, the guess and the motion of the sweep. They differ only in which points voted, so their difference shows what the points are worth. If the formula is right, the two halves differ by $\sqrt2$ times its standard deviation.
+Whether the noise is like that can be tested without a reference. Split the points of a sweep at random into two halves and register each half to the same map. The two poses share the map, the guess and the motion of the sweep and differ only in their points. If the formula is right, they differ by $\sqrt2$ times its standard deviation. In `predicted` the lever arms are measured from the sensor, which makes the last three unknowns the sensor's own position. Residuals above 30 cm are left out of $\sigma$: they mostly belong to points whose surface is not in the map, and Huber's weight has already taken most of their influence.
 
 ```{python}
 from recon3d.odometry import (  # Section 28.1
@@ -162,11 +165,11 @@ for n in counts:
     )
 ```
 
-The formula holds. Ten times the points make the halves agree three times better, as $1/\sqrt n$ says, and the size is right too, a little too small at both ends. So the random part of a registration behaves as in the textbook: with two thousand points it is about 5 mm per pose, and it could be made smaller by using more.
+The halves agree better with more points, as $1/\sqrt n$ says, three times better with ten times as many. The predicted size is close too, though a little too small in every row and by about a fifth in the first and last. With two thousand points the random part of a pose is 5 mm by the formula and 6.5 mm as measured ($9.2/\sqrt2$).
 
-## And how far is it from the truth? {#ch28-floor}
+## Error against the reference {#ch28-floor}
 
-The two halves can agree and both be wrong, because they share everything except their points. So measure the other thing too: the step from one sweep to the next, against the reference, for a full sweep and for a thinned one.
+The two halves can agree and both be wrong, because they share everything except their points. Against the reference, the step from one sweep to the next shows the whole error, for a full sweep and for thinned ones:
 
 ```{python}
 ts, T_ref = SP.tum(SP.seq_dir("kb04") / "processed/trajectory/gt-tum.txt")
@@ -198,8 +201,8 @@ for n in (300, 1000, 100000):
     print(f"{'all' if n > 9999 else n:>16} {e[0] * 100:8.1f} cm {e[1]:6.2f} deg")
 ```
 
-Between 300 points and all six thousand the answer improves from 5.9 to 5.3 cm, where the formula promises a factor of four and a few millimetres. The random part is ten times smaller than the error that is there. The rest is shared by all points, and no number of points averages it away. One such error is easy to name: these sweeps were not de-skewed, and [Section 28.3](28-03-de-skewing-without-a-reference.qmd) measures what that does to their shape. Others are planes fitted across corners, a map that has drifted, and the reference itself, which is good to 1 to 2 cm [@tao2025oxford, p. 847].
+From 300 points to all six thousand the error falls only from 5.9 to 5.3 cm, where the formula predicts a fall by a factor of four, to a few millimetres. The random part is ten times smaller than the measured error. The rest is shared by all points. Part of it comes from the motion inside the sweep, which has not been removed here ([Section 28.3](28-03-de-skewing-without-a-reference.qmd)). Planes fitted across corners, a map that has drifted, and the reference itself, good to 1 to 2 cm [@tao2025oxford, p. 847], may add to it.
 
-Two lessons for whoever builds an odometry. Thinning a sweep to a thousand points costs almost nothing, and makes every step faster. And the covariance $\sigma^2(A^\top A)^{-1}$ of a dense registration is a true statement about the smaller part of the error. A filter that takes it for all of the error will trust the LiDAR ten times too much.
+A sweep can be thinned to a thousand points at almost no cost in accuracy. The covariance $\sigma^2(A^\top A)^{-1}$ describes only the random part of the error. A filter that uses it as the whole error trusts the LiDAR ten times too much.
 
-What this course uses is therefore simple: one point per half-metre cube, a plane from its eight nearest neighbours in the map, and no features. The comparison with a complete feature-based odometry, with edges matched to lines, has not been made here.
+The course uses one point per half-metre cube, a plane from its eight nearest neighbours in the map, and no features.

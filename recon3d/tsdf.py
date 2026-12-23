@@ -42,19 +42,49 @@ def updates(o, p, size=0.05, trunc=0.15, kind="proj"):
     return k[keep], np.minimum(d[keep], trunc), r[keep]
 
 
-def fuse(o, p, size=0.05, trunc=0.15, kind="proj"):
-    """Mean signed distance and count per voxel, as sorted packed keys, D and W."""
-    k, d, _ = updates(o, p, size, trunc, kind)
+def fuse(o, p, size=0.05, trunc=0.15, kind="proj", weight=None, shelf=None):
+    """Mean signed distance and count per voxel, as sorted packed keys, D and W.
+
+    weight: one number per ray (n,), what each of its updates counts; None counts them all alike. shelf: the depth in metres behind
+    the surface up to which an update counts in full before it fades (see fade); None lets it count in full to the end of the
+    band. With either of them W is the sum of the weights, a float."""
+    k, d, r = updates(o, p, size, trunc, kind)
+    if weight is None and shelf is None:
+        u, inv = np.unique(pack(k), return_inverse=True)
+        W = np.bincount(inv, minlength=len(u))
+        return u, np.bincount(inv, d, len(u)) / W, W
+    w = np.ones(len(d)) if weight is None else np.asarray(weight, float)[r]
+    if not np.isfinite(w).all() or (w < 0).any():
+        raise ValueError("weights must be finite and not negative")
+    if shelf is not None:
+        w = w * fade(d, trunc, shelf)
+    k, d, w = k[w > 0], d[w > 0], w[w > 0]              # a voxel nobody vouches for stays unseen
     u, inv = np.unique(pack(k), return_inverse=True)
-    W = np.bincount(inv, minlength=len(u))
-    return u, np.bincount(inv, d, len(u)) / W, W
+    W = np.bincount(inv, w, len(u))
+    return u, np.bincount(inv, w * d, len(u)) / W, W
 
 
-def mesh(key, D, W, lo_k, hi_k, size=0.05, trunc=0.15, allow_degenerate=True):
+def fade(d, trunc=0.15, shelf=0.05):
+    """What an update of signed distance d counts: 1 in front of the surface and down to `shelf` behind it, then on a straight line
+    to 0 at the end of the band (Section 18.3)."""
+    if not 0 <= shelf < trunc:
+        raise ValueError("the shelf has to end inside the band")
+    return np.clip((np.asarray(d) + trunc) / (trunc - shelf), 0, 1)
+
+
+def facing(o, p, normal):
+    """Cosine (n,) of the angle between each ray o -> p and the surface normal (n, 3) where it ends: 1 head on, 0 along the
+    surface. The sign of the normal does not matter (Section 18.4)."""
+    u = p - o
+    return np.abs(np.einsum("ij,ij->i", u, normal)) / np.linalg.norm(u, axis=1)
+
+
+def mesh(key, D, W, lo_k, hi_k, size=0.05, trunc=0.15, allow_degenerate=True, least=0):
     """Vertices (m, 3) in metres and triangles (f, 3) of the zero level in the columns lo_k to hi_k; only between voxels that were seen.
 
     A voxel whose distance is exactly 0 puts one vertex per edge on its own centre, and triangles between them have no area.
-    They do not change the surface, only code that divides by an area; allow_degenerate=False leaves them out (scikit-image)."""
+    They do not change the surface, only code that divides by an area; allow_degenerate=False leaves them out (scikit-image).
+    least: a triangle is kept only between voxels with at least this weight. The surface that stays does not move."""
     k = unpack(key)
     sel = np.all((k[:, :2] >= lo_k) & (k[:, :2] <= hi_k), 1)
     k, D, W = k[sel], D[sel], W[sel]
@@ -64,7 +94,7 @@ def mesh(key, D, W, lo_k, hi_k, size=0.05, trunc=0.15, allow_degenerate=True):
     ix = tuple((k - lo).T); Dd[ix] = D; Wd[ix] = W
     vs, fs, _, _ = marching_cubes(Dd, level=0.0, allow_degenerate=allow_degenerate)
     vs = vs.astype(np.float64) * size            # scaled here: with a spacing, allow_degenerate=False returns float32, too coarse for the test below
-    seen = Wd > 0; g = vs / size; top = shape - 1
+    seen = (Wd > 0) & (Wd >= least); g = vs / size; top = shape - 1
     a = np.clip(np.floor(g + 1e-6).astype(int), 0, top)
     b = np.clip(np.ceil(g - 1e-6).astype(int), 0, top)
     good = seen[tuple(a.T)] & seen[tuple(b.T)]

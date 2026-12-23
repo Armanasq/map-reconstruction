@@ -8,9 +8,9 @@ subtitle: "Chapter 29 · LiDAR–inertial odometry"
 exec(open("../_setup.py").read())
 ```
 
-A registration minimises a sum of squares over points. A filter weighs a forecast against a measurement, which is a sum of squares too ([Section 26.1](../26-state-estimation/26-01-what-is-known-and-what-is-wanted.qmd)). Nothing keeps them apart but habit. This section puts both sensors into one sum, first for one sweep, then for all of them.
+A registration minimises a sum of squares over points. A filter weighs a forecast against a measurement, which also minimises a sum of squares ([Section 26.1](../26-state-estimation/26-01-what-is-known-and-what-is-wanted.qmd)). So the two sums can be added and solved together, first for one sweep, then for all of them.
 
-Start Python in the repository root, in the environment from [Setup](../setup/index.qmd), with these three lines. Every cell below assumes them.
+Run from the repository root, in the [course environment](../setup/index.qmd):
 
 ```python
 import numpy as np
@@ -20,28 +20,29 @@ from pathlib import Path
 
 ## The forecast as one more measurement {#ch29-tight}
 
-The filter's forecast for a sweep is a state $\bar{\mathbf x}$ with covariance $\bar P$. Each point $i$ of the sweep says that its distance to a plane of the map should be zero, give or take $\sigma$. If all of these are independent and Gaussian, the most probable state minimises
+The filter's forecast for a sweep is a state $\bar{\mathbf x}$ with covariance $\bar P$. Each point $i$ of the sweep should have the distance zero to a plane of the map, with standard deviation $\sigma$. If all errors are independent and Gaussian, the most probable state minimises
 
 $$
 \underbrace{\sum_i \frac{r_i(\mathbf x)^2}{\sigma^2}}_{\text{what the LiDAR says}} \;+\;
 \underbrace{(\mathbf x \ominus \bar{\mathbf x})^\top \bar P^{-1} (\mathbf x \ominus \bar{\mathbf x})}_{\text{what the IMU and the past say}} ,
 $$ {#eq-ch29-map}
 
-where $\ominus$ is `minus` of the last section. Take one Gauss–Newton step from a present guess $\mathbf x$ that lies $\mathbf d = \mathbf x\ominus\bar{\mathbf x}$ from the forecast. With $A$ the rows of the points, the normal equations are those of [Section 27.2](../27-point-cloud-registration/27-02-iterating-icp-and-its-variants.qmd#ch27-p2l) with something added on both sides:
+where $\ominus$ is `minus` of Section 29.2. Take one Gauss–Newton step from a guess $\mathbf x$ that differs from the forecast by $\mathbf d = \mathbf x\ominus\bar{\mathbf x}$. With $A$ the rows of the points, the normal equations are those of [Section 27.2](../27-point-cloud-registration/27-02-iterating-icp-and-its-variants.qmd#ch27-p2l) with something added on both sides:
 
 $$
 \Big(\tfrac1{\sigma^2}A^\top A + \bar P^{-1}\Big)\,\mathbf e = -\Big(\tfrac1{\sigma^2}A^\top\mathbf r + \bar P^{-1}\mathbf d\Big) .
 $$ {#eq-ch29-tight}
 
-So the tight coupling of the two sensors is a registration whose information matrix does not start at zero. Where the walls speak clearly, $A^\top A/\sigma^2$ is large and decides. In a direction that no wall sees, it is zero and $\bar P^{-1}$ decides. There is no rule to write for corridors. And the inverse of the matrix on the left is the covariance after the sweep, ready for the next forecast. FAST-LIO [@xu2021fast, sec. III.C] does this in the form of an iterated Kalman filter, which it derives from the same sum. Its successor registers raw points, as here, and keeps the map in a search tree that grows with every sweep [@xu2022fast].
+Tight coupling is an ordinary registration whose information matrix starts at $\bar P^{-1}$ instead of zero. In directions where many walls constrain the pose, $A^\top A/\sigma^2$ is much larger and the pose follows the LiDAR. In a direction that no wall constrains, it is zero and the pose follows the forecast. A corridor needs no special rule. The inverse of the matrix on the left is the covariance after the sweep, which the next forecast starts from. FAST-LIO [@xu2021fast, sec. III.C] does this in the form of an iterated Kalman filter, which it derives from the same sum. Its successor registers raw points, as here, and keeps the map in a search tree that grows with every sweep [@xu2022fast].
 
 (One simplification: turning the derivative of $\mathbf d$ into the axes of the present guess would multiply its rotation part by a Jacobian that differs from the identity by half the angle in $\mathbf d$, here a fraction of a degree.)
 
-The rows of $A$ are those of Section 27.2 with the rotation error moved to the right of $R$, where this chapter has it: a point $\mathbf s$ of the sweep moves by $R(\delta\boldsymbol\theta\times\mathbf s) + \delta\mathbf p$, so its distance changes by $(\mathbf s\times R^\top\mathbf n)\cdot\delta\boldsymbol\theta + \mathbf n\cdot\delta\mathbf p$. A dozen lines of `register_to_map` change:
+The rows of $A$ are those of Section 27.2, except that this chapter puts the rotation error on the right of $R$. A point $\mathbf s$ of the sweep moves by $R(\delta\boldsymbol\theta\times\mathbf s) + \delta\mathbf p$, so its distance changes by $(\mathbf s\times R^\top\mathbf n)\cdot\delta\boldsymbol\theta + \mathbf n\cdot\delta\mathbf p$. A dozen lines of `register_to_map` change:
 
 ```{python}
+# recon3d/inertial.py
 from recon3d.odometry import LocalMap, first_per_cell  # Section 28.1
-from recon3d.register import Fit
+from recon3d.register import Fit, observability
 
 def register_with_prior(
     source, world, x, P, sigma=0.05, huber=0.1, iterations=30, hold=10, tolerance=1e-4
@@ -70,17 +71,21 @@ def register_with_prior(
     T = np.eye(4)
     T[:3, :3], T[:3, 3] = y.R, y.p
     size, axis = np.linalg.eigh(N.T @ N / len(N))
-    r = np.einsum("ij,ij->i", S @ y.R.T + y.p - middle, N)
+    S = S @ y.R.T + y.p
+    r = np.einsum("ij,ij->i", S - middle, N)
     share, rms = len(i) / len(source), float(np.sqrt(np.mean(r**2)))
-    fit = Fit(T, rms, share, float(size[0]), axis[:, 0], it, converged)
+    held, motions, centre, arm = observability(S, N)  # <3>
+    evidence = float(held[0]), motions[:, 0], float(arm), centre
+    fit = Fit(T, rms, share, float(size[0]), axis[:, 0], it, converged, *evidence)
     return y, np.linalg.inv(H), fit
 ```
-1. A point says something about 6 of the 18 errors, the pose. The other twelve move because the prior ties them to the pose
-2. `N @ y.R` is $R^\top\mathbf n$ for every row. The normals stay in the world and are only looked at from the sensor
+1. A point constrains 6 of the 18 errors, those of the pose. The other twelve move because the prior ties them to the pose
+2. `N @ y.R` is $R^\top\mathbf n$ for every row, the normal of the plane in the sensor's axes
+3. The planes alone, without the forecast. If `least` is near zero, some motion of the result is the forecast's and not the LiDAR's
 
-## Ground and nothing else {#ch29-ground}
+## A sweep with only the ground {#ch29-ground}
 
-[Section 27.3](../27-point-cloud-registration/27-03-basins-degeneracy-and-the-precision-of-one-regis.qmd#ch27-ground) kept only the ground of a sweep and watched the registration slide by 13 cm from a perfect start. Repeat the experiment here. The map is made of twenty sweeps, placed with the reference. The next sweep is registered to it twice: with the prior made so weak that it says nothing, and with the forecast of the IMU, started from the reference state one sweep earlier. All poses are of the IMU.
+In [Section 27.3](../27-point-cloud-registration/27-03-basins-degeneracy-and-the-precision-of-one-regis.qmd#ch27-ground) a sweep reduced to its ground slid by 13 cm from a perfect start. Here the experiment is repeated with the forecast in the sum. The map consists of twenty sweeps, placed with the reference. The next sweep is registered to it twice: once with a prior so weak that it has no effect, and once with the IMU's forecast, started from the reference state one sweep earlier. All poses are of the IMU.
 
 ```{python}
 from recon3d import spires as SP
@@ -135,19 +140,83 @@ for name, points in (("everything", source), ("ground only", ground)):
 ```
 1. The velocity is the difference of two reference positions 0.1 s apart. It is only a start for this experiment
 
-With the whole sweep the two answers are the same. The walls say more than the forecast does, and they are listened to. With the ground alone the LiDAR says nothing sideways: its own standard deviations for $x$ and $y$ are fifteen times those for the height, and the pose slides by 2.9 cm from a start that was 1 mm off. With the forecast in the sum it stays within 0.7 cm. The last column shows who said what. The height still comes from the ground, to 1.5 mm. The 1 cm in $x$ and $y$ is the uncertainty that the start was given, carried across the tenth of a second.
+With the whole sweep the forecast changes nothing, because the walls constrain the pose much more tightly. Both poses are 8 mm from the reference, more than three times what the standard deviations allow. These count only the random errors of the points, and [Section 28.2](../28-lidar-odometry/28-02-features-or-dense-points.qmd#ch28-floor) lists the errors that all points share. With the ground alone, the LiDAR's standard deviations for $x$ and $y$ are about fifteen times that for the height, and the pose slides by 2.9 cm from a start that was 1 mm off. With the forecast in the sum it stays within 0.7 cm. Its height still comes from the ground, to 1.5 mm. The 1 cm in $x$ and $y$ is the uncertainty that the start was given, carried across a tenth of a second.
 
-## Keeping the past {#ch29-graph}
+## A state for every sweep {#ch29-graph}
 
-A filter carries one state. When it moves on, whatever it got wrong about the last one is final. The other way is to keep a state for every sweep, write down everything that ties them together, and solve for all at once, as in [Section 26.2](../26-state-estimation/26-02-all-measurements-at-once.qmd). Each term of the sum is called a factor, a function of the few states it touches [@dellaert2017factor, ch. 2]:
+A filter carries one state, so an error in an earlier state is never corrected. The alternative is to keep a state for every sweep, write down everything that ties them together, and solve for all at once, as in [Section 26.2](../26-state-estimation/26-02-all-measurements-at-once.qmd). Each term of the sum is called a factor, a function of the few states it touches [@dellaert2017factor, ch. 2]:
 
-- an inertial factor between sweeps $k-1$ and $k$: the difference between [the motion equations](29-01-imu-preintegration.qmd#eq-ch29-relate) and the two states, weighted by the covariance of the summary
+- an inertial factor between sweeps $k-1$ and $k$: the difference between [the motion equations](29-01-imu-preintegration.qmd#eq-ch29-relate) and the two states, weighted by the covariance of the preintegrated sums
 - a LiDAR factor on sweep $k$
-- priors on the first state, for what no factor decides
+- priors on the first state, for the directions that no factor determines
 
-What it buys can be seen on a trolley on a straight rail. It stands at 0, but its accelerometer reads 0.2 m/s². Three times, one second apart, its position is measured to 1 cm, and the answer is 0.00 each time. Unknown are three positions, three velocities and the bias $b$. The inertial factors say $v_{k+1} = v_k + (0.2 - b)$ and $p_{k+1} = p_k + v_k + \tfrac12(0.2 - b)$.
+<figure class="plate">
+<svg class="chart on-wide" viewBox="0 0 640 142" role="img" aria-labelledby="g29t g29d">
+<title id="g29t">The factor graph of a LiDAR-inertial odometry</title>
+<desc id="g29d">Four circles in a row for the states of sweeps 0 to 3. A square for the inertial factor lies on the line between each circle and the next. Below every circle hangs a square for its LiDAR factor. A square for the priors is joined to the first circle only.</desc>
+<line class="line" style="--c: var(--cb-mute)" x1="43" y1="62" x2="111" y2="62"/>
+<line class="line" style="--c: var(--cb-mute)" x1="149" y1="62" x2="251" y2="62"/>
+<line class="line" style="--c: var(--cb-mute)" x1="289" y1="62" x2="391" y2="62"/>
+<line class="line" style="--c: var(--cb-mute)" x1="429" y1="62" x2="531" y2="62"/>
+<line class="line" style="--c: var(--cb-mute)" x1="130" y1="81" x2="130" y2="108"/>
+<line class="line" style="--c: var(--cb-mute)" x1="270" y1="81" x2="270" y2="108"/>
+<line class="line" style="--c: var(--cb-mute)" x1="410" y1="81" x2="410" y2="108"/>
+<line class="line" style="--c: var(--cb-mute)" x1="550" y1="81" x2="550" y2="108"/>
+<rect class="bar s3" x="36" y="55" width="14" height="14"/>
+<text class="lab" x="43" y="46" text-anchor="middle">priors</text>
+<circle cx="130" cy="62" r="19" style="fill: none; stroke: var(--cb-ink); stroke-width: 1.5"/>
+<text class="lab" x="130" y="66" text-anchor="middle">0</text>
+<rect class="bar s2" x="123" y="101" width="14" height="14"/>
+<circle cx="270" cy="62" r="19" style="fill: none; stroke: var(--cb-ink); stroke-width: 1.5"/>
+<text class="lab" x="270" y="66" text-anchor="middle">1</text>
+<rect class="bar s2" x="263" y="101" width="14" height="14"/>
+<rect class="bar s1" x="193" y="55" width="14" height="14"/>
+<circle cx="410" cy="62" r="19" style="fill: none; stroke: var(--cb-ink); stroke-width: 1.5"/>
+<text class="lab" x="410" y="66" text-anchor="middle">2</text>
+<rect class="bar s2" x="403" y="101" width="14" height="14"/>
+<rect class="bar s1" x="333" y="55" width="14" height="14"/>
+<circle cx="550" cy="62" r="19" style="fill: none; stroke: var(--cb-ink); stroke-width: 1.5"/>
+<text class="lab" x="550" y="66" text-anchor="middle">3</text>
+<text class="lab" x="590" y="66" text-anchor="middle">· · ·</text>
+<rect class="bar s2" x="543" y="101" width="14" height="14"/>
+<rect class="bar s1" x="473" y="55" width="14" height="14"/>
+<text class="lab" x="200" y="46" text-anchor="middle">inertial</text>
+<text class="lab" x="144" y="112" text-anchor="start">LiDAR</text>
+<text class="lab" x="130" y="34" text-anchor="middle">state</text>
+</svg>
+<svg class="chart on-phone" viewBox="0 0 350 142" role="img" aria-labelledby="g29t-p g29d-p">
+<title id="g29t-p">The factor graph of a LiDAR-inertial odometry</title>
+<desc id="g29d-p">Three circles in a row for the states of sweeps 0 to 2. A square for the inertial factor lies on the line between each circle and the next. Below every circle hangs a square for its LiDAR factor. A square for the priors is joined to the first circle only.</desc>
+<line class="line" style="--c: var(--cb-mute)" x1="25" y1="62" x2="71" y2="62"/>
+<line class="line" style="--c: var(--cb-mute)" x1="109" y1="62" x2="176" y2="62"/>
+<line class="line" style="--c: var(--cb-mute)" x1="214" y1="62" x2="281" y2="62"/>
+<line class="line" style="--c: var(--cb-mute)" x1="90" y1="81" x2="90" y2="108"/>
+<line class="line" style="--c: var(--cb-mute)" x1="195" y1="81" x2="195" y2="108"/>
+<line class="line" style="--c: var(--cb-mute)" x1="300" y1="81" x2="300" y2="108"/>
+<rect class="bar s3" x="18" y="55" width="14" height="14"/>
+<text class="lab" x="25" y="46" text-anchor="middle">priors</text>
+<circle cx="90" cy="62" r="19" style="fill: none; stroke: var(--cb-ink); stroke-width: 1.5"/>
+<text class="lab" x="90" y="66" text-anchor="middle">0</text>
+<rect class="bar s2" x="83" y="101" width="14" height="14"/>
+<circle cx="195" cy="62" r="19" style="fill: none; stroke: var(--cb-ink); stroke-width: 1.5"/>
+<text class="lab" x="195" y="66" text-anchor="middle">1</text>
+<rect class="bar s2" x="188" y="101" width="14" height="14"/>
+<rect class="bar s1" x="136" y="55" width="14" height="14"/>
+<circle cx="300" cy="62" r="19" style="fill: none; stroke: var(--cb-ink); stroke-width: 1.5"/>
+<text class="lab" x="300" y="66" text-anchor="middle">2</text>
+<text class="lab" x="334" y="66" text-anchor="middle">· · ·</text>
+<rect class="bar s2" x="293" y="101" width="14" height="14"/>
+<rect class="bar s1" x="240" y="55" width="14" height="14"/>
+<text class="lab" x="142" y="46" text-anchor="middle">inertial</text>
+<text class="lab" x="104" y="112" text-anchor="start">LiDAR</text>
+<text class="lab" x="90" y="34" text-anchor="middle">state</text>
+</svg>
+<figcaption>The first states of the graph. A circle is the state of one sweep: pose, velocity and biases. A square is a factor, joined to the states it touches.</figcaption>
+</figure>
 
-By hand: subtract the two position equations and the velocity is gone, $p_2 - 2p_1 + p_0 = 0.2 - b$. So $b = 0.2$, and with 1 cm of error in each position its standard deviation is $\sqrt{1 + 4 + 1}$ cm/s² $= 2.4$ cm/s². With only two positions there is no second difference, and any bias would do, paid for by a velocity.
+A trolley on a straight rail shows how a graph finds a bias. The trolley stands at 0, but its accelerometer reads 0.2 m/s². Three times, one second apart, its position is measured to 1 cm, and the answer is 0.00 each time. The unknowns are three positions, three velocities and the bias $b$. The inertial factors say $v_{k+1} = v_k + (0.2 - b)$ and $p_{k+1} = p_k + v_k + \tfrac12(0.2 - b)$.
+
+Subtracting the two position equations removes the velocity and leaves $p_2 - 2p_1 + p_0 = 0.2 - b$. So $b = 0.2$, and with 1 cm of error in each position its standard deviation is $\sqrt{1 + 4 + 1}$ cm/s² $= 2.4$ cm/s². With only two positions there is no second difference, and any bias fits if the velocity is changed to match.
 
 ```{python}
 from recon3d.estimate import least_squares  # Section 26.2
@@ -177,11 +246,11 @@ except ValueError as problem:
 ```
 1. $p_{k+1} - p_k - v_k + \tfrac12 b = 0.1$, good to a tenth of a millimetre
 
-The solver finds both velocities to be zero and the bias as computed by hand, with the standard deviation computed by hand. With two positions it refuses and says which unknowns move together: both velocities, the unmeasured position and the bias.
+The solver returns the values computed by hand. With two positions it stops and lists by number the unknowns that can move together: the three velocities (1, 3 and 5), the unmeasured position (4) and the bias (6).
 
 ## Filter and graph on the same walk {#ch29-both}
 
-The same with everything in it. Take a made-up walk of ten seconds from Section 29.2, whose states are known, and give the same pose measurements to the filter of that section and to a graph in gtsam [@dellaert2012factor], with the same noise and the same priors. Gravity is given to both, because gtsam's factor takes it as known. gtsam's `CombinedImuFactor` contains the summary and the random walk of the biases [@gtsam-docs].
+Now the full problem. The made-up walk of ten seconds from Section 29.2, whose states are known, provides the same pose measurements to the filter of that section and to a graph in gtsam [@dellaert2012factor], with the same noise and the same priors. Both are given gravity, because gtsam's factor takes it as known. gtsam's `CombinedImuFactor` contains the preintegrated sums and the random walk of the biases [@gtsam-docs].
 
 ```{python}
 import gtsam
@@ -248,14 +317,14 @@ print(
 last = np.linalg.norm(by_filter[-1] - by_graph[-1]) * 1000
 print(f"at the last sweep filter and graph are {last:.2f} mm apart")
 ```
-1. The graph needs a first guess for every state. The filter's answer is a good one
+1. The graph needs a first guess for every state, here the filter's answer
 
-At the last sweep the two are the same to a twenty-fifth of a millimetre, although one kept 101 states and the other one. For the question "where am I now" a filter loses nothing. Over the whole walk the graph is almost four times better. Its past states have learnt from everything that came later, while the filter's opinions about the first seconds date from a time when it did not know its biases.
+At the last sweep the two agree to 0.04 mm, although the graph kept 101 states and the filter one. For the current pose a filter loses nothing. Over the whole walk the graph is almost four times better, because its past states are corrected by everything that came later. The filter's estimates of the first seconds were made before it knew its biases.
 
-## What the lab solves {#ch29-lab-graph}
+## The graph of the lab {#ch29-lab-graph}
 
-The lab of this chapter uses a graph, and a loose one. Its LiDAR factor is the pose found by registering sweep $k$ to the map, with 2 cm and 0.2°. It enters as an absolute measurement of the pose, which it is not, since the map was built from earlier estimates. LIO-SAM also registers to a local map but enters the result as a relative factor between two keyframes [@shan2020lio, sec. III.C]. [Section 29.5](29-05-observability-and-failure-modes.qmd#how-sure-is-the-estimator) tests what the choice does.
+The lab uses a loosely coupled graph. Its LiDAR factor is the pose found by registering sweep $k$ to the map, with standard deviations of 2 cm and 0.2°. The factor treats this pose as an absolute measurement, although the map was built from earlier estimates. LIO-SAM also registers to a local map but enters the result as a relative factor between two keyframes [@shan2020lio, sec. III.C]. [Section 29.5](29-05-observability-and-failure-modes.qmd#how-sure-is-the-estimator) tests what this choice does.
 
-Solving everything again after every sweep would cost more and more. iSAM2 [@kaess2012isam2] keeps the factorised problem and updates it: a new sweep touches only the variables near the end of the chain, and only those are linearised and eliminated again.
+Solving everything again after every sweep would take longer and longer. iSAM2 [@kaess2012isam2] keeps the factorised problem and updates it. A new sweep touches only the variables near the end of the chain, and only those are linearised and eliminated again.
 
-The lab ran into a numerical edge. On its first update iSAM2 reported an "indeterminate linear system" near the first bias. The same graph had a full-rank Jacobian, 30 of 30, with singular values from 3.5 to $5.4\times10^{5}$, and the batch optimiser [Levenberg–Marquardt, @dellaert2017factor, sec. 2.5.3] solved it. iSAM2 with its default Cholesky factorisation failed on it and iSAM2 with QR solved it. Cholesky works on the normal equations, whose condition number is the square of the Jacobian's, here $(5.4\times10^{5}/3.5)^2 \approx 2.4\times10^{10}$; QR works on the Jacobian itself, and is the more accurate and stable of the two [@dellaert2017factor, sec. 2.4]. gtsam's documentation warns that Cholesky can fail when some variables are known very well and others hardly at all, and suggests QR for that case [@gtsam-docs, `ISAM2Params.h`]. Why iSAM2's Cholesky declared this particular system indeterminate was not traced further. The lab uses QR.
+Have it factorise with QR, as the lab does. With Cholesky, the default, iSAM2 stopped at the first update of the lab with an "indeterminate linear system", although a batch optimiser [Levenberg–Marquardt, @dellaert2017factor, sec. 2.5.3] solved the same system. Cholesky works on the normal equations, whose condition number is the square of the Jacobian's, here more than $10^{10}$. QR works on the Jacobian itself and is the more accurate and stable of the two [@dellaert2017factor, sec. 2.4]. gtsam's documentation suggests QR when some variables are known very well and others hardly at all [@gtsam-docs, `ISAM2Params.h`].

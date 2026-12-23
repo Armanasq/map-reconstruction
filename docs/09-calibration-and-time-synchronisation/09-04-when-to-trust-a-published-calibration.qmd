@@ -3,15 +3,202 @@ title: "9.4 When to trust a published calibration"
 subtitle: "Chapter 9 · Calibration and time synchronisation of a sensor rig"
 ---
 
-This rig's published calibration comes without error bars: the dataset paper gives no accuracy for the camera–LiDAR transform [@tao2025oxford, sec. 4.4]. The evidence from four chapters:
+```{python}
+#| include: false
+exec(open("../_setup.py").read())
+```
+
+A sensor rig usually comes with a calibration file and no way to repeat the calibration. Whether the file is good enough depends on how much error the map tolerates, and on what size of error the recording can rule out.
+
+```{python}
+import numpy as np
+import matplotlib.pyplot as plt
+from pathlib import Path
+```
+
+## Returns coloured with sky {#ch09-paint}
+
+To colour a return, project it into the image and take the colour of the pixel. If the calibration is wrong, the colour comes from a neighbouring pixel. In the middle of a brick wall this is hard to see, but at the outline of a building the neighbour is the sky.
+
+The sky never gives a return, so the share of returns coloured with sky measures the error without any survey. With a perfect calibration it would be zero, if the camera recorded everything that the LiDAR hits. The cell takes as sky the part of the image that is nearly white and connected with its upper border.
+
+```{python}
+#| label: fig-ch09-paint
+#| fig-cap: "The returns of one second, seen from where the front camera stood and coloured from its image, on a grey ground. Orange: returns that take their colour from the sky. Upper: the published calibration. Lower: the camera turned by 2° about the vertical."
+#| fig-alt: "Two dotted views of the same roofs. In the upper one a few single dots at the left-hand edges of a gable and a chimney are orange. In the lower one a band of orange dots runs down the right-hand edges of both."
+import io
+import zipfile
+from PIL import Image
+from scipy import ndimage
+from recon3d import spires as SP
+from recon3d.camera import Fisheye
+from recon3d.deskew import place, returns
+from recon3d.se3 import exp_so3
+
+seq = SP.seq_dir("kb04")
+ts, T = SP.tum(seq / "processed/trajectory/gt-tum.txt")
+sweeps = SP.Sweeps("kb04")
+archive = zipfile.ZipFile(seq / "raw/images.zip")
+camera = Fisheye.from_yaml(SP.ROOT / "calibration/cam0.yaml")
+names = sorted(
+    n for n in archive.namelist() if n.startswith("cam0/") and n.endswith(".jpg")
+)
+stamp = np.array([float(Path(n).stem) for n in names])
+
+def picture(i):
+    return np.asarray(Image.open(io.BytesIO(archive.read(names[i]))).convert("RGB"))
+
+def world_near(when, reach=0.05):
+    """Returns within `reach` seconds of a time, each placed with its own pose."""
+    W = []
+    for k in np.argsort(np.abs(sweeps.t + 0.05 - when))[: int(20 * reach) + 2]:
+        p, t, _ = returns(sweeps[int(k)])
+        near = np.abs(t - when) < reach
+        if near.any():
+            W.append(place(p[near], SP.interp(ts, T, t[near])))
+    W = np.concatenate(W)
+    return W[np.isfinite(W[:, 0])]
+
+def pixels(W, when, turn=np.eye(3), late=0.0):
+    """Pixel (column, row) of each world point, and whether it is in the picture."""
+    pose = SP.interp(ts, T, [when + late])[0]
+    C = SP.T_CAM_LIDAR[0] @ np.linalg.inv(pose @ SP.T_BASE_LIDAR)
+    X = (W @ C[:3, :3].T + C[:3, 3]) @ turn.T
+    uv = np.round(camera.project(X))
+    ok = (X[:, 2] > 0.05) & (uv >= 0).all(1) & (uv[:, 0] < 1440) & (uv[:, 1] < 1080)
+    return np.where(ok[:, None], uv, 0).astype(int), ok
+
+def sky(photo):
+    white = photo.min(axis=2) > 200
+    part, _ = ndimage.label(white)
+    top = np.unique(part[:3])
+    # drop the rim, so that a return on the outline itself does not count as sky
+    return ndimage.binary_erosion(np.isin(part, top[top > 0]))
+
+i = len(names) // 2
+photo, W = picture(i), world_near(stamp[i], 0.5)
+white = sky(photo)
+at, ok = pixels(W, stamp[i])
+fig, ax = plt.subplots(2, 1, figsize=(7, 8.6))
+for a, turn, title in (
+    (ax[0], np.eye(3), "published calibration"),
+    (ax[1], exp_so3([0, np.radians(2), 0]), "camera turned by 2 deg"),
+):
+    brush, good = pixels(W, stamp[i], turn)
+    k = ok & good
+    brush, spot = brush[k], at[k]
+    wrong = white[brush[:, 1], brush[:, 0]]
+    colour = photo[brush[:, 1], brush[:, 0]] / 255
+    a.axhspan(80, 480, color="#8a8780", lw=0)  # grey, so that pale returns show
+    a.scatter(*spot[~wrong].T, c=colour[~wrong], s=5, lw=0)
+    a.scatter(*spot[wrong].T, color="#f47230", s=9, lw=0)
+    a.set(xlim=(540, 1160), ylim=(480, 80), title=title, aspect="equal")
+    a.grid(False)
+    a.set_ylabel("row (px)")
+ax[1].set_xlabel("column (px)")
+plt.tight_layout()
+plt.show()
+```
+
+The next cell measures this share over 40 images along the walk, with the camera turned about each axis and its clock moved by set amounts:
+
+```{python}
+#| label: fig-ch09-sky
+#| fig-cap: "Change of the share of returns that are coloured with sky, against the published calibration. Mean over 40 images of the front camera, with standard errors. Upper: the camera turned about each of its axes. Lower: its clock moved."
+#| fig-alt: "Upper panel: the curves for yaw and roll are valleys whose lowest points lie between a quarter and half a degree. The pitch curve rises steeply for positive turns and dips a little for negative ones, lowest at minus one degree. Lower panel: a valley with its lowest point at 10 milliseconds, flat between minus 10 and plus 20."
+good = np.nonzero((stamp > ts[0] + 2) & (stamp < ts[-1] - 2))[0]
+chosen = good[np.linspace(0, len(good) - 1, 40).astype(int)]
+angles = np.array([-2, -1, -0.5, -0.25, 0, 0.25, 0.5, 1, 2])
+delays = np.array([-100, -50, -20, -10, 0, 10, 20, 50, 100])
+share = np.zeros((4, 9, 40))
+for q, i in enumerate(chosen):
+    white, W = sky(picture(i)), world_near(stamp[i])
+    def painted(turn=np.eye(3), late=0.0):
+        uv, ok = pixels(W, stamp[i], turn, late)
+        return 1000 * white[uv[ok, 1], uv[ok, 0]].mean()
+    for j in range(9):
+        for axis in range(3):
+            turn = exp_so3(np.radians(angles[j]) * np.eye(3)[axis])
+            share[axis, j, q] = painted(turn)
+        share[3, j, q] = painted(late=delays[j] / 1000)
+
+published = share[0, 4].copy()
+print(f"published calibration: {published.mean():.1f} per 1,000 with sky,"
+      f" median of the images {np.median(published):.1f}")
+share -= share[:, 4:5]  # image by image
+mean, se = share.mean(2), share.std(2, ddof=1) / np.sqrt(40)
+fig, ax = plt.subplots(2, 1, figsize=(7, 6.5))
+for axis, name in enumerate(("pitch (x)", "yaw (y)", "roll (z)")):
+    ax[0].errorbar(angles, mean[axis], se[axis], fmt="o-", ms=3, label=name)
+    print(f"{name:10s}", mean[axis].round(2), " ±", se[axis, 3:6:2].round(2))
+ax[1].errorbar(delays, mean[3], se[3], fmt="o-", ms=3)
+print("clock     ", mean[3].round(2))
+ax[0].set_xlabel("turn of the camera (deg)")
+ax[1].set_xlabel("delay of the camera's clock (ms)")
+for a in ax:
+    a.axhline(0, color="#8a8780", lw=0.8)
+    a.set_ylabel("change (per 1,000)")
+ax[0].legend(ncols=3, loc="lower left", bbox_to_anchor=(0, 1), frameon=False)
+plt.tight_layout()
+plt.show()
+```
+
+A turn of 2° adds up to 5 in 1,000 returns, so a cloud with a wrong calibration can look right almost everywhere. Yaw and roll have their minimum between 0.25° and 0.5° away from the published value. The gain there is 0.2 to 0.35 per 1,000, which is about four standard errors for the yaw and between two and three for the roll (printed after ± for turns of −0.25° and +0.25°). Pitch keeps gaining down to −1° and has lost the gain at −2°, so its minimum is too broad to say where the right angle lies. When the camera is tipped one way, returns under a horizontal roof edge receive sky, and tipped the other way they receive wall, which this measure does not notice.
+
+### Where the sky seems to return light {#ch09-twigs}
+
+Even with the published calibration, 7 of 1,000 returns take the colour of the sky, more than any of the changes above. Most of them come from two of the 40 images. The worst one, with its contrast raised:
+
+```{python}
+#| label: fig-ch09-twigs
+#| fig-cap: "Part of the image with the most returns on sky, with the contrast raised so that all grey values below 150 are black. Blue: returns that land on sky, 4 to 11 m from the rig."
+#| fig-alt: "A white sky over black roofs, crossed by a thick branch. From the branch and from the lower left, thin twigs spread over the sky, many of them so pale that they almost vanish. Rows of blue dots cover the region of the twigs and are missing in the clear sky at the right."
+from scipy.spatial import cKDTree
+
+worst = chosen[np.argmax(published)]
+two = np.sort(published)[-2:]
+print(f"two images give {two.sum() / 40:.1f} of the {published.mean():.1f}")
+photo, W = picture(worst), world_near(stamp[worst])
+uv, ok = pixels(W, stamp[worst])
+hit = ok & sky(photo)[uv[:, 1], uv[:, 0]]
+later = world_near(stamp[worst] + 2, 0.25)
+near = cKDTree(later).query(W[hit])[0]
+print(f"{hit.sum()} returns on sky; two seconds later the scanner finds something"
+      f" {100 * np.median(near):.0f} cm from them (median)")
+plt.figure(figsize=(7, 4.2))
+plt.imshow(np.clip((photo - 150.0) / 105, 0, 1))
+plt.plot(*uv[hit].T, ".", ms=3, color="#257de0")
+plt.xlim(150, 700)
+plt.ylim(330, 0)
+plt.xlabel("column (px)")
+plt.ylabel("row (px)")
+plt.grid(False)
+plt.show()
+```
+
+The path runs under trees here. The scanner hits thin twigs, and hits them again in the same places two seconds later. In the image a twig thinner than a pixel is mixed with the bright sky behind it and comes out nearly white. These returns are real, and a wrong calibration has no part in them. The curves are not affected much, because they hold the change within each image.
+
+This share therefore finds only gross mistakes. Turns of 2° raise it by 1.5 to 4.8 per 1,000, except the pitch of −2°, which leaves it as it was. Turns of 1° raise it by 1.5 to 2.5 in three of the six directions and by less than 0.6 in the others. A clock wrong by 20 ms passes unseen.
+
+## Tolerance and evidence {#ch09-budget}
+
+For a map in cells of 5 cm, in which nothing at 10 m should be shifted by more than half a cell, the calibration may be wrong by 2.5 cm, or 0.14°. That is just under two pixels of the image. For the clock, 0.14° at a median turning rate of 0.3 rad/s is 8 ms, and at 1.3 rad/s, which one second in a hundred reaches, it is 2 ms.
+
+The evidence about this rig, from the chapters so far:
 
 | Chapter | What was compared | Outcome |
 |---|---|---|
-| 4 | LiDAR-to-base yaw, via map sharpness against the survey | insensitive below about 1° |
-| 7 | Kalibr's intrinsics against the self-calibration of COLMAP [@schonberger2016structure] | principal points 2.9 and 5.7 px apart on cam1 and cam2 |
-| 8 | the IMU's rotation, fitted to the gyroscope, against the calibration chain | 0.91° apart |
-| 9 | camera–LiDAR rotations, by edge alignment | cam1 roll 0.3°; pitch and yaw tied to the intrinsics; time within 2 ms |
+| 4 | LiDAR-to-base yaw, by the distance of the map from the survey | cannot detect less than about 1° |
+| 7 | the target's intrinsics against COLMAP's [@schonberger2016structure] | principal points 3.2 and 5.2 px apart on cam1 and cam2, COLMAP's half pixel taken off |
+| 8 | the gyroscope against the turns of the trajectory | 0.91° apart, almost all of it about the vertical |
+| 9.1 | the gyroscope against the turns of the images | about 0.35° apart, the same for all three cameras |
+| 9.2 | the clocks of the IMU, the trajectory and the cameras | IMU 1.2 to 1.3 ms early against the trajectory and 1.8 ms late against the images |
+| 9.3 | LiDAR edges against image edges | cam1 roll 0.3° with 120 images, a mean roll of 0.18° over the cameras with 340; pitch and yaw tied to the intrinsics; time within 2 ms |
 
-None of these is a recalibration. Each is a check, and without it the disagreement it found would have gone unnoticed. Three of the four found disagreements between 0.2° and 0.9°. For a map built at walking pace with these sensors, 0.3° is 2.6 cm at 5 m, about twice the LiDAR's range noise of 1.2 cm (Chapter 6), and 10 cm at 20 m.
+At 5 m the tolerance is 0.29°. Three of the comparisons find more than that: the gyroscope against the trajectory, the gyroscope against the images, and the roll of cam1 with 120 images. Each says that two things disagree and not which of them is wrong.
 
-A practical rule follows from the scans: test a calibration against an independent one on the axes where they are separable, and say which axes are not. Here the time and the roll were separable from the intrinsics. Pitch and yaw were not.
+Only some of them matter for colouring a map. The colour of a return depends on the LiDAR against the camera, the intrinsics and the clock of the images. There the scans leave 0.15° to 0.3° between the published angles and the best ones, without telling a wrong angle from a bias of the method. That is about the limit at 5 m and beyond it at 10 m. The gyroscope enters only where it is used for the poses.
+
+By the motion of the rig, the images are about 3 ms away from the trajectory. At the median turning rate this is well inside the 8 ms, but in the fastest hundredth of the walk it exceeds the 2 ms and turns the picture by 0.2°. A program that colours from such images should correct the delay or leave them out.
+
+Before trusting a published calibration, put a known error into it and look at which size a test on your own recording begins to notice. If the map needs a smaller error than that, record a calibration target.

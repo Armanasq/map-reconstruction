@@ -3,25 +3,271 @@ title: "31.2 Refining poses against a signed distance field"
 subtitle: "Chapter 31 · Refining the trajectory against the map"
 ---
 
-A signed distance field [@curless1996volumetric] (Chapter 18) gives, near a surface, the signed distance to it, measured along the line of sight and averaged over the scans. A sweep placed correctly has all its points at distance zero. Tracking against the field means finding the pose that drives those distances to zero:
+```{python}
+#| include: false
+exec(open("../_setup.py").read())
+```
+
+The joint solution of Section 31.1 needs a matrix that grows with the walk. Registering one sweep to a fixed map needs a 6 by 6 matrix. The method of this section therefore builds a map from all sweeps, registers each sweep to it, builds the map again, and repeats.
+
+A signed distance field [@curless1996volumetric] is a natural form for that map (Chapter 18). It gives every point near a surface its distance to the surface, so a well-placed sweep has all its points at zero:
 
 $$
 \hat T = \arg\min_T \sum_k \rho\big(D(T\,\mathbf p_k)\big).
 $$ {#eq-ch31-sdf}
 
-KinectFusion tracked a depth camera with point-to-plane ICP against the surface predicted from its fused volume [@newcombe2011kinectfusion, sec. 3.5]; @bylow2013real minimised a cost of the form of @eq-ch31-sdf directly on the volume. Near a surface, the distance field is to first order the distance to the local tangent plane, so point-to-plane ICP against the map's points and normals descends the same cost. The lab uses that form, because the course's maps are point maps with normals.
+Here $\mathbf p_k$ are the points of the sweep, $T$ is its pose, $D$ the distance stored in the field and $\rho$ the penalty for a miss, the plain square or one that limits the influence of large misses ([Section 30.3](../30-loop-closure-and-pose-graph-optimisation/30-03-robust-optimisation-against-false-loop-closures.qmd#ch30-pull)).
 
-## A map made from the trajectory itself
+@bylow2013real minimise this cost on the volume itself. KinectFusion registered each depth image to the surface predicted from its fused volume, by point-to-plane ICP [@newcombe2011kinectfusion, sec. 3.5]. Near a surface the two are the same to first order: with $\mathbf q$ the nearest map point and $\mathbf n$ its normal, $D(\mathbf p) \approx \mathbf n\cdot(\mathbf p - \mathbf q)$, up to a sign that does not matter to $\rho$. This page and the lab use point maps with normals and the point-to-plane ICP of Chapter 27.
 
-The map in @eq-ch31-sdf has to come from somewhere, and without a survey it comes from the trajectory being refined. Two problems follow.
+Run from the repository root, in the [course environment](../setup/index.qmd).
 
-First, a sweep registered to a map that contains its own points is pulled towards where it already is. The lab breaks this by cutting the walk into 10 s blocks: sweeps of even blocks are registered to the map of the odd blocks and the other way round.
+```python
+import numpy as np
+import matplotlib.pyplot as plt
+from pathlib import Path
+```
 
-Second, a map made from the trajectory carries the trajectory's errors. Refinement can make the sweeps agree with each other without making any of them right: if every pose moved by the same rigid motion, every map would move with it, and @eq-ch31-sdf would not change. Section 31.5 tests whether this common motion is what the refinement adds. On the smoke run it is not.
+## Which errors the refinement removes {#ch31-lowpass}
 
-The procedure, `labs/ch31/refine.py`, iterates three times:
+The map is made from the same poses it is supposed to correct. A sweep registered to a map that holds its own points is pulled to where it already is. To avoid this, the walk is cut into blocks, one map is made of the even blocks and one of the odd ones, and each sweep is registered to the map that does not contain it. The errors of the other sweeps are still in that map.
 
-1. de-skew every sweep with the trajectory's own twist and place it with its pose
-2. build the two maps (0.1 m voxels, normals from 20 neighbours)
-3. register every sweep to the other map by point-to-plane ICP from its current pose, correspondences within 0.3 m
-4. replace the poses
+Take one direction, across some wall, and let $x_k$ be the error of sweep $k$ in it. The map near that wall stands at the mean error of the sweeps that saw it, and registering sweep $k$ to the map moves the sweep there:
+
+$$
+x_k \;\leftarrow\; \sum_j w_{kj}\,x_j ,
+$$ {#eq-ch31-average}
+
+where $w_{kj}$ is the share of sweep $j$ in what sweep $k$ sees. Each error is replaced by an average of its neighbours' errors, and the true pose does not appear in the formula. An average removes what changes quickly from sweep to sweep and keeps what changes slowly.
+
+The next cell applies this formula to four errors of the same size: one independent from sweep to sweep, and three that swing with a period of 5, 20 and 60 s. Sweeps come ten a second, and a surface is shared by sweeps up to 5 s apart, less the further apart they are.
+
+```{python}
+n, rate = 1200, 10
+time = np.arange(n) / rate
+apart = np.abs(time[:, None] - time[None])
+share = np.clip(1 - apart / 5, 0, None)
+share[apart == 0] = 0  # never its own map
+share /= share.sum(1, keepdims=True)
+rng = np.random.default_rng(0)
+waves = {"independent": rng.standard_normal(n)}
+for p in (5, 20, 60):
+    waves[f"period {p:2d} s"] = np.sqrt(2) * np.sin(2 * np.pi * time / p)
+middle = slice(300, 900)
+print("                 error left, of 1      thickness")
+print("after round       1       3      10            3")
+for name, x in waves.items():
+    left, thick = [], []
+    for k in range(10):
+        x = share @ x
+        left.append(np.std(x[middle]))
+        thick.append(np.std((x - share @ x)[middle]))  # <1>
+    print(f"{name:12s}{left[0]:7.3f} {left[2]:7.3f} {left[9]:7.3f} {thick[2]:12.3f}")
+```
+1. A map is as thick as the sweeps that share a surface disagree: the distance of each from the mean of the others
+
+Independent errors and the 5 s swing are nearly gone after one round. The 20 s swing halves in three rounds, and the 60 s swing keeps 93 % of its size. The last column shows that all four walks then make a thin map. That of the 60 s swing was thin before the refinement as well. One round scales this swing by 0.977, so at the start a sweep differs from its map by $1 - 0.977 = 0.023$, against 0.022 after three rounds. Sweeps that share a surface had nearly the same error all along.
+
+A thin map is therefore no evidence of a correct trajectory. Thickness measures whether sweeps that see the same surface agree, and errors they share neither show in it nor are removed by the refinement. An error shared by all sweeps moves the whole map, which is the free motion of Section 30.2.
+
+## The same on real sweeps {#ch31-real}
+
+The next cell uses twenty seconds of the walk, every third sweep, in blocks of 2 s. The reference poses get one of two errors of the same size, 2 cm and 0.2° per axis, either drawn anew for each sweep or as a single slow swing over the 20 s. `register` is the ICP of Chapter 27 with a weight for each point, Tukey's biweight [@fox2018robust, table 1], which is 0 from 5 cm on. It keeps wrong partners from pulling the sweep ([below](#ch31-faults)).
+
+```{python}
+from scipy.spatial import cKDTree
+from scipy.spatial.transform import Rotation
+from recon3d import spires as SP
+from recon3d.cloud import thin
+from recon3d.graph import exp
+from recon3d.register import difference, normals, plane_system, transform
+from recon3d.register import exp as motion
+
+sweeps = SP.Sweeps("kb04")
+ts, T_ref = SP.tum(SP.seq_dir("kb04") / "processed/trajectory/gt-tum.txt")
+first = np.searchsorted(sweeps.t, ts[0] + 100)
+raw, X_ref = [], []
+for k in range(first, first + 200, 3):
+    P, G = SP.sweep_in_lidar_frame(sweeps, k, ts, T_ref)
+    raw.append(P)
+    X_ref.append(G)
+X_ref, m = np.array(X_ref), len(raw)
+coarse, fine = [thin(P, 0.4) for P in raw], [thin(P, 0.1) for P in raw]
+block = np.arange(m) * 3 // 20 % 2  # even or odd 2 s
+
+def two_maps(X):
+    maps = []
+    for b in (0, 1):
+        M = np.vstack([transform(X[k], fine[k]) for k in range(m) if block[k] == b])
+        M = thin(M, 0.1)
+        maps.append((M, normals(M), cKDTree(M)))
+    return maps
+
+def tukey(r, limit=0.05):
+    return np.where(np.abs(r) < limit, (1 - (r / limit) ** 2) ** 2, 0)
+
+def matches(P, T, map_):
+    M, N, tree = map_
+    S = transform(T, P)
+    d, j = tree.query(S, distance_upper_bound=0.3)
+    ok = np.isfinite(d)
+    return plane_system(S[ok], M[j[ok]], N[j[ok]])
+
+def register(P, T, map_, weight=tukey):
+    for _ in range(6):
+        r, A = matches(P, T, map_)
+        w = weight(r)[:, None]
+        x = np.linalg.solve(A.T @ (w * A), -A.T @ (w[:, 0] * r))
+        T = motion(x) @ T
+        if np.abs(x).max() < 1e-5:
+            break
+    return T
+
+def one_round(X, weight=tukey):
+    maps = two_maps(X)
+    return np.array(
+        [register(coarse[k], X[k], maps[1 - block[k]], weight) for k in range(m)]
+    )
+
+def distance(X, Y):
+    """Median distance of poses X from Y (cm, degrees) after one common motion."""
+    D = Y @ np.linalg.inv(X)
+    C = np.eye(4)
+    C[:3, :3] = Rotation.from_matrix(D[:, :3, :3]).mean().as_matrix()
+    C[:3, 3] = (Y[:, :3, 3] - X[:, :3, 3] @ C[:3, :3].T).mean(0)
+    e = np.median([difference(y, C @ x) for x, y in zip(X, Y)], axis=0)
+    return e[0] * 100, e[1]
+
+anew = np.random.default_rng(31).standard_normal((m, 6))
+phase = np.random.default_rng(32).uniform(0, 2 * np.pi, 6)
+swing = np.sqrt(2) * np.sin(2 * np.pi * np.arange(m)[:, None] / m + phase)
+size = np.r_[[0.02] * 3, np.radians([0.2] * 3)]
+walks = {
+    "the reference": X_ref,
+    "independent errors": X_ref @ exp(anew * size),
+    "one slow swing": X_ref @ exp(swing * size),
+}
+print("distance from the reference (cm, degrees)")
+print(f"{'after round':18s}  start           1           3")
+for name, X in walks.items():
+    line = [distance(X, X_ref)]
+    for k in range(3):
+        X = one_round(X)
+        line.append(distance(X, X_ref))
+    walks[name] = X
+    cells = "  ".join(f"{line[k][0]:.2f}, {line[k][1]:.2f}" for k in (0, 1, 3))
+    print(f"{name:18s} {cells}")
+```
+
+The first line shows the floor of this test, since even the reference is moved by about a centimetre, as in Section 31.1.
+
+Independent errors reach that floor after three rounds. The slow swing still has half of its error, and in rotation nearly twice what the others have. The model kept a similar share for a period of 20 s, but the two halves cannot be compared closely: the model has no blocks, and part of the measured half is the floor. Errors that take minutes to build up, which dominate on a ten-minute walk, would hardly shrink at all.
+
+## Wrong partners and bent sweeps {#ch31-faults}
+
+The refinement above already avoids two faults. That of the [hands-on page](00-hands-on.qmd#ch31-step-refine) has both and raises the position error from 3.0 to 4.7 cm in three rounds.
+
+The first is the sum of squares. Every point takes the nearest map point within 30 cm as its partner, and some partners are on another surface, for example a window frame for the pane behind it. The next cell measures the distances with the poses at the reference, where there should be nothing to correct.
+
+```{python}
+maps = two_maps(X_ref)
+r = np.concatenate(
+    [matches(coarse[k], X_ref[k], maps[1 - block[k]])[0] for k in range(0, m, 5)]
+)
+far = np.abs(r) > 0.05
+print(f"median miss {np.median(np.abs(r)) * 1000:.0f} mm")
+print(f"{far.mean():.0%} of the points miss by more than 5 cm and make up")
+print(f"{np.sum(np.abs(r[far])) / np.sum(np.abs(r)):.0%} of the pull and"
+      f" {np.sum(r[far] ** 2) / np.sum(r ** 2):.0%} of the cost")
+```
+
+One point in eight misses by more than 5 cm, either because its partner is wrong or because the surface there is not flat. In least squares a point pulls on the pose in proportion to its miss and adds the square of the miss to the cost, so these points hold two thirds of the cost and more than a third of the pull. Near corners and edges their pulls do not cancel, so they move the sweep. A weight that falls to zero at 5 cm removes them, as in Section 30.3.
+
+The second fault is inside the sweep. A sweep takes a tenth of a second, and its points are brought to one moment before it is registered as a rigid cloud. The usual assumption is that the motion in between is uniform. The gyroscope can test this: the next cell adds up its angular rate over each sweep and compares the path with a uniform turn between the same ends.
+
+```{python}
+t, _, rate_imu = SP.imu("kb04")
+lidar_from_imu = np.linalg.inv(SP.T_BASE_LIDAR) @ SP.T_BASE_IMU
+w = rate_imu @ lidar_from_imu[:3, :3].T  # rad/s, in the LiDAR's axes
+dt = np.median(np.diff(t))
+off = []
+for start in sweeps.t[200::20]:
+    path = np.cumsum(w[(t >= start) & (t < start + 0.1)], axis=0) * dt
+    if len(path) > 20:
+        line = np.linspace(0, 1, len(path))[:, None] * path[-1]
+        off.append(np.degrees(np.linalg.norm(path - line, axis=1).max()))
+half, ninety = np.percentile(off, [50, 90])
+print(f"largest departure within a sweep: median {half:.2f}, 90 % {ninety:.2f} degrees")
+cm = lambda degrees: np.radians(degrees) * 1000
+print(f"at 10 m that is {cm(half):.0f} and {cm(ninety):.0f} cm")
+```
+
+Half of the sweeps depart from uniform motion by more than 0.37°, which is 6 cm on a wall 10 m away. No rigid pose can straighten such a sweep, and the pose that ICP returns for it can lie well away from the true one. The remedy is to bring the points to one moment along the path that the gyroscope measured.
+
+## De-skewing with the gyroscope {#ch31-gyro}
+
+This page used the reference trajectory to straighten the sweeps, which is not available on a new site. The refinement has to do it with what it has, the raw returns with their times, the gyroscope, and the poses it is refining.
+
+Let $t_k$ be the time of pose $k$ and $G(t)$ the orientation that the gyroscope has added up since some start ([Section 14.2](../14-motion-distortion-and-de-skewing/14-02-per-return-de-skewing.qmd#ch14-gyro)). A return at time $t$ was measured in the axes of that time. In the axes of $t_k$ it lies at
+
+$$
+\mathbf p' = G(t_k)^{-1} G(t)\,\mathbf p + (t - t_k)\,\mathbf v ,
+$$
+
+where $\mathbf v$ is the velocity in the axes of the sweep. The start of $G$ cancels, and so does nearly all of the gyroscope's drift, because $t$ and $t_k$ are less than a tenth of a second apart. The velocity comes from the poses before and after, and the poses change in every round, so the sweeps are straightened anew in every round.
+
+The next cell writes this and, for comparison, the uniform motion between the same two neighbours. Both refine the walk with independent errors.
+
+```{python}
+from recon3d.deskew import integrate, returns
+from recon3d.odometry import deskew, twist_between
+
+part = (t > sweeps.t[first] - 1) & (t < sweeps.t[first] + 21)
+G = integrate(t[part], w[part])  # orientation as a function of time
+sweep = [returns(sweeps[k])[:2] for k in range(first, first + 200, 3)]
+when = np.array([np.median(times) for _, times in sweep])  # the time of each pose
+
+def with_gyroscope(k, X):
+    P, times = sweep[k]
+    a, b = max(k - 1, 0), min(k + 1, m - 1)
+    v = X[k, :3, :3].T @ (X[b, :3, 3] - X[a, :3, 3]) / (when[b] - when[a])
+    turn = G(when[k]).inv() * G(times)  # one rotation for each return
+    return turn.apply(P) + (times - when[k])[:, None] * v
+
+def uniform(k, X):
+    a, b = max(k - 1, 0), min(k + 1, m - 1)
+    return deskew(*sweep[k], when[k], twist_between(X[a], X[b], when[b] - when[a]))
+
+print("distance from the reference (cm, degrees)")
+print(f"{'after round':18s}  start           1           3")
+for straighten in (uniform, with_gyroscope):
+    X = X_ref @ exp(anew * size)
+    line = [distance(X, X_ref)]
+    for _ in range(3):
+        clouds = [straighten(k, X) for k in range(m)]
+        coarse, fine = [thin(P, 0.4) for P in clouds], [thin(P, 0.1) for P in clouds]
+        X = one_round(X)  # builds both maps from `fine`, registers `coarse`
+        line.append(distance(X, X_ref))
+    cells = "  ".join(f"{line[k][0]:.2f}, {line[k][1]:.2f}" for k in (0, 1, 3))
+    print(f"{straighten.__name__:18s} {cells}")
+```
+
+Assuming uniform motion, the position error falls to 2.0 cm in the first round and then grows again. With the gyroscope it falls to 0.7 cm, less than the centimetre that was left when the reference trajectory straightened the sweeps. The rotation gains little, 0.10° against 0.11°. This is a stretch of 20 s in short blocks, with one common motion taken out. Over 60 s and blocks of 10 s the corrected refinement ends 2.5 cm from the reference, 2.1 cm without the common motion ([Section 31.5](31-05-the-labs.qmd#the-verdict)). What is left there is a slow error, and we have not tested which of the differences between the two runs lets it remain.
+
+`one_round` with `with_gyroscope` in front of it is the corrected refinement. It needs the raw returns, the gyroscope and poses to start from.
+
+## The procedure for a whole walk {#ch31-procedure}
+
+For a whole walk the blocks are 10 s long instead of 2 s. Each round is the loop of the last cell: straighten every sweep, build the two maps, register every sweep to the map that does not contain it, and replace the poses. To stay fast, the code on this page used sweeps thinned to 0.4 m, a map of 0.1 m and three rounds. The table has the settings of the lab.
+
+| | First version | Corrected version |
+|---|---|---|
+| Voxels of the map | 0.10 m | 0.05 m |
+| Voxels of the sweep when it is registered | 0.25 m | 0.10 m |
+| Weight | none | Tukey, 0 from 5 cm on |
+| Turning inside a sweep | uniform, from the previous pose to this one | from the gyroscope |
+| Shift inside a sweep | the same | uniform, between the poses before and after |
+| Moment the sweep is brought to | median time of its returns | time of its pose |
+| Rounds | three | five |
+
+[Section 31.5](31-05-the-labs.qmd) compares the results of both.

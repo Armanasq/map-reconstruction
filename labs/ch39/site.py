@@ -60,6 +60,9 @@ Predictions for the full run with --all-clouds, written before it (registrations
 Result of that run (results/ch39/all_clouds/full): K1 K2 K3 K3b PASS and A1 to A7 all hold; the global step of 03 > 04 lands
 1.34 m from the reference (0.17 m in the first run) and ICP recovers it. The published record in results/ch39/full is unchanged.
 The survey is now thinned in blocks of 4 million points, which gives the same 10 cm points in the same order with less memory.
+Corrected 23 Dec 2026 (placement.py): the 0.16 m above is the error of single poses. The rigid fits average it, and the reference
+transforms are uncertain by 4 to 11 cm. Recall at 10 cm also counts displaced surface as missed, and the closure of a cycle depends on
+the walk it starts from; placement.py measures both in a way that does not.
 SMOKE (--smoke): every 10th cloud of each session. Full: every cloud.
 """
 import json, os, re, resource, sys, time, zipfile
@@ -137,10 +140,16 @@ def pcd(P, vox):
     return R27.cloud(P, vox)
 
 
-def register(Ps, Pt):
+def align(Ps, Pt):
+    """Global step and two rounds of ICP: the transform of Ps onto Pt, and that of the global step alone."""
     S, T = pcd(Ps, VOXR), pcd(Pt, VOXR); T0 = R27.fpfh(S, T)
     T1 = reg.registration_icp(S, T, 1.0, T0, reg.TransformationEstimationPointToPlane(), reg.ICPConvergenceCriteria(max_iteration=60)).transformation
     T2 = reg.registration_icp(S, T, 0.3, T1, reg.TransformationEstimationPointToPlane(), reg.ICPConvergenceCriteria(max_iteration=60)).transformation
+    return T2, T0
+
+
+def register(Ps, Pt):
+    T2, T0 = align(Ps, Pt)
     d = cKDTree(Pt).query(Ps @ T2[:3, :3].T + T2[:3, 3], distance_upper_bound=0.3, workers=W)[0]
     return T2, float(np.isfinite(d).mean()), T0
 

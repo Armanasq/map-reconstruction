@@ -15,7 +15,8 @@ an outlier's influence at k s but does not remove it; with one-sided outliers th
 (m / n_in) k s / (2 Phi(k) - 1) = 3.64 mm for this set. R2 is kept as written and reported as failed.
 The R3 prediction in brackets below (the Huber bias saturating near k s) was also wrong: at 50 % one-sided outliers the
 capped pulls balance inside the outlier band, at 116 mm. R3 itself asks only for > 10 bound SD and holds.
-The loss is convex in the residuals, so both should reach the same minimum.
+Both start from the same plane near the answer and should reach the same minimum. The loss is convex in the residuals, but
+a residual is not linear in a unit normal, so this is no guarantee: two crossing lines of points give two minima.
 
 Wall patch (real data): chosen from the survey alone, before the LiDAR returns are looked at. The façade box of
 Chapter 1 is cut into 0.5 m x 0.5 m cells in (a, h); a cell qualifies if it holds >= 100 survey points whose plane

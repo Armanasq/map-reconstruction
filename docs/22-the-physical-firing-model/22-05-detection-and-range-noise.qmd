@@ -3,12 +3,103 @@ title: "22.5 Detection and range noise"
 subtitle: "Chapter 22 · The physical firing model"
 ---
 
-An echo is reported only if its signal clears the receiver's threshold [@huang2023neural, sec. 3.2]. Noise makes this a probability rather than a step. The model uses
+```{python}
+#| include: false
+exec(open("../_setup.py").read())
+```
+
+On a dark surface some firings come back empty although their neighbours on both sides return. An echo is reported only if its signal exceeds the receiver's threshold [@huang2023neural, sec. 3.2], and because of noise the same signal is sometimes above it and sometimes below. The model describes this with a detection probability
 
 $$
 P(\text{detect} \mid S) = \Phi\!\left(\frac{\ln S - \ln S_0}{s}\right),
-$$
+$$ {#eq-ch22-detect}
 
-with threshold $S_0$ and spread $s$. Taking the logarithm of the signal makes the curve symmetric in decibels. The form of the curve is a choice of this course, not a property the manual gives.
+where $\Phi$ is the normal distribution function, $S_0$ the signal that is detected half of the time and $s$ the width of the transition. The manual gives no such curve. The normal distribution in $\ln S$ is our choice, and this section compares it with the recording.
 
-The reported range of a detected echo is its peak plus Gaussian noise. Chapter 6 measured the noise along the beam on surveyed planes as about 1.2 cm at normal incidence, rising to between 1.6 and 2.9 cm beyond 75°. So the model lets the noise depend on range and incidence, $\sigma_r(r, \alpha)$, and Chapter 24 asks whether the data can separate the two.
+## Empty firings on dark surfaces {#ch22-missing}
+
+If a firing and its four neighbours fall on one smooth surface, the neighbours show how bright it should have been. The next cell takes every firing whose neighbours agree within 10 cm in range and are similar in intensity, and counts how often it is empty, by the intensity of the neighbours. Returns nearer than 1 m are left out. They come from the rig that carries the sensor and not from the college.
+
+```{python}
+import numpy as np
+import matplotlib.pyplot as plt
+from recon3d import spires as SP
+from recon3d.firing import firings, flanked
+
+sweeps = SP.Sweeps("kb04")
+bright, empty, rig = [], [], []
+for i in range(0, 6820, 20):
+    near, far, near_i, far_i = firings(sweeps[i])
+    before, after, i_before, i_after = flanked(near, far, near_i)
+    level = (i_before + i_after) / 2
+    use = np.abs(after - before) < 0.10
+    use &= np.abs(i_after - i_before) < 0.3 * level
+    rig.append(level[use & (before < 1)])
+    use &= before > 1
+    bright.append(level[use])
+    empty.append(np.isnan(near[use]))
+bright, empty = np.concatenate(bright), np.concatenate(empty)
+rig = np.concatenate(rig)
+print(f"{len(bright):,} firings on smooth surfaces, {empty.sum():,} of them empty")
+dim = [np.sum((x > 12) & (x < 22)) for x in (rig, bright)]
+print(f"left out: {len(rig):,} firings on the rig")
+print(f"intensity 12 to 22: {dim[0]:,} on the rig, {dim[1]:,} in the college")
+
+edges = np.array([5, 10, 12, 15, 18, 22, 30, 50, 100, 256])
+which = np.digitize(bright, edges) - 1
+n = np.bincount(which, minlength=len(edges) - 1)
+missed = np.bincount(which, empty, len(edges) - 1)
+level = np.bincount(which, bright, len(edges) - 1) / n
+for a, b, m, k in zip(edges[:-1], edges[1:], n, missed):
+    print(f"intensity {a:3d} to {b:3d}: {m:9,d} firings, {100 * k / m:8.4f} % empty")
+```
+
+The threshold and the width follow by maximum likelihood, with the intensity in place of the signal. A few firings are empty for other reasons than a weak signal, since even bright surfaces have some, so the fit has a third parameter, a small constant probability of losing any echo.
+
+```{python}
+#| label: fig-ch22-detect
+#| fig-cap: "Share of empty firings on smooth surfaces against the intensity of the neighbouring firings, with 95 % intervals, and the fitted detection curve. Below an intensity of 25 the share rises steeply, as the curve describes. Above 50 it falls below the constant loss that the fit assumes."
+#| fig-alt: "Log-log plot. Dots fall from about 25 per cent at an intensity of 10 to 1 per cent at 20 and 0.1 per cent at 25, then more slowly to about 0.002 per cent at 200. The solid curve follows the steep part and levels off to a floor."
+from scipy import optimize, stats
+
+def missing(intensity, q):
+    threshold, spread, lost = np.exp(q)
+    seen = stats.norm.cdf((np.log(intensity) - np.log(threshold)) / spread)
+    return np.clip(1 - (1 - lost) * seen, 1e-12, 1)
+
+dark = bright < 50
+x, k = bright[dark], empty[dark]
+
+def cost(q):
+    p = missing(x, q)
+    return -np.sum(np.where(k, np.log(p), np.log1p(-p)))
+
+best = optimize.minimize(cost, np.log([6, 0.5, 1e-3]), method="Nelder-Mead")
+threshold, spread, lost = np.exp(best.x)
+print(f"half detected at intensity {threshold:.1f}, width {spread:.2f},", end=" ")
+print(f"lost anyway {100 * lost:.2f} %")
+
+fig, ax = plt.subplots(figsize=(6.6, 3.6))
+low = stats.beta.ppf(0.025, missed + 0.5, n - missed + 0.5)
+high = stats.beta.ppf(0.975, missed + 0.5, n - missed + 0.5)
+share = missed / n
+bars = np.clip([share - low, high - share], 0, None)
+ax.errorbar(level, 100 * share, 100 * bars, fmt="o", c="#4a4741", label="recording")
+grid = np.geomspace(6, 50, 200)
+ax.plot(grid, 100 * missing(grid, best.x), c="#257de0", label="fit below 50")
+ax.set(xscale="log", yscale="log", xlabel="intensity of the neighbours",
+       ylabel="empty firings (%)")
+ax.set_xticks([10, 20, 50, 100, 200], ["10", "20", "50", "100", "200"])
+ax.legend()
+plt.show()
+```
+
+The fit puts the threshold at an intensity of about 10. The dots do not confirm half of the echoes lost there: at 10 to 12 it is 19 %, where the curve gives about 40. One reason is a bias of the estimate. Only places whose four neighbours all returned are counted, and on very dark surfaces those are the brighter ones. From 25 on an echo is nearly always noticed.
+
+Most of the dark returns of this recording come from the rig, 0.2 m from the sensor. With them included the threshold comes out at 7, which holds neither for the rig nor for the college. The constant loss is a stopgap. On brighter surfaces the share of empty firings keeps falling, to 15 in a million, so what is lost there also depends on the surface.
+
+In the model the threshold applies to $S$ and not to the intensity, which are not the same (Section 22.3). The lab and Chapter 23 use $S_0 = 10^{-4}$ and $s = 0.5$.
+
+## Range noise {#ch22-noise}
+
+The range of a detected echo is the position of its maximum plus Gaussian noise. On surveyed planes the noise along the beam is about 1.2 cm. Whether it grows at grazing angles could not be separated from the roughness of the surfaces ([Section 6.8](../06-lidar-as-a-measuring-instrument/06-08-noise-models-for-range.qmd#incidence)), so the model allows it to depend on range and incidence, $\sigma_r(r, \alpha)$.

@@ -3,22 +3,444 @@ title: "38.1 Transient objects within a session"
 subtitle: "Chapter 38 · Dynamic scenes and change"
 ---
 
-A person who walks past the sensor leaves returns in the map that belong to no surface of the site. Two kinds of evidence can find them, and they fail in different places.
+```{python}
+#| include: false
+exec(open("../_setup.py").read())
+```
 
-1. Too few observations. A surface that stays put is hit again in later sweeps; a walker's returns sit in a place hit only while the walker was there. The count filter of Chapter 20 drops returns in 10 cm voxels that hold returns of fewer than 3 sweeps. It needs no geometry, and it removes anything seen briefly: thin structure at range, the far edge of the map, surfaces seen once at a grazing angle.
-2. Seen through. If a later ray passes the place where a point was seen and ends beyond it, the point was not there any more. This is the evidence free-space carving (Chapter 17) accumulates over every voxel a ray crosses. Occupancy maps keep it as a probability [@hornung2013octomap], and it has been used to remove moving objects from finished maps [@schauer2018peopleremover] and to find them while a robot drives [@schmid2023dynablox]. Visibility methods test it more cheaply on range images [@lim2021erasor, sec. I], among them Removert [@kim2020remove]: express the map point in a later sweep's frame, find the sweep's return in the same direction, and compare ranges.
+When someone crosses the lawn during a recording, the laser hits a coat instead of the grass for a few seconds. These returns go into the map like all others and leave a trail of points over the lawn.
 
-The lab uses the second kind as a test against a range image. A map point $\mathbf{x}$ seen from a sweep's sensor position $\mathbf{o}$ lies at range $r = \lVert\mathbf{x} - \mathbf{o}\rVert$ and in one cell of the sweep's image (ring, and 0.6° of azimuth, the QT64's firing step, Section 6.2). With $\rho$ the nearest return of that cell and $\tau = \max(0.15\ \text{m}, 0.02\, r)$:
+The count filter of [Chapter 20](../20-error-against-the-number-of-observations/index.qmd) drops everything that fewer than three sweeps have seen. It removes a walker, and also twigs, far corners and anything else that was looked at only briefly. Free space gives better evidence. If a later ray went through the place and ended beyond it, the place is empty now. [Chapter 17](../17-occupancy-and-free-space/index.qmd) followed every ray through the voxels for this. When the question is about a given point, it is cheaper to look up what the sweep measured in the direction of that point.
 
-| Outcome | Condition | Meaning |
-|---|---|---|
-| through | $\rho > r + \tau$ | every echo of this direction passed the point |
-| consistent | $\lvert \rho - r \rvert \le \tau$ | the sweep saw a surface where the point is |
-| occluded | $\rho < r - \tau$ | something nearer hid the point: no information |
-| untested | the point is outside every ring's beam, or beyond 30 m | no information |
+## A sweep as an image {#image}
 
-A point counts as gone if at least two sweeps see through it and at least as many see through it as confirm it. Within a session, a point is tested only by sweeps at least 10 s before or after the interval in which it was seen, so that a walker is tested once it has walked on.
+The cell loads two sweeps of Keble College 04, one 200 s after the start of the recording and one 20 s later.
 
-Two choices make the test conservative, and both cost recall. Taking the nearest return of the cell means that one echo in front of the point blocks the verdict, as vegetation does. Requiring the point's elevation to lie within the beam (half a voxel plus 0.1°) means that points between two rings are never tested by that sweep.
+```{python}
+import numpy as np
+import matplotlib.pyplot as plt
+from recon3d import spires as SP
 
-The test also has a known blind spot, which visibility methods share and @lim2021erasor call incidence angle ambiguity [see also @zhang2023dynamic, fig. 2]. A surface seen at a grazing angle, such as the lawn far from the sensor, spans many centimetres of range within one cell. A neighbouring sweep can then report a nearest return beyond the point that belongs to the same surface. The lab measures how often this happens on the parts of the map the survey confirms (38.4), which is the false-alarm rate the method cannot see by itself.
+ts, T_ref = SP.tum(SP.seq_dir("kb04") / "processed/trajectory/gt-tum.txt")
+sweeps = SP.Sweeps("kb04")
+
+def load(i, reach=30.0):
+    """Sweep i in the world: end points p and origins of its rays, their rings, and one
+    pose (o, R) at its median time."""
+    raw = sweeps[int(i)]
+    x = SP.deskew(raw, ts, T_ref, rmax=reach)
+    keep = ~SP.dual_duplicate_mask(raw)[x["keep"]]  # <1>
+    G = SP.interp(ts, T_ref, [np.median(x["t"][keep])])[0] @ SP.T_BASE_LIDAR
+    return dict(
+        p=x["p"][keep],
+        origin=x["o"][keep],
+        ring=x["ring"][keep],
+        o=G[:3, 3],
+        R=G[:3, :3],
+    )
+
+ia = np.searchsorted(sweeps.t, sweeps.t[0] + 200)
+ib = np.searchsorted(sweeps.t, sweeps.t[ia] + 20)
+A, B = load(ia), load(ib)
+print(
+    f"A: {len(A['p']):,} returns, B: {len(B['p']):,} returns,"
+    f" {np.linalg.norm(A['o'] - B['o']):.1f} m apart"
+)
+```
+1. The second copy of a pair of identical echoes is dropped, as in [Chapter 11](../11-reading-the-data-correctly/index.qmd)
+
+The sensor fires 64 beams, its rings, every 0.6° of its turn, so one sweep is an image of 64 rows and 600 columns whose pixels are ranges. A point $\mathbf q$ is put into it by expressing it in the axes of the sensor, $\mathbf v=R^\top(\mathbf q-\mathbf o)$, and taking its direction and range:
+
+$$
+r=\lVert\mathbf v\rVert,\qquad \text{azimuth}=\operatorname{atan2}(v_y,v_x),\qquad \text{elevation}=\arcsin(v_z/r).
+$$
+
+```{python}
+# recon3d/change.py: RINGS, CELLS, to_sensor, cell_of, range_image
+import numpy as np
+
+RINGS, CELLS = 64, 600  # 0.6 degrees of azimuth, the firing step of the sensor
+
+def to_sensor(q, o, R):
+    """Azimuth, elevation and range of world points q (n, 3) from a sensor at o, R."""
+    v = (q - o) @ R
+    r = np.linalg.norm(v, axis=1)
+    return np.arctan2(v[:, 1], v[:, 0]), np.arcsin(v[:, 2] / np.maximum(r, 1e-9)), r
+
+def cell_of(az):
+    return np.floor((az + np.pi) / (2 * np.pi / CELLS)).astype(np.int64) % CELLS
+
+def range_image(p, ring, o, R):
+    """The nearest return of every ring and azimuth cell of one sweep."""
+    az, el, r = to_sensor(p, o, R)
+    cell = ring.astype(np.int64) * CELLS + cell_of(az)
+    order = np.argsort(-r)  # farthest first, so that the nearest is written last
+    image = dict(o=o, R=R)
+    for name, value in (("near", r), ("el", el), ("az", az)):
+        pixels = np.full(RINGS * CELLS, np.nan)
+        pixels[cell[order]] = value[order]
+        image[name] = pixels.reshape(RINGS, CELLS)
+    return image
+
+az, el, r = to_sensor(np.array([[0.0, 2, 0], [0, 2, 2]]), np.zeros(3), np.eye(3))
+degrees = np.degrees([az[0], el[0]]).round(1)
+print("left of the sensor:", degrees, r.round(3))
+image = range_image(B["p"], B["ring"], B["o"], B["R"])
+print(f"{np.isfinite(image['near']).mean():.0%} of the pixels of B hold a range")
+```
+
+The azimuth of each return is kept as well, because a beam can pass anywhere in its pixel. Where a pixel has two echoes only the nearer is kept, because the farther one was seen past the edge of something. A pixel without a range means that nothing came back, for instance from the sky, a window or a black car. Such a pixel gives no answer, since a missing echo does not prove free space.
+
+## Through, confirmed or hidden {#question}
+
+Let $\mathbf q$ be a point of A at range $r$ from B, and let $\rho$ be the range that B measured in its direction. With a margin $\tau$ for noise, three answers are possible.
+
+| B measured | Meaning | Answer |
+|:---|:---|:---|
+| $\rho>r+\tau$ | the ray went on past $\mathbf q$ | through |
+| $\lvert\rho-r\rvert\le\tau$ | there is a surface at $\mathbf q$ | confirmed |
+| $\rho<r-\tau$ | something stands in front | hidden, no evidence |
+
+The columns are 0.6° apart, but the rings are about 1.65° apart, which is 58 cm at 20 m, so a point between two rings may not have been looked at by either. An answer is only accepted if the beam passed within half a voxel of the point in elevation, 5 cm, plus 0.1° for the calibration. Sideways the beam may be off by up to a column, 21 cm at 20 m, which matters [further down](#beside). These are the lab's numbers, as is $\tau=\max(0.15\text{ m},\,0.02\,r)$.
+
+```{python}
+# recon3d/change.py: NONE, THROUGH, CONFIRMED, HIDDEN, margin
+def nearest_beam(image, az, el):
+    """The ring whose return in the azimuth cell of each direction (n,) is nearest in
+    elevation, and the angle left to it (infinite where the column is empty)."""
+    column = image["el"][:, cell_of(az)]  # (rings, n)
+    off = np.abs(column - el)
+    off = np.where(np.isfinite(off), off, np.inf)
+    k = np.argmin(off, axis=0)
+    return k, off[k, np.arange(len(el))]
+
+def margin(r, floor=0.15, share=0.02):
+    """The difference in range that still counts as the same surface."""
+    return np.maximum(floor, share * r)
+
+NONE, THROUGH, CONFIRMED, HIDDEN = 0, 1, 2, 3
+names = ["no answer", "through", "confirmed", "hidden"]
+
+def ask_one_beam(image, q, voxel=0.10, slack=np.radians(0.1), reach=30.0):
+    """The answer of the beam that passed closest to each point q (n, 3)."""
+    az, el, r = to_sensor(q, image["o"], image["R"])
+    k, left = nearest_beam(image, az, el)
+    asked = left <= np.arctan(voxel / 2 / np.maximum(r, 1e-9)) + slack
+    asked &= (r > 0.5) & (r <= reach)
+    seen = np.where(asked, image["near"][k, cell_of(az)], np.nan)
+    tau, out = margin(r), np.full(len(q), NONE)
+    with np.errstate(invalid="ignore"):  # <1>
+        out[seen > r + tau] = THROUGH
+        out[np.abs(seen - r) <= tau] = CONFIRMED
+        out[seen < r - tau] = HIDDEN
+    return out
+```
+1. A comparison with NaN is false, which is what we want: no range, no answer
+
+To test `ask_one_beam`, take returns of B itself, and points on the same rays 1 m in front of them, at them and 1 m behind them. B must answer through, confirmed and hidden.
+
+```{python}
+az, el, r = to_sensor(B["p"], B["o"], B["R"])
+own = np.flatnonzero(image["near"][B["ring"], cell_of(az)] == r)  # nearest echoes only
+own = own[(r[own] > 3) & (r[own] < 25)][::50]
+ray = (B["p"][own] - B["o"]) / r[own, None]
+for shift, want in ((-1, THROUGH), (0, CONFIRMED), (1, HIDDEN)):
+    got = ask_one_beam(image, B["o"] + ray * (r[own, None] + shift))
+    print(f"{shift:+d} m: {np.sum(got == want)} of {len(got)} answer '{names[want]}'")
+
+first = ask_one_beam(image, A["p"])
+print("the points of A:", {n: int(np.sum(first == k)) for k, n in enumerate(names)})
+```
+
+## False answers on the lawn {#lawn}
+
+The lawn did not change in these 20 s, but many of its points are answered "through":
+
+```{python}
+#| label: fig-ch38-lawn
+#| fig-cap: "The returns of sweep A from above, with those that sweep B claims to have seen through. B stands at the cross."
+#| fig-alt: "A plan of the quadrangle. The returns of A lie on arcs on the ground and on straight walls. Of the points marked as seen through, many lie on arcs of the ground at some distance from B, the others along the wall and the plants in front of it."
+def plan(ax, answer):
+    p = A["p"]
+    ax.plot(*p[::3, :2].T, ".", ms=0.8, color="#8a8780", alpha=0.5)
+    m = answer == THROUGH
+    ax.plot(*p[m, :2].T, ".", ms=4, color="#f47230", label=f"seen through ({m.sum()})")
+    ax.plot(*B["o"][:2], "x", ms=8, color="#257de0", label="sweep B")
+    ax.set(aspect="equal", xlabel="x (m)", ylabel="y (m)")
+    ax.legend(loc="upper right")
+
+fig, ax = plt.subplots(figsize=(6.4, 5.2))
+plan(ax, first)
+plt.show()
+```
+
+The cause is the flat angle at which the beams meet the ground. For a sensor at height $h$ above flat ground, a beam that points down by the angle $\theta$ lands at $r=h/\sin\theta$. If it points higher by a small angle $\varepsilon$, it lands farther away:
+
+$$
+\frac{dr}{d\theta}=-\frac{h\cos\theta}{\sin^2\theta}\approx-\frac{r^2}{h}
+\qquad\Longrightarrow\qquad \rho-r\approx\frac{r^2}{h}\,\varepsilon .
+$$ {#eq-lawn}
+
+The beam that answers for $\mathbf q$ may miss it by $\varepsilon=0.05/r+0.0017$, half a voxel and the 0.1°. That makes $\rho-r$ up to $(0.05\,r+0.0017\,r^2)/h$, which reaches the margin of 15 cm at 4.8 m for $h=1.9$ m. Farther away, a beam that passes just above a point of the lawn and lands behind it can answer "through". @lim2021erasor [sec. I] call this the ambiguity of the incidence angle.
+
+```{python}
+near = np.hypot(*(B["p"] - B["o"])[:, :2].T) < 3
+h = B["o"][2] - np.median(B["p"][near, 2])
+r0 = np.linspace(1, 20, 2000)
+onset = r0[np.argmax((0.05 * r0 + np.radians(0.1) * r0**2) / h > margin(r0))]
+print(
+    f"height of B above the ground {h:.2f} m: false 'through' possible from"
+    f" {onset:.1f} m"
+)
+low = A["p"][:, 2] < B["o"][2] - h + 0.3
+r = np.linalg.norm(A["p"] - B["o"], axis=1)
+for a, b in ((0, onset), (onset, 10), (10, 15), (15, 30)):
+    m = low & (r >= a) & (r < b) & np.isin(first, (THROUGH, CONFIRMED))
+    print(
+        f"ground at {a:4.1f} to {b:4.1f} m: {np.sum(first[m] == THROUGH):4d} of"
+        f" {m.sum():5d} answers are 'through'"
+    )
+```
+
+About one answer in seven on the ground is "through" between 5 and 15 m. Nearer than the computed 4.8 m it is 5 of 46, which is hardly less, so this pair does not show where the effect begins. The lawn also lies about a metre lower than the path on which the sensor stands. For it the same formula gives 7 m, so some of the nearer false answers have another cause.
+
+## Asking the beam on the other side {#both}
+
+A larger margin would remove the false answers, and with them every walker who stands 30 cm in front of a hedge. A property of planes offers a better test.
+
+Let a surface be the plane $\mathbf n\cdot\mathbf x=c$, with the sensor in the origin. A ray in the direction $\mathbf d$ meets it where $r\,\mathbf n\cdot\mathbf d=c$, so
+
+$$
+\frac1r=\frac{\mathbf n\cdot\mathbf d}{c}.
+$$
+
+The reciprocal of the range is linear in the direction. If the direction of $\mathbf q$ lies between two beams, $1/r$ at $\mathbf q$ lies between their reciprocal ranges, and so its range lies between theirs. If one beam lands behind $\mathbf q$, the other lands in front of it. On a plane two such beams never both land beyond, at any slant. This neglects one small thing. The direction between two unit vectors at a small angle is their weighted mean divided by its length, and that length is less than 1 by at most an eighth of the squared angle: $10^{-4}$ for 1.65°, which is 2 mm at 20 m.
+
+"Through" is therefore accepted only if the ring on the other side of the point also ended beyond it. If that ring ended at the point or in front of it, a surface may run through the gap, and the point is counted as confirmed. If that ring has no range, there is no answer.
+
+```{python}
+#| label: fig-ch38-side
+#| fig-cap: "Side view of the ground between two rings, drawn with the height of B. The upper beam misses the point by less than the tolerance and lands farther than the margin allows. The lower beam lands in front of the point."
+#| fig-alt: "A sensor at the left, about 1.9 metres above a level line. Two beams run down to the right and meet the ground at about 10 and 12.2 metres. A point on the ground at 12 metres has the upper beam passing just above it."
+fig, ax = plt.subplots(figsize=(7, 2.7))
+r_q = 12.0
+down = np.arcsin(h / r_q) - 0.05 / r_q
+for angle, name, c in (
+    (down, "upper beam", "#f47230"),
+    (down + np.radians(1.65), "lower beam", "#257de0"),
+):
+    x_end = h / np.tan(angle)
+    ax.plot([0, x_end], [h, 0], color=c, label=f"{name}, lands at {x_end:.1f} m")
+ax.axhline(0, color="#8a8780", lw=1)
+ax.plot(np.sqrt(r_q**2 - h**2), 0, "o", color="#00b894", label="point q on the ground")
+ax.plot(0, h, "s", color="#8a8780")
+ax.set(xlabel="distance along the ground (m)", ylabel="height (m)", ylim=(-0.15, h + 0.2))
+ax.legend()
+plt.show()
+```
+
+In the figure below you can move the point along the ground. The rings are those of sweep B, at the elevations it measured. At larger distances the beam nearest to the point in elevation, drawn thick, answers "through" on a stretch just inside almost every place where a ring lands.
+
+```{python}
+#| echo: false
+#| output: asis
+import json
+
+_el = np.degrees([np.nanmedian(row) for row in image["el"] if np.isfinite(row).any()])
+_fence = "`" * 3
+print(
+    f'\n{_fence}{{=html}}\n<div class="viz-lawn"><script type="application/json">'
+    + json.dumps({"el": sorted(np.round(_el, 2).tolist())}, separators=(",", ":"))
+    + "</script><noscript>This figure needs JavaScript. The figure above shows one of"
+    " its states.</noscript></div>\n"
+    '<link rel="stylesheet" href="../assets/bench/bench.css">'
+    f'<script src="../assets/viz/lawn.js" defer></script>\n{_fence}\n'
+)
+```
+
+```{python}
+# recon3d/change.py: beams_around, ask
+def beams_around(image, az, el):
+    """For directions (n,): the ring whose return in that azimuth cell is nearest in
+    elevation (-1: empty column), the angle left to it, and the nearest ring whose
+    return lies on the other side of the direction (-1: none)."""
+    n = np.arange(len(el))
+    off = image["el"][:, cell_of(az)] - el  # (rings, n), NaN where nothing came back
+    size = np.where(np.isfinite(off), np.abs(off), np.inf)
+    k = np.argmin(size, axis=0)
+    left = size[k, n]
+    size[np.sign(off) == np.sign(off[k, n])] = np.inf
+    other = np.argmin(size, axis=0)
+    found = np.isfinite(size[other, n]) & np.isfinite(left)
+    return np.where(np.isfinite(left), k, -1), left, np.where(found, other, -1)
+
+def ask(image, q, both=True, voxel=0.10, slack=np.radians(0.1), reach=30.0):
+    """The answer of one sweep about points q (n, 3). The beam that passed closest
+    decides; with both, it may say "through" only if the next ring on the other side of
+    the point ended beyond it as well. On a plane that excludes a false "through" for
+    points at the azimuth of the beams, and not beside them: see ask_four."""
+    az, el, r = to_sensor(q, image["o"], image["R"])
+    k, left, other = beams_around(image, az, el)
+    asked = (k >= 0) & (left <= np.arctan(voxel / 2 / np.maximum(r, 1e-9)) + slack)
+    asked &= (r > 0.5) & (r <= reach)
+    c, tau = cell_of(az), margin(r)
+    seen = np.where(asked, image["near"][k, c], np.nan)
+    out = np.full(len(q), NONE)
+    with np.errstate(invalid="ignore"):
+        out[np.abs(seen - r) <= tau] = CONFIRMED
+        out[seen < r - tau] = HIDDEN
+        passed = seen > r + tau
+        if both:
+            beside = np.where(other >= 0, image["near"][other, c], np.nan)
+            out[passed & (beside <= r + tau)] = CONFIRMED  # a surface in the gap
+            passed &= beside > r + tau
+        out[passed] = THROUGH
+    return out
+```
+
+The new rule is tested on planes first. A sensor looks at planes of random orientation and is asked about points on them, where "through" must never occur. The points lie at any elevation between the beams, in the middle of the pixel columns, where this sensor has its beams.
+
+```{python}
+ring_el = np.radians(np.linspace(-52, 52, RINGS))
+column_az = -np.pi + (np.arange(CELLS) + 0.5) * 2 * np.pi / CELLS
+
+def look_at_plane(n, c):
+    """Range image of the plane n x = c from the origin."""
+    d = np.stack(
+        [np.outer(np.cos(ring_el), f(column_az)) for f in (np.cos, np.sin)]
+        + [np.repeat(np.sin(ring_el)[:, None], CELLS, 1)],
+        -1,
+    )
+    along = d @ n
+    near = np.where(along > 1e-3, c / np.maximum(along, 1e-3), np.nan)
+    el = np.where(np.isfinite(near), ring_el[:, None], np.nan)
+    az = np.where(np.isfinite(near), column_az, np.nan)
+    return dict(near=near, el=el, az=az, o=np.zeros(3), R=np.eye(3))
+
+def test_planes(rules, anywhere):
+    """Count the answers "through" on 200 planes, for points in the middle of the pixel
+    columns or anywhere in them."""
+    rng = np.random.default_rng(38)
+    tally = {name: np.zeros(4, int) for name in rules}
+    steepest = dict.fromkeys(rules, 0.0)
+    for _ in range(200):
+        n = rng.normal(size=3)
+        n /= np.linalg.norm(n)
+        c = rng.uniform(1, 10)
+        e = rng.uniform(-0.9, 0.9, 5000)
+        a = column_az[rng.integers(0, CELLS, 5000)]
+        if anywhere:
+            a = a + rng.uniform(-0.5, 0.5, 5000) * 2 * np.pi / CELLS
+        d = np.column_stack([np.cos(e) * np.cos(a), np.cos(e) * np.sin(a), np.sin(e)])
+        d = d[d @ n > c / 30]
+        q, scene = d * (c / (d @ n))[:, None], look_at_plane(n, c)
+        for name, rule in rules.items():
+            answer = rule(scene, q)
+            tally[name] += np.bincount(answer, minlength=4)
+            wrong = np.degrees(np.arcsin((d @ n)[answer == THROUGH]))
+            steepest[name] = max(steepest[name], wrong.max(initial=0))
+    for name, t in tally.items():
+        print(f"{name:10s} {t[THROUGH]:6,} of {t[1:].sum():,} answers are 'through'")
+        if t[THROUGH]:
+            print(f"{'':10s} at angles up to {steepest[name]:.0f} degrees to the plane")
+
+test_planes({"one beam": ask_one_beam, "both sides": ask}, anywhere=False)
+```
+
+The single beam gives 1,132 false answers and both sides none, as the argument says.
+
+## A point beside the beams {#beside}
+
+This test has a gap. Its points lie at the azimuth of the beams, and a real point lies anywhere in its pixel column. The same planes again, with the points spread over the columns:
+
+```{python}
+test_planes({"both sides": ask}, anywhere=True)
+```
+
+Now both sides are wrong too. The argument asked for a point *between* the beams, and two rings that both pass to the left of $\mathbf q$ do not have it between them. If a beam is off by $\delta$ in azimuth and meets the surface at the angle $\gamma$, its range is off by up to $r\,\delta/\tan\gamma$. In the test $\delta$ is at most 0.3°, half a pixel, which exceeds the margin of $0.02\,r$ where $\tan\gamma<0.26$, so for angles below 15°. The beams of a real sweep do not keep to the middle of the pixels. There $\delta$ can reach 0.6° and the limit is 28°. A wall that the sensor looks along is seen at such an angle, and so is a slope.
+
+Level ground is seen at a flat angle too, but under an upright sensor its range is the same at every azimuth, so $\delta$ does no harm. If the sensor leans by $\beta$, the range changes by up to $r^2\,\delta\sin\beta/h$, which for $h=1.9$ m can reach the margin within 30 m only if $\beta$ exceeds 7°. In this recording the LiDAR leans by 5.5° in the median and by 10° or more in about a tenth of the poses. On simulated level ground both sides gave no false "through" up to a lean of 10°, and 52 in 170,878 answers at 15°.
+
+Four beams can have the point among them: those of both rings in the column of $\mathbf q$ and in the next column on the other side of it. Its direction is then $\mathbf d=\sum_i w_i\mathbf d_i$ with weights $w_i\ge0$, and with $\rho_i=c/(\mathbf n\cdot\mathbf d_i)$ the plane gives
+
+$$
+\frac1r=\frac{\mathbf n\cdot\mathbf d}{c}=\sum_i\frac{w_i}{\rho_i} .
+$$ {#eq-four}
+
+The weights add up to 1, apart from the small error above. The four $\rho_i$ can therefore not all be larger than $r$ by the margin, whatever the angle.
+
+```{python}
+# recon3d/change.py: ask_four
+def ask_four(image, q, **how):
+    """The answer of ask, which may say "through" only if the beams of both rings in the
+    next column, on the other side of the point, ended beyond it too."""
+    out = ask(image, q, **how)
+    t = np.flatnonzero(out == THROUGH)
+    az, el, r = to_sensor(q[t], image["o"], image["R"])
+    k, _, other = beams_around(image, az, el)
+    c, limit = cell_of(az), r + margin(r)
+    farther, stopped = np.ones(len(t), bool), np.zeros(len(t), bool)
+    for ring in (k, other):
+        turn = (az - image["az"][ring, c] + np.pi) % (2 * np.pi) - np.pi
+        seen = image["near"][ring, (c + np.where(turn >= 0, 1, -1)) % CELLS]
+        with np.errstate(invalid="ignore"):
+            farther &= seen > limit
+            stopped |= seen <= limit
+    out[t[~farther]] = NONE
+    out[t[stopped]] = CONFIRMED  # a surface among the four
+    return out
+
+test_planes({"four beams": ask_four}, anywhere=True)
+```
+
+No plane is seen through any more. The next cell asks all three versions on the real pair.
+
+```{python}
+second, third = ask(image, A["p"]), ask_four(image, A["p"])
+for name, a in (("one beam", first), ("both sides", second), ("four beams", third)):
+    on = low & np.isin(a, (THROUGH, CONFIRMED))
+    print(
+        f"{name:10s} through: {np.sum(a == THROUGH):4d}, of these on the ground"
+        f" {np.sum(on & (a == THROUGH)):4d}; answers on the ground {on.sum()}"
+    )
+```
+
+On the ground the answers "through" fall from 198 to 9 and then to 5, on walls and plants from 76 to 28 and then to 12. Among the plants a thin thing can be missed by all the beams around it. This pair is the one for which the second version was written, so it is no fair test of it. The [hands-on page](00-hands-on.qmd#ch38-step-others) judges all three on other minutes.
+
+## A walker {#walker}
+
+The recording has no record of who crossed the lawn, so a walker is added to the real sweep. It is an upright cylinder of 30 cm radius, 4 m ahead, and every ray of A that meets it ends there. Seen from above, the ray $\mathbf o+s\,\mathbf d$ enters the circle around $\mathbf c$ at the smaller root of $\lVert\mathbf o+s\mathbf d-\mathbf c\rVert^2=\varrho^2$. It counts if the height there is between 20 cm and 2 m below the sensor.
+
+```{python}
+# recon3d/change.py: add_walker
+def add_walker(p, o, centre, radius=0.3, head=0.2, feet=2.0):
+    """Cut the rays from o to p (n, 3) short where they enter an upright cylinder that
+    reaches from `head` to `feet` metres below the sensor; new end points and a mask."""
+    d, f = p - o, o[:, :2] - centre
+    a, b = (d[:, :2] ** 2).sum(1), (d[:, :2] * f).sum(1)
+    root = b * b - a * ((f**2).sum(1) - radius**2)
+    s = (-b - np.sqrt(np.maximum(root, 0))) / np.maximum(a, 1e-12)
+    z = s * d[:, 2]
+    hit = (root >= 0) & (s > 0) & (s < 1) & (z <= -head) & (z >= -feet)
+    return np.where(hit[:, None], o + s[:, None] * d, p), hit
+
+# by hand: from the origin to (8, 0, -1), a circle of 0.3 around (4, 0): x = 3.7
+p, hit = add_walker(np.array([[8.0, 0, -1], [8, 3, -1], [8, 0, 3]]), np.zeros((3, 3)),
+                    np.array([4.0, 0]))
+print(hit, p[0])
+
+ahead = A["R"][:2, 0] / np.linalg.norm(A["R"][:2, 0])
+p, hit = add_walker(A["p"], A["origin"], A["o"][:2] + 4 * ahead)
+for name, f in (
+    ("one beam", ask_one_beam), ("both sides", ask), ("four beams", ask_four)
+):
+    print(name, {n: int(np.sum(f(image, p[hit]) == k)) for k, n in enumerate(names)})
+```
+
+Every return of the walker that got an answer from the single beam was seen through. With both sides 56 of 69 are, and the other 13 are counted as confirmed. They are the lowest of the 69, half a metre above the lawn, and the ring below them ended on the grass 4 to 9 m in front of the walker. Four beams see through 52, because next to the other four points a pixel is empty. Two thirds of the walker's returns get no answer from this one sweep, which is why [Section 38.2](38-02-comparing-sessions-of-the-same-site.qmd) asks many sweeps.
+
+## What the rule cannot see {#blind}
+
+The argument about planes does not cover thin things. A twig, a railing or a rope between two rings has only the lawn behind it, so both rings can land beyond it. If one of them passed within the tolerance, the twig counts as seen through although it is there. The same happens with leaves, where one sweep hits the leaf and another passes beside it. Thin things and foliage therefore keep some false answers, and [Section 38.3](38-03-real-change-against-recurring-sensor-artefacts.qmd) measures how often and combines several answers. A walker who was only ever seen against the sky, or against something that sends no light back, is never seen through.
+
+Methods for whole maps ask the same question in different ways. OctoMap follows every ray through voxels [@hornung2013octomap], and so does the tool of @schauer2018peopleremover for people in scans. Removert uses range images, as we do [@kim2020remove]. ERASOR avoids the problem of the lawn by comparing the range of heights in a column of space [@lim2021erasor]. Dynablox works while the robot drives and takes space that has been free for long as its reference [@schmid2023dynablox]. @zhang2023dynamic compare several of them, and show where rays and images fail together [fig. 2].

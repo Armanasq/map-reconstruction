@@ -3,23 +3,297 @@ title: "4.4 Lie groups for practitioners"
 subtitle: "Chapter 4 · Rotations, rigid motion and coordinate frames"
 ---
 
-An optimiser needs to make small changes to a pose and stay on the set of valid poses. Adding a small matrix to $R$ breaks orthogonality, so the change is made in the tangent space instead: three numbers for a rotation, six for a pose, mapped onto the group by the exponential map [@sola2018micro, sec. II]. For rotations the exponential is Rodrigues' formula with $\boldsymbol\phi$ as the input, and the logarithm inverts it [@sola2018micro, eq. 135]:
+```{python}
+#| include: false
+exec(open("../_setup.py").read())
+```
 
-$$\theta = \arccos\frac{\operatorname{tr}R - 1}{2},\qquad \boldsymbol\phi = \frac{\theta}{2\sin\theta}\,(R - R^\top)^\vee.$$
+An optimiser improves a pose in many small steps. Adding a small matrix to $R$ does not work, because the sum is no longer a rotation: the quarter turn about $z$ plus 0.01 in every entry has columns of length 1.010 and 0.990. The step is taken with three numbers instead, a small rotation vector $\boldsymbol\phi$, and $R$ is multiplied by $\exp(\boldsymbol\phi)$, which is a rotation for every $\boldsymbol\phi$. For a pose there are six numbers. The set of all rotations is called SO(3), that of all poses SE(3), and the space of the small steps the *tangent space* [@sola2018micro, sec. II].
 
-That formula divides by $\sin\theta$, which vanishes at $\theta = \pi$, where $R - R^\top$ is zero as well. `log_so3` switches within $10^{-3}$ rad of a half turn to the symmetric part, $\tfrac12(R + R^\top) = \cos\theta\, I + (1-\cos\theta)\,\mathbf a\mathbf a^\top$, reads the axis from its largest column, and takes the sign from $R - R^\top$. A test checks that the logarithm recovers 200 rotation vectors at $\pi - 10^{-4}$ to $10^{-9}$.
+`exp_so3` of Section 4.1 goes from the three numbers to the matrix. This section adds the way back, the same pair for poses, and the derivatives that an optimiser needs.
 
-For a pose [@sola2018micro, eqs. 172 and 174], $\boldsymbol\xi = (\boldsymbol\rho, \boldsymbol\phi)$ and
+## From the matrix to the rotation vector {#ch04-log}
+
+Rodrigues' formula splits $R$ into a part that changes sign under transposition and one that does not:
 
 $$
-\begin{aligned}
-\exp(\boldsymbol\xi) &= \begin{pmatrix}\exp(\boldsymbol\phi) & J_l(\boldsymbol\phi)\,\boldsymbol\rho\\ \mathbf 0^\top & 1\end{pmatrix}, \\
-J_l(\boldsymbol\phi) &= I + \frac{1-\cos\theta}{\theta^2}[\boldsymbol\phi]_\times + \frac{\theta-\sin\theta}{\theta^3}[\boldsymbol\phi]_\times^2 .
-\end{aligned}
+\begin{gathered}
+\tfrac12(R - R^\top) = \sin\theta\,[\mathbf a]_\times,\\[.5em]
+\tfrac12(R + R^\top) = \cos\theta\,I + (1-\cos\theta)\,\mathbf a\mathbf a^\top .
+\end{gathered}
 $$
 
-The course perturbs poses on the right, $T\exp(\boldsymbol\xi)$, so $\boldsymbol\xi$ is expressed in the body's own frame [@sola2018micro, eq. 25]. @barfoot2024state perturbs on the left, so its Jacobians look different. A point $\mathbf p$ seen from the perturbed pose moves, to first order [@sola2018micro, eq. 182], by
+The trace of the second gives the angle, $\operatorname{tr}R = 1 + 2\cos\theta$, and the first gives $\sin\theta$ times the axis. This is the logarithm [@sola2018micro, eq. 135]. For the quarter turn about $z$ the trace is 1, so $\cos\theta = 0$ and $\theta = 90°$. Half of $R_{10} - R_{01}$ is $\tfrac12(1 + 1) = 1$, the $z$ component of the axis.
 
-$$\frac{\partial\, T\exp(\boldsymbol\xi)\,\mathbf p}{\partial\boldsymbol\xi}\bigg|_{\boldsymbol\xi=0} = \big(R \quad -R\,[\mathbf p]_\times\big),$$
+For the rig's half turn, $\operatorname{diag}(-1, -1, 1)$, the difference $R - R^\top$ is zero, and so is $\sin\theta$. Close to a half turn the axis has to come from the symmetric part, where $\mathbf a\mathbf a^\top$ is multiplied by $1-\cos\theta$, which is close to 2. Its largest column gives the axis up to a sign, and the sign comes from what is left of $R - R^\top$:
 
-a 3 × 6 Jacobian with the translation columns first. The pose-graph solver of Chapter 30 perturbs on the right as well. The registration code of Chapter 27 applies its step on the left and puts the rotation first, so its rows look different. `point_jacobian` matches central finite differences on 100 random poses and points.
+```{python}
+# recon3d/se3.py
+import numpy as np
+
+def log_so3(R):
+    """The rotation vector of a rotation matrix, its angle between 0 and pi."""
+    c = np.clip((np.trace(R) - 1) / 2, -1, 1)
+    th = np.arccos(c)
+    v = np.array([R[2, 1] - R[1, 2], R[0, 2] - R[2, 0], R[1, 0] - R[0, 1]]) / 2  # <1>
+    if th < 1e-6:
+        return v * (1 + th**2 / 6)  # <2>
+    if np.pi - th > 1e-3:
+        return th / np.sin(th) * v
+    B = ((R + R.T) / 2 - c * np.eye(3)) / (1 - c)  # <3>
+    i = int(np.argmax(np.diag(B)))
+    a = B[:, i] / np.sqrt(B[i, i])
+    a /= np.linalg.norm(a)
+    return th * (a if a @ v >= 0 else -a)
+
+print("quarter turn:", log_so3(np.array([[0, -1, 0], [1, 0, 0], [0, 0, 1]])))
+print("half turn:   ", log_so3(np.diag([-1.0, -1.0, 1.0])))
+```
+1. $\sin\theta$ times the axis
+2. $\theta/\sin\theta$ for small angles, to second order
+3. $\mathbf a\mathbf a^\top$
+
+## What float64 leaves of it {#ch04-eng-edges}
+
+A float64 number has a relative rounding error of up to $u = 1.1\times10^{-16}$. Both ends of the range of angles make it larger. For $\theta = 10^{-8}$ the cosine is $1 - 0.5\times10^{-16}$, which is stored as exactly 1, so the arccosine returns 0. In general the arccosine turns an error $u$ of its argument into $u/\sin\theta$, near 0 as well as near $\pi$.
+
+To measure what that does, build rotations whose vector is known. The matrix is computed in 80-bit numbers with three more decimals and rounded once.
+
+```{python}
+#| label: fig-ch04-log-error
+#| fig-cap: "Error of the recovered angle or rotation vector, the worst of 20 random axes, against the angle (first panel) and against its distance from a half turn (second panel). Near zero the arccosine alone loses the angle, while the logarithm reads it from the antisymmetric part. Near a half turn the logarithm depends on the arccosine as well."
+#| fig-alt: "Two log-log plots. First: the error of the arccosine grows from 1e-16 at one radian to 1e-8 at an angle of 1e-8 and equals the angle below that, while the error of the logarithm falls away from 1e-16. Second: the error of the logarithm rises towards the half turn to 1e-8, with a peak at 1e-3 where it switches branches; the quaternion version stays at 1e-15."
+import matplotlib.pyplot as plt
+from recon3d.se3 import skew, exp_so3, make, apply, rot_to_quat
+
+def exact(phi):
+    """exp(phi) by its series in extended precision, rounded once to float64."""
+    K = skew(phi).astype(np.longdouble)
+    power = total = np.eye(3, dtype=np.longdouble)
+    for n in range(1, 40):
+        power = power @ K / n
+        total = total + power
+    return total.astype(float)
+
+def log_quat(R):
+    """The logarithm through the quaternion: no arccosine, no division near zero."""
+    q = rot_to_quat(R)
+    s = np.linalg.norm(q[:3])
+    return q[:3] * (2 * np.arctan2(s, q[3]) / s if s > 0 else 2.0)  # <1>
+
+g = np.random.default_rng(4)
+axes = g.normal(size=(20, 3))
+axes /= np.linalg.norm(axes, axis=1, keepdims=True)
+gaps = np.logspace(-12, 0, 49)
+arccos, near0, near_pi, quat_pi = [], [], [], []
+for d in gaps:
+    small = [(d, d * a, exact(d * a)) for a in axes]
+    large = [((np.pi - d) * a, exact((np.pi - d) * a)) for a in axes]
+    angle = lambda R: np.arccos(np.clip((np.trace(R) - 1) / 2, -1, 1))
+    arccos.append(max(abs(angle(R) - th) for th, _, R in small))
+    near0.append(max(np.linalg.norm(log_so3(R) - w) for _, w, R in small))
+    near_pi.append(max(np.linalg.norm(log_so3(R) - w) for w, R in large))
+    quat_pi.append(max(np.linalg.norm(log_quat(R) - w) for w, R in large))
+
+fig, (a0, a1) = plt.subplots(1, 2, figsize=(8.2, 3.6), sharey=True)
+a0.loglog(
+    gaps, np.maximum(arccos, 1e-20), "s-", ms=3, c="#f47230", label="arccosine alone"
+)
+a0.loglog(gaps, near0, "o-", ms=3, c="#257de0", label="log_so3")
+a1.loglog(gaps, near_pi, "o-", ms=3, c="#257de0", label="log_so3")
+a1.loglog(gaps, quat_pi, "^-", ms=3, c="#00b894", label="through the quaternion")
+a0.set(
+    xlabel="angle (rad)", ylabel="error (rad)", title="near no turn", ylim=(1e-20, 1e-5)
+)
+a1.set(xlabel="distance from a half turn (rad)", title="near a half turn")
+a0.legend(loc="upper right")
+a1.legend(loc="upper right")
+plt.show()
+
+print(
+    f"{'angle':>8}  arccosine  log_so3       {'pi - angle':>10}  log_so3   quaternion"
+)
+for d in (1e-1, 2e-3, 5e-4, 1e-6, 1e-8, 1e-10):
+    k = np.argmin(np.abs(np.log(gaps / d)))
+    print(
+        f"{gaps[k]:8.0e}  {arccos[k]:9.0e}  {near0[k]:7.0e}       {gaps[k]:10.0e}"
+        f"  {near_pi[k]:7.0e}  {quat_pi[k]:10.0e}"
+    )
+```
+1. The factor 2 is the limit for $s \to 0$, where $w = 1$
+
+Near zero `log_so3` keeps all its digits, because it reads small angles from $R - R^\top$ and the arccosine only enters the factor $\theta/\sin\theta \approx 1$. A bare arccosine makes a poor test, though. If a unit test demands that the arccosine of a relative rotation is below $10^{-10}$, it accepts two rotations that are $10^{-8}$ rad apart.
+
+Near a half turn the function takes its angle from the arccosine on both branches. On the ordinary branch the error $u/(\pi-\theta)$ is divided once more by $\sin\theta$, hence the peak just before the switch at $10^{-3}$. Closer to the half turn than $10^{-8}$ rad the arccosine returns exactly $\pi$. The largest error is $10^{-8}$ rad, which moves a point at 60 m by less than a micrometre. The version through the quaternion is exact to the last digits everywhere. The course uses the first, whose error is too small to matter in a map, and [Exercise 9](exercises.qmd#log-batch) builds the second for whole arrays.
+
+## Walking and turning at once {#ch04-exp-se3}
+
+Walk at 1 m/s for one second while turning left at 90° per second. The body's velocity is always straight ahead, but "ahead" changes. Cut the second into $n$ pieces, and let each piece go straight and then turn:
+
+```{python}
+def many_small_steps(rho, phi, n):
+    T = np.eye(4)
+    small = make(exp_so3(phi / n), rho / n)
+    for _ in range(n):
+        T = T @ small
+    return T
+
+rho, phi = np.array([1.0, 0, 0]), np.array([0, 0, np.pi / 2])
+for n in (1, 2, 4, 100, 10_000):
+    print(f"{n:6d} pieces: ends at", many_small_steps(rho, phi, n)[:3, 3])
+```
+
+One piece goes 1 m ahead and turns on the spot. With many pieces the path becomes a quarter circle. Its length is 1 m, so its radius is $2/\pi = 0.637$ m, and it ends 0.637 m ahead and 0.637 m to the left.
+
+At the time $s$ the body has turned by $s\boldsymbol\phi$, so its velocity in the starting frame is $\exp(s\boldsymbol\phi)\boldsymbol\rho$. The place it reaches is the integral of that, and Rodrigues' formula can be integrated term by term, with $\int_0^1 \sin(s\theta)\,ds = (1-\cos\theta)/\theta$ and $\int_0^1(1 - \cos(s\theta))\,ds = (\theta - \sin\theta)/\theta$:
+
+$$
+\begin{gathered}
+\mathbf t = J_l(\boldsymbol\phi)\,\boldsymbol\rho,\\[.5em]
+J_l(\boldsymbol\phi) = \int_0^1 \exp(s\boldsymbol\phi)\,ds\\[.5em]
+= I + \frac{1-\cos\theta}{\theta^2}[\boldsymbol\phi]_\times + \frac{\theta-\sin\theta}{\theta^3}[\boldsymbol\phi]_\times^2 .
+\end{gathered}
+$$
+
+$J_l$ is called the left Jacobian of SO(3) [@sola2018micro, eq. 145]. It is the average of all orientations on the way. With it the six numbers $\boldsymbol\xi = (\boldsymbol\rho, \boldsymbol\phi)$ become a pose [@sola2018micro, eqs. 172 and 174],
+
+$$\exp(\boldsymbol\xi) = \begin{pmatrix}\exp(\boldsymbol\phi) & J_l(\boldsymbol\phi)\,\boldsymbol\rho\\ \mathbf 0^\top & 1\end{pmatrix}.$$
+
+In the example $\boldsymbol\rho = (1, 0, 0)$ and $\boldsymbol\phi = (0, 0, \tfrac\pi2)$, the first two coefficients of $J_l$ times $\theta$ and $\theta^2$ are $(1 - 0)/\tfrac\pi2 = 0.637$ and $(\tfrac\pi2 - 1)/\tfrac\pi2 = 0.363$, and $\mathbf t = (1 - 0.363,\ 0.637,\ 0)$.
+
+The logarithm takes $\boldsymbol\phi$ from the rotation and solves $J_l\,\boldsymbol\rho = \mathbf t$. It has a solution up to and including the half turn. Only at a full turn does the body walk a closed circle, where every $\boldsymbol\rho$ across the axis gives $\mathbf t = 0$.
+
+```{python}
+# recon3d/se3.py
+def left_jacobian(phi):
+    """The mean of exp(s phi) over s from 0 to 1."""
+    th, K = np.linalg.norm(phi), skew(phi)
+    if th < 1e-8:
+        return np.eye(3) + K / 2
+    return np.eye(3) + (1 - np.cos(th)) / th**2 * K + (th - np.sin(th)) / th**3 * K @ K
+
+def exp_se3(xi):
+    """The pose of xi = (rho, phi), translation first."""
+    return make(exp_so3(xi[3:]), left_jacobian(xi[3:]) @ xi[:3])
+
+def log_se3(T):
+    phi = log_so3(T[:3, :3])
+    return np.r_[np.linalg.solve(left_jacobian(phi), T[:3, 3]), phi]
+```
+
+```{python}
+from scipy.linalg import expm
+
+xi = np.r_[rho, phi]
+print("ends at", exp_se3(xi)[:3, 3], " and back:", log_se3(exp_se3(xi)))
+
+def hat(xi):
+    """The 4 x 4 matrix whose exponential is exp_se3(xi)."""
+    M = np.zeros((4, 4))
+    M[:3, :3], M[:3, 3] = skew(xi[3:]), xi[:3]
+    return M
+
+worst = max(np.abs(expm(hat(x)) - exp_se3(x)).max() for x in g.normal(size=(200, 6)))
+print(f"against SciPy's general matrix exponential, 200 poses: {worst:.0e}")
+
+def error(d):  # worst error of log(exp(xi)) for |rho| = 1 m and an angle d
+    return max(
+        np.abs(log_se3(exp_se3(np.r_[b, d * a])) - np.r_[b, d * a]).max()
+        for a, b in zip(axes, axes[::-1])
+    )
+
+print(
+    "there and back, 1 m of translation:",
+    ",  ".join(
+        f"{name}: {error(d):.0e}"
+        for name, d in (("1e-7 rad", 1e-7), ("1 rad", 1.0), ("pi - 1e-7", np.pi - 1e-7))
+    ),
+)
+```
+
+SciPy's `expm` knows nothing of rotations and sums a series for the 4 × 4 matrix, so it is an independent check [@virtanen2020scipy].
+
+## How a point moves when the pose changes {#ch04-point-jacobian}
+
+Registration adjusts a pose until the points fit. For that it has to know how far each point $T\mathbf p$ moves when the pose changes a little. Change it on the right, $T\exp(\boldsymbol\xi)$. The small change acts first, in the body's own axes. A small rotation moves the point by $\boldsymbol\phi\times\mathbf p = -\mathbf p\times\boldsymbol\phi$, the rest of the series being of second order, so
+
+$$\exp(\boldsymbol\xi)\,\mathbf p \approx \mathbf p + \boldsymbol\rho - [\mathbf p]_\times\boldsymbol\phi .$$
+
+$T$ then turns this change by $R$. The derivative is a 3 × 6 matrix [@sola2018micro, eq. 182],
+
+$$\frac{\partial\, T\exp(\boldsymbol\xi)\,\mathbf p}{\partial\boldsymbol\xi}\bigg|_{\boldsymbol\xi=0} = \big(R \quad -R\,[\mathbf p]_\times\big).$$
+
+For $T = I$ and a point 20 m ahead, $\mathbf p = (20, 0, 0)$, a yaw of 0.001 rad moves it by $(0, 0, 0.001)\times(20, 0, 0) = (0, 0.02, 0)$, 2 cm to the left. A Jacobian with a wrong sign or a swapped block still lets an optimiser run, only slowly or to the wrong place. Differences of the function itself show such a mistake at once:
+
+```{python}
+# recon3d/se3.py
+def point_jacobian(T, p):
+    """How T exp(xi) p changes with xi, at xi = 0: (3, 6), translation first."""
+    R = T[:3, :3]
+    return np.c_[R, -R @ skew(p)]
+```
+
+```{python}
+print(
+    "20 m ahead, 0.001 rad of yaw:",
+    point_jacobian(np.eye(4), np.array([20.0, 0, 0])) @ [0, 0, 0, 0, 0, 0.001],
+)
+
+def by_differences(f, h=1e-6):
+    """Derivative of f(xi) at xi = 0, column by column."""
+    return np.stack([(f(h * e) - f(-h * e)) / (2 * h) for e in np.eye(6)], 1)
+
+T, p = exp_se3(np.array([5, -2, 1, 0.3, -0.4, 1.1])), np.array([12.0, 3, -1])
+right = by_differences(lambda xi: apply(T @ exp_se3(xi), p))
+print(f"largest difference: {np.abs(point_jacobian(T, p) - right).max():.0e}")
+```
+
+## Left and right {#ch04-left-right}
+
+The change can also be applied on the left, $\exp(\boldsymbol\xi)\,T$. It then acts last, along the world's axes and about the world's origin. The six numbers mean something else. Take a rig 40 m from the origin, facing along $x$, and the change "0.1° to the left":
+
+```{python}
+T40 = make(np.eye(3), [40, 0, 0])
+turn = np.r_[0, 0, 0, 0, 0, np.radians(0.1)]
+print("on the right, the rig is at", (T40 @ exp_se3(turn))[:3, 3])
+print("on the left,  the rig is at", (exp_se3(turn) @ T40)[:3, 3])
+```
+
+On the right the rig turns on the spot. On the left it is carried 7 cm round the origin.
+
+To describe the first change from the left, the 7 cm have to be taken back by a translation. In general we look for the $\boldsymbol\xi'$ with $\exp(\boldsymbol\xi')\,T = T\exp(\boldsymbol\xi)$. To first order, the right side moves the world point $\mathbf p' = R\mathbf p + \mathbf t$ by $R\boldsymbol\rho + R\boldsymbol\phi\times R\mathbf p$. With $R\mathbf p = \mathbf p' - \mathbf t$ this is
+
+$$\big(R\boldsymbol\rho + \mathbf t\times R\boldsymbol\phi\big) + R\boldsymbol\phi\times\mathbf p' ,$$
+
+a shift and a turn about the world's origin. Reading off both gives the *adjoint* of $T$ [@sola2018micro, eqs. 32 and 175]:
+
+$$\boldsymbol\xi' = \operatorname{Ad}_T\,\boldsymbol\xi, \qquad
+\operatorname{Ad}_T = \begin{pmatrix} R & [\mathbf t]_\times R\\ 0 & R\end{pmatrix}.$$
+
+Here $\mathbf t\times\boldsymbol\phi = (40, 0, 0)\times(0, 0, 0.00175) = (0, -0.07, 0)$, the 7 cm with the opposite sign. The relation holds for large changes too, not only to first order.
+
+```{python}
+# recon3d/se3.py
+def adjoint(T):
+    """The 6 x 6 matrix with exp(adjoint(T) xi) T = T exp(xi), translation first."""
+    R, t = T[:3, :3], T[:3, 3]
+    return np.block([[R, skew(t) @ R], [np.zeros((3, 3)), R]])
+```
+
+```{python}
+print("0.1 deg on the right is, on the left,", adjoint(T40) @ turn)
+xi = np.array([1.0, 2, -1, 0.5, 0.2, -0.9])  # a large change
+off = np.abs(exp_se3(adjoint(T) @ xi) @ T - T @ exp_se3(xi)).max()
+print(f"exp(Ad xi) T against T exp(xi): {off:.0e}")
+
+left = by_differences(lambda xi: apply(exp_se3(xi) @ T, p))
+print(
+    "left Jacobian, formula:      "
+    f" {np.abs(np.c_[np.eye(3), -skew(apply(T, p))] - left).max():.0e}"
+)
+print(f"left Jacobian times Ad, right: {np.abs(left @ adjoint(T) - right).max():.0e}")
+```
+
+On the left the point's Jacobian is $\big(I \quad -[\mathbf p']_\times\big)$ with the point $\mathbf p'$ in the world. It does not contain $R$, and the moved points are at hand in a registration anyway. [Chapter 27](../27-point-cloud-registration/index.qmd) applies its steps on this side. Its sweeps lie around the origin, so the long lever arm above does not arise. The pose graph of [Chapter 30](../30-loop-closure-and-pose-graph-optimisation/index.qmd) and the covariances of [Section 4.7](04-07-uncertainty-on-poses.qmd) work on the right, where a number says what the walker did, whatever the distance from the origin.
+
+Two libraries can also disagree on the order of the six numbers. This chapter puts the translation first, while Chapter 27 and gtsam put the rotation first. Exchanging the two halves of $\boldsymbol\xi$ and the two blocks of columns of the Jacobian translates one into the other.

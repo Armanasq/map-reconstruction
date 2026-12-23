@@ -7,6 +7,8 @@ lab's settings still give a median per-sweep rotation error >= 0.10 deg in the w
 attributed to the map's normals (H_normals) if, on top of that, KNN 20 or MAXPTS 100 halves that median. If the
 median with the lab's settings is < 0.10 deg, H_reg is refuted: registration from a good start on a good map is
 accurate, and the error comes from accumulation (map built from the odometry's own poses) or the prediction.
+
+Note, 23 Dec: MAXPTS 100 with KNN 8 does not improve the normals, because the patch shrinks. diag_normals.py tests them.
 """
 import os, sys, time, json
 from pathlib import Path

@@ -5,7 +5,7 @@
 RUNS_CH09 holds project/full/project.json and diag_p2/diag_p2.json. The time scan of the three cameras in the
 validated categorical slots 1-3, each labelled at its end; the curves are also in a table.
 """
-import json, sys
+import json, re, sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -15,6 +15,7 @@ from labs.ch01.chart import put                                     # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from recon3d.docpages import ChapterDoc  # noqa: E402
 DOC = ChapterDoc("09-calibration-and-time-synchronisation")
+MINUS = lambda s: re.sub(r"(?<![\w\"-])-(?=\d)", "\u2212", s)            # a true minus sign in text and tables, not in coordinates
 NAME = {"cam0": "front (cam0)", "cam1": "left (cam1)", "cam2": "right (cam2)"}
 
 
@@ -29,13 +30,13 @@ def timescan(d):
          '<title id="f92t">Edge distance against a shift of the image timestamps</title>',
          '<desc id="f92d">' + " ".join(f"{NAME[c]}: {min(v['t']['curve']):.2f} px at {v['t']['best'] * 1000:+.0f} ms, "
                                       f"{v['t']['curve'][0]:.2f} px at -60 ms and {v['t']['curve'][-1]:.2f} px at +60 ms." for c, v in cams.items())
-         + ' Values in the table below.</desc>']
+         + ' Values in the table below.</desc>']; o[-1] = MINUS(o[-1])
     step = 0.5 if hi - lo <= 4 else 1.0; v = lo
     while v <= hi + 1e-9:
         o.append(f'<line class="grid" x1="{L}" x2="{W - R}" y1="{y(v):.1f}" y2="{y(v):.1f}"/><text class="tick" x="{L - 6}" y="{y(v) + 4:.1f}" text-anchor="end">{v:g}</text>')
         v += step
     for t in (-60, -40, -20, 0, 20, 40, 60):
-        o.append(f'<text class="tick" x="{x(t):.1f}" y="{H - B + 16}" text-anchor="middle">{t:+d} ms</text>'.replace("+0 ms", "0"))
+        o.append(f'<text class="tick" x="{x(t):.1f}" y="{H - B + 16}" text-anchor="middle">{t:+d} ms</text>'.replace("+0 ms", "0").replace(">-", ">\u2212"))
     o.append(f'<text class="tick" x="{(L + W - R) / 2:.1f}" y="{H - 6}" text-anchor="middle">shift of the image timestamp</text>')
     o.append(f'<text class="tick" x="{L}" y="{T - 6}">px</text>')
     ends = []
@@ -44,7 +45,7 @@ def timescan(d):
         o.append(f'<polyline class="line {cls}" points="{" ".join(f"{x(t):.1f},{y(s):.1f}" for t, s in zip(g, cv))}"/>')
         for t, s in zip(g, cv):
             if round(t) % 10 == 0:
-                o.append(f'<circle class="dot {cls}" cx="{x(t):.1f}" cy="{y(s):.1f}" r="4"><title>{NAME[c]}, {t:+.0f} ms: {s:.2f} px</title></circle>')
+                o.append(f'<circle class="dot {cls}" cx="{x(t):.1f}" cy="{y(s):.1f}" r="4"><title>{NAME[c]}, {MINUS(f"{t:+.0f}")} ms: {s:.2f} px</title></circle>')
         ends.append((y(cv[-1]), NAME[c], cls))
     ends.sort(); last = -1e9
     for yy, name, cls in ends:
@@ -54,10 +55,10 @@ def timescan(d):
     rows = [i for i, t in enumerate(g) if round(t) % 20 == 0 or abs(t) <= 4.1]
     table = ("| Shift | " + " | ".join(NAME[c] for c in cams) + " |\n|---:|" + "---:|" * len(cams) + "\n"
              + "\n".join(f"| {g[i]:+.0f} ms | " + " | ".join(f"{v['t']['curve'][i]:.2f} px" for v in cams.values()) + " |" for i in rows))
-    return "\n".join(o), table.replace("| +0 ms |", "| 0 |")
+    return "\n".join(o), MINUS(table.replace("| +0 ms |", "| 0 |"))
 
 
-CI = lambda r: f"{r['best']:+.2f}° [{r['ci95'][0]:+.2f}, {r['ci95'][1]:+.2f}]"
+CI = lambda r: MINUS(f"{r['best']:+.2f}° [{r['ci95'][0]:+.2f}, {r['ci95'][1]:+.2f}]")
 AX = (("x", "x, pitch"), ("y", "y, yaw"), ("z", "z, roll"))
 
 
@@ -78,11 +79,11 @@ def colmap(p2, pc):
 
 
 def scores(d):
-    out = "| Camera | images used | edge returns per image | score | local null | below local null | image mean |\n|---|---:|---:|---:|---:|---:|---:|\n"
+    out = "| Camera | score (px) | local baseline (px) | below it | image mean (px) | returns |\n|---|---:|---:|---:|---:|---:|\n"          # what the text compares comes first
     for c, v in d["cameras"].items():
         p = v["P0"]
-        out += (f"| {NAME[c]} | {v['images_used']} of {v['images']} | {v['edge_returns_in_image_median']:.0f} | {p['score_px']:.2f} px | {p['local_null_px']:.2f} px "
-                f"| {p['below_local_null']} | {p['random_px']:.2f} px |\n")
+        out += (f"| {NAME[c]} | {p['score_px']:.2f} | {p['local_null_px']:.2f} | {p['below_local_null']} of {v['images_used']} "
+                f"| {p['random_px']:.2f} | {v['edge_returns_in_image_median']:.0f} |\n")
     return out.rstrip("\n")
 
 

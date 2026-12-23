@@ -1,0 +1,35 @@
+"""Mistakes that the tests of Chapter 33's programming exercises have to catch (docs/tools/check_exercises.py)."""
+MUTANTS = {
+    "test-the-scorer": {
+        "model already in metres, as the lab's check": [("/ 11.7", "/ 1.0")],
+        "only the perfect reconstruction": [("    # the reference moved by", "    return True\n    # the reference moved by")],
+        "base at the camera": [("[0.03, -0.12, 0.4]", "[0, 0, 0]")],
+        "camera and base turned alike": [("Rotation.from_rotvec([0.4, -1.1, 0.7]).as_matrix()", "np.diag([-1.0, -1, 1])"), ("[0.03, -0.12, 0.4]", "[0.4, 0.0, 0.0]")],
+        "camera never turns": [("Rotation.random(n, random_state=1).as_matrix()", "np.tile(np.eye(3), (n, 1, 1))")],
+        "mirror not tried": [("    return bool(score(model, T_cam_base, path) > 0.1)", "    return True")],
+        "every error of the same size": [("d = rng.normal(0, 0.05, (n, 3)) * np.linspace(0, 2, n)[:, None]", "d = np.tile([[0.05, 0, 0]], (n, 1))")],
+        "error that the similarity takes away in part": [("np.r_[d, -d]", "np.r_[d, d]")],
+        "tolerance of a metre": [("- known) < 1e-9", "- known) < 1")],
+    },
+    "sparse-schur": {
+        "all blocks stored": "import numpy as np\nfrom recon3d.multiview import solve_points_first\ndef solve_sparse(cam, pt, U, V, W, gc, gp):\n    full = np.zeros((len(U), len(V), 6, 3))\n    full[cam, pt] = W\n    return solve_points_first(U, V, full, gc, gp)\n",
+        "blocks not sorted by image": [("order = np.lexsort((pt, cam))", "order = np.arange(len(cam))")],
+        "points left out of the Schur complement": [("diagonal - WVi @ W.T", "diagonal")],
+        "sign of the right side": [("WVi @ gp.ravel() - gc.ravel()", "-gc.ravel() - WVi @ gp.ravel()")],
+        "gradient of the points forgotten": [("WVi @ gp.ravel() - gc.ravel()", "-gc.ravel()")],
+        "V not inverted": [("Vi = np.linalg.inv(V)", "Vi = V")],
+        "only the diagonal of V": [("Vi = np.linalg.inv(V)", "Vi = np.linalg.inv(V * np.eye(3))")],
+        "poses not put into the points": [("-gp - (W.T @ dc).reshape(p, 3)", "-gp")],
+        "whole matrix, points not eliminated": "import numpy as np\ndef solve_sparse(cam, pt, U, V, W, gc, gp):\n    c, p = len(U), len(V)\n    H = np.zeros((6 * c + 3 * p, 6 * c + 3 * p))\n    for i in range(c):\n        H[6*i:6*i+6, 6*i:6*i+6] = U[i]\n    for j in range(p):\n        H[6*c+3*j:6*c+3*j+3, 6*c+3*j:6*c+3*j+3] = V[j]\n    for i, j, w in zip(cam, pt, W):\n        H[6*i:6*i+6, 6*c+3*j:6*c+3*j+3] = w\n        H[6*c+3*j:6*c+3*j+3, 6*i:6*i+6] = w.T\n    x = np.linalg.solve(H, -np.r_[gc.ravel(), gp.ravel()])\n    return x[:6*c].reshape(c, 6), x[6*c:].reshape(p, 3)\n",
+    },
+    "tracks-by-strength": {
+        "contradictions not looked for": [("            if images[x] & images[y]:\n                continue\n", "")],
+        "order as given": [("edges[np.argsort(-strength)]", "edges")],
+        "weakest first": [("np.argsort(-strength)", "np.argsort(strength)")],
+        "only the two images of the match compared": [("images[x] & images[y]", "x[0] == y[0]")],
+        "images of the joined track not updated": [("            images[x] |= images.pop(y)\n", "")],
+        "features of dropped matches reported": [("            if images[x] & images[y]:\n", "            used |= {(i, a), (j, b)}\n            if images[x] & images[y]:\n")],
+        "contradicting tracks dropped whole": "import numpy as np\nfrom recon3d.multiview import join_tracks\ndef tracks_by_strength(edges, strength):\n    m = {}\n    for i, a, j, b in edges.tolist():\n        m.setdefault((i, j), []).append((a, b))\n    n = edges[:, [0, 2]].max() + 1\n    return join_tracks({k: np.array(v) for k, v in m.items()}, [edges[:, [1, 3]].max() + 1] * n)\n",
+        "all tracks renumbered at every join": "import numpy as np\ndef tracks_by_strength(edges, strength):\n    nodes, where = np.unique(np.r_[edges[:, :2], edges[:, 2:]], axis=0, return_inverse=True)\n    a, b = where.ravel().reshape(2, -1)\n    label, used = np.arange(len(nodes)), np.zeros(len(nodes), bool)\n    for k in np.argsort(-strength):\n        x, y = label[a[k]], label[b[k]]\n        if x != y:\n            if np.intersect1d(nodes[label == x, 0], nodes[label == y, 0]).size:\n                continue\n            label[label == y] = x\n        used[[a[k], b[k]]] = True\n    return np.c_[nodes, label][used]\n",
+    },
+}

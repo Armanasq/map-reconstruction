@@ -1,20 +1,141 @@
 ---
-title: "24.2 Surfaces from the data, and the residual along the normal"
+title: "24.2 Surfaces from the data and the residual along the normal"
 subtitle: "Chapter 24 · Range error and identifiability"
 ---
 
-The lab finds its surfaces in the returns, without the survey. The region of Chapter 20 is cut into 0.5 m voxels. A voxel becomes a patch if its returns are planar: at least 50 of them, a thickness (the smallest principal standard deviation) below 1.5 cm, and both in-plane spreads above 10 cm. Each patch has a normal $\mathbf n$ and a centre $\mathbf c_s$.
+```{python}
+#| include: false
+exec(open("../_setup.py").read())
+```
 
-A return $i$ on patch $s$ was measured from origin $\mathbf o_i$ along unit direction $\mathbf u_i$ at range $\rho_i$. If its range is off by $e_i$, the point lies $e_i$ along the beam from the true surface, so its distance from the patch plane is $e_i\, (\mathbf n \cdot \mathbf u_i)$. With $e_i = \kappa \rho_i + b + c\,(1/|\mathbf n \cdot \mathbf u_i| - 1)$,
+Without a survey the flat surfaces have to come from the returns. Space is cut into cubes of 0.5 m, and a cube is kept as a patch if its returns lie close to a plane. The next cell loads a 10 m square of Keble from 300 sweeps, 60 from each of the walk's five visits, and finds its patches with the eigenvectors of [Section 5.4](../05-geometry-of-3d-data/05-04-local-geometry.qmd).
+
+```{python}
+import numpy as np
+from recon3d.observations import square_returns
+
+VISITS = [(1, 210), (1789, 2016), (3787, 4099), (4100, 4498), (6594, 6827)]
+ids = np.concatenate([np.linspace(a, b, 60).astype(int) for a, b in VISITS])
+corner = np.array([-30.0, 5.0])
+o, p, sweep = square_returns("kb04", ids, corner, 10)
+
+def flat_patches(p, size=0.5, thick=0.025, wide=0.10):
+    """Cubes of `size` whose returns lie on a plane: the patch of every return p
+    (n, 3), -1 if none, and the normal and centre of every patch (m, 3)."""
+    cube = np.floor(p / size).astype(np.int64)
+    _, cell, count = np.unique(cube, axis=0, return_inverse=True, return_counts=True)
+    cell = cell.ravel()
+
+    def mean(x):
+        return np.bincount(cell, x, len(count)) / count
+
+    centre = np.stack([mean(p[:, a]) for a in range(3)], axis=1)
+    q = p - centre[cell]
+    C = np.array([[mean(q[:, a] * q[:, b]) for b in range(3)] for a in range(3)])
+    variance, axes = np.linalg.eigh(np.moveaxis(C, 2, 0))
+    ok = (count >= 50) & (variance[:, 0] < thick**2) & (variance[:, 1] > wide**2)  # <1>
+    number = np.where(ok, np.cumsum(ok) - 1, -1)
+    return number[cell], axes[ok][:, :, 0], centre[ok]
+
+patch, normal, centre = flat_patches(p)
+on = patch >= 0
+up = np.abs(normal[:, 2])
+print(f"{len(p):,} returns, {on.sum():,} of them on {len(normal)} patches:", end=" ")
+print(f"{np.sum(up > 0.95)} level, {np.sum(up < 0.3)} upright")
+up = np.abs(flat_patches(p, thick=0.015)[1][:, 2])
+print(f"with a limit of 1.5 cm: {np.sum(up > 0.95)} level, {np.sum(up < 0.3)} upright")
+```
+1. At least 50 returns, a thickness of at most 2.5 cm (one standard deviation) and a width of at least 10 cm in both directions of the plane
+
+The level patches are ground and the upright ones walls. With a limit of 1.5 cm no wall in this square counts as flat, because the noise alone is 1.2 cm and the stones are uneven. All the information would then come from the ground.
+
+## The residual {#ch24-residual}
+
+For return $i$ on patch $s$, with the sensor at $\mathbf o_i$ and the beam direction $\mathbf u_i$, let $\nu_i = \mathbf n_s\cdot\mathbf u_i$. The distance of the return from the patch's centre $\mathbf c_s$ along the normal is
 
 $$
-y_i = \mathbf n \cdot (\mathbf p_i - \mathbf c_s) = h_s + (\mathbf n \cdot \mathbf u_i)\,\big(\kappa \rho_i + b + c\,(1/|\mathbf n \cdot \mathbf u_i| - 1)\big) + \varepsilon_i,
+y_i = \mathbf n_s\cdot(\mathbf p_i - \mathbf c_s) = h_s + \nu_i\Big(\kappa\rho_i + b + c\Big(\frac{1}{|\nu_i|} - 1\Big)\Big) + \varepsilon_i .
+$$ {#eq-ch24-residual}
+
+The free position $h_s$ is needed because the plane was fitted to the same returns. It is removed by subtracting the patch's mean from $y$ and from every column of the design, which gives the same estimates as fitting all $h_s$ [@frisch1933partial; @lovell1963seasonal].
+
+For a beam straight down onto level ground from 2 m that ends 1 cm below it, $\nu = -1$, $y = -1$ cm, and the three columns are $-2$, $-1$ and 0.
+
+```{python}
+def design(p, o, patch, normal, centre):
+    """Residual along the normal (n,) and the columns of kappa, b and c (n, 3)."""
+    n, c = normal[patch], centre[patch]
+    d = p - o
+    nu = np.einsum("ij,ij->i", n, d) / np.linalg.norm(d, axis=1)
+    y = np.einsum("ij,ij->i", n, p - c)
+    rho = np.einsum("ij,ij->i", n, c - o) / nu  # <1>
+    return y, np.c_[nu * rho, nu, nu * (1 / np.abs(nu) - 1)], nu
+
+def center(x, group):
+    """x (n,) or (n, k) minus the mean of its group."""
+    x2 = x.reshape(len(x), -1)
+    count = np.bincount(group)
+    mean = np.stack([np.bincount(group, col) / count for col in x2.T], axis=1)
+    return (x2 - mean[group]).reshape(x.shape)
+
+y, X, nu = design(np.array([[0, 0, -0.01]]), np.array([[0, 0, 2.0]]), [0],
+                  np.array([[0, 0, 1.0]]), np.zeros((1, 3)))
+print("one beam straight down:", y, X)
+
+y, X, nu = design(p[on], o[on], patch[on], normal, centre)
+steep = np.abs(nu) > 0.17  # <2>
+y, X, nu, where = y[steep], X[steep], nu[steep], patch[on][steep]
+group = np.unique(2 * where + (nu > 0), return_inverse=True)[1].ravel()  # <3>
+yc, Xc = center(y, group), center(X, group)
+scaled = Xc / np.linalg.norm(Xc, axis=0)
+print(f"{len(y):,} returns in {group.max() + 1} groups")
+print("eigenvalues of the scaled information:", np.linalg.eigvalsh(scaled.T @ scaled))
+print(f"largest |column b + column c|: {np.abs(Xc[:, 1] + Xc[:, 2]).max():.0e}")
+```
+1. The range to the plane along the beam. Section 24.3 shows why the measured range must not be used
+2. Beams at more than 80° from the normal are left out
+3. One group per patch and side from which it is seen
+
+## Two of three {#ch24-two-of-three}
+
+One eigenvalue is zero, and the reason is in the incidence term:
+
+$$
+c\,\nu\Big(\frac{1}{|\nu|} - 1\Big) = c\,\operatorname{sign}\nu - c\,\nu .
 $$
 
-where $h_s$ is a free offset per patch. It is needed because the patch's own position was fitted from the same returns.
+A patch is seen from one side, so $\operatorname{sign}\nu$ is constant and $h_s$ absorbs it. What remains is the column of $b$ with the opposite sign. The returns determine $\kappa$ and the difference $b - c$, and more returns do not change that. A fit with all three terms stops at a singular matrix.
 
-The incidence term has a property worth deriving. Write $\nu = \mathbf n \cdot \mathbf u$. Then $\nu\,(1/|\nu| - 1) = \operatorname{sign}\nu - \nu$. A patch is seen from one side only, so $\operatorname{sign}\nu$ is the same for all its returns, and the patch offset $h_s$ absorbs it. What remains is $-c\,\nu$, the offset term's column with the sign reversed. The three-term design therefore has rank two: from patch residuals the data identify $\kappa$ and the difference $b - c$, and nothing else. The lab found this when its first smoke run stopped on a singular matrix. It had predicted that all three terms would be identifiable.
+To separate $b$ from $c$ a surface is needed whose position is known from elsewhere. The survey would provide it, but then it could no longer serve as the judge. The result also depends on the form of the incidence term. A term that is not exactly linear in $1/\cos\alpha$ would not cancel in this way.
 
-One exception to "a patch is seen from one side only" turned up in the full region: a single patch of 4,283 returns, a thin object seen from both sides. There $\operatorname{sign}\nu$ changes within the patch and a single offset cannot absorb it. The lab gives every patch one offset per side, and a cause test (`diag_sides.py`) confirmed that this restores the exact recovery of a noise-free synthetic truth, to $3\times10^{-17}$.
+## The estimate and its error {#ch24-estimate}
 
-The degeneracy belongs to this form of the incidence term combined with free patch offsets, not to incidence effects in general. A term that is not exactly linear in $1/\cos\alpha$ would not cancel this way. Separating $b$ from $c$ with this form needs surfaces whose offsets are known, which is what the survey provides. Using it here would make the survey a calibration input, which the course forbids (Section 24.5).
+Returns on one patch share its unevenness, so the standard error is found by drawing whole groups with replacement [@efron1993introduction]. Each group's sums are computed once, and every draw only adds them up.
+
+```{python}
+def fit(y, X, group, draws=200, seed=24):
+    """Least squares with one free position per group: the estimate (k,) and its
+    standard error (k,) from resampled groups."""
+    yc, Xc = center(y, group), center(X, group)
+    k, m = X.shape[1], group.max() + 1
+    A = np.array([[np.bincount(group, Xc[:, i] * Xc[:, j], m) for j in range(k)]
+                  for i in range(k)]).transpose(2, 0, 1)
+    b = np.stack([np.bincount(group, Xc[:, i] * yc, m) for i in range(k)], axis=1)
+    rng = np.random.default_rng(seed)
+
+    def solve(s):
+        return np.linalg.solve(A[s].sum(0), b[s].sum(0))
+
+    again = [solve(rng.integers(0, m, m)) for _ in range(draws)]
+    return solve(np.arange(m)), np.std(again, axis=0, ddof=1)
+
+beta, se = fit(y, X[:, :2], group)
+rest = yc - Xc[:, :2] @ beta
+plain = np.sqrt(np.diag(np.linalg.inv(Xc[:, :2].T @ Xc[:, :2])) * np.mean(rest**2))
+print(f"can find: kappa {2.8 * se[0]:.4f}, b - c {280 * se[1]:.2f} cm")
+print(f"kappa {beta[0]:+.4f} ({se[0]:.4f}), b - c {100 * beta[1]:+.2f} cm", end="")
+print(f" ({100 * se[1]:.2f}), scatter {100 * rest.std():.2f} cm")
+print(f"errors for independent returns: {plain[0]:.5f} and {100 * plain[1]:.3f} cm")
+```
+
+The square could reveal an offset of 3 mm, and it shows 3.4 cm. The scale is indistinguishable from zero for practical purposes, 0.2 mm in 1 m. The standard error from whole patches is nine times larger than the one for independent returns, because the 639,000 returns lie on only 442 surfaces. It still describes only the scatter between patches, as if the model were right. [Section 24.6](24-06-comparison-with-the-survey.qmd) tests the model itself.

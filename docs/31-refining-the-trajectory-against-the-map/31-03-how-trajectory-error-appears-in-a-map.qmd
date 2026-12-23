@@ -3,16 +3,159 @@ title: "31.3 How trajectory error appears in a reconstructed map"
 subtitle: "Chapter 31 · Refining the trajectory against the map"
 ---
 
-A pose error moves every point of its sweep, and how it shows in the map depends on how the error varies from sweep to sweep.
+```{python}
+#| include: false
+exec(open("../_setup.py").read())
+```
 
-If the errors of neighbouring sweeps are independent, every surface is seen from many slightly different placements. Its points spread across the surface's normal, and the surface gets thicker. A translation error of standard deviation $s$ per axis spreads points along a normal by $s$. A rotation error of $\sigma_r$ per axis moves a point at distance $r$ from the sensor by $\sigma_r r$ in each of the two directions across the line of sight. Averaged over directions, the mean squared displacement of a point is
+A wall in a map can be several centimetres thick, or appear twice, or be thin and stand in the wrong place. A trajectory with errors can cause all three. Which of them appears depends on how the errors of the sweeps that saw the wall are related to each other.
+
+Run from the repository root, in the [course environment](../setup/index.qmd).
+
+```python
+import numpy as np
+import matplotlib.pyplot as plt
+from pathlib import Path
+```
+
+## Displacement of a point {#ch31-move}
+
+Let the pose of a sweep be off by a small step in its own frame, a shift $\boldsymbol\rho$ with standard deviation $s$ per axis and a turn $\boldsymbol\phi$ with $\sigma_r$ per axis. A point $\mathbf q$ in the sensor's frame lands off by $\Delta = \boldsymbol\rho + \boldsymbol\phi\times\mathbf q$. The shift contributes $3s^2$ to the mean of $|\Delta|^2$. For the turn, $|\boldsymbol\phi\times\mathbf q|^2 = |\boldsymbol\phi|^2|\mathbf q|^2 - (\boldsymbol\phi\cdot\mathbf q)^2$, with mean $3\sigma_r^2 r^2 - \sigma_r^2 r^2$, because a turn about the line of sight itself moves nothing. Together, for a point at distance $r$,
 
 $$
 E|\Delta|^2 = 3s^2 + 2\sigma_r^2\,r^2 .
 $$ {#eq-ch31-disp}
 
-At $s = 2$ cm and $\sigma_r = 0.2°$ (0.0035 rad) the two terms are equal at $r = s\sqrt{1.5}/\sigma_r \approx 7$ m, and rotation dominates beyond.
+At $s = 2$ cm and $\sigma_r = 0.2°$ (0.0035 rad) the two terms are equal at $r = s\sqrt{1.5}/\sigma_r \approx 7$ m. Beyond that distance the rotation error dominates.
 
-If the errors vary slowly, neighbouring sweeps agree. A surface seen only within a few seconds stays thin but sits in the wrong place. A surface seen again minutes later appears twice, once per visit: the doubled walls of Chapter 28's maps.
+## Thickness of a wall {#ch31-thick}
 
-A fusion method sees the two cases differently. An average over a voxel (TSDF, Chapter 18) turns the spread of independent errors into a blurred, displaced zero crossing; robust weights (Huber, Chapter 20) give less pull to updates far from the first estimate, which helps only if most updates agree. Points with no fusion keep every displaced copy. Precision against the survey falls in all three cases, recall too once surfaces move beyond the 5 cm threshold. Section 31.4 measures by how much.
+Displacement along a wall does not change it, so only the part along the normal adds thickness. With $\mathbf m$ the normal as the sensor sees it, that part is $\mathbf m\cdot\boldsymbol\rho + \boldsymbol\phi\cdot(\mathbf q\times\mathbf m)$, with variance
+
+$$
+\sigma_\perp^2 = s^2 + \sigma_r^2\,\ell^2, \qquad \ell = |\mathbf q\times\mathbf m| .
+$$ {#eq-ch31-thick}
+
+The lever $\ell$ is $r$ times the sine of the angle between beam and normal, which is the distance from the point to the foot of the perpendicular from the sensor onto the wall. A rotation error therefore does not blur a wall straight ahead, at any range, and blurs it most where the beam runs along it.
+
+If the errors of the sweeps are independent, their variance adds to that of the wall: $h^2 = h_0^2 + \sigma_\perp^2$. The formula has no free parameter, so it can be checked cube by cube. The next cell takes sixty sweeps, one per second, at the poses of the reference, and then the same sweeps with errors added.
+
+```{python}
+from recon3d import spires as SP
+from recon3d.cloud import thin
+from recon3d.graph import exp
+
+sweeps = SP.Sweeps("kb04")
+ts, T_ref = SP.tum(SP.seq_dir("kb04") / "processed/trajectory/gt-tum.txt")
+first = np.searchsorted(sweeps.t, ts[0] + 100)
+clouds, X = [], []
+for k in range(first, first + 600, 10):
+    cloud, G = SP.sweep_in_lidar_frame(sweeps, k, ts, T_ref)
+    clouds.append(thin(cloud, 0.05))
+    X.append(G)
+X, m = np.array(X), len(clouds)
+P, who = np.vstack(clouds), np.repeat(np.arange(m), [len(c) for c in clouds])
+
+def world(X):
+    return np.einsum("nij,nj->ni", X[who, :3, :3], P) + X[who, :3, 3]
+
+W = world(X)
+_, label = np.unique(np.floor(W / 0.5).astype(int), axis=0, return_inverse=True)
+order = np.argsort(label.ravel(), kind="stable")
+cuts = np.flatnonzero(np.diff(label.ravel()[order])) + 1
+cubes, normal = [], []
+for rows in np.split(order, cuts):
+    if len(rows) < 60 or len(np.unique(who[rows])) < 15:
+        continue
+    size, V = np.linalg.eigh(np.cov(W[rows].T))
+    if size[0] < 0.025**2 and size[1] > 0.1**2:  # flat in the reference map
+        cubes.append(rows)
+        normal.append(V[:, 0])
+
+def spread2(X):
+    """Variance across the wall in every cube (m^2)."""
+    W = world(X)
+    return np.array([np.var(W[rows] @ n) for rows, n in zip(cubes, normal)])
+
+lever2 = np.array([
+    np.mean(np.sum(np.cross(P[rows], n @ X[who[rows], :3, :3]) ** 2, axis=1))
+    for rows, n in zip(cubes, normal)
+])
+before = spread2(X)
+typical = 1000 * np.median(np.sqrt(before))
+print(f"{len(cubes)} flat cubes of 0.5 m; median thickness {typical:.0f} mm")
+
+s, turn = 0.02, np.radians(0.2)
+size = np.r_[[s] * 3, [turn] * 3]
+
+def errors(kind, seed):
+    rng = np.random.default_rng(seed)
+    if kind == "independent":
+        return exp(rng.standard_normal((m, 6)) * size)
+    phase = rng.uniform(0, 2 * np.pi, 6)  # one swing over the whole minute
+    angle = 2 * np.pi * np.arange(m)[:, None] / m + phase
+    return exp(np.sqrt(2) * np.sin(angle) * size)
+
+added = {
+    kind: np.mean([spread2(X @ errors(kind, q)) for q in range(6)], axis=0) - before
+    for kind in ("independent", "slow")
+}
+lever = np.sqrt(lever2)
+edges = np.quantile(lever, np.linspace(0, 1, 6))
+mm = lambda v: 1000 * np.sqrt(v.mean())
+print("               added thickness (mm)")
+print("lever (m)      formula   independent    slow")
+for lo, hi in zip(edges, edges[1:]):
+    k = (lever >= lo) & (lever <= hi)
+    print(
+        f"{lo:4.1f} to {hi:4.1f} {mm(s**2 + turn**2 * lever2[k]):9.1f}"
+        f" {mm(added['independent'][k]):13.1f} {mm(added['slow'][k]):7.1f}"
+    )
+```
+
+For independent errors the formula agrees with the measurement to within two millimetres in every row, slightly on the high side. Part of the difference is expected, because a cube is measured about the mean of the sweeps in it, and with twenty sweeps that mean absorbs a twentieth of the variance. The same pose errors add 41 mm where the lever is longest and 23 mm where it is shortest. A wall straight ahead, with no lever, would get the 20 mm of the shift alone.
+
+## Slow errors and second visits {#ch31-slow}
+
+The slow errors in the last column have the same size but add less thickness. Each sweep shares its error with its neighbours in time, and a cube is mostly seen by sweeps close together in time, so part of the error is common to all its points. The cubes here are seen by at least 15 sweeps, one a second. That is a quarter of the swing or more, so a good part of the error still shows.
+
+On a second visit the error is different, and the wall is drawn a second time. Section 30.2 met such a pair of visits at 9 s and 388 s, for which the odometry of Chapter 29 was off by 1.5 m, nearly all of it in height. The figure cuts through the ground and the walls of one sweep from each visit.
+
+```{python}
+#| label: fig-ch31-double
+#| fig-cap: "One place, two visits, seen from the side: a slice 1 m thick through a sweep of each, the first visit in blue and the second in orange. Once with the poses of the odometry, once with the loops closed."
+#| fig-alt: "Odometry: the ground is drawn twice, one copy about 1.5 m above the other, while a wall at 13 m looks single. Loops closed: the two copies lie on top of each other."
+z = np.load("results/ch30/full/lio/loops.npz")
+lio = SP.tum("results/ch29/full/lio-tum.txt")
+later, earlier = max(z["loops"], key=lambda e: e[0] - e[1])
+two = []
+for k in (earlier, later):
+    number = np.searchsorted(sweeps.t, z["t"][k], "right") - 1
+    two.append(SP.sweep_in_lidar_frame(sweeps, number, *lio)[0])
+fig, axes = plt.subplots(1, 2, sharey=True, figsize=(7.5, 3))
+for ax, name, poses in (
+    (axes[0], "odometry", z["Xk"]),
+    (axes[1], "loops closed", z["gnc"]),
+):
+    centre = poses[earlier, :3, 3]
+    for k, cloud, colour in zip((earlier, later), two, ("#257de0", "#f47230")):
+        Q = cloud @ poses[k, :3, :3].T + poses[k, :3, 3] - centre
+        Q = Q[(np.abs(Q[:, 1]) < 0.5) & (np.abs(Q[:, 0]) < 15) & (Q[:, 2] < 6)]
+        ax.plot(Q[:, 0], Q[:, 2], ".", ms=1.5, color=colour)
+    ax.set(xlabel="along the slice (m)", title=name)
+axes[0].set_ylabel("height (m)")
+plt.tight_layout()
+plt.show()
+```
+
+With the odometry, each visit alone shows sharp walls and a sharp floor, and the floor exists twice, 1.5 m apart. The wall at 13 m does not look doubled, because the error is vertical and moves the wall along itself.
+
+## Reading a map {#ch31-reading}
+
+| What the map shows | Likely error of the trajectory |
+|---|---|
+| Everything thick, and thicker where walls are seen at a slant | changes from sweep to sweep, mostly in rotation |
+| Thin walls, each drawn twice | drift between two visits, with a loop missing |
+| Thin walls, each drawn once, in a bent building | slow drift with no second visit |
+
+In the third case the map itself shows nothing wrong. Precision against a survey detects all three once surfaces are off by more than its threshold.

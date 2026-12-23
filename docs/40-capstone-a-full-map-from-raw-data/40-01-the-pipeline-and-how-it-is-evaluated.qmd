@@ -1,26 +1,195 @@
 ---
-title: "40.1 The pipeline and how it is evaluated"
+title: "40.1 The design"
 subtitle: "Chapter 40 · Capstone: a full map from raw data"
 ---
 
-```{mermaid}
-flowchart LR
-  L["raw LiDAR sweeps"] --> O["LiDAR-inertial odometry<br/>(Chapter 29)"]
-  I["raw IMU"] --> O
-  O --> G["loop closure,<br/>pose graph (Chapter 30)"]
-  G --> M["point map, 10 cm,<br/>every 5th sweep de-skewed"]
-  M --> E{"evaluation only:<br/>survey, reference"}
-  O -.-> E
-  G -.-> E
+```{python}
+#| include: false
+exec(open("../_setup.py").read())
 ```
 
-Each stage is scored the way its chapter scored it:
+Chapters 27 to 30 and 15 to 18 left finished parts in `recon3d/`. Between them nothing is fixed yet: one works in the axes of the LiDAR, another in those of the IMU, a third expects a trajectory of the base. This section fixes what each part hands on, what is remembered from one sweep to the next, what is stored, and what happens when a part fails.
 
-1. The trajectory, by its absolute trajectory error against the reference after one rigid alignment (Chapter 28) [@sturm2012benchmark, eq. 5], and as a share of the path length.
-2. The map, by precision against the whole survey and recall against the survey within 15 m of the path, at 5 and 10 cm (Chapter 12), the two thresholds of the dataset paper [@tao2025oxford{}, section "3D reconstruction benchmark"]. The map is moved by the same rigid alignment as its trajectory first: the survey's frame is not the odometry's, and finding the transform between them is evaluation, not reconstruction.
+```{python}
+import numpy as np
+from recon3d import spires as SP
+from recon3d.odometry import read_sweep
 
-The upper bound is the same map built with the reference trajectory at the same pose times, so that the only difference between the bound and the pipeline's map is the trajectory. The loss of a stage is its score minus the score of the stage before.
+sweeps, imu = SP.Sweeps("kb04"), SP.imu("kb04")
+raw = sweeps[2550]
+P, t = read_sweep(raw)
+print(f"{len(sweeps):,} sweeps in {sweeps.t[-1] - sweeps.t[0]:.0f} s, "
+      f"{len(imu[0]):,} IMU samples")
+print(f"one sweep: {len(raw):,} records of {raw.dtype.itemsize} bytes; "
+      f"{len(P):,} returns after `read_sweep`, over {np.ptp(t) * 1000:.0f} ms")
+print(f"the walk: {len(sweeps) * raw.nbytes / 1e9:.1f} GB raw, "
+      f"{len(sweeps) * P.nbytes / 1e9:.1f} GB as float64 points")
+print(f"its trajectory: {len(sweeps) * 17 * 8 / 1e6:.1f} MB")
+```
 
-Two sites run through it with the same settings: Keble College 04, which every chapter used, and Observatory Quarter 01, which no setting of the course was chosen on. A setting tuned to Keble, knowingly or not, shows up as a larger loss at the second site.
+The points of this walk would take 4 GB before anything is computed with them, and a walk of an hour five times as much. Its trajectory takes less than 1 MB. So the stages hand each other poses and never points. A stage that needs a sweep reads it again from the recording and places it with the newest poses, which is also what loop closure requires: it changes every pose after the sweeps have been seen.
 
-The comparison is fair only if nothing else differs. The lab records the settings that the odometry and loop closure wrote into their run records and checks that they agree between the sites, except for the sequence name and the file names (check K2).
+```{mermaid}
+flowchart TB
+  L["raw sweeps"] --> T["track"]
+  I["raw IMU"] --> T
+  T -->|"t, X"| C["close loops"]
+  L --> C
+  C -->|"t, X"| P["points"]
+  C -->|"t, X"| S["surface"]
+  L --> P
+  L --> S
+  P --> E["score"]
+  S --> E
+  R["reference, survey"] -.-> E
+```
+
+## What is handed on {#ch40-interfaces}
+
+| From | To | Array | Meaning |
+|:---|:---|:---|:---|
+| recording | track | `P (n, 3)` float64, m | returns between 1 and 60 m, each once, in the LiDAR's axes |
+| | | `t (n,)` float64, s | the time of each return, seconds since 1970 |
+| recording | track | `t (m,)`, `a (m, 3)`, `w (m, 3)` | IMU: s, m/s², rad/s, in its own axes, on the same clock |
+| track | loops | `t (k,)`, `X (k, 4, 4)` | the pose of the base at the median return of each sweep |
+| loops | points, surface | the same two | the same poses, bent |
+| points | score | `P (m, 3)`, `count (m,)` | the mean of the returns in each 10 cm voxel, and their number |
+| surface | score | `V (v, 3)`, `F (f, 3)` | vertices and triangles |
+
+Every pose is $T_{\text{map},\text{base}}$. The map frame has its origin at the first pose and its $z$ axis up, by the tracker's estimate of gravity. Only `track` knows the axes of the IMU, and it turns its result into poses of the base before handing it on, so that later stages can use the reference trajectory in place of an estimate without a change. That exchange is how the loss of a stage is measured.
+
+With a number in the wrong unit or a time on another clock every function still runs, and the map is wrong. The first two rows of the table are therefore checked when the data arrive:
+
+```{python}
+# recon3d/pipeline.py
+import numpy as np
+from recon3d.voxels import pack
+
+def check_sweep(P, t, before=-np.inf):
+    """Refuse a sweep that later stages would accept and turn into a wrong map."""
+    if t.dtype != np.float64 or P.shape != (len(t), 3):
+        raise ValueError(f"points {P.shape} and times {t.shape} of type {t.dtype}")
+    if len(P) < 1000:
+        raise ValueError(f"only {len(P)} returns between 1 and 60 m")
+    if not np.isfinite(P).all() or not 0.05 < np.ptp(t) < 0.2:
+        raise ValueError(f"a turn of {np.ptp(t):.3f} s, or points not finite")
+    if np.median(t) <= before:
+        raise ValueError("the sweep is not later than the one before")
+    key = np.sort(pack(np.floor(P / 1e-3 + 0.5).astype(np.int64)))
+    twins = np.mean(key[1:] == key[:-1])
+    if twins > 0.01:
+        raise ValueError(f"{twins:.0%} of the returns are copies")
+
+def check_imu(t, a, w):
+    """Refuse an IMU recording in other units, or with holes."""
+    force = np.median(np.linalg.norm(a, axis=1))
+    rate = np.median(np.linalg.norm(w, axis=1))
+    if not np.all(np.diff(t) > 0) or np.diff(t).max() > 0.02:
+        raise ValueError(f"times go back, or leave {np.diff(t).max():.3f} s out")
+    if not 9.3 < force < 10.3:
+        raise ValueError(f"median specific force {force:.3g}, not about 9.8 m/s^2")
+    if rate > 2:
+        raise ValueError(f"median turn rate {rate:.3g} rad/s, too fast for a walk")
+```
+
+Repeated returns are looked for by rounding every point to a millimetre and sorting. The LiDAR reports two returns per pulse, and where there was only one echo it reports that echo twice ([Section 6.4](../06-lidar-as-a-measuring-instrument/06-04-multiple-returns.qmd)). If the copies stay in, a wall counts twice and an edge, which has two real echoes, once. The median specific force of a person who walks is close to gravity, whatever the axes are. The next cell offers both checks the real data and four faults:
+
+```{python}
+check_sweep(P, t)
+check_imu(*imu)
+print("the recording passes")
+both = np.isfinite(raw["x"]) & (raw["x"] != 0)
+as_read = np.stack([raw[c][both] for c in "xyz"], 1).astype(float)
+faults = {
+    "dual returns left in": lambda: check_sweep(as_read, raw["timestamp"][both]),
+    "times in float32": lambda: check_sweep(P, t.astype(np.float32)),
+    "force in g": lambda: check_imu(imu[0], imu[1] / 9.81, imu[2]),
+    "rates in degrees": lambda: check_imu(imu[0], imu[1], np.degrees(imu[2])),
+}
+for name, offer in faults.items():
+    try:
+        offer()
+        print(f"{name:22s} NOT NOTICED")
+    except ValueError as why:
+        print(f"{name:22s} {why}")
+```
+
+Faults that a look at one array cannot show, such as an inverted mounting or a clock that is late, are the subject of [Section 40.2](40-02-the-lab.qmd).
+
+## What is remembered between sweeps {#ch40-state}
+
+The tracker needs four things for the next sweep: the state of the IMU with its covariance, the local map, the time, and the state at which the local map last grew. The local map is bounded, at most 20 points per cubic metre within 80 m, and holds about 130,000 points or 3 MB. A walk that never gets 80 m away from a place keeps the points of its first visit there until it returns, and registers the second visit to them ([Section 40.3](40-03-where-the-pipeline-stops.qmd#ch40-bend)). The state is 18 numbers and a matrix. Only the list of poses grows with the length of the walk.
+
+Because the state is that small, it can be written to disk every 500 sweeps. A run of half an hour that is stopped after 25 minutes then loses less than two.
+
+## What is stored, and when it is made again {#ch40-stages}
+
+Each stage writes one file. Next to the arrays the file holds a fingerprint of the settings behind it, its own and those of the stages before. It does not cover the code or the raw files. A stage whose file has the right fingerprint is read and not run. If you change the size of a voxel, only the point map is made again. If you change the odometry, everything is.
+
+The settings stand in one place, so that a run can be described by one object and two runs can be compared by it:
+
+```{python}
+# recon3d/pipeline.py
+from dataclasses import asdict, dataclass
+
+@dataclass(frozen=True)
+class Settings:
+    """Every number a run depends on. Metres, seconds, degrees."""
+
+    sequence: str = "kb04"
+    first: int = 0  # the sweep to start with
+    count: int = 0  # sweeps to use, 0: all
+    # track
+    cell: float = 0.5  # one point per cube goes into the registration
+    sigma: float = 0.05  # a point's distance from its plane
+    enough: int = 1500  # points registered per sweep
+    renew: float = 0.3  # the local map gets a sweep after this much motion
+    worst_rms: float = 0.20  # a registration beyond these two is not used
+    least_overlap: float = 0.30
+    patience: float = 2.0  # lost after this long without a usable sweep
+    save_every: int = 500  # sweeps between two savings of the tracker
+    # loops
+    key_distance: float = 1.0
+    key_angle: float = 15.0
+    around: int = 2  # sweeps on either side that join a keyframe's submap
+    gap: float = 60.0  # a revisit is at least this much later
+    alike: float = 0.3  # descriptor distance of a candidate
+    same: float = 0.6  # share of a submap that must lie on the other
+    sd_place: float = 0.05
+    sd_turn: float = 0.5
+    # points and surface
+    every: int = 5
+    voxel: float = 0.10
+    mesh_voxel: float = 0.05
+    trunc: float = 0.15
+    least_weight: int = 3  # updates a voxel needs to carry a surface
+    tile: float = 10.0
+```
+
+`frozen=True` makes an assignment to a setting an error. A stage could otherwise change a number that another stage, or the fingerprint, has already used.
+
+Most values are those of the chapters that wrote the parts. Five are new. `renew` decides when the local map gets another sweep, and with it much of the run time ([Section 40.2](40-02-the-lab.qmd#ch40-speed)). `save_every` says how much a stopped run loses. `worst_rms` and `least_overlap` decide which registration is refused, and `patience` how long the system goes on without one.
+
+`worst_rms` and `least_overlap` are guesses. On the two walks the residual stayed below 14 cm, far from its limit, but the smallest overlap was 0.34. No real sweep has been refused, so only the made-up faults of Section 40.2 have tested the limits, and a more open site may need a lower overlap.
+
+## When a sweep cannot be registered {#ch40-refusal}
+
+There are three choices for a sweep that fits badly. Adding it to the map at the pose found spoils the map, and with it every later registration. Adding it at the forecast pose is no better if the sweep itself is at fault, for example because a hand covers the sensor. Leaving it out costs one tenth of a second of returns. So the sweep is refused, the state stays at the last good sweep, and the next forecast integrates the IMU over 0.2 s instead of 0.1 s.
+
+This cannot go on for long. On the walk the forecast was 2 cm off after one second without a sweep and 10 cm after three ([Chapter 29](../29-lidar-inertial-odometry/00-hands-on.qmd#ch29-step-yours)), and a pose far enough off cannot be registered again. After two seconds the tracker gives up, says where, and the stages that follow use the trajectory up to that place.
+
+## The time for one sweep {#ch40-budget}
+
+The LiDAR turns ten times a second. An odometry that is to run on the backpack has 100 ms for each sweep. A map made afterwards has no such limit, but every new setting costs another run. We take 100 ms as the goal for `track` and report what it reaches ([Section 40.2](40-02-the-lab.qmd#ch40-speed)).
+
+## How the result is judged {#ch40-judge}
+
+The trajectory is scored by its absolute trajectory error (ATE), the RMS distance between the estimated and the reference positions after one rigid alignment [@sturm2012benchmark, eq. 5]. The map is moved by the same alignment, because its frame begins wherever the walk began, and is then scored by its precision against the whole survey and its recall over the survey within 15 m of the path, at 5 and 10 cm, the thresholds of the dataset paper [@tao2025oxford{}, section "3D reconstruction benchmark"].
+
+Three maps are made from the same sweeps by the same code: with the poses of the odometry, with those after loop closure, and with the reference trajectory. The third is a comparison and no upper limit, because the reference has errors of its own. On the twenty seconds of the hands-on page our own poses give the better map.
+
+The difference between two of the maps has an error bar from squares of ground that are redrawn together for both. A pose error displaces everything that is seen over many metres, so the squares have to be large ([Section 13.2](../13-experiments-statistics-and-reproducibility/13-02-spatial-blocks-and-the-block-bootstrap.qmd)). We use 40 m. Such an error bar is about other ground like that of this walk ([Section 13.4](../13-experiments-statistics-and-reproducibility/13-04-paired-comparisons-of-two-maps.qmd#which-error-bar)). It does not contain what changes from one walk to the next, such as new pose errors, and for that we have only one more walk.
+
+A recall of 1 is out of reach at 5 cm. A map with one point per 10 cm voxel leaves many places further than 5 cm from its nearest point. Section 40.3 measures how much.
+
+Only the last stage reads the reference and the survey. In the code this is the function `evaluate`, and nothing goes back from it to `build`, which makes the map.

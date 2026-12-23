@@ -8,13 +8,9 @@ subtitle: "Chapter 14 · Motion distortion and de-skewing"
 exec(open("../_setup.py").read())
 ```
 
-This page is for a second reading. It arrives at three conclusions: the pose between two stored poses, by slerp, is the largest error of a good de-skew and ten times the budget; the gyroscope removes it, and then the rate of the trajectory stops mattering; and the usual known-answer test misses two of the three common mistakes. If that is all you need, go on to Chapter 15.
+A map de-skewed with a pose for every return can still be wrong by centimetres, and no test of the code will notice. Halfway between two stored poses, slerp misses the rotation that the gyroscope measured by 0.1° at the median, which moves a return at 20 m by 36 mm. This page follows that failure: how accurate the pose has to be, how the error shows itself, which motion causes it, what it costs the map and what removes it. Then it plants three common mistakes in the rotation and looks for tests that catch them. None of this is needed for Chapter 15.
 
-Chapter 4 wrote the pose at a return's own time in a dozen lines, and the build page checked it against a synthetic wall. Those lines are what the course uses for all 202.7 million returns. This page asks what they have to achieve, what it costs to run them on every return, which tests would notice if they were wrong, and how exact "the pose at the return's own time" really is when the poses come from a trajectory sampled at 20 Hz. The last question has the least comfortable answer, and a second sensor, the rig's gyroscope, gives it. [Section 14.2](14-02-per-return-de-skewing.qmd#ch14-gyro) derived how the gyroscope fills the gaps; here the claim is taken apart: where in frequency the error sits, what a smoother interpolation would save, what a gap in the trajectory costs, and what all of it does to a map.
-
-The setup is the hands-on page's: the reference trajectory, the raw sweeps, and the lab's records.
-
-Start Python in the repository root, in the environment from [Setup](../setup/index.qmd), with these three lines. Every cell below assumes them.
+Run from the repository root, in the [course environment](../setup/index.qmd):
 
 ```python
 import numpy as np
@@ -42,9 +38,9 @@ print(
 )
 ```
 
-## What the pose has to deliver {#ch14-eng-size}
+## The accuracy the pose needs {#ch14-eng-size}
 
-Start from the motion, because it sets every tolerance below. For each covered sweep, the reference gives how far the rig turned and moved in the 0.1 s the sweep took:
+The motion sets the tolerances. For each covered sweep, the reference gives how far the rig turned and moved in the 0.1 s the sweep took:
 
 ```{python}
 G0, G1 = SP.interp(ts, T, sw.t[cov]), SP.interp(ts, T, sw.t[cov] + 0.1)
@@ -58,23 +54,19 @@ turn = (
 )
 speed = np.linalg.norm(G1[:, :3, 3] - G0[:, :3, 3], axis=1) / 0.1
 n_ret = sum(v["returns"] for v in lab["A"]["single"].values())
-print(
-    f"returns to place (1-60 m, duplicates removed): {n_ret:,}, about"
-    f" {n_ret / len(cov):,.0f} per sweep"
-)
+print(f"returns to place, 1-60 m, duplicates removed: {n_ret:,}")
+print(f"per sweep: {n_ret / len(cov):,.0f}")
 for q in (50, 99, 100):
     w_, v_ = np.percentile(turn, q), np.percentile(speed, q)
     print(
-        f"{q:3d}th percentile sweep: turning {w_:5.1f} deg/s, walking {v_:.2f} m/s ->"
-        " one pose per sweep misplaces a return at 60 m by up to"
-        f" {(np.radians(w_) * 60 + v_) * 0.05 * 100:5.1f} cm (half a sweep away from"
-        " its time)"
+        f"{q:3d}th percentile sweep: turning {w_:5.1f} deg/s, walking {v_:.2f} m/s;"
+        f" at 60 m up to {(np.radians(w_) * 60 + v_) * 0.05 * 100:5.1f} cm off"
     )
 ```
 
-The walking speed hardly varies, 1.22 m/s at the median sweep and 1.64 m/s at the fastest. The turning rate goes from 17.7°/s to 164°/s, and it is the turning that moves a far return.
+The walking speed hardly varies, 1.22 m/s at the median sweep and 1.64 m/s at the fastest. The turning rate goes from 17.7°/s to 164°/s, and at long range turning moves a return much further than walking does.
 
-What accuracy should the pose computation reach? The map is scored at 5 cm, and the reference trajectory is itself thought to be good to 1 to 2 cm [@tao2025oxford, sec. 5.1.7]. An error the pose computation adds on top, independent of the reference's, adds in quadrature, so a 1 cm addition turns a 2 cm error into 2.24 cm. Take that as the budget: 1 cm for 99 % of returns, out to 60 m, at the 99th percentile motion. It translates into a time and an angle:
+The map is scored at 5 cm, and the reference trajectory is itself thought to be good to 1 to 2 cm [@tao2025oxford, sec. 5.1.7]. Independent errors add in quadrature, so another 1 cm turns 2 cm into 2.24, which we accept. The budget is therefore 1 cm for 99 % of returns, out to 60 m, in all but the fastest hundredth of sweeps. It translates into a time and an angle:
 
 ```{python}
 budget, r_max = 0.01, 60.0
@@ -94,11 +86,13 @@ print(
 )
 ```
 
-So the pose at a return's time must be right to about a hundredth of a degree, and the return's time to about 0.12 ms. Bins of equal time would need about 400 per sweep to guarantee that, though the worst-case bound is pessimistic and the Your-turn exercise measures how many are needed in practice. Three things can break that: the stamps, the way the pose is computed from the trajectory, and the trajectory itself between its samples. The stamps come close to it. The driver gives neighbouring firings the same pair of times, which puts a stamp off by up to 175 µs for 99 % of the returns ([Section 14.6](14-06-one-input-format-for-every-later-method.qmd#ch14-stamps)): over the budget in the hardest sweeps at 60 m, where it costs 1.4 cm, and under 5 mm for 99 % of all returns beyond 40 m, because most sweeps turn more slowly. The computation is a programming problem. The trajectory turns out to be the binding one.
+The pose must be right to about a hundredth of a degree, and the return's time to about 0.12 ms. By this worst case, time bins would have to number about 400 per sweep. The exercise at the end finds that about half as many are enough to come within 1 cm of slerp.
+
+An error can come from the stamps, from the computation, or from the trajectory between its samples. The stamps are close to the limit: at the 99th percentile sweep an error of 175 µs costs 1.4 cm at 60 m, in most sweeps far less ([Section 14.6](14-06-one-input-format-for-every-later-method.qmd#ch14-stamps)). The computation can be made exact to rounding. The error between the samples of the trajectory is the largest of the three.
 
 ## Where the times come from {#ch14-eng-time}
 
-Every pose lookup pairs a return's time with the trajectory's times. Both clocks deserve a look before any interpolation is written. First the sweep: its file name carries a time, and each return carries its own.
+Every pose lookup compares a return's time with the trajectory's times, so both clocks have to be understood first. A sweep's file name carries a time, and each return carries its own.
 
 ```{python}
 rows = []
@@ -116,9 +110,9 @@ print(
 )
 ```
 
-The file's time is the sweep's first return, and the median return is not at the middle of the sweep's time span: it falls anywhere from 39 to 63 ms after the first, because the returns are not spread evenly over the revolution (open sky gives none). A single pose per sweep can be anchored at the file time, at the median return, or at the end; the lab's `single` uses the median.
+The file's time is the time of the first return. The median return comes 39 to 63 ms later, because open sky gives no returns and the others are not spread evenly over the revolution.
 
-Then the trajectory. Its poses are described as 20 Hz, and their spacing says otherwise:
+The trajectory is described as 20 Hz, but its poses are not evenly spaced:
 
 ```{python}
 dt = np.diff(ts)
@@ -132,21 +126,16 @@ for i in range(1, len(ts)):  # <1>
 extra = ts[~grid]
 j = np.clip(np.searchsorted(sw.t, extra), 1, len(sw.t) - 1)
 to_start = np.minimum(np.abs(extra - sw.t[j]), np.abs(extra - sw.t[j - 1]))
-print(
-    f"{grid.sum():,} poses on a 50 ms grid, {(~grid).sum():,} extra poses; "
-    f"extra poses within 1 us of a sweep's file time: {np.mean(to_start < 1e-6):.1%}"
-)
-print(
-    f"shortest interval {dt.min() * 1e6:.0f} us, longest {dt.max() * 1000:.1f} ms;"
-    f" intervals over 51 ms: {(dt > 0.051).sum()}, over the lab's 0.15 s rule:"
-    f" {(dt > 0.15).sum()}"
-)
+print(f"{grid.sum():,} poses on a 50 ms grid, {(~grid).sum():,} extra poses")
+print(f"extra poses within 1 us of a sweep's file time: {np.mean(to_start < 1e-6):.1%}")
+print(f"intervals: {dt.min() * 1e6:.0f} us to {dt.max() * 1000:.1f} ms;", end=" ")
+print(f"over 51 ms: {(dt > 0.051).sum()}, over 150 ms: {(dt > 0.15).sum()}")
 ```
 1. Walk the times and keep a pose on the grid when it lies 50 ms after the previous grid pose; anything in between is extra. A gap longer than 52 ms restarts the grid
 
-The trajectory interleaves a 50 ms grid with one extra pose at the start of most sweeps, so intervals run from 18 µs to 147 ms. Two consequences for the code. The interpolation weight divides by intervals as short as 18 µs, which is harmless only because the weight is clipped to $[0, 1]$ and both poses agree; Section [between the samples](#ch14-eng-between) checks that they do. And the lab's rule of no interpolation across gaps longer than 0.15 s never fires inside this walk: the longest gap is 147 ms, just under it. The rule's threshold was not derived from anything on this page; what interpolating across a gap of that length costs is measured below.
+The trajectory interleaves a 50 ms grid with one extra pose at the start of most sweeps, so some intervals last only 18 µs. Dividing by so short a time is harmless only if the two poses agree, and [below](#ch14-eng-between) they do. The longest gap is 147 ms. `SP.interp` refuses gaps above 150 ms, so on this walk it never refuses, and what such a gap costs is measured below.
 
-The anchor of a single pose is a choice with a price. The prediction, written before this cell's first run: anchoring at the sweep's file time, its first return, roughly doubles the displacement from the per-return pose at 20 to 40 m compared with anchoring at the median return, since the largest time error goes from half a sweep to a whole one.
+The moment chosen for a single pose matters. At the first return, the largest time error is a whole sweep instead of half of one, so the displacement should roughly double.
 
 ```{python}
 bands = ((1, 5), (5, 10), (10, 20), (20, 40), (40, 60))
@@ -170,27 +159,18 @@ for i in cov[::130]:
 rr = np.concatenate(rr)
 for name, d in anchor.items():
     d = np.concatenate(d)
-    print(
-        f"single pose at the {name:6s}: median displacement from per-return by band"
-        " (mm) "
-        + "  ".join(
-            f"{np.nanmedian(d[(rr >= a) & (rr < b)]) * 1000:6.1f}" for a, b in bands
-        )
-    )
-V = lab["V"]
-print(
-    "the lab's survey check (14.5): precision at 5 cm, per-return"
-    f" {V['point']['precision']:.3f}, one pose per sweep"
-    f" {V['single']['precision']:.3f}, per-return 50 ms late"
-    f" {V['late50']['precision']:.3f}, constant velocity {V['cv']['precision']:.3f}"
-)
+    if name == "start":
+        print("median distance from the per-return place (mm), by range band")
+        print(" " * 18 + "".join(f"{f'{a}-{b} m':>9s}" for a, b in bands))
+    moved = [np.nanmedian(d[(rr >= a) & (rr < b)]) * 1000 for a, b in bands]
+    print(f"pose at the {name:6s}" + "".join(f"{m:9.1f}" for m in moved))
 ```
 
-The doubling held, roughly: the first-return anchor is 1.7 to 2.1 times as far off as the median anchor, band by band, and the last-return anchor is about as bad. The same mistake made on a per-return pipeline, every time half a sweep late, is the lab's `late50` control: precision at 5 cm against the survey fell from 0.825 to 0.572 (Section 14.5), worse than not de-skewing at all. A pipeline that reads a sweep's time from a message header has to know whether the driver stamps the start or the end of the revolution; this dataset stamps the start [@tao2025oxford, sec. 5.1.2].
+It does, band by band, and the last return is about as bad. The same mistake with a pose per return, every time half a sweep late, lowers precision from 0.825 to 0.572, worse than not de-skewing at all (Section 14.5). A program that reads a sweep's time from a message header has to know whether the driver stamps the start or the end of the revolution. This dataset stamps the start [@tao2025oxford, sec. 5.1.2].
 
-## Thirty thousand poses at once {#ch14-eng-cost}
+## The cost of a pose per return {#ch14-eng-cost}
 
-`SP.interp` does the general thing for each return: find its interval, convert both bracketing matrices to rotations, take the relative rotation's logarithm, scale it, exponentiate. But a sweep lasts 0.1 s and touches only a handful of trajectory intervals. The logarithm of each interval can be taken once, and each return then needs only one exponential, which Rodrigues' formula gives in closed form [@sola2018micro, ex. 4]:
+For every return, `SP.interp` finds its interval, converts both bracketing matrices to rotations, takes the logarithm of the relative rotation, scales it and exponentiates. But a sweep lasts 0.1 s and touches only a handful of trajectory intervals. The logarithm of each interval can be taken once, and each return then needs only one exponential, which Rodrigues' formula gives in closed form [@sola2018micro, ex. 4]:
 
 ```{python}
 def rodrigues(phi):
@@ -228,10 +208,8 @@ def place_segments(p, t, ts, T, max_gap=0.15):
 p, t, r = returns(sw[3000])
 a = world(p, t, ts, T, "point")
 b, nseg = place_segments(p, t, ts, T)
-print(
-    f"sweep 3000: {len(p):,} returns in {nseg} trajectory intervals; largest difference"
-    f" from the lab {np.abs(a - b).max():.1e} m"
-)
+print(f"sweep 3000: {len(p):,} returns in {nseg} trajectory intervals")
+print(f"largest difference between the two ways: {np.abs(a - b).max():.1e} m")
 
 def best_of(f, n=5):
     out = []
@@ -242,7 +220,7 @@ def best_of(f, n=5):
     return min(out)
 
 for name, f in (
-    ("per return (lab)", lambda: world(p, t, ts, T, "point")),
+    ("per return", lambda: world(p, t, ts, T, "point")),
     ("per interval", lambda: place_segments(p, t, ts, T)),
 ):
     tracemalloc.start()
@@ -251,19 +229,19 @@ for name, f in (
     tracemalloc.stop()
     s = best_of(f)
     print(
-        f"{name:17s} {s / len(p) * 1e9:5.0f} ns per return, peak {peak / 1e6:4.1f} MB; "
-        f"the walk's returns on one core: {s / len(p) * n_ret / 60:4.1f} min"
+        f"{name:12s} {s / len(p) * 1e9:5.0f} ns per return, peak {peak / 1e6:4.1f} MB;"
+        f" whole walk {s / len(p) * n_ret / 60:4.1f} min on one core"
     )
 ```
 1. The intervals this sweep's returns fall in, and for each return the index of its interval among them
-2. $R_0 \exp(w\,\log(R_0^\top R_1))$, as in the hands-on page, with the logarithm taken once per interval
+2. $R_0 \exp(w\,\log(R_0^\top R_1))$, as in [Section 14.2](14-02-per-return-de-skewing.qmd#ch14-gyro), with the logarithm taken once per interval
 3. $T_{BL}$ applied to the points first, so that only one rotation per return remains
 
-The two agree to rounding, and taking the logarithm per interval is roughly five times faster on the course machine (the ratio moves a little between runs): the per-return version spends its time converting tens of thousands of matrices to rotations, which is the same work repeated for every return of an interval. Neither number decides anything for this course. The whole walk takes minutes either way, the lab spreads sweeps over 16 processes, and a sweep's poses need about 10 MB. The faster form matters in a system that de-skews online at 10 Hz on a small computer; there a pose per return is affordable, which removes cost as an argument for time bins.
+The two agree to rounding, and taking the logarithm once per interval is several times faster: 2.7 times in this run, which shared the machine with other programs, and 4.9 times in one on a quieter machine. For this course that is unimportant, since the whole walk takes less than half an hour either way. A program that runs along with the sensor has 100 ms per sweep. On the quieter machine a sweep of 30,000 returns took 100 ms the slow way and 20 the fast way, and in this run 236 and 88.
 
-## Between the reference's samples {#ch14-eng-between}
+## The error between the stored poses {#ch14-eng-between}
 
-Every result in this chapter treats the pose at a return's own time as the answer, and measures the cheaper methods against it. That pose is an interpolation between samples 50 ms apart, which assumes the rig turned at a constant rate within each 50 ms. Nothing in the trajectory can test that assumption. The rig's IMU can: its gyroscope measures the turn rate 400 times per second [@tao2025oxford, sec. 3.1]. Integrate it once over the walk:
+Slerp assumes that the rig turned at a constant rate during the 50 ms between two stored poses. The trajectory cannot test this, but the rig's gyroscope can, because it measures the turn rate 400 times per second [@tao2025oxford, sec. 3.1]. First integrate it over the walk:
 
 ```{python}
 x = np.loadtxt(SP.seq_dir("kb04") / "raw/imu.csv", delimiter=",", skiprows=1)
@@ -292,9 +270,9 @@ print(
     f" drift after the walk {abs(np.linalg.norm(q[-1]) - 1):.0e}"
 )
 ```
-1. The orientation is a running product of the small rotations of each 2.5 ms sample. Plain floats in a loop take well under a second for 272,000 samples; the same loop over SciPy rotation objects is far slower
+1. The orientation is a running product of the small rotations of each 2.5 ms sample. Plain floats in a loop take about a second for 272,000 samples; the same loop over SciPy rotation objects is far slower
 
-The gyroscope has a bias, so its orientation drifts with time [@woodman2007introduction, sec. 3.2.1], but within 0.1 s a constant bias adds a constant rate, which an interpolation between the ends removes. So compare shapes, not orientations: for each pose $i$ on the 50 ms grid, how far the trajectory's rotation at $t_i$ lies from the slerp between its neighbours at $t_{i-1}$ and $t_{i+1}$, and the same quantity for the gyro, carried into the base frame with the calibration's rotation:
+The gyroscope has a bias, so its orientation drifts with time [@woodman2007introduction, sec. 3.2.1]. Within 0.1 s a constant bias adds a constant rate, which an interpolation between the ends removes. So compare the bend of the motion and not the orientation itself. For each pose $i$ on the 50 ms grid, compute how far the trajectory's rotation at $t_i$ lies from the slerp between its neighbours at $t_{i-1}$ and $t_{i+1}$, and then the same for the gyroscope, carried into the base frame with the calibration's rotation:
 
 ```{python}
 tgr, Rg = ts[grid], Rotation.from_matrix(T[grid, :3, :3])
@@ -310,22 +288,24 @@ def bend(Ra, Rb, Rc, w):
 
 b_ref = bend(Rg[i - 1], Rg[i], Rg[i + 1], wq)
 b_gyr = R_BI.apply(bend(GY(tgr[i - 1]), GY(tgr[i]), GY(tgr[i + 1]), wq))
-print(
-    f"{len(i):,} triples 0.1 s long: bend of the trajectory median"
-    f" {np.degrees(np.median(np.linalg.norm(b_ref, axis=1))):.3f} deg, of the gyro"
-    f" {np.degrees(np.median(np.linalg.norm(b_gyr, axis=1))):.3f} deg, of their"
-    " difference"
-    f" {np.degrees(np.median(np.linalg.norm(b_ref - b_gyr, axis=1))):.4f} deg"
-)
+print(f"{len(i):,} triples 0.1 s long, median bend:")
+for name, b in (
+    ("trajectory", b_ref),
+    ("gyroscope", b_gyr),
+    ("their difference", b_ref - b_gyr),
+):
+    print(f"  {name:17s}{np.degrees(np.median(np.linalg.norm(b, axis=1))):.4f} deg")
 print(
     "correlation per base axis x, y, z:",
     [round(float(np.corrcoef(b_ref[:, k], b_gyr[:, k])[0, 1]), 4) for k in range(3)],
 )
 ```
 
-The trajectory bends a median 0.35° away from a constant turn within 0.1 s, and the gyroscope bends the same way, axis by axis, to a few thousandths of a degree. This says two things. The calibration's IMU rotation is right, since a wrong one would mix the axes and the correlations would fall. And the reference trajectory follows this gyroscope closely between its samples, so the gyro is not independent of how the reference was made. This page did not test how the dataset built its trajectory; a reference built with IMU propagation would look like this. The paper says that the sweeps registered to the survey were motion-corrected by preintegrating the IMU in VILENS [@tao2025oxford, secs. 3.1 and 5.1.7], which fits. What matters here is that the gyroscope, a physical measurement, sees the rig's rotation change rate within 0.1 s by an amount that slerp between samples cannot represent.
+Within 0.1 s the trajectory bends a median 0.35° away from a constant turn, and the gyroscope bends the same way, axis by axis, to a few thousandths of a degree. A wrong rotation between IMU and base would mix the axes, so the calibration must be right.
 
-How much does slerp between consecutive 50 ms samples miss? The construction is that of Section 14.2, tabulated once for the whole walk because ten million returns are going to ask for it. Build an orientation that follows the gyro between each pair of trajectory poses and is pinned to the trajectory at both ends, the bias removed by spreading the small end mismatch linearly over the interval:
+The agreement also shows that the two are related. The sweeps registered to the survey were motion-corrected with the same IMU [@tao2025oxford, secs. 3.1 and 5.1.7], and a reference built that way would look like this. What the gyroscope establishes by itself is that the turn rate changes within 0.1 s, which slerp cannot represent.
+
+To measure how much slerp misses, build an orientation as in [Section 14.2](14-02-per-return-de-skewing.qmd#ch14-gyro) that follows the gyroscope between each pair of stored poses and is fixed to the trajectory at both ends. The small mismatch at the end is spread over the interval, which removes the bias. The result is stored as a table for the whole walk, because it will be needed for ten million returns:
 
 ```{python}
 def upsample(ts, T):
@@ -355,9 +335,10 @@ extra_ok = ~grid & (ts > UPg.times[0]) & (ts < UPg.times[-1])
 e = np.degrees(
     (UPg(ts[extra_ok]).inv() * Rotation.from_matrix(T[extra_ok, :3, :3])).magnitude()
 )
+print(f"{'miss (deg)':46s}{'median':>8s}{'99 %':>9s}")
 print(
-    f"the {extra_ok.sum():,} extra poses against the gyro-upsampled grid: median"
-    f" {np.median(e):.4f} deg, 99th percentile {np.percentile(e, 99):.4f} deg"
+    f"{extra_ok.sum():,} extra poses against the gyro-upsampled  "
+    f"{np.median(e):8.4f}{np.percentile(e, 99):9.4f}"
 )
 tm = (tgr[:-1] + tgr[1:]) / 2
 tm = tm[(np.diff(tgr) < 0.06) & (tm > UPg.times[0]) & (tm < UPg.times[-1])]
@@ -367,25 +348,21 @@ mid_lin = np.degrees(
     ).magnitude()
 )
 print(
-    "slerp between 50 ms poses, at the middle, against the gyro: median"
-    f" {np.median(mid_lin):.3f} deg, 99th percentile {np.percentile(mid_lin, 99):.3f}"
-    f" deg -> {np.radians(np.median(mid_lin)) * 20 * 1000:.0f} mm at 20 m"
+    f"{'slerp between 50 ms poses, at the middle':46s}"
+    f"{np.median(mid_lin):8.3f}{np.percentile(mid_lin, 99):9.3f}"
 )
-print(
-    "for scale, the lab's 25 bins against per-return at 20-40 m: median"
-    f" {lab['A']['bins25']['20-40 m']['median_mm']:.1f} mm"
-)
+print(f"  its median at 20 m: {np.radians(np.median(mid_lin)) * 20 * 1000:.0f} mm")
 ```
-1. The gyro's rotation from the start of the interval to time $t$, in base axes
-2. Where the gyro's rotation would end versus where the trajectory's next pose is; spreading this over the interval removes the bias
+1. The gyroscope's rotation from the start of the interval to time $t$, in base axes
+2. The difference between the gyroscope's rotation at the end of the interval and the trajectory's next pose; spreading it over the interval removes the bias
 
-The extra poses at the sweep starts, which the upsampling did not use, land on the gyro-upsampled orientation to a thousandth of a degree, which answers the question left open above: the two streams of poses in the trajectory agree with each other.
+The extra poses at the sweep starts, which the table did not use, lie within a thousandth of a degree of it at the median.
 
-The answer to the main question is uncomfortable. Halfway between two poses, slerp is off from the gyro by a median 0.1°, and at the 99th percentile by 0.44°. The budget from the first section was 0.0095°. At 20 m the median miss is 36 mm, five times the median gap between 25 time bins and per-return de-skewing at 20 to 40 m. The chapter's comparisons of methods against per-return are still right as comparisons of how the methods use the same trajectory; what per-return cannot claim is to be exact.
+Halfway between two poses slerp is off by a median 0.1°, ten times the budget. At 20 m that is 36 mm. The comparisons of this chapter remain valid, because all methods used the same trajectory, but a pose per return by slerp is not exact.
 
-### Why 50 ms is too coarse: a check in the frequency domain
+### The motion that causes it
 
-The gyro's spectrum says where the bending comes from, and gives an independent estimate of its size. For a signal $e^{i 2\pi f t}$, the error of linear interpolation at the middle of an interval of length $h$ is $1 - \cos(\pi f h)$ times the signal. Summing that over the gyro's spectrum, with the angle's spectrum equal to the rate's divided by $(2\pi f)^2$, predicts the root-mean-square miss of slerp at the middle. The prediction, written before this cell's first run: it agrees with the measured root-mean-square of the same miss within 20 %.
+The spectrum of the gyroscope shows which motion causes the error, and predicts its size in a second way. For a signal $e^{i 2\pi f t}$, linear interpolation at the middle of an interval of length $h$ is off by $1 - \cos(\pi f h)$ times the signal. The spectrum of the angle equals that of the rate divided by $(2\pi f)^2$. Summing the error over it gives the root-mean-square miss of slerp at the middle, to be compared with the measured one.
 
 ```{python}
 from scipy.signal import welch
@@ -404,23 +381,25 @@ for k in range(3):
     band = lambda a, b: np.degrees(
         np.sqrt(np.trapezoid(S[(f >= a) & (f < b)], f[(f >= a) & (f < b)]))
     )
+    if k == 0:
+        print("rms of the turning rate (deg/s) by frequency, and the largest peak")
+        print("axis  0-1 Hz  1-5 Hz  5-9 Hz  9-11 Hz  >11 Hz      peak")
     print(
-        f"gyro axis {k}: largest peak {f[np.argmax(S)]:.2f} Hz; rate rms 0-1 Hz"
-        f" {band(0, 1):5.2f}, 1-5 Hz {band(1, 5):5.2f}, 5-9 Hz {band(5, 9):5.2f}, 9-11"
-        f" Hz {band(9, 11):4.2f}, above 11 Hz {band(11, 200):4.2f} deg/s"
+        f"{k:4d}  {band(0, 1):6.2f}  {band(1, 5):6.2f}  {band(5, 9):6.2f}"
+        f"  {band(9, 11):7.2f}  {band(11, 200):6.2f}  {f[np.argmax(S)]:5.2f} Hz"
     )
-print(
-    "predicted rms miss at the middle of a 50 ms interval:"
-    f" {np.degrees(np.sqrt(var)):.3f} deg; measured:"
-    f" {np.sqrt(np.mean(mid_lin ** 2)):.3f} deg"
-)
+print("rms miss at the middle of a 50 ms interval:")
+print(f"  predicted {np.degrees(np.sqrt(var)):.3f} deg", end=", ")
+print(f"measured {np.sqrt(np.mean(mid_lin ** 2)):.3f} deg")
 ```
 
-The prediction held, closer than it had any right to: 0.155° predicted from the spectrum, 0.155° measured in the time domain. Two independent routes through the same gyro data give the same number, which says the miss of slerp is what linear interpolation of this motion must produce, not an artefact of the upsampling code. The spectrum shows what the motion is. The largest peaks are the stride and the step, 0.9 and 1.85 Hz, and their harmonics carry 8°/s of yaw rate between 5 and 9 Hz. A swing at 7 Hz has a period of 0.14 s, so 50 ms samples catch it only about three times per cycle, and a straight line between them cuts its corners. There is no peak at the LiDAR's 10 Hz rotation: the rig does not shake at the sweep rate.
+Both give 0.155°, so the miss is what linear interpolation of this motion must produce and not a fault of the table.
 
-### Smarter interpolation through the same samples
+The largest peaks lie at 0.9, 1.85 and 2.7 Hz, the stride, the step and a multiple of the stride, but the faster swings count for more. By the formula above, the miss per unit of turn rate is $(1 - \cos \pi f h)/(2\pi f)$, 0.0039 s at 2 Hz and 0.0124 s at 7 Hz, three times as much. The turn rates of 17° per second between 1 and 5 Hz therefore cost less than the 8° per second between 5 and 9 Hz. A swing at 7 Hz lasts 0.14 s, so 50 ms samples catch it only about three times, and a straight line between them cuts its corners.
 
-Two choices the hands-on page made without measuring. Rotation and translation are interpolated separately; interpolating with the exponential of SE(3) [@sola2018micro, app. D], a screw motion, would couple them. And interpolation is linear in time; a spline through the poses, here SciPy's `RotationSpline` [@scipy-docs], would follow curvature. Two predictions follow. They were written after scratch runs had already explored these measurements, so they are not blind tests, and they are kept here with that label: separate and screw interpolation differ by less than 0.5 mm at the 99th percentile, at the middle of an interval; a rotation spline through the 50 ms poses cuts the median miss against the gyro by less than half, because most of the bending is at 5 to 9 Hz, close to the 10 Hz that 50 ms samples can represent at all.
+### Other interpolations
+
+Two choices in the interpolation can be changed without the gyroscope. Rotation and translation are interpolated separately, while the exponential of SE(3) [@sola2018micro, app. D], a screw motion, would couple them. And interpolation is linear in time, while a spline through the poses, here SciPy's `RotationSpline` [@scipy-docs], would follow curvature.
 
 ```{python}
 from scipy.linalg import logm, expm
@@ -433,28 +412,24 @@ for kk in k:
     sep = SP.interp(ts, T, [(ts[kk] + ts[kk + 1]) / 2])[0]
     dsep.append(np.linalg.norm(screw[:3, 3] - sep[:3, 3]))
 dsep = np.array(dsep)
-print(
-    f"screw vs separate, at the middle of {len(k):,} intervals: median"
-    f" {np.median(dsep) * 1000:.3f} mm, 99th percentile"
-    f" {np.percentile(dsep, 99) * 1000:.3f} mm"
-)
+print(f"screw against separate, at the middle of {len(k):,} intervals:")
+print(f"  median {np.median(dsep) * 1000:.3f} mm", end=", ")
+print(f"99th percentile {np.percentile(dsep, 99) * 1000:.3f} mm")
 mid_spl = np.degrees(
     (
         UPg(tm).inv() * RotationSpline(tgr, Rotation.from_matrix(T[grid, :3, :3]))(tm)
     ).magnitude()
 )
-print(
-    f"rotation spline at the middle, against the gyro: median {np.median(mid_spl):.4f}"
-    f" deg, 99th percentile {np.percentile(mid_spl, 99):.4f} deg (slerp"
-    f" {np.median(mid_lin):.4f}, {np.percentile(mid_lin, 99):.4f})"
-)
+print("miss at the middle against the gyro (deg), median and 99th percentile:")
+for name, e in (("rotation spline", mid_spl), ("slerp", mid_lin)):
+    print(f"  {name:16s}{np.median(e):.4f}  {np.percentile(e, 99):.4f}")
 ```
 
-The screw prediction held: SE(3) interpolation moves the position by a fraction of a millimetre, so the choice between the two is a matter of taste for a walking rig. The spline prediction failed. A cubic rotation spline cuts the median miss by more than a factor of three, to 0.03°, and the 99th percentile likewise. The 5 to 9 Hz content is not as close to the sampling limit as the prediction assumed: a cubic through four samples follows a 7 Hz swing much better than a straight line through two. Even so, 0.03° is three times the budget.
+The screw moves the position by a fraction of a millimetre, so that choice does not matter for a walking rig. The spline follows a 7 Hz swing much better than straight lines do, and the median miss falls from 0.10° to 0.03°. That is still three times the budget.
 
-### Gaps: what the 0.15 s rule allows {#ch14-eng-gaps}
+### Gaps in the trajectory {#ch14-eng-gaps}
 
-The lab refuses to interpolate across gaps longer than 0.15 s. Remove poses from the 50 ms grid to make gaps of known length, interpolate across each, and compare the middle with the gyro-upsampled orientation of the full grid:
+A dropout in the trajectory makes the interval longer. To see what a gap costs, remove poses from the 50 ms grid, interpolate across the hole, and compare the middle with the gyroscope table of the full grid:
 
 ```{python}
 for n in (1, 2, 3, 4, 6):
@@ -469,24 +444,22 @@ for n in (1, 2, 3, 4, 6):
     lin = Rg[k] * Rotation.from_rotvec((Rg[k].inv() * Rg[k + n]).as_rotvec() * 0.5)
     e = np.degrees((UPg(tq).inv() * lin).magnitude())
     print(
-        f"gap {0.05 * n:.2f} s: slerp at the middle misses by median {np.median(e):.3f}"
-        f" deg, 99th percentile {np.percentile(e, 99):.2f} deg"
-        f" ({np.radians(np.median(e)) * 20 * 100:.1f} cm at 20 m)"
+        f"gap {0.05 * n:.2f} s: slerp misses the middle by {np.median(e):.3f} deg"
+        f" ({np.radians(np.median(e)) * 20 * 100:4.1f} cm at 20 m),"
+        f" 99th percentile {np.percentile(e, 99):.2f} deg"
     )
 w_long = dt > 0.06
 print(
-    f"intervals longer than 60 ms in the real trajectory: {w_long.sum()}, covering"
+    f"intervals over 60 ms in the real trajectory: {w_long.sum()},"
     f" {dt[w_long].sum():.1f} s of {ts[-1] - ts[0]:.0f} s"
 )
 ```
 
-The miss grows faster than the gap: 3.4 times when the gap doubles from 50 to 100 ms, then more slowly, since a swing longer than the gap is cut off whole. At 0.15 s, the lab's threshold, the median miss is 0.64°, 22 cm at 20 m. So the rule keeps out nonsense, but what it lets through is already far outside the budget of the first section. On this walk that costs little: 79 intervals are longer than 60 ms, 7.2 s of 681. On a trajectory with real dropouts the threshold should come from the error it admits, and for this rig the error at 50 ms is already the binding one. With the gyro carrying the shape between poses, gaps stop mattering until its bias does; that is the next section's 10 Hz case.
+The miss grows 3.4 times when the gap doubles from 50 to 100 ms, then more slowly. At 0.15 s, the longest gap that `SP.interp` accepts, it is 0.64°, or 22 cm at 20 m. On this walk that costs little, because only 79 intervals are longer than 60 ms, 7.2 s of 681. For a trajectory with real dropouts, derive the threshold from the error you can accept.
 
-## How the trajectory's rate reaches the map {#ch14-eng-system}
+## The effect on the map {#ch14-eng-system}
 
-The gyro says the per-return pose misses by centimetres at range. The survey can say whether that matters, used here only to score. Place the lab's validation sample, every 20th covered sweep, four ways: per-return slerp on the reference as the lab does, per-return on the gyro-upsampled reference, and both again on a trajectory thinned to 10 Hz, every other grid pose. A pose per sweep is what an odometry such as KISS-ICP hands on [@vizzo2023kiss, sec. III], so the thinned trajectory is the realistic case of Part G.
-
-The first line must reproduce the lab's record for the same sweeps, 0.825, which checks that this scoring is the lab's. Three predictions follow. The first two were written after a scratch run had already compared the gyro-upsampled and per-return poses against the survey, so they are not blind; the third, about the gyro at 10 Hz, was written before its first run: the gyro-upsampled poses score higher than per-return slerp by more than 1.96 paired standard errors, with the gain growing with range; thinning to 10 Hz costs per-return slerp more precision than the gyro gains at 20 Hz, because its miss at the middle of an interval grows from 0.1° to 0.36°; and the gyro-upsampled 10 Hz trajectory scores within 0.002 of the gyro-upsampled 20 Hz one, because the gyro carries the shape between poses either way.
+Whether these centimetres matter for the map can be scored against the survey. Place every 20th covered sweep four ways: with slerp, with the gyroscope table, and with both again on a trajectory thinned to 10 Hz, every other grid pose. An odometry such as KISS-ICP hands on one pose per sweep [@vizzo2023kiss, sec. III], so the odometry chapters, from Chapter 28 on, will have to work with something like the thinned trajectory.
 
 ```{python}
 from scipy.spatial import cKDTree
@@ -494,7 +467,7 @@ from recon3d.pcd import read_pcd, xyz
 from labs.ch13.floor import blocks, boot
 
 def interp_up(table, ts, T, tq, max_gap=0.15):
-    # translation and the NaN rule as in the lab
+    # translation and the NaN rule as in SP.interp
     G = SP.interp(ts, T, tq, max_gap)
     ok = np.isfinite(G[:, 0, 0]) & (tq >= table.times[0]) & (tq <= table.times[-1])
     G[ok, :3, :3] = table(tq[ok]).as_matrix()
@@ -526,29 +499,20 @@ P = {m: np.concatenate(v) for m, v in P.items()}
 rng_ = np.concatenate(R_)
 print(f"{len(v_idx)} sweeps, {len(rng_):,} returns placed by all four")
 dg = np.linalg.norm(P["gyro"] - P["point"], axis=1)
-print(
-    "gyro vs per-return slerp, median / 99th percentile (mm) by band: "
-    + "  ".join(
-        f"{np.median(dg[(rng_ >= a) & (rng_ < b)]) * 1000:.1f}/{np.percentile(dg[(rng_ >= a) & (rng_ < b)], 99) * 1000:.0f}"
-        for a, b in bands
-    )
-)
+print("gyro against per-return slerp (mm), by range band:")
+print("      " + "".join(f"{f'{a}-{b} m':>9s}" for a, b in bands))
+for q in (50, 99):
+    miss = [np.percentile(dg[(rng_ >= a) & (rng_ < b)], q) * 1000 for a, b in bands]
+    print(f"{q} %  " + "".join(f"{m:9.1f}" for m in miss))
+print("precision at 5 cm       all" + "".join(f"{f'{a}-{b} m':>9s}" for a, b in bands))
 
 survey = xyz(read_pcd(SP.tls_path("kb04")))
 tree = cKDTree(survey)
 del survey
 d = {m: tree.query(v, workers=-1)[0] for m, v in P.items()}
 for m, v in d.items():
-    print(
-        f"{m:12s} precision at 5 cm {(v < 0.05).mean():.4f}; by band "
-        + "  ".join(
-            f"{(v[(rng_ >= a) & (rng_ < b)] < 0.05).mean():.3f}" for a, b in bands
-        )
-    )
-print(
-    "the lab's record for per-return on these sweeps:"
-    f" {lab['V']['point']['precision']:.4f}"
-)
+    near = [(v[(rng_ >= a) & (rng_ < b)] < 0.05).mean() for a, b in bands]
+    print(f"{m:19s} {(v < 0.05).mean():7.4f}" + "".join(f"{x:9.3f}" for x in near))
 key = blocks(P["point"], 10, np.zeros(2))
 names = list(d)
 bs = dict(
@@ -570,17 +534,45 @@ for a_, b_ in (("gyro", "point"), ("point", "point 10 Hz"), ("gyro", "gyro 10 Hz
     )
 ```
 
-The first line reproduces the lab's record exactly, 0.8251, so the scoring is the lab's. Then all three predictions held.
+The gyroscope's poses raise precision at 5 cm by 0.0075, more than nine standard errors of the paired difference. The gain grows with range, as that of a rotation error should, from 0.001 at 1 to 5 m to 0.036 at 40 to 60 m.
 
-The gyro-upsampled poses raise precision at 5 cm by 0.0075, 9.4 paired standard errors, and the gain grows with range: 0.001 at 1 to 5 m, 0.017 at 10 to 20 m, 0.036 at 40 to 60 m, as a rotation error should. The two placements differ by a median 20 mm at 20 to 40 m. A gain of 0.0075 is small against what de-skewing itself brought, 0.689 to 0.825 (Section 14.5), and it is not free: it needs the IMU, its time stamps on the same clock, and the rotation between IMU and base, all of which this page tested only through the agreement above.
+One wall shows what is gained, in a sweep where the two differ more than in most. The returns far from the band lie on window reveals and ledges.
 
-Thinning the trajectory to 10 Hz costs per-return slerp 0.044, about six times what the gyro gains at 20 Hz, and leaves it at 0.781, just above constant velocity on the full lab sample (0.775, printed in the time-base section). With the gyro carrying the shape, the 10 Hz trajectory scores 0.8325 against 0.8326: the trajectory's rate stops mattering. This is the system-level lesson for Part G. An odometry that outputs a pose per sweep and de-skews by interpolating between those poses has built a loss of 0.044 in precision into every map before its own errors start, and a LiDAR-inertial method that propagates the IMU to each return's time, as FAST-LIO2 does [@xu2022fast, sec. IV‑A] (Section 14.3), does not.
+```{python}
+#| label: fig-ch14-eng-wall
+#| fig-cap: "Plan of a wall 15 m away, seen by one sweep, with the distance from the wall enlarged. Slerp puts the returns about 9 cm behind the wall and at an angle to it, the gyroscope within 2 cm of it."
+#| fig-alt: "Two plans of a straight wall 9 m long, drawn as a line. With slerp the returns form a slanted band that starts about 4 cm behind the line and ends about 13 cm behind it. With the gyroscope the band lies along the line."
+# a point and the direction of the wall, fitted to the survey
+centre, along = np.array([-21.112, 0.752]), np.array([0.9380, 0.3466])
+across = np.array([-along[1], along[0]])
 
-The lab's choice of per-return stands; it was the best of the methods compared, and the comparison was fair. What changes is the claim. Per-return de-skewing with this trajectory is about 2 cm from the motion the gyroscope saw at 20 to 40 m, and the rest of the course inherits that, as it inherits the reference's own error.
+p, t, r = returns(sw[4133])
+fig, axs = plt.subplots(1, 2, figsize=(8, 3.2), sharey=True)
+for ax, name, G in (
+    (axs[0], "slerp", SP.interp(ts, T, t)),
+    (axs[1], "gyroscope", interp_up(UP, ts, T, t)),
+):
+    q = place(G, p)[:, :2] - centre
+    s, h = q @ along, q @ across * 100
+    near = (np.abs(s) < 4.4) & (np.abs(h) < 25)
+    print(f"{name}: median {np.median(h[near]):.1f} cm from the wall")
+    ax.axhline(0, c="k", lw=2)
+    ax.plot(s[near], h[near], ".", c="#257de0", ms=3)
+    ax.set(title=name, xlabel="along the wall (m)", ylim=(-25, 25))
+axs[0].set_ylabel("off the wall (cm)")
+plt.tight_layout()
+plt.show()
+```
 
-## Four ways to get the rotation wrong {#ch14-eng-mistakes}
+The gain is small against what de-skewing itself brought, 0.689 to 0.825 (Section 14.5). It needs the IMU, its time stamps on the same clock, and the rotation between IMU and base.
 
-Each of these is a change of one or two lines to `SP.interp`. Run each through the lab's known-answer test D0, a wall seen while turning about the vertical at a constant rate, through a second known answer with a constant turn about a tilted axis, and through real sweeps:
+At 10 Hz the picture changes. Slerp falls to 0.781, just above constant velocity (0.775). With the gyroscope the score stays where it was, 0.833. An odometry that outputs a pose per sweep and interpolates between those poses therefore loses 0.044 of precision before its own errors are counted. A LiDAR-inertial method that propagates the IMU to each return's time, as FAST-LIO2 does [@xu2022fast, sec. IV‑A], avoids this loss.
+
+
+
+## Three mistakes in the rotation {#ch14-eng-mistakes}
+
+Three easy mistakes change only one or two lines of `SP.interp`. The next cell runs the correct version and each mistake through two tests with a known answer and through real sweeps. In the first test a wall is seen while the rig turns about the vertical at a constant rate. In the second the rig turns about a tilted axis:
 
 ```{python}
 # the file's quaternions, x y z w
@@ -591,7 +583,7 @@ def interp_variant(ts, T, tq, variant, quats=None):
     i = j - 1
     w = np.clip((tq - ts[i]) / np.maximum(ts[j] - ts[i], 1e-12), 0, 1)
     R0, R1 = Rotation.from_matrix(T[i, :3, :3]), Rotation.from_matrix(T[j, :3, :3])
-    if variant == "as in the lab":
+    if variant == "correct":
         R = (
             R0 * Rotation.from_rotvec((R0.inv() * R1).as_rotvec() * w[:, None])
         ).as_matrix()
@@ -611,7 +603,7 @@ def interp_variant(ts, T, tq, variant, quats=None):
     return G
 
 g = np.random.default_rng(14)
-# D0's trajectory
+# the first test: a wall, and a rig that turns about the vertical
 tsy = np.arange(0, 1.0001, 0.05)
 Ty = np.tile(np.eye(4), (len(tsy), 1, 1))
 Ty[:, :3, :3] = Rotation.from_euler("z", (45 * tsy)[:, None], degrees=True).as_matrix()
@@ -629,12 +621,10 @@ tz = g.uniform(0, 1, 1000)
 exact = (Ra * Rotation.from_rotvec(tz[:, None] * om)).as_matrix()  # <4>
 flips = np.nonzero(np.einsum("ij,ij->i", xq[:-1], xq[1:]) < 0)[0]
 i_flip = int(np.searchsorted(sw.t, ts[flips[len(flips) // 2]]) - 1)
-print(
-    f"consecutive file quaternions with opposite signs: {len(flips)}; sweep {i_flip}"
-    " contains one"
-)
+print(f"consecutive file quaternions with opposite signs: {len(flips)}")
+print(f"sweep {i_flip} contains one")
 for v in (
-    "as in the lab",
+    "correct",
     "world increment, body side",
     "matrices averaged",
     "file quaternions averaged",
@@ -656,29 +646,25 @@ for v in (
             f"sweep {i}: median {np.median(dd) * 1000:7.3f} mm, largest"
             f" {dd.max():5.2f} m"
         )
-    print(
-        f"{v:27s} D0 {e0:.0e} m"
-        f" ({'pass' if e0 < 1e-9 else 'FAIL' if e0 == e0 else 'not run'}), tilted axis"
-        f" {e3:.0e} ({'pass' if e3 < 1e-9 else 'FAIL' if e3 == e3 else 'not run'}); "
-        + "; ".join(real)
-    )
+    word = lambda e: "pass" if e < 1e-9 else "FAIL" if e == e else "not run"
+    print(f"{v}: wall {e0:.0e} m, {word(e0)}; tilted axis {e3:.0e}, {word(e3)}")
+    for line in real:
+        print("    " + line)
 ```
 1. $\log(R_1 R_0^\top)$ is the increment in world axes; applying it on the body side of $R_0$ mixes frames. It is right only when the rotations commute
 2. A weighted average of two rotation matrices is not a rotation: it shrinks the matrix in the middle of the interval
 3. The quaternions $q$ and $-q$ are the same rotation [@shoemake1985animating]. Averaging them without first putting both in the same hemisphere passes through a quaternion near zero
 4. A constant rate $\boldsymbol\omega$ about a tilted axis gives $R(t) = R_a \exp(t\,\boldsymbol\omega^\wedge)$ exactly, and slerp reproduces it exactly
 
-The lab's interpolation passes both known answers and reproduces itself on real sweeps, as it must.
+Applying a world-frame increment on the body side passes the first test. That rig turns about the vertical only, so all its rotations commute and the order of multiplication cannot matter. The tilted axis exposes it, and on real sweeps it moves the median return by 25 to 39 mm. With the first test alone this bug would go unnoticed, and the map would look slightly worse without any error message.
 
-Applying a world-frame increment on the body side passes D0. D0's trajectory turns about the vertical only, every rotation in it commutes with every other, and the order of multiplication cannot matter. The tilted-axis test fails it at $3 \times 10^{-3}$, and on real sweeps it moves the median return by 25 to 39 mm, the largest by more than 0.4 m. A test suite with only D0 would ship this bug, and it would look like slightly worse de-skewing, not like a bug.
+Averaging matrices fails both tests, but on real sweeps it moves the median return by under a millimetre, because neighbouring poses are close together and the matrix shrinks little. A loose tolerance would let it through.
 
-Averaging matrices fails both synthetic tests, but on real sweeps it moves the median return by under a millimetre and the worst by about a centimetre. The trajectory's poses are close together, so the shrinkage is small. It is the kind of mistake that a loose tolerance, a millimetre instead of $10^{-9}$ m, would let through.
+Averaging the file's quaternions without a sign check does nothing on sweep 3000, whose quaternions keep one sign. On sweep 5141 it moves one return by 8.8 m. The trajectory file has 9 sign changes in 681 s, so this bug places returns metres away in a few sweeps out of thousands. The two synthetic tests were not run on it, and they could not find it, because both build their rotations through SciPy, which never hands back a quaternion of the wrong sign. A test has to feed $-q$ deliberately, as the next section does. `SP.interp` avoids the problem by converting each quaternion to a matrix when it reads the file, and a matrix has no sign to get wrong.
 
-Averaging the file's quaternions without a sign check does nothing on sweep 3000, whose quaternions keep one sign, and on sweep 5141 moves the median return by 3.7 mm and one return by 8.8 m. The trajectory file has 9 sign changes in 681 s, so this bug hits a few sweeps out of thousands, and in those it puts returns metres away in an otherwise good map. Neither synthetic test can see it, because both build their rotations through SciPy, which never hands back a quaternion of the wrong sign. The test for it has to feed $-q$ deliberately; the next section does. The lab is immune because it converts each quaternion to a matrix when it reads the file, and a matrix has no sign to get wrong.
+## Tests for the repository {#ch14-eng-tests}
 
-## Tests a repository would keep {#ch14-eng-tests}
-
-Each has an answer that does not come from the code under test: a closed-form rotation, the identity $q \equiv -q$, a gap made by hand, the sweep files' own names, and the trajectory's own samples.
+Except for the fifth, which compares our two ways of placing a sweep, each test has an answer that does not come from the code under test: a closed-form rotation, the identity $q \equiv -q$, a gap made by hand, the sweep files' own names, or the trajectory's own samples.
 
 ```{python}
 import io
@@ -733,13 +719,13 @@ for test in (
     print("passed:", test.__name__)
 ```
 
-The lab's own test file holds D0 and two more checks of the same kind. The tilted-axis test is the one it lacks: D0 turns about the vertical only, and the mistake that applies an increment on the wrong side passes it.
+None of these tests sees the largest error on this page, the 0.1° between the stored poses. The code does exactly what interpolation between 20 Hz poses defines, and only a second sensor can show that this differs from the motion. The test for that is a comparison with data: hide a stored pose and predict it, or compare the bend of the trajectory with the gyroscope's, as above.
 
-None of these tests sees the largest error on this page, the 0.1° between the trajectory's samples. It is not a bug in the code; the code does exactly what interpolation between 20 Hz poses defines. A check for it needs a second sensor, which is why the gyro comparison belongs next to the de-skewing code rather than in its unit tests.
+## Your turn: time bins with K poses {#ch14-eng-yourturn}
 
-## Your turn: time bins with K poses, not one per return {#ch14-eng-yourturn}
+Cutting a sweep into bins should be cheap, one pose per bin. The lab's version computes the bin's pose once per return and saves nothing. Write `place_bins`, which computes $K$ poses per sweep and hands each return its bin's pose. Then measure, on the sweeps of the previous section, how far it lands from slerp per return and from the gyroscope's pose.
 
-The lab's `binsK` gives each return the pose at its bin's centre, but computes that pose once per return, so it costs as much as the per-return pose. Write `place_bins`, which computes $K$ poses per sweep and hands each return its bin's pose. Then measure, on the sweeps of the previous section, how far it lands from per-return slerp and from the gyro-upsampled pose. Predict first: from the $1/K$ scaling of the lab's table (25 bins: 74.1 mm at the 99th percentile at 40 to 60 m), how many bins bring the 99th percentile at 40 to 60 m under 1 cm from per-return? And beyond how many bins does adding more stop bringing the result closer to the gyro?
+Predict first. The lab's 25 bins leave 74.1 mm at the 99th percentile at 40 to 60 m, and the error falls as $1/K$. How many bins bring it under 1 cm? And beyond how many bins does adding more stop bringing the result closer to the gyroscope?
 
 ```python
 def place_bins(p, t, ts, T, K):
@@ -758,7 +744,7 @@ for K in (25, 50, 100, 200, 400):
 ```
 
 ::: {.callout-note collapse="true"}
-## Solution and its output
+## Solution
 
 ```{python}
 def place_bins(p, t, ts, T, K):
@@ -767,18 +753,13 @@ def place_bins(p, t, ts, T, K):
     G = SP.interp(ts, T, (e[:-1] + e[1:]) / 2) @ SP.T_BASE_LIDAR
     return np.einsum("nij,nj->ni", G[b, :3, :3], p) + G[b, :3, 3]
 
-print(
-    "the lab's 25 bins at 40-60 m, 99th percentile from per-return:"
-    f" {lab['A']['bins25']['40-60 m']['p99_mm']:.1f} mm"
-)
 p0, t0_ = keep_p[0], keep_t[0]
-print(
-    "25 bins against the lab's bins25 on one sweep: largest difference"
-    f" {np.abs(place_bins(p0, t0_, ts, T, 25) - world(p0, t0_, ts, T, 'bins25')).max():.1e}"
-    " m; time"
-    f" {best_of(lambda: place_bins(p0, t0_, ts, T, 25)) / best_of(lambda: world(p0, t0_, ts, T, 'bins25')):.2f}"
-    " x the lab's"
-)
+bins_a, bins_b = place_bins(p0, t0_, ts, T, 25), world(p0, t0_, ts, T, "bins25")
+time_a = best_of(lambda: place_bins(p0, t0_, ts, T, 25))
+time_b = best_of(lambda: world(p0, t0_, ts, T, "bins25"))
+print("25 bins on one sweep, against the lab's:")
+print(f"  largest difference {np.abs(bins_a - bins_b).max():.1e} m", end=", ")
+print(f"time {time_a / time_b:.2f} x the lab's")
 far = (rng_ >= 40) & (rng_ < 60)
 mid = (rng_ >= 20) & (rng_ < 40)
 for K in (25, 50, 100, 200, 400):
@@ -786,22 +767,21 @@ for K in (25, 50, 100, 200, 400):
     dp, dg_ = np.linalg.norm(W - P["point"], axis=1), np.linalg.norm(
         W - P["gyro"], axis=1
     )
+    if K == 25:
+        print("          99th percentile from       median from the")
+        print("          per-return, 40-60 m        gyro pose, 20-40 m")
     print(
-        f"K = {K:3d}: from per-return, 99th percentile at 40-60 m"
-        f" {np.percentile(dp[far], 99) * 1000:5.1f} mm; from the gyro-upsampled pose,"
-        f" median at 20-40 m {np.median(dg_[mid]) * 1000:5.1f} mm"
+        f"K = {K:3d}   {np.percentile(dp[far], 99) * 1000:7.1f} mm"
+        f"                 {np.median(dg_[mid]) * 1000:7.1f} mm"
     )
-print(
-    "per-return itself from the gyro-upsampled pose, median at 20-40 m:"
-    f" {np.median(dg[mid]) * 1000:.1f} mm"
-)
+print(f"per-return                           {np.median(dg[mid]) * 1000:7.1f} mm")
 ```
 
-Computing $K$ poses instead of one per return gives exactly the lab's 25-bin placement in a small fraction of the time the lab's version of bins takes.
+The placement equals the lab's exactly and takes about a twentieth of the time.
 
-From per-return slerp, 100 bins leave 18.4 mm at the 99th percentile at 40 to 60 m and 200 bins 9.3 mm. The prediction from $1/K$ scaling was 185 bins, and the measured crossing lies between 100 and 200, so it held; the worst-case bound of the first section, 407, is twice too pessimistic.
+Measured from slerp per return, 100 bins leave 18.4 mm at the 99th percentile at 40 to 60 m and 200 bins 9.3 mm. The $1/K$ scaling predicts 185, between the two.
 
-Against the gyro-upsampled pose, the second column stops falling at about 100 bins, at 20.3 mm, where per-return slerp itself sits at 20.1 mm. Beyond that, more bins only reproduce the interpolation error of the trajectory more faithfully. So the honest answer to "how many bins are enough" depends on what the poses come from: against this 20 Hz trajectory, about 100 bins are indistinguishable from a pose per return; against the motion the gyro saw, neither is within the budget, and the remedy is a better rotation source, not more bins.
+Measured from the gyroscope's pose, the median stops falling at about 100 bins, at 20 mm, where slerp per return itself sits. With this 20 Hz trajectory, about 100 bins are as good as a pose per return. To get below that takes a better source of rotation, not more bins.
 
 :::
 

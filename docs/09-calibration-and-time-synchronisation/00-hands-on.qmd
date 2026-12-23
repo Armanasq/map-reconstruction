@@ -8,22 +8,20 @@ subtitle: "Chapter 9 · Calibration and time synchronisation of a sensor rig"
 exec(open("../_setup.py").read())
 ```
 
-A calibration says where each sensor sits on the rig, and a time offset says how their clocks relate. Both can be tested without a target: project the LiDAR into an image and see whether depth edges land on image edges, the idea of @levinson2013automatic. This page does that for one image, step by step, then turns the camera and shifts its clock to see what the test can resolve. You write the depth-edge detector, the score and the chain of transforms yourself; the lab's versions check yours on the same image and sweeps. Every output was printed by the cell above it on the course machine.
+Where the LiDAR sees a jump in range, the image should have an edge, if the calibration and the clocks are right [@levinson2013automatic]. This page measures the distance between the two in one image of the left camera, then turns the camera and shifts its clock to see how large an error the measurement can detect.
 
 ```{mermaid}
 flowchart TD
-  A["image at t_i"] --> B["Canny edges →<br/>distance map"]
-  S["sweeps within<br/>0.05 s of t_i"] --> E["depth-edge returns,<br/>de-skewed to world"]
-  E --> P["world → camera:<br/>T_cam_lidar T_base_lidar⁻¹ T_world_base(t_i)⁻¹"]
+  A["image and its<br/>time stamp"] --> B["Canny edges →<br/>distance map"]
+  S["sweeps within 0.05 s<br/>of the time stamp"] --> E["depth-edge returns,<br/>de-skewed to world"]
+  E --> P["world → camera:<br/>T_cam_lidar T_base_lidar⁻¹ T_world_base⁻¹,<br/>base at the time stamp"]
   P --> Q["fisheye projection"]
   B --> R["score = mean distance<br/>from returns to edges"]
   Q --> R
   R --> T["turn the camera,<br/>shift the clock, rescore"]
 ```
 
-Start Python in the repository root, in the environment from [Setup](../setup/index.qmd), with these three lines. Every cell below assumes them.
-
-```python
+```{python}
 import numpy as np
 import matplotlib.pyplot as plt
 from pathlib import Path
@@ -31,14 +29,12 @@ from pathlib import Path
 
 ## Step 1. One image and its time {#ch09-step-image}
 
-Plumbing first. Image files are named by their timestamp in seconds. Take a camera-1 image five twelfths of the way through the walk. The frame at the exact middle faces the open lawn: of its 96 depth-edge returns, only 2 land in the image, too few to score. This one has more than a thousand:
+Image files are named by their time stamp in seconds. The page uses a cam1 image from five twelfths of the way through the walk. The one in the middle faces the open lawn, and only 2 of its 96 depth-edge returns land in the image.
 
 ```{python}
-import io, zipfile
-from pathlib import Path
-from PIL import Image
+import zipfile
 from recon3d import spires as SP
-from recon3d.camera import Fisheye
+from recon3d.camera import Fisheye, image_array
 
 seq = SP.seq_dir("kb04")
 ts, T = SP.tum(seq / "processed/trajectory/gt-tum.txt")
@@ -49,10 +45,7 @@ names = sorted(
 )
 name = names[len(names) * 5 // 12]
 ti = float(Path(name).stem)
-im = (
-    np.asarray(Image.open(io.BytesIO(z.read(name))).convert("RGB"), dtype=np.float64)
-    / 255
-)
+im = image_array(z.read(name)) / 255
 gray = im @ [0.299, 0.587, 0.114]
 print(f"{name}: t = {ti:.6f} s, {ti - ts[0]:.1f} s into the trajectory")
 cam = Fisheye.from_yaml(SP.ROOT / f"calibration/cam{cam_id}.yaml")
@@ -60,12 +53,11 @@ cam = Fisheye.from_yaml(SP.ROOT / f"calibration/cam{cam_id}.yaml")
 
 ## Step 2. Image edges and the distance map {#ch09-step-dmap}
 
-The detector of @canny1986computational finds edges. The Euclidean distance transform [@szeliski2022computer, sec. 3.3.3] then gives every pixel its distance to the nearest edge pixel, so scoring a projected point is a single lookup. The score of a set of projected returns is the mean of that distance at the pixels they land on, capped at 15 px so that one return in the sky cannot dominate; with fewer than 50 returns in the image there is no score.
+The Euclidean distance transform [@szeliski2022computer, sec. 3.3.3] gives every pixel its distance to the nearest edge pixel. The score of a set of returns is the mean of that distance at the pixels they land on, capped at 15 px so that a few returns far from any edge do not dominate. With fewer than 50 returns in the image there is no score.
 
 ```{python}
 from scipy import ndimage
 from skimage.feature import canny
-from labs.ch09 import project as PJ
 
 CAP = 15.0
 
@@ -87,7 +79,7 @@ def score(D, uv):
 2. `distance_transform_edt` measures the distance to the nearest zero, so the edge mask is inverted first
 3. Rows of an image are $v$, columns $u$: `D[v, u]`
 
-Check both on inputs small enough to work out by hand. On a 7 × 7 mask with one edge pixel in the centre, the distance at the middle of the left border is 3 px and at a corner $\sqrt{3^2 + 3^2} = 4.243$ px. Sixty returns all landing on that corner score 4.243; forty-nine score nothing; and returns that land outside the image are ignored, not scored:
+On a 7 × 7 mask with one edge pixel in the centre, the distance at the middle of the left border is 3 px and at a corner $\sqrt{3^2 + 3^2} = 4.243$ px. Sixty returns on that corner should score 4.243, forty-nine should give no score, and returns outside the image should not count:
 
 ```{python}
 m7 = np.zeros((7, 7), bool)
@@ -106,10 +98,10 @@ print(
 
 ```{python}
 #| label: fig-ch09-hands-dmap
-#| fig-cap: "The camera-1 image (left) and its distance map, the distance in pixels from each pixel to the nearest Canny edge, capped at 15 px (right). Sky and lawn are far from any edge."
+#| fig-cap: "The cam1 image (upper) and the distance in pixels from each of its pixels to the nearest Canny edge (lower): black at an edge, pale yellow at 15 px and more. The sky and the path are far from any edge."
+#| fig-alt: "Upper: a photograph of a brick college building behind a flower bed and a dark path, with sky in the upper left corner. Lower: the same scene as a map. Dark lines follow the brick patterns and the windows and lie close together on the upper walls. The sky, the path and parts of the lower wall are pale."
 D = distance_map(gray)
-print("your distance map equals the lab's:", np.array_equal(D, PJ.distance_map(gray)))
-fig, ax = plt.subplots(1, 2, figsize=(11, 4))
+fig, ax = plt.subplots(2, 1, figsize=(7, 10.4))
 ax[0].imshow(im)
 ax[1].imshow(np.minimum(D, CAP), cmap="magma")
 for a in ax:
@@ -121,7 +113,7 @@ print(f"mean capped distance over the whole image: {np.minimum(D, CAP).mean():.2
 
 ## Step 3. LiDAR depth edges in the world {#ch09-step-edges}
 
-A depth edge is a return whose neighbour on the same ring, less than 1° away in azimuth, is farther by more than $\max(0.3\text{ m}, 0.1\,r)$: the near side of a corner or a roof line. Only the near side is kept, as in @levinson2013automatic [sec. II‑B], because the far return behind a corner may be hidden from a camera a few centimetres away. Sort the returns of a sweep by ring and azimuth, as in Chapter 6, and compare each with the next one:
+A depth edge is a return whose neighbour on the same ring, less than 1° away in azimuth, is farther by more than $\max(0.3\text{ m}, 0.1\,r)$: the near side of a corner or a roof line. Only the near side is kept, as in @levinson2013automatic [sec. II‑B], because the far return behind a corner may be hidden from a camera a few centimetres away. The function sorts the returns of a sweep by ring and azimuth, as in Chapter 6, and compares each with the next one:
 
 ```{python}
 from recon3d.pcd import xyz
@@ -145,7 +137,7 @@ def edge_returns(a):
 2. `same[i]` says whether sorted returns `i` and `i + 1` are neighbours: the same ring and less than 1° apart
 3. Return `i` is an edge if its right-hand neighbour is far behind it; the next line does the same for the left-hand neighbour
 
-A ring small enough to check by hand: six returns on ring 0 at azimuths 0, 0.6, 1.2, 1.8, 2.4 and 5.0°, with ranges 5, 5, 10, 10, 5 and 20 m. Returns 1 and 4 are the near sides of two jumps of 5 m (more than $\max(0.3, 0.5)$ m) and must be edges; returns 2 and 3 are the far sides and must not; return 5 is 2.6° from its neighbour, so it has no neighbour at all.
+To test it, take six returns on ring 0 at azimuths 0, 0.6, 1.2, 1.8, 2.4 and 5.0°, with ranges 5, 5, 10, 10, 5 and 20 m. Returns 1 and 4 are the near sides of two jumps of 5 m, so they are edges, and returns 2 and 3 are the far sides. Return 5 is 2.6° from the one before it, so it has no neighbour.
 
 ```{python}
 DT_SWEEP = np.dtype([
@@ -162,7 +154,7 @@ ring_t["x"], ring_t["y"] = r_t * np.cos(az_t), r_t * np.sin(az_t)
 print("edges at", edge_returns(ring_t)[0], "with ranges", edge_returns(ring_t)[1])
 ```
 
-The returns that matter were taken within 0.05 s of the image. Take them from the three sweeps nearest in time and put each into the world with the pose at its own timestamp. That is the de-skew you wrote as `to_world` on the [Chapter 1 page](../01-what-3d-map-reconstruction-is/00-hands-on.qmd#ch01-step-deskew); `SP.interp` is the slerp [@shoemake1985animating] you wrote on the [Chapter 4 page](../04-rotations-and-frames/00-hands-on.qmd#ch04-step-interp). Then compare the edge returns of all three sweeps, and the world points, with the lab's:
+Only returns within 0.05 s of the image are used. They come from the three sweeps nearest in time, and each goes into the world with the pose at its own time, as on the [Chapter 1 page](../01-what-3d-map-reconstruction-is/00-hands-on.qmd#ch01-step-deskew). `SP.interp` interpolates the rotations by slerp [@shoemake1985animating].
 
 ```{python}
 sweeps = SP.Sweeps("kb04")
@@ -182,21 +174,7 @@ def world_returns(ti):
         rr.append(r[ok])
     return np.concatenate(pw), np.concatenate(rr)
 
-near3 = np.argsort(np.abs(sweeps.t - ti))[:3]
-same_e = all(
-    all(
-        np.array_equal(x_, y_)
-        for x_, y_ in zip(edge_returns(sweeps[int(j)]), PJ.edge_returns(sweeps[int(j)]))
-    )
-    for j in near3
-)
-print("your edge_returns equal the lab's on the three sweeps:", same_e)
 pw, rr = world_returns(ti)
-pw_lab, rr_lab = PJ.world_returns(sweeps, ts, T, ti)
-print(
-    f"your returns and the lab's: {len(pw)} and {len(pw_lab)}, largest difference"
-    f" {np.abs(pw - pw_lab).max():.1e} m"
-)
 print(
     f"{len(pw)} depth-edge returns within 0.05 s of the image, "
     f"ranges {rr.min():.1f} to {rr.max():.1f} m, median {np.median(rr):.1f} m"
@@ -205,17 +183,18 @@ print(
 
 ## Step 4. Into the camera {#ch09-step-project}
 
-A world point reaches camera coordinates through three transforms. Read right to left: world to base at the image time, base to LiDAR, LiDAR to camera:
+A world point reaches the camera through three transforms, from the world to the base at the image time, from the base to the LiDAR and from the LiDAR to the camera:
 
 $$
 \mathbf P_c = T_{\text{cam},\text{lidar}}\;T_{\text{base},\text{lidar}}^{-1}\;T_{\text{world},\text{base}}(t_i)^{-1}\;\mathbf p_W .
 $$ {#eq-ch09-hands-chain}
 
-A known answer for the chain: the LiDAR's own origin at time $t_i$, carried into the world by $T_{\text{world},\text{base}}(t_i)\,T_{\text{base},\text{lidar}}$ and back to the camera by the chain, must land at the translation part of $T_{\text{cam},\text{lidar}}$, the LiDAR's position in camera coordinates. The cell below checks that before projecting anything. The projection is `project` from the [Chapter 7 page](../07-cameras/00-hands-on.qmd#ch07-step-roundtrip); the library's `Fisheye.project` is the same code. The dataset's authors calibrated these lenses with the equidistant fisheye model [@kannala2006generic; @tao2025oxford, sec. 4.1].
+The origin of the LiDAR, taken into the world and through this chain, should land on the translation part of $T_{\text{cam},\text{lidar}}$, which is the LiDAR's position in the camera's axes. The cell checks this and then projects the edge returns with the fisheye model [@kannala2006generic; @tao2025oxford, sec. 4.1] of [Section 7.2](../07-cameras/07-02-lens-distortion-and-fisheye-models.qmd). It then repeats the projection with $T_{\text{base},\text{lidar}}$ left out.
 
 ```{python}
 #| label: fig-ch09-hands-overlay
 #| fig-cap: "Depth-edge returns projected into the camera-1 image with the published calibration, coloured by range (yellow near, purple far)."
+#| fig-alt: "A grey photograph of a college building with small coloured dots in its windows, along the flower bed and, most of them, on a bare tree in front of the wall."
 T_cl = SP.T_CAM_LIDAR[cam_id] @ np.linalg.inv(SP.T_BASE_LIDAR)
 
 def to_cam(dt=0.0):
@@ -238,21 +217,25 @@ uv = cam.project(Pc)  # the fisheye projection of Chapter 7
 land = (uv[:, 0] >= 0) & (uv[:, 0] < cam.w) & (uv[:, 1] >= 0) & (uv[:, 1] < cam.h)
 print(f"{front.sum()} in front of the camera, {land.sum()} land in the image")
 s0 = score(D, uv)
-print(
-    f"score with the published calibration: {s0:.2f} px; equal to the lab's score:"
-    f" {s0 == PJ.score(D, uv)}"
-)
+print(f"score with the published calibration: {s0:.2f} px")
+bad = SP.T_CAM_LIDAR[cam_id] @ np.linalg.inv(SP.interp(ts, T, [ti])[0])
+seen = pw @ bad[:3, :3].T + bad[:3, 3]
+wrong = cam.project(seen[seen[:, 2] > 0.2])
+inside = ((wrong >= 0) & (wrong < [cam.w, cam.h])).all(axis=1).sum()
+print(f"without T_base_lidar: {inside} land in the image, score {score(D, wrong):.2f} px")
 plt.figure(figsize=(7, 5.3))
 plt.imshow(gray, cmap="gray")
-plt.scatter(uv[land, 0], uv[land, 1], c=rrf[land], s=4, cmap="plasma_r")
+plt.scatter(uv[land, 0], uv[land, 1], c=rrf[land], s=4, lw=0, cmap="plasma_r")
 plt.colorbar(label="range (m)", shrink=0.8)
 plt.axis("off")
 plt.show()
 ```
 
-## Step 5. Is the score any good? {#ch09-step-null}
+The missing transform is a half turn about the vertical. Without it the left camera is given the returns from the right of the rig, only 50 of them land in the image, and they score worse than random pixels would (9.29 px).
 
-A score needs a baseline. If the returns landed at random pixels, the expected score would be the mean of the distance map over the image. Returns land on buildings, though, where edges are dense. A fairer baseline is the mean of the distance map within 25 px of where the returns land:
+## Step 5. The score of chance {#ch09-step-null}
+
+Returns that landed at random pixels would score the mean of the distance map over the image. Since returns land on buildings, where edges are dense, the mean within 25 px of where they land is a fairer comparison:
 
 ```{python}
 band = np.zeros(D.shape, bool)
@@ -267,19 +250,20 @@ print(
 )
 ```
 
-The lab's check P0 asked for a score below half the image-wide baseline and failed on every camera: over 108 usable cam0 images, 6.26 px against 10.44 px. Its cause test showed the image-wide baseline counts sky and lawn; the score is below the local baseline on 87 of those 108 images, 65 of 95 on cam1 and 94 of 109 on cam2. The check stays failed as written.
+On this image the score is no better than its local baseline, so the score alone does not show that the calibration is right. Over the walk it is below the local baseline on 65 of 95 cam1 images, by less than half a pixel on average ([Section 9.3](09-03-checking-a-calibration-with-the-data.qmd#the-checks)). The next step uses the change of the score instead.
 
 ## Step 6. Turn the camera, shift the clock {#ch09-step-scan}
 
-If the calibration is right, any small rotation of the camera, or any shift of its timestamp, should make the score worse. Scan both:
+If the calibration is right, a small rotation of the camera or a shift of its time stamp should make the score worse:
 
 ```{python}
 #| label: fig-ch09-hands-scan
-#| fig-cap: "Score of this one image as the camera is turned about each of its axes (left) and as the image time is shifted (right). With one image the curves are noisy; the lab averages 120 images per camera."
+#| fig-cap: "Score of this one image as the camera is turned about its axes x (right), y (down) and z (the optical axis) (upper), and as the image time is shifted (lower)."
+#| fig-alt: "Upper panel: three curves of the score against the rotation, each a valley. They cross at zero, and their lowest points lie at −0.1, 0 and +0.3 degrees. Lower panel: one curve against the time shift, also a valley, lowest at +20 ms."
 from scipy.spatial.transform import Rotation
 
 ang = np.round(np.arange(-1.0, 1.0001, 0.1), 2)
-fig, ax = plt.subplots(1, 2, figsize=(10, 3.4))
+fig, ax = plt.subplots(2, 1, figsize=(7, 6.5))
 for a, axis in enumerate(["x (right)", "y (down)", "z (optical axis)"]):
     sc = [
         score(
@@ -290,13 +274,13 @@ for a, axis in enumerate(["x (right)", "y (down)", "z (optical axis)"]):
         )
         for d in ang
     ]
-    ax[0].plot(ang, sc, "o-", ms=3, label=axis)
+    ax[0].plot(ang, sc, "o-", ms=3, label=axis[0])
     print(
-        f"rotation about {axis:17s}: best {ang[int(np.argmin(sc))]:+.1f} deg, "
+        f"rotation about {axis:17s}: best {ang[int(np.argmin(sc))] + 0.0:+.1f} deg, "
         f"score at -1/0/+1 deg {sc[0]:.2f} / {sc[10]:.2f} / {sc[-1]:.2f} px"
     )
 ax[0].set(xlabel="rotation (deg)", ylabel="score (px)")
-ax[0].legend(fontsize=8)
+ax[0].legend(ncols=3, loc="lower left", bbox_to_anchor=(0, 1), frameon=False)
 dts = np.round(np.arange(-0.06, 0.0601, 0.01), 3)
 sc_t = [
     score(D, cam.project(pwf @ to_cam(d)[:3, :3].T + to_cam(d)[:3, 3])) for d in dts
@@ -308,11 +292,13 @@ plt.show()
 print(f"time scan: best {dts[int(np.argmin(sc_t))] * 1000:+.0f} ms")
 ```
 
-The lab averages the curves of 120 images per camera (95 to 109 of them usable). Its check P1 first confirmed that the averaged score can see a 1° error on every axis. The time minima all fall within 2 ms of the image timestamps, so P3 passes. P2 asked for every rotation minimum within 0.25° of the published calibration, and failed on one of the nine: cam1 about its optical axis, at +0.30°. The other eight lie between −0.25° and +0.15°.
+The lowest points of a single image scatter, from −0.1° to +0.3° for the three axes, and +20 ms for the time. One image is too little to judge the calibration. Averaged over 95 to 109 images per camera, the score rises for a turn of 1° about any axis, and the time scans are lowest within 2 ms of the time stamps. The rotation scans are lowest between −0.25° and +0.15°, except that of cam1 about its optical axis, at +0.30°. [Section 9.3](09-03-checking-a-calibration-with-the-data.qmd#rotation) looks for a cause. With 340 images the excess of cam1 is gone, but whether cam1 differs from the others stays undecided.
 
 ## Step 7. Your turn: rotation or translation? {#ch09-step-yourturn}
 
-A rotation error of the camera moves every return by the same angle, near or far. A translation error moves a return by an angle that shrinks as $1/r$: a near return moves a lot, a far one hardly at all. So split this image's returns at 6 m and scan the rotation about the optical axis for the two groups separately. Predict first: if the published calibration had a pure rotation error about the optical axis, where would the two minima lie? And with one image, how far apart might they lie by chance?
+An error of the rotation moves every return by the same angle, and an error of the translation moves near returns by a larger angle than far ones. Split this image's returns at 6 m and scan the rotation about the optical axis for each group.
+
+If the published calibration had only a rotation error about the optical axis, where would the two minima lie? How far apart could they lie by chance in one image?
 
 ```python
 # gap 1: a boolean per return in Pc (use rrf)
@@ -325,7 +311,7 @@ for name, m in (("near (< 6 m)", near), ("far (>= 6 m)", ~near)):
 ```
 
 ::: {.callout-note collapse="true"}
-## Solution and its output
+## Solution
 
 ```{python}
 near = rrf < 6.0
@@ -339,16 +325,24 @@ for name, m in (("near (< 6 m)", near), ("far (>= 6 m)", ~near)):
     )
 ```
 
-On this image the two groups disagree: the 884 near returns are best at −0.3°, the 354 far ones at +0.3°. A pure rotation error would put both minima at the same angle, but one image cannot say whether 0.6° between them is a translation error or chance: Step 6 already found this one image's minimum about the x axis at +0.3°, where the lab's 120-image average lies within 0.25° of zero on eight of nine axes. The far returns also land much closer to image edges, 5.59 px against 9.45 px at their minima; why was not tested here. The lab's `diag_p2.py` runs the same split over 120 images per camera, and Section 9.3 reports what it found for the one failed minimum of P2.
+A pure rotation error would put both minima at the same angle. Here they are at −0.3° and +0.3°. In Step 6 the scan about $x$, with all returns, was also 0.3° from zero, so a difference of 0.6° between two parts of one image can be chance. Section 9.3 makes the same split over 120 images per camera.
 
 :::
 
-## Run the full lab {#ch09-step-full}
+## The whole walk {#ch09-step-full}
+
+The lab averages Step 6 over 120 images per camera and makes the split of Step 7 for each. On this page's image its code should give the same returns and the same score as yours:
+
+```{python}
+from labs.ch09 import project as PJ
+
+theirs, _ = PJ.world_returns(sweeps, ts, T, ti)
+print(f"returns differ by {np.abs(pw - theirs).max():.0e} m at most")
+print(f"scores {s0:.4f} and {PJ.score(PJ.distance_map(gray), uv):.4f} px")
+```
 
 ```bash
 python -m labs.ch09.project runs/ch09/project --smoke    # 4 images per camera
 python -m labs.ch09.project runs/ch09/project            # 120 images per camera
-python -m labs.ch09.diag_p2 runs/ch09/diag_p2            # minima by range band
+python -m labs.ch09.diag_p2 runs/ch09/diag_p2            # minima by range
 ```
-
-Results: `results/ch09/project/full/project.json`. The test of P2's failure, which splits the edge returns at 6 m to separate a rotation error (the same angle at every range) from a translation error (an angle that shrinks as $1/r$), is `labs/ch09/diag_p2.py`, and Section 9.3 reports it.

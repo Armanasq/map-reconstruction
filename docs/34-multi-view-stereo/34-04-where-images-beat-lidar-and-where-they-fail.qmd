@@ -8,7 +8,7 @@ subtitle: "Chapter 34 · Multi-view stereo"
 exec(open("../_setup.py").read())
 ```
 
-Both sensors looked at the same quad from the same rig. One measured 60 thousand distances per sweep, the other took pictures. Which one should you trust for which part of the map? The arguments can be made on paper and then checked on one image.
+In one turn the LiDAR fires 38,400 times and stores about 54 thousand returns in this quad, counting both echoes of a firing ([Section 6.4](../06-lidar-as-a-measuring-instrument/06-04-multiple-returns.qmd)). The cameras on the same rig took images of the same surfaces. For eight images we compute the depth as in Section 34.1 and compare it with the returns that fall on them.
 
 ```{python}
 import numpy as np
@@ -31,7 +31,8 @@ centres = -np.einsum("nji,nj->ni", poses[:, :3, :3], poses[:, :3, 3])
 sweeps, zs = SP.Sweeps("kb04"), plane_depths(96)
 
 def look(i):
-    """Depth map of image i, contrast of each window, and the LiDAR returns in view."""
+    """Depth map of image i, its K, and for each LiDAR return in view its depth, the
+    stereo depth, the contrast of the window, and whether it is ground."""
     away = np.linalg.norm(centres - centres[i], axis=1)
     same_way = poses[:, 2, :3] @ poses[i, 2, :3] > np.cos(np.radians(30))
     near = np.flatnonzero((away > 0.3) & (away < 3) & same_way)
@@ -43,19 +44,19 @@ def look(i):
     spread = uniform_filter(ref**2, 7) - uniform_filter(ref, 7) ** 2
     s = int(np.argmin(np.abs(sweeps.t - views[i]["t"])))
     L = SP.deskew(sweeps[s], ts, T_ref)["p"]
-    uv, z = project(K, L[np.isfinite(L).all(1)] @ poses[i][:3, :3].T + poses[i][:3, 3])
+    L = L[np.isfinite(L).all(1)]
+    ground = L[:, 2] < centres[i, 2] - 1  # more than 1 m below the camera
+    uv, z = project(K, L @ poses[i][:3, :3].T + poses[i][:3, 3])
     size = np.array(ref.shape[::-1])
     ok = np.isfinite(z) & (uv > 3).all(1) & (uv < size - 4).all(1)
     c, r = np.round(uv[ok]).astype(int).T
-    return (
-        depth,
-        K,
-        np.c_[z[ok], depth[r, c], 255 * np.sqrt(np.maximum(spread[r, c], 0))],
-    )
+    contrast = 255 * np.sqrt(np.maximum(spread[r, c], 0))
+    return depth, K, np.c_[z[ok], depth[r, c], contrast, ground[ok]]
 
 chosen = np.linspace(60, len(views) - 60, 8).astype(int)
 seen = [look(i) for i in chosen]
-z, stereo, contrast = np.concatenate([s[2] for s in seen]).T
+z, stereo, contrast, ground = np.concatenate([s[2] for s in seen]).T
+ground = ground == 1
 found = np.abs(stereo / z - 1) < 0.05  # <1>
 print(
     f"{len(z):,} LiDAR returns in {len(chosen)} images; stereo agrees to 5 % at"
@@ -64,9 +65,9 @@ print(
 ```
 1. NaN compared with anything is false, so a pixel without a depth counts as not found
 
-## Without contrast there is nothing to match {#texture}
+## Contrast {#texture}
 
-ZNCC needs variation inside its window. Plaster, sky and clean glass have little. Sort the returns by the contrast of the window around them, the standard deviation of its grey values on the usual scale from 0 to 255.
+ZNCC needs variation inside its window, and plaster, sky and clean glass have little. We sort the returns by the contrast of the window around them, the standard deviation of its grey values on the usual scale from 0 to 255.
 
 ```{python}
 print("contrast (grey levels)   share   agree to 5 %   no depth")
@@ -78,37 +79,35 @@ for a, b in ((0, 2), (2, 4), (4, 8), (8, 16), (16, 32), (32, 99)):
     )
 ```
 
-The share rises with every step of contrast, from 29 % on the flattest windows to 81 % on the busiest. On the flattest half the pixels have no depth at all, which is the honest failure. Of those that have one, 40 % are wrong.
+The share that agrees rises with every step of contrast, from 29 % on the flattest windows to 81 % on the busiest. On the flattest, half the pixels have no depth at all, and of those that have one, 40 % are wrong.
 
-The LiDAR does not care. It brings its own light. This is the clearest division of labour between the two, and the dataset's authors met it as well: OpenMVS could not reconstruct the ground at Blenheim Palace and the lawn at Christ Church [@tao2025oxford{}, section "3D reconstruction benchmark"].
+The LiDAR brings its own light and does not need contrast. The dataset's authors met the same limit: OpenMVS could not reconstruct the ground at Blenheim Palace and the lawn at Christ Church [@tao2025oxford{}, section "3D reconstruction benchmark"].
 
-## Far away the angle runs out {#distance}
+## Distance {#distance}
 
-The error of stereo grows with the square of the distance (@eq-ch34-far), that of the LiDAR hardly at all:
-
-$$
-\sigma_z = \frac{z^2}{fB}\,\epsilon .
-$$ {#eq-ch34-far}
+The error of stereo grows with the square of the distance ([Section 34.1](34-01-plane-sweeping-and-patchmatch-stereo.qmd#error)), that of the LiDAR hardly at all.
 
 ```{python}
 f, B = seen[0][1][0, 0], 1.0
-print("distance      share   agree to 5 %   0.3 px at 1 m baseline")
+print("                      agree to 5 %             ground,    0.3 px at")
+print("distance      share   all  ground  the rest   share   1 m baseline")
 for a, b in ((1, 4), (4, 8), (8, 16), (16, 32), (32, 60)):
     k = (z >= a) & (z < b)
     m = np.median(z[k])
     print(
-        f"{a:3d} to {b:2d} m {k.mean():8.0%} {found[k].mean():12.0%}"
-        f" {m**2 / (f * B) * 0.3:14.2f} m"
+        f"{a:3d} to {b:2d} m {k.mean():8.0%} {found[k].mean():6.0%}"
+        f" {found[k & ground].mean():6.0%} {found[k & ~ground].mean():8.0%}"
+        f" {ground[k].mean():9.0%} {m**2 / (f * B) * 0.3:10.2f} m"
     )
 ```
 
-The last column grows as the formula says, and the share does not fall with it. Beyond 16 m stereo agrees as often as it does nearby. The matches there must be better than the 0.3 px assumed here: at 45 m, 5 % is 2.3 m, a third of what the formula allows. What is far away in this quad is facades, full of contrast and facing the camera. What is near is mostly ground. The dip between 8 and 16 m we cannot explain from this table. For a tower at 60 m seen over the roofs, with 1 m of baseline, the arithmetic still stands: every tenth of a pixel is 5 m.
+The last column grows as the formula says. The share that agrees hardly falls if all returns are taken together, because the surfaces change with the distance: near returns are mostly ground, far ones mostly facades. Taken apart, both get worse. The ground falls from 65 % to about 30 %, since the camera sees it at an ever flatter angle, and at 8 to 16 m it is still half of the returns, hence the low 54 % there. The facades fall from 92 to about 70 %. They have high contrast and face the camera, and beyond 32 m their matches must be better than the assumed 0.3 px, since at 45 m, 5 % is 2.3 m, a third of what the formula allows.
 
-The way out for things that are far is a longer baseline. A tower at 60 m can be had from images 10 m apart, and a program that chooses its neighbours by the angle between the rays instead of by their distance does that. Our rule, at most 3 m, does not.
+For a tower at 60 m seen over the roofs, with 1 m of baseline, every tenth of a pixel of these reduced images is 5 m, and at full resolution 1.3 m. Its depth to 1 m needs full-size images at least 4 m apart (Exercise 4). A program finds such pairs if it chooses neighbours by the angle between the rays. Our rule, at most 3 m, does not.
 
-## Between the rings {#density}
+## Density {#density}
 
-Now the other side. The LiDAR's beams are 1.45° apart from ring to ring near the horizon (Section 6.2). How many points does each sensor put on a square metre of wall that faces it?
+The LiDAR's beams are 1.45° apart from ring to ring near the horizon (Section 6.2). From this follows how many points each sensor puts on a square metre of wall that faces it.
 
 ```{python}
 rings, steps = np.radians(1.45), np.radians(0.6)  # <1>
@@ -122,12 +121,12 @@ for d in (5, 10, 20):
 ```
 1. Between the rings, and between two firings of one ring: the QT64 turns ten times a second and takes 600 columns per turn
 
-And this is at a quarter of the resolution. At full resolution the pixels are sixteen times as many. One sweep leaves stripes of 25 cm between its rings at 10 m, and whatever is thinner than that, a window bar or a string course, is hit by chance or not at all. The walk fills many of these gaps, because the rings fall elsewhere from every position. On a wall that was passed once, at a distance, it does not.
+The images have slightly more points per square metre at a quarter of their resolution, and at full resolution sixteen times as many. One sweep leaves gaps of 25 cm between its rings at 10 m, so a thinner object, such as a window bar or a string course, may be missed. The walk fills many of these gaps, because the rings fall elsewhere from every position, but not on a wall that was passed once, at a distance.
 
-More points are not better points. The lab has the count for the whole walk: the images cover more of the survey within 5 cm than a map from every fifth sweep, and a much smaller share of their points is right (Section 34.5).
+Over the lab's stretch of the walk the images cover about as much of the survey within 5 cm as all sweeps of the LiDAR. Of their points a much smaller share is right, 57 % within 5 cm against 87 % for the map of every fifth sweep (Section 34.5).
 
-## Two kinds of glass {#glass}
+## Glass {#glass}
 
-A window pane is a problem for both, and they fail differently. The LiDAR's light goes through, or is thrown away from the sensor, and mostly nothing comes back. That leaves a hole. A camera always sees something: the room behind the glass, or the sky and the trees reflected in it. If the reflection is matched, stereo returns the distance of the mirrored tree, behind the facade. Low-textured, specular and reflective regions are the known failures of dense matching [@yao2018mvsnet, sec. 1]. A hole can be seen in the map, and a tree inside a building has to be noticed.
+The LiDAR's light goes through a window pane or is reflected away from the sensor, and mostly nothing comes back, which leaves a hole in the map. A camera sees the room behind the glass, or the sky and the trees reflected in it. If the reflection is matched, stereo returns the distance of the mirrored tree, behind the facade. Low-textured, specular and reflective regions are the known failures of dense matching [@yao2018mvsnet, sec. 1].
 
-Chapter 37 puts the two sensors together, which is why it matters that they do not fail at the same places.
+Chapter 37 combines the two sensors, which helps where only one of them fails.

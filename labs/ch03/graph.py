@@ -1,6 +1,6 @@
 """Chapter 3: the sparsity of a pose graph built from the Keble College 04 trajectory, and what ordering does to it.
 
-    SPIRES_ROOT=<dataset root> python -m labs.ch03.graph OUT_DIR
+    python -m labs.ch03.graph OUT_DIR
 
 Nodes: the reference poses at 1 Hz. Edges: consecutive nodes (odometry), and a loop closure from node j to the node i
 nearest to it in position, if they are within 2 m and at least 60 s apart (at most one per j). The information matrix
@@ -16,7 +16,7 @@ History: the first run counted |L| > 1e-12 and G3 failed (time order 7,879 again
 cause: fill-in is structural, and the fill entries far from the band are tiny but not zero. An exact L != 0 count and a
 symbolic elimination game both give SuperLU's numbers. The count is now exact; the 1e-12 count is kept as nnz_L_above_1em12.
 Measured: nonzeros of the factor in time order, in a random order and in reverse Cuthill-McKee order. Writes
-graph.json and graph.png (three spy plots).
+graph.json and graph.npz (row and column of every nonzero of the four matrices, for Figure 3.5 in chart.py).
 """
 import json, sys
 from pathlib import Path
@@ -64,16 +64,7 @@ def main(out):
                    loop_pairs_first=[list(map(int, x)) for x in loops[:5]])
         res["PASS"] = bool(G1["PASS"] and G2["PASS"] and G3["PASS"]); rec.extra["PASS"] = res["PASS"]
         (out / "graph.json").write_text(json.dumps(res, indent=1))
-        import matplotlib; matplotlib.use("Agg"); import matplotlib.pyplot as plt
-        fig, ax = plt.subplots(2, 2, figsize=(9, 9.6), dpi=150); ax = ax.ravel()
-        panels = [("H, time order", H != 0), ("L, time order", fac["time"][1] != 0), ("L, random order", fac["random"][1] != 0),
-                  ("L, reverse Cuthill-McKee", fac["rcm"][1] != 0)]
-        for a, (title, M) in zip(ax, panels):
-            yy, xx = np.nonzero(M); a.scatter(xx, yy, s=0.6, c="#257de0", linewidths=0, rasterized=True)
-            a.set_xlim(0, n); a.set_ylim(n, 0); a.set_aspect("equal"); a.set_xticks([]); a.set_yticks([])
-            for sp in a.spines.values(): sp.set_color("#7a766e")
-            a.set_title(f"{title}\n{int(M.sum()):,} nonzeros", color="#7a766e", fontsize=15)
-        fig.savefig(out / "graph.png", transparent=True, bbox_inches="tight"); plt.close(fig)
+        np.savez_compressed(out / "graph.npz", n=n, H=np.argwhere(H != 0).astype(np.int16), **{k: np.argwhere(v[1] != 0).astype(np.int16) for k, v in fac.items()})
     print(json.dumps({k: v for k, v in res.items() if k != "loop_pairs_first"}))
 
 

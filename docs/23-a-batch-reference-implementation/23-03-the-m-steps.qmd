@@ -3,19 +3,85 @@ title: "23.3 The M-steps"
 subtitle: "Chapter 23 · A batch reference implementation and synthetic validation"
 ---
 
-Given the posterior weights, the parameters are updated in four groups.
+With the existence probabilities fixed, the M-step raises the bound in the remaining parameters. For each element it needs the slope of the bound in the offset $d_j$, in $\log\beta_j$ and in $\operatorname{logit} t_j$. The logarithm and the logit can take any value, so no step makes a backscatter negative or a transmittance larger than 1.
 
-Offsets, backscatters and transmittances are updated per element by a Newton step on $(d_j, \log\beta_j, \operatorname{logit} t_j)$. The Hessian is replaced by the negative sum of the outer products of the per-firing gradients. This is the method of @berndt1974estimation: at the maximum, its expectation equals the Fisher information. It needs no second derivatives, and for the offset it coincides with Gauss–Newton on the range residuals. The offset's step is capped at 5 cm per iteration.
+## The gradient of one firing
 
-The range-error terms of Section 22.8 enter the mean range linearly, $\mu - p = \kappa p + b + c\,(1/\cos\alpha - 1)$, so their update is a weighted least-squares regression of residuals on $(p, 1, 1/\cos\alpha - 1)$ with the posterior weights. The noise $\sigma$ is the weighted root mean square of what remains.
+Take one case of the E-step: the existence pattern, the foreground position, the detected returns and the clutter are all given. The log-probability of the firing is then a sum of simple terms, and a parameter can enter them only through a return's signal $S_i$ or through the range $p$ of an echo.
 
-The foreground and clutter probabilities have closed forms: the expected number of firings with a foreground object, or with clutter, divided by the number of firings.
-
-The derivative of a merged echo's position needs one step more. The echo sits at a maximum $p$ of the waveform, where $f'(p) = 0$. Differentiating that condition gives the change of $p$ with each pulse's range and height:
+The signal of element $i$ is its backscatter times $\cos\alpha_i/r_i^2$, times the mean over the $K$ sub-rays of the light that reaches it:
 
 $$
 \begin{aligned}
-\frac{\partial p}{\partial x} &= -\frac{\partial F / \partial x}{\partial F / \partial p}, \\
-F(p) &= \sum_i h_i\, (r_i - p)\, e^{-(p - r_i)^2 / 2\sigma_p^2}.
+\log S_i = {} & \log\beta_i + \log\cos\alpha_i - 2\log r_i \\
+& + \log\Big(\frac1K\sum_k T_{ik}\Big).
 \end{aligned}
 $$
+
+$T_{ik}$ is zero for a sub-ray that misses the element. For the others it is the product of $t_l^2$ over the existing elements $l$ in front of $i$ on that sub-ray, and of the foreground object's own $t^2$ if there is one. Since the derivative of $t$ with respect to $\operatorname{logit} t$ is $t(1-t)$, that of $\log t^2$ is $2(1-t)$, and
+
+$$
+\begin{aligned}
+\frac{\partial \log S_i}{\partial \log\beta_i} &= 1, \\
+\frac{\partial \log S_i}{\partial \operatorname{logit} t_l} &= 2\,(1-t_l)\,s_{il}, \\
+\frac{\partial \log S_i}{\partial d_i} &= -\frac{2}{r_i}\frac{\partial r_i}{\partial d_i},
+\end{aligned}
+$$
+
+where $s_{il}$ is the share of the light on element $i$ that came through element $l$. The range $r_i$ is the mean over the sub-rays that hit the element. The last factor, $\partial r_i/\partial d_i$, is the mean of $1/(\mathbf n\cdot\mathbf u)$ over the same sub-rays, with $\mathbf u$ the direction of a sub-ray and $\mathbf n$ the normal of the plane.
+
+A return is detected with the probability $\Phi(\zeta_i)$ of [Section 22.5](../22-the-physical-firing-model/22-05-detection-and-range-noise.qmd), with $\zeta_i = (\log S_i - \log S_0)/s_D$ and $s_D$ the width of the transition. With $\varphi$ the density of the normal distribution, its term has the slope
+
+$$
+\begin{aligned}
+\frac{\varphi(\zeta_i)}{s_D\,\Phi(\zeta_i)} \ & \text{if detected}, \\
+-\frac{\varphi(\zeta_i)}{s_D\,\Phi(-\zeta_i)} \ & \text{if missed}
+\end{aligned}
+$$
+
+in $\log S_i$. A reported range $\rho$ adds $-(\rho-\mu)^2/2\sigma^2$, where $\mu = p\,(1+\kappa) + b + {c\,(1/\cos\alpha - 1)}$ is the mean range of [Section 22.8](../22-the-physical-firing-model/22-08-systematic-range-error.qmd). Its slope in $p$ is $(1+\kappa)(\rho-\mu)/\sigma^2$. For a return that merges with no other, $p = r_i$.
+
+The chain rule joins these pieces. Two smaller ones are added in the same way: the 8 foreground ranges are spaced in front of the nearest element and move with its offset, and clutter that is hidden between two echoes contributes the logarithm of the gap between them. Averaged over the cases with their posterior weights and over the patterns with $q(\mathbf z)$, the sum is the gradient of the firing's part of the bound.
+
+## A Newton step without second derivatives
+
+Let $\mathbf g_{fj}$ be the gradient of firing $f$ with respect to the parameters of element $j$. A Newton step needs the Hessian. In its place stands the negative sum of the outer products of these gradients, the method of @berndt1974estimation, so the step is
+
+$$
+\Big(\sum_f \mathbf g_{fj}\,\mathbf g_{fj}^{\top}\Big)^{-1} \sum_f \mathbf g_{fj}.
+$$
+
+The sum needs no second derivatives. For the gradients of a log-likelihood its expectation at the true parameters is the Fisher information, which is also the expected Hessian with the sign reversed. Our gradients are those of the bound, so for elements whose existence is uncertain this is an approximation. The step is computed for the offset alone, where $\mathbf g_{fj}$ is one number, and for $(\log\beta_j, \operatorname{logit} t_j)$ together, for a reason given in Section 23.4. It is limited to 5 cm in the offset, 1 in $\log\beta$ and 2 in $\operatorname{logit} t$.
+
+As an example, let ten firings meet an opaque element whose signal is exactly at the threshold, so that $\zeta = 0$, and let seven of them report it. With $s_D = 0.5$ a detection has the slope $0.399/(0.5 \cdot 0.5) = 1.596$ in $\log\beta$ and a miss $-1.596$. The slopes add up to $4 \cdot 1.596 = 6.38$ and their squares to $10 \cdot 1.596^2 = 25.5$, so the step is $6.38/25.5 = 0.25$. The best value can be found directly here: seven in ten are detected at $\Phi(\zeta) = 0.7$, which is $\zeta = 0.524$ and a change of $0.524 \cdot 0.5 = 0.26$ in $\log\beta$.
+
+Now put a layer with $t = 0.5$ in front of that element, across the whole beam. Then $2(1-t)s = 1$, and the same ten firings raise the layer's $\operatorname{logit} t$ by 0.25 as well. They cannot tell a brighter wall from a clearer layer, and only other evidence, such as the echoes of the layer itself, can. The hedge of the test scene has three such layers behind each other.
+
+## The shared parameters
+
+The mean range is linear in $\kappa$, $b$ and $c$, because $\mu - p = \kappa p + b + {c\,(1/\cos\alpha - 1)}$. Their update is therefore a weighted least-squares regression of the residuals $\rho - p$ on $(p, 1, 1/\cos\alpha - 1)$ with the posterior weights. The noise $\sigma$ is the weighted root mean square of what remains.
+
+The foreground probability becomes the expected number of firings with a foreground object, divided by the number of firings. The clutter probability is updated in the same way.
+
+## The position of a merged echo
+
+Where pulses overlap, the echo sits at a maximum $p$ of their sum and has no formula of its own. With the range $r_i$ and the height $h_i = S_i$ of pulse $i$ and the pulse length $\sigma_p$, the waveform is $w(x) = \sum_i h_i\,e^{-(x - r_i)^2/2\sigma_p^2}$. At the maximum $w'(p) = 0$. Multiplied by $\sigma_p^2$ this is
+
+$$
+\begin{aligned}
+F(p) &= \sum_i h_i\,(r_i - p)\,e_i = 0, \\
+e_i &= e^{-(p - r_i)^2/2\sigma_p^2}.
+\end{aligned}
+$$
+
+If $r_i$ or $h_i$ changes, $p$ moves so that $F$ stays zero. Hence
+
+$$
+\begin{aligned}
+\frac{\partial p}{\partial r_i} &= -\frac{h_i\,e_i\,\big(1 - (r_i-p)^2/\sigma_p^2\big)}{F'(p)}, \\
+\frac{\partial p}{\partial \log h_i} &= -\frac{h_i\,e_i\,(r_i - p)}{F'(p)}, \\
+F'(p) &= \sum_i h_i\,e_i\,\Big(\frac{(r_i-p)^2}{\sigma_p^2} - 1\Big).
+\end{aligned}
+$$
+
+$F'(p)$ is negative at a maximum, so a pulse that grows brighter pulls the echo towards itself. Through the second formula a transmittance also moves an echo, since it changes the height of every pulse behind it.

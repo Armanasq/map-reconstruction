@@ -3,14 +3,237 @@ title: "Exercises"
 subtitle: "Chapter 36 · Gaussian splatting"
 ---
 
-1. A Gaussian of standard deviation 5 cm is 20 m from a camera with a focal length of 500 px. What standard deviation does its projection have, with and without gsplat's 0.3 px² dilation?
+1. A round cloud with a radius of 5 cm hangs 20 m from a camera with a focal length of 500 px. What is the standard deviation of its picture, with and without the added 0.3 px²?
 
-   <details><summary>Answer</summary>$500 \times 0.05 / 20 = 1.25$ px without; $\sqrt{1.25^2 + 0.3} = 1.36$ px with.</details>
+   <details><summary>Solution</summary>$500\times0.05/20=1.25$ px without, $\sqrt{1.25^2+0.3}=1.36$ px with.</details>
 
-2. At what distance from its projected centre does a Gaussian of opacity 0.8 and projected variance 100.3 px² stop contributing, given the 1/255 cut-off?
+2. At what distance from its centre is a cloud of opacity 0.8 and variance 100.3 px² no longer painted? How many pixels does it have in all?
 
-   <details><summary>Answer</summary>$0.8\,e^{-r^2/200.6} = 1/255$ gives $r = \sqrt{200.6 \ln 204} = 32.7$ px, 3.26 standard deviations.</details>
+   <details><summary>Solution</summary>$0.8\,e^{-r^2/200.6}=1/255$ gives $r=\sqrt{200.6\ln204}=32.7$ px, or 3.26 standard deviations. The disc has about $\pi r^2=3{,}350$ pixels. `footprints` lists the square around it, $65^2=4{,}225$ pixels, of which 79 % survive the cut.</details>
 
-3. The lab initialises only from sparse points seen by at least two training images. Train once from all 804,417 sparse points instead, and compare the out-of-sequence PSNR. Before running, decide what difference would show that the test images leaked into the model through its initialisation.
+3. Swap two of the three clouds in Section 36.1 in depth without moving them sideways. Which pixels change, and what happens in a fit at the moment when two clouds change places?
 
-4. Initialise the Gaussians from the LiDAR map of Chapter 34's lab instead of the sparse points (Section 36.3). Predict the effect on precision at 5 cm and on PSNR first.
+   <details><summary>Solution</summary>Only the pixels that both cover. There the picture jumps, because the order is taken from the centres. The derivative is computed for a fixed order, so it does not contain the jump.</details>
+
+4. A plain wall is covered by clouds of its own colour. Photographs from many sides show no error. What is the derivative with respect to the mean of a cloud in the middle of the wall? And of one at its edge, in front of a sky of another colour?
+
+   <details><summary>Solution</summary>In the middle it is zero, because the residual is zero. Even with a residual, the cloud's colour and the colour behind it cancel when the cloud moves. At the edge a move outwards paints over the sky, so the derivative there is large as soon as the cloud leaves its place.</details>
+
+5. In Section 36.2 the discs stand 10 cm apart with a radius of 6 cm. How does the error of the centre depth change if they stand 5 cm apart with a radius of 3 cm? Predict, then run it.
+
+   <details><summary>Solution</summary>It falls from −1.6 to −0.9 cm at the median, and 95 % of the errors stay within 1.3 cm where it was 1.9 cm. Every length on the wall is halved, but the 0.3 px² are not, so the small clouds overlap more in the image. With `DILATION = 0` in `recon3d/render.py` the median is halved, from −1.5 to −0.7 cm.</details>
+
+6. For a graphics card: let `labs/ch36/splat.py` start from the LiDAR map of Chapter 15 and not from the sparse points. Before running it, write down which rise of the precision at 5 cm you expect, and what happens to the PSNR out of sequence. Why should you use only sweeps from the first 212 s of the walk?
+
+   <details><summary>Solution</summary>The photographs out of sequence were taken after 212 s. Clouds that start on what the LiDAR saw then would put information about the test into the model. We have not run this.</details>
+
+7. The lab starts from sparse points that at least two training photographs observe. Train once from all 804,417 points and compare the PSNR out of sequence. Decide beforehand which difference would show that the test photographs had leaked in through the start.
+
+## Programming {#programming}
+
+Paste a test under your function in one file and run it. No dataset is needed, but `recon3d` has to be importable.
+
+### 8. A picture drawn in tiles {#ch36-tiles}
+
+`splat` makes one list of all fragments, the pairs of a cloud and a pixel, and sorts it. The list grows with the clouds and with the picture, and 1,500 clouds of modest size in 320 × 240 pixels already make 3 million fragments. The rasteriser of @kerbl20233d divides the picture into tiles and sorts for each of them.
+
+Do the same around `splat`. For every tile, find the clouds that can touch it and draw only these. The camera of a tile is the camera of the picture with a shifted principal point. The picture must stay the same, because a cloud that is left out and should not be is a visible edge between two tiles.
+
+```{.python .starter}
+import numpy as np
+from recon3d.render import splat
+
+def splat_tiles(
+    mean, shape, opacity, colour, T, K, size, tile=32, behind=0.0, near=0.2
+):
+    """The picture of `splat`, drawn in squares of `tile` pixels. mean (n, 3) in metres,
+    shape (n, 3, 3) with covariance A A^T, opacity (n,), colour (n, channels), T (4, 4)
+    camera from world, K (3, 3), size (rows, columns). Returns the image
+    (rows * columns, channels) and the light left (rows * columns,)."""
+    ...
+```
+
+```{.python .test}
+import tracemalloc
+
+def scene(n, wide, seed=36):
+    g = np.random.default_rng(seed)
+    z = g.uniform(-1, 8, n)  # some of them behind the camera
+    x, y = g.uniform(-0.7, 0.7, n) * z, g.uniform(-0.5, 0.5, n) * z
+    shape, opacity = g.normal(0, wide, (n, 3, 3)), g.uniform(0.001, 0.95, n)
+    return np.column_stack([x, y, z]), shape, opacity, g.random((n, 3))
+
+def same(clouds, T, K, size, tile):
+    one, left, _ = splat(*clouds, T, K, size, 0.3)
+    C, l = splat_tiles(*clouds, T, K, size, tile, 0.3)
+    return np.allclose(C, one, atol=1e-8) and np.allclose(l, left, atol=1e-8)
+
+K = np.array([[200.0, 0, 49.5], [0, 210, 29.5], [0, 0, 1]])
+T = np.eye(4)
+round_ = 0.1 * np.eye(3)[None]
+one = lambda x: (np.array([x]), round_, np.array([0.9]), np.ones((1, 1)))
+assert same(one([0.0, 0, 4]), T, K, (60, 100), 32), "a cloud on several tiles"
+assert same(one([-1.05, 0, 4]), T, K, (60, 100), 32), "its centre is off the picture"
+assert same(one([0.0, 0, -4]), T, K, (60, 100), 32), "nothing in view"
+
+co, si = np.cos(0.35), np.sin(0.35)
+T[:3, :3] = [[co, -si, 0], [si, co, 0], [0, 0, 1]]
+T[:3, 3] = 0.1, -0.2, 0.3
+for tile in (7, 16, 64, 500):  # 7 and 16 leave narrow tiles at two sides
+    assert same(scene(400, 0.05), T, K, (60, 100), tile), f"tiles of {tile} pixels"
+
+K, size = np.array([[300.0, 0, 159.5], [0, 300, 119.5], [0, 0, 1]]), (240, 320)
+clouds, peak = scene(1500, 0.04), {}
+for name, draw in (("one list", splat), ("tiles", splat_tiles)):
+    tracemalloc.start()
+    draw(*clouds, T, K, size)
+    peak[name] = tracemalloc.get_traced_memory()[1] / 1e6
+    tracemalloc.stop()
+    print(f"{name}: {peak[name]:.0f} MB at the peak")
+assert peak["tiles"] < 0.1 * peak["one list"]
+```
+
+<details><summary>Hint</summary>`splat` drops fragments with $\alpha<$ `CUT`. For a cloud of opacity $o$ the rest lie in the ellipse $\mathbf e^\top\mathbf S^{-1}\mathbf e\le2\ln(o/\text{CUT})$, and $\mathbf S$ comes from `project`. How far does an ellipse $\mathbf e^\top\mathbf S^{-1}\mathbf e\le q$ reach to the right?</details>
+
+<details><summary>Solution</summary>
+
+```{.python .solution}
+import numpy as np
+from recon3d.render import CUT, project, splat
+
+def splat_tiles(
+    mean, shape, opacity, colour, T, K, size, tile=32, behind=0.0, near=0.2
+):
+    front = np.flatnonzero(mean @ T[2, :3] + T[2, 3] > near)
+    uv, S, *_ = project(mean[front], shape[front], T, K)
+    q = 2 * np.log(np.maximum(opacity[front] / CUT, 1))
+    reach = np.sqrt(q[:, None] * np.stack([S[:, 0, 0], S[:, 1, 1]], -1))
+    C, left = np.zeros((*size, colour.shape[1])), np.ones(size)
+    for y in range(0, size[0], tile):
+        for x in range(0, size[1], tile):
+            h, w = min(tile, size[0] - y), min(tile, size[1] - x)
+            touch = (uv + reach >= [x, y]) & (uv - reach <= [x + w - 1, y + h - 1])
+            i = front[touch.all(1)]
+            k = K.copy()
+            k[:2, 2] -= x, y
+            clouds = mean[i], shape[i], opacity[i], colour[i]
+            part = splat(*clouds, T, k, (h, w), behind, near)
+            C[y : y + h, x : x + w] = part[0].reshape(h, w, -1)
+            left[y : y + h, x : x + w] = part[1].reshape(h, w)
+    return C.reshape(-1, colour.shape[1]), left.ravel()
+```
+
+The ellipse reaches $\sqrt{q\,S_{uu}}$ to the right and $\sqrt{q\,S_{vv}}$ down. The list of a tile is a box test, so it holds some clouds that miss the tile by a corner. They cost a little time and change nothing.
+
+The 1,500 clouds of the test make 3.2 million fragments. In one list they needed 496 MB, in tiles of 32 pixels 14 MB, and with 64 pixels 47 MB. The time was about the same as with one list. What the tiles gain besides memory is that no tile needs another, so they can be drawn at the same time on many cores. This loop asks every cloud about every tile. With millions of clouds you would compute the range of tiles of each cloud once and sort the pairs of cloud and tile.
+</details>
+
+### 9. Split a cloud and merge it again {#ch36-split}
+
+The optimiser of [Section 36.1](36-01-gaussians-and-differentiable-rasterisation.qmd) splits a cloud that is too large. It puts two copies half a standard deviation to either side along the longest axis and divides all three lengths by 1.6. The picture jumps at this moment, since the two clouds together are thinner than the one was.
+
+A split can keep more. Think of a cloud as a heap of matter with the mass $m=o\,\lvert\det\mathbf A\rvert$, its opacity times its volume. Write `split`, which puts the halves `a` standard deviations to either side along the longest axis, and choose their shape and opacity so that the mass, the mean and the covariance of the pair are those of the cloud. Write `merge` as well, which replaces several clouds by the one with the same three quantities. It is needed when a map gets too large, and it undoes a split.
+
+```{.python .starter}
+import numpy as np
+
+def split(mean, shape, opacity, a=0.5):
+    """Halves of n clouds: mean (n, 3) in metres, shape (n, 3, 3) with covariance A A^T,
+    opacity (n,); 0 < a < 1. Returns means (2n, 3), shapes (2n, 3, 3) and opacities
+    (2n,), first one half of every cloud, then the other in the same order."""
+    ...
+
+def merge(mean, shape, opacity):
+    """One cloud for all n: mean (3,), shape (3, 3), opacity (at most 1)."""
+    ...
+```
+
+```{.python .test}
+from recon3d.render import splat
+
+def moments(mean, shape, opacity):
+    """Mass, mean and covariance of a mixture."""
+    m = opacity * np.abs(np.linalg.det(shape))
+    c = m @ mean / m.sum()
+    inside = np.einsum("n,nij,nkj->ik", m, shape, shape)
+    between = np.einsum("n,ni,nj->ij", m, mean - c, mean - c)
+    return m.sum(), c, (inside + between) / m.sum()
+
+# by hand: 0.5 m long, a = 0.6: halves at 0.3 m, 0.4 m long, since 0.3^2 + 0.4^2 = 0.5^2
+A = np.diag([0.1, 0.5, 0.2])[None]
+m, B, o = split(np.zeros((1, 3)), A, np.array([0.4]), 0.6)
+assert np.allclose(np.sort(m[:, 1]), [-0.3, 0.3]) and np.allclose(m[:, [0, 2]], 0)
+assert np.allclose(B @ B.transpose(0, 2, 1), np.diag([0.01, 0.16, 0.04]))
+assert np.allclose(o, 0.25), "half the mass in 4/5 of the volume: 0.4 / 2 / 0.8"
+
+g = np.random.default_rng(36)
+mean, shape = g.normal(0, 1, (50, 3)), g.normal(0, 0.1, (50, 3, 3))
+opacity = g.random(50)
+m, B, o = split(mean, shape, opacity, 0.7)
+assert m.shape == (100, 3) and B.shape == (100, 3, 3) and o.shape == (100,)
+for i in range(50):
+    pair = [i, i + 50]
+    before = moments(mean[i : i + 1], shape[i : i + 1], opacity[i : i + 1])
+    for x, y in zip(before, moments(m[pair], B[pair], o[pair])):
+        assert np.allclose(x, y, rtol=1e-8, atol=1e-12)
+    c, A, p = merge(m[pair], B[pair], o[pair])
+    assert np.allclose(c, mean[i]) and np.isclose(p, opacity[i])
+    assert np.allclose(A @ A.T, shape[i] @ shape[i].T), "the merge undoes the split"
+
+# clouds of very different mass, which nobody has split
+c, A, p = merge(mean[:9], shape[:9], opacity[:9])
+want = moments(mean[:9], shape[:9], opacity[:9])
+assert np.allclose(c, want[1]) and np.allclose(A @ A.T, want[2])
+assert np.isclose(p * abs(np.linalg.det(A)), want[0])
+c, A, p = merge(np.zeros((3, 3)), np.tile(0.1 * np.eye(3), (3, 1, 1)), np.full(3, 0.8))
+assert p <= 1, "three dense clouds in one place"
+
+# in a picture, against the rule of Section 36.1
+def draw(mean, shape, opacity):
+    K = np.array([[300.0, 0, 80], [0, 300, 60], [0, 0, 1]])
+    ones = np.ones((len(mean), 1))
+    return splat(mean, shape, opacity, ones, np.eye(4), K, (120, 160))[0]
+
+mean, shape = np.array([[0.0, 0, 4]]), np.diag([0.3, 0.1, 0.05])[None]
+half = np.array([[0.15, 0, 0]])
+print("opacity   largest change of a pixel, rule of 36.1 and yours")
+for p in (0.1, 0.5, 0.8):
+    whole = draw(mean, shape, np.array([p]))
+    places = np.vstack([mean - half, mean + half])
+    rule = draw(places, np.vstack([shape, shape]) / 1.6, np.full(2, p))
+    mine = draw(*split(mean, shape, np.array([p])))
+    jump = [np.abs(x - whole).max() for x in (rule, mine)]
+    print(f"{p:7.1f} {jump[0]:12.3f} {jump[1]:10.3f}")
+    assert jump[1] < jump[0]
+```
+
+<details><summary>Hint</summary>The covariance of a mixture is the mean of the covariances plus the covariance of the means. Along the longest axis, of standard deviation $s$, that is $s^2=s'^2+(as)^2$. The singular value decomposition $\mathbf A=\mathbf U\operatorname{diag}(\mathbf s)\mathbf V^\top$ gives axes and lengths. For the way back you need any matrix $\mathbf A$ with $\mathbf A\mathbf A^\top=\mathbf\Sigma$, and `np.linalg.cholesky` finds one.</details>
+
+<details><summary>Solution</summary>
+
+```{.python .solution}
+import numpy as np
+
+def split(mean, shape, opacity, a=0.5):
+    U, s, _ = np.linalg.svd(shape)
+    step = a * s[:, :1] * U[:, :, 0]  # the singular values come largest first
+    s[:, 0] *= np.sqrt(1 - a * a)
+    half = U * s[:, None]  # columns: axes times lengths
+    o = opacity / (2 * np.sqrt(1 - a * a))
+    return np.vstack([mean - step, mean + step]), np.vstack([half, half]), np.tile(o, 2)
+
+def merge(mean, shape, opacity):
+    m = opacity * np.abs(np.linalg.det(shape))
+    c = m @ mean / m.sum()
+    away = mean - c
+    S = np.einsum("n,nij,nkj->ik", m, shape, shape) + (m[:, None] * away).T @ away
+    A = np.linalg.cholesky(S / m.sum())
+    return c, A, min(1.0, m.sum() / np.linalg.det(A))
+```
+
+The other two lengths stay as they are, which the rule with 1.6 does not do. In the test, after the rule with 1.6, the pair gives 77 % of the light of the one cloud at opacity 0.1 and 73 % at 0.5. With yours it is 96 and 94 %.
+
+Equal moments do not make equal pictures. `splat` drops fragments below 1/255, which costs two faint clouds more than one strong one. Where the halves overlap, the farther is seen through the nearer, and two clouds of opacity 0.4 then give 0.64 and not 0.8. That is why the advantage nearly vanishes at opacity 0.8. A large `a` does not help. At 0.9 the moments still agree, but the pair has two peaks and changes a pixel by 0.37 at opacity 0.5. A cloud with an opacity above 0.87 would even need halves with more than 1.
+
+`merge` has the same limits. It is safe for clouds that lie close together. Two walls of a corner merged into one cloud have the right covariance and fill the corner. We have not tested whether a fit ends with better pictures when it splits by moments.
+</details>

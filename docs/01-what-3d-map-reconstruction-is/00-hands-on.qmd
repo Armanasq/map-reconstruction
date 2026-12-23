@@ -8,9 +8,9 @@ subtitle: "Chapter 1 · What 3D map reconstruction is"
 exec(open("../_setup.py").read())
 ```
 
-This page builds a small map of Keble College from the raw recording and scores it against the survey, in seven steps and an exercise. You write the method yourself: the pose interpolation, the transform of each return into the world, the voxel map and the score. The course library only reads the files, and its own versions of your functions are used to check them. Every cell below was run on the course machine against the real data, and the output under each cell is what it printed. Run the same cells in order and your numbers should match to the digits shown.
+One hundred sweeps of Keble College, placed in the world and averaged in 5 cm cubes, already make a map that can be scored against the survey. The first seven steps below build it from the raw files, and the eighth is an exercise on the result. You write the pose interpolation, the transform of each return into the world, the voxel map and the score. The course library, `recon3d`, reads the files. Run the cells in order, and your numbers should match the printed ones to the digits shown.
 
-Before this page you need [Section 1.1](01-01-the-problem-stated-precisely.qmd) for the frames, [Section 1.6](01-06-where-errors-come-from.qmd) for what one pose per sweep costs, and the environment from [Setup](../setup/index.qmd). No code of another chapter is used. The data are three files of the dataset, 6.2 GB in all:
+[Section 1.1](01-01-the-problem-stated-precisely.qmd) explains the frames, and [Section 1.6](01-06-where-errors-come-from.qmd) what one pose per sweep costs. The data are three files of the dataset, 6.2 GB in all:
 
 ```bash
 hf download ori-drs/oxford_spires_dataset --repo-type dataset --local-dir data/spires \
@@ -18,8 +18,6 @@ hf download ori-drs/oxford_spires_dataset --repo-type dataset --local-dir data/s
     sequences/2024-03-12-keble-college-04/processed/trajectory/gt-tum.txt \
     ground_truth_map/keble-college/merged-cloud-1cm.pcd
 ```
-
-The seven steps:
 
 ```{mermaid}
 flowchart LR
@@ -31,7 +29,7 @@ flowchart LR
   F --> G["7. score against<br/>the survey"]
 ```
 
-Start Python in the repository root, in the environment from [Setup](../setup/index.qmd), with these three lines. Every cell below assumes them.
+Run from the repository root, in the [course environment](../setup/index.qmd):
 
 ```python
 import numpy as np
@@ -41,7 +39,7 @@ from pathlib import Path
 
 ## Step 1. Open the recording {#ch01-step-open}
 
-Plumbing first. The LiDAR sweeps sit in one zip file of 4.6 GB. `Sweeps` reads its index and decodes a sweep only when you ask for it, so opening it costs a fraction of a second.
+The LiDAR sweeps sit in one zip file of 4.6 GB. `Sweeps` reads its index and decodes a sweep only when you ask for it, so opening the file takes a fraction of a second.
 
 ```{python}
 from recon3d import spires as SP
@@ -52,11 +50,11 @@ print(f"{sweeps.t[-1] - sweeps.t[0]:.1f} s from first to last")
 print(f"median gap {np.median(np.diff(sweeps.t)) * 1000:.1f} ms")
 ```
 
-The median gap of 100 ms is the sensor's 10 Hz rotation. A gap much larger than that would mean dropped sweeps; Chapter 11 checks every one.
+The median gap of 100 ms is the sensor's 10 Hz rotation. A much larger gap would mean dropped sweeps, which Chapter 11 looks for.
 
 ## Step 2. Read one sweep {#ch01-step-sweep}
 
-A sweep is a structured NumPy array, one row per return. Look at its fields before using it:
+A sweep is a structured NumPy array, one row per return, with these fields:
 
 ```{python}
 a = sweeps[3000]
@@ -67,20 +65,31 @@ print(f"time inside the sweep: {span:.4f} s")
 print("rings:", np.unique(a["ring"]).size)
 ```
 
-Each return has its own timestamp, and they spread over 0.1 s: the sensor turned once while the person carrying it walked on. The fields named `_pad` are padding bytes in the file. Chapter 11 explains why a reader that ignores them reads garbage.
+Each return has its own timestamp. Together they span 0.1 s, one turn of the sensor, during which the person carrying it walked on. The fields named `_pad` are padding bytes in the file, and a reader that ignores them reads garbage (Chapter 11).
 
-Draw the sweep from above, coloured by height, and the distribution of ranges:
+Take the three coordinates out of the record, as ordinary 64-bit numbers:
+
+```{python}
+# recon3d/pcd.py
+import numpy as np
+
+def xyz(a):
+    """The coordinates of the returns, (n, 3), in metres and in the sensor's axes."""
+    return np.stack([a["x"], a["y"], a["z"]], 1).astype(np.float64)
+```
+
+The first line of this cell names a file. Cells marked like this hold code to keep: put it into that file, in a folder of your own. By Chapter 40 these files are a complete mapping system, and [Build it yourself](../toc/build.qmd) lists them in order.
+
+Seen from above, the beams that hit the ground draw rings around the sensor, and the walls stand out by their height:
 
 ```{python}
 #| label: fig-ch01-hands-sweep
-#| fig-cap: "One sweep of Keble College 04 seen from above (left, 1 in 3 points, colour = height in the sensor frame) and its ranges (right). Most returns lie within 15 m, because the quadrangles are small."
-from recon3d.pcd import xyz
-
-p = xyz(a)  # (N, 3) float64 in the sensor frame
+#| fig-cap: "One sweep of Keble College 04 from above, every third return, coloured by height in the sensor frame, and the number of returns at each range. 85 % of the returns lie within 15 m."
+p = xyz(a)
 r = np.linalg.norm(p, axis=1)
 fig, ax = plt.subplots(1, 2, figsize=(9, 3.8), gridspec_kw=dict(width_ratios=[1.2, 1]))
 q = p[::3]  # every third point is enough
-s = ax[0].scatter(q[:, 0], q[:, 1], c=q[:, 2], s=0.3, vmin=-2, vmax=8)
+s = ax[0].scatter(q[:, 0], q[:, 1], c=q[:, 2], s=0.3, vmin=-2, vmax=8, cmap="cool")
 ax[0].set(
     aspect="equal", xlim=(-40, 40), ylim=(-40, 40), xlabel="x (m)", ylabel="y (m)"
 )
@@ -97,7 +106,7 @@ print(
 
 ## Step 3. Load the reference trajectory {#ch01-step-trajectory}
 
-Plumbing first: the dataset gives the sensor's pose as a TUM file [@sturm2012benchmark], one line per pose with time, position, and a unit quaternion in x, y, z, w order [@tao2025oxford, under "Ground truth – localisation"]. `SP.tum` reads it into times and 4 × 4 pose matrices. Nothing in this cell is the method.
+The dataset gives the sensor's pose as a TUM file [@sturm2012benchmark], one line per pose with time, position, and a unit quaternion in x, y, z, w order [@tao2025oxford, under "Ground truth – localisation"]. `SP.tum` reads it into times and 4 × 4 pose matrices.
 
 ```{python}
 ts, T = SP.tum(SP.seq_dir("kb04") / "processed/trajectory/gt-tum.txt")
@@ -112,16 +121,24 @@ print(
 print("pose of the first sample:\n", T[0])
 ```
 
-The trajectory has a pose every few tens of milliseconds, but every return has its own timestamp. A pose between two samples $T_i$ at $t_i$ and $T_j$ at $t_j$ is found with the fraction $w = (t - t_i)/(t_j - t_i)$. The position is interpolated in a straight line. The rotation turns from $R_i$ towards $R_j$ about one fixed axis, a fraction $w$ of the way:
+The poses are 50 ms apart in the median. A few pairs are almost simultaneous, the closest 0.018 ms apart, which does no harm to an interpolation. Every return has its own timestamp, so most returns fall between two poses, $T_i$ at $t_i$ and $T_j$ at $t_j$. The pose at time $t$ is found with the fraction $w = (t - t_i)/(t_j - t_i)$. The position is interpolated in a straight line. The rotation turns from $R_i$ towards $R_j$ about one fixed axis, a fraction $w$ of the way:
 
-$$R(t) = R_i \exp\!\big(w \log(R_i^\top R_j)\big), \qquad \mathbf p(t) = (1-w)\,\mathbf p_i + w\,\mathbf p_j .$$
+$$
+\begin{gathered}
+R(t) = R_i \exp\!\big(w \log(R_i^\top R_j)\big),\\[.5em]
+\mathbf p(t) = (1-w)\,\mathbf p_i + w\,\mathbf p_j .
+\end{gathered}
+$$
 
-This is spherical linear interpolation (slerp) [@shoemake1985animating] in matrix form [@sola2017quaternion, sec. 2.7]. Write it:
+This is spherical linear interpolation (slerp) [@shoemake1985animating] in matrix form [@sola2017quaternion, sec. 2.7]. In code:
 
 ```{python}
+# recon3d/spires.py
+import numpy as np
 from scipy.spatial.transform import Rotation
 
-def pose_at(ts, T, tq, max_gap=0.15):
+def interp(ts, T, tq, max_gap=0.15):
+    """The poses (n, 4, 4) at the times tq; NaN where there is none."""
     tq = np.atleast_1d(np.asarray(tq, float))
     j = np.clip(np.searchsorted(ts, tq), 1, len(ts) - 1)
     i = j - 1  # <1>
@@ -138,25 +155,22 @@ def pose_at(ts, T, tq, max_gap=0.15):
 ```
 1. `searchsorted` gives the first pose at or after each query time; `i` is the one before it. The clip keeps both indices inside the array at the two ends
 2. `as_rotvec` is the $\log$ of the relative rotation (axis times angle); scaling it by $w$ and turning it back is the $\exp$
-3. Outside the trajectory, or across a gap of more than 0.15 s, there is nothing to interpolate between. The pose becomes NaN so that a missing pose shows up as NaN instead of a wrong number
+3. Outside the trajectory, or across a gap of more than 0.15 s, there is nothing to interpolate between. The pose becomes NaN so that a missing pose cannot pass for a real one
 
-Check it against the course library's `SP.interp` at the timestamp of every return of sweep 3000:
+At the trajectory's own times it must return the trajectory's poses. Then ask for a pose at the timestamp of every return of sweep 3000:
 
 ```{python}
-tq = a["timestamp"].astype(np.float64)
-mine, lab = pose_at(ts, T, tq), SP.interp(ts, T, tq)
-print(
-    f"{len(tq):,} times; NaN poses: yours {np.isnan(mine[:, 0, 0]).sum()}, lab"
-    f" {np.isnan(lab[:, 0, 0]).sum()}"
-)
-print(f"largest difference in any matrix entry: {np.nanmax(np.abs(mine - lab)):.1e}")
+at_poses = interp(ts, T, ts)
+print("returns the trajectory's own poses:", np.allclose(at_poses, T, atol=1e-9))
+Tq = interp(ts, T, a["timestamp"])
+print(f"{len(Tq):,} times, {np.isnan(Tq[:, 0, 0]).sum()} without a pose")
 ```
 
 ```{python}
 #| label: fig-ch01-hands-path
 #| fig-cap: "The walked path from the reference trajectory, with the position at sweep 3000 marked."
 # the pose at the middle of sweep 3000
-G = pose_at(ts, T, [np.median(a["timestamp"])])[0]
+G = interp(ts, T, [np.median(a["timestamp"])])[0]
 plt.figure(figsize=(6, 4.5))
 plt.plot(T[:, 0, 3], T[:, 1, 3], lw=1)
 plt.plot(G[0, 3], G[1, 3], "o", ms=7, label="sweep 3000")
@@ -171,37 +185,49 @@ A return's world position is the pose at its own timestamp applied to its sensor
 
 $$\mathbf x_k^{\text{world}} = T(t_k)\, T_{BL}\, \mathbf p_k .$$
 
-Returns closer than 1 m (the sensor's own carrier) and farther than 60 m are dropped. Write it, with a switch that uses the pose at the middle of the sweep for every return instead:
+Returns closer than 1 m or farther than 60 m are dropped. In this sweep that removes 1,122 returns, all of them within 32 cm of the sensor and so probably from the rig and the person who carries it. They are the bar at zero in the histogram of Step 2. The switch `single_pose` uses the pose at the middle of the sweep for every return instead:
 
 ```{python}
-# LiDAR frame to base frame, from the calibration
-T_BL = SP.T_BASE_LIDAR
+# recon3d/spires.py
+from recon3d.pcd import xyz
 
-def to_world(a, ts, T, single_pose=False):
+# LiDAR frame to base frame, from the calibration: half a turn about z, 12.4 cm up
+T_BASE_LIDAR = np.array(
+    [[-1, 0, 0, 0], [0, -1, 0, 0], [0, 0, 1, 0.124], [0, 0, 0, 1.0]]
+)
+
+def deskew(a, ts, T, T_bl=T_BASE_LIDAR, rmin=1.0, rmax=60.0, single_pose=False):
+    """The returns of a sweep in the world, each with the pose at its own time."""
     p = xyz(a)
     t = a["timestamp"].astype(np.float64)
     r = np.linalg.norm(p, axis=1)
-    keep = np.isfinite(r) & (r >= 1.0) & (r <= 60.0)
+    keep = np.isfinite(r) & (r >= rmin) & (r <= rmax)
     tq = np.full(keep.sum(), np.median(t[keep])) if single_pose else t[keep]
-    G = pose_at(ts, T, tq) @ T_BL  # <1>
+    G = interp(ts, T, tq) @ T_bl  # <1>
     w = np.einsum("nij,nj->ni", G[:, :3, :3], p[keep]) + G[:, :3, 3]  # <2>
     ok = np.isfinite(w[:, 0])  # <3>
-    return w[ok], r[keep][ok]
+    kept = np.nonzero(keep)[0][ok]  # <4>
+    return dict(
+        p=w[ok],
+        o=G[ok, :3, 3],
+        r=r[kept],
+        ring=a["ring"][kept].astype(np.int16),
+        t=t[kept],
+        keep=kept,
+    )
 ```
 1. One 4 × 4 matrix per return. With `single_pose=True` they are all the same matrix: the control without de-skew
 2. `einsum` applies each return's own rotation to its own point, $R_k \mathbf p_k + \mathbf t_k$ for every row $k$ at once
 3. Returns whose pose is NaN (a gap in the trajectory) are dropped here
+4. The rows of the sweep that were kept. Later chapters also need where the sensor stood when a return was taken (`o`), its range, its ring and its time, so these go out with the points
 
-Check it against the lab's `SP.deskew` on the same sweep, then measure how far the two choices of pose move the returns:
+How far apart do the two choices of pose put each return?
 
 ```{python}
-w, rw = to_world(a, ts, T)  # a pose per return
-w1, _ = to_world(a, ts, T, single_pose=True)  # one pose for the sweep
-lab = SP.deskew(a, ts, T)["p"]
-print(
-    f"your to_world and the lab's deskew: {len(w):,} and {len(lab):,} points, "
-    f"largest difference {np.abs(w - lab).max():.1e} m"
-)
+d = deskew(a, ts, T)  # a pose per return
+w, rw = d["p"], d["r"]
+w1 = deskew(a, ts, T, single_pose=True)["p"]  # one pose for the sweep
+print(f"{len(w):,} of {len(a):,} returns placed in the world")
 shift = np.linalg.norm(w - w1, axis=1)
 print(
     f"shift between the two: median {np.median(shift) * 100:.1f} cm, "
@@ -209,7 +235,7 @@ print(
 )
 
 t0, t1 = a["timestamp"].min(), a["timestamp"].max()
-G0, G1 = pose_at(ts, T, [t0, t1])
+G0, G1 = interp(ts, T, [t0, t1])
 dR = Rotation.from_matrix(G0[:3, :3].T @ G1[:3, :3])
 turn = np.degrees(np.linalg.norm(dR.as_rotvec()))
 moved = np.linalg.norm(G1[:3, 3] - G0[:3, 3])
@@ -219,25 +245,25 @@ print(
 print(f"the most-moved return is {rw[shift.argmax()]:.1f} m from the sensor")
 ```
 
-Two motions bend the sweep. The walk moves the sensor about 12 cm per turn, so a return taken at the start or the end of the turn moves by up to half of that. The sensor also rotates, and a rotation moves a return in proportion to its range: a few degrees over half a turn move a return 50 m away by metres. Chapter 14 measures what both cost the map.
+Two motions make the difference. The walk moved the sensor by 12.2 cm during the sweep, so a return taken at the start or the end of the turn shifts by up to half of that. The sensor also rotated, and a rotation moves a return in proportion to its range. Half of 4.53° is 0.040 rad, which is up to 2.3 m at 57.5 m, so the rotation explains why the most-moved return is a far one. Chapter 14 measures what both cost the map.
 
 ## Step 5. Accumulate sweeps {#ch01-step-accumulate}
 
-Repeat step 4 for 100 sweeps, every third one from sweep 3000, which covers 30 s of walking. Drop the second copy of each identical dual return first (Chapter 6 explains them):
+The map uses 100 sweeps, every third one from sweep 3000, which covers 30 s of walking. Some beams are recorded as two identical returns (Chapter 6), so the second copy is dropped first:
 
 ```{python}
 pts = []
 for i in range(3000, 3300, 3):
     s = sweeps[i]
     s = s[~SP.dual_duplicate_mask(s)]
-    pts.append(to_world(s, ts, T)[0])  # your function from Step 4
+    pts.append(deskew(s, ts, T)["p"])  # your function from Step 4
 P = np.vstack(pts)
 print(f"{len(P):,} world points from {len(pts)} sweeps")
 ```
 
 ## Step 6. Voxelise {#ch01-step-voxel}
 
-2.7 million points from 100 sweeps hold many near-copies of the same surface. Replace all points that fall in one 5 cm cube by their mean:
+Neighbouring sweeps hit the same walls again and again. All points that fall in one 5 cm cube are replaced by their mean, and `count` keeps how many there were:
 
 ```{python}
 def voxel_means(P, size):
@@ -256,7 +282,7 @@ print(
 
 ## Step 7. Score against the survey {#ch01-step-score}
 
-The survey is the reference, used here only to evaluate. Read it as a memory map, keep the part near the map, and find for each voxel the distance to the nearest survey point:
+The survey is used only to evaluate. It is read as a memory map and cut to the part near our map, and each voxel gets the distance to its nearest survey point:
 
 ```{python}
 from recon3d.pcd import read_pcd
@@ -277,7 +303,7 @@ print(
 
 ```{python}
 #| label: fig-ch01-hands-score
-#| fig-cap: "Distance from each 5 cm voxel of the 100-sweep map to the nearest survey point. The dotted line is the 5 cm threshold of the course's precision."
+#| fig-cap: "Distance from each 5 cm voxel of the 100-sweep map to the nearest survey point, with a logarithmic count. The dotted line is the 5 cm threshold of the course's precision, and 79 % of the voxels lie to its left. The last bar collects all voxels 50 cm or more from the survey."
 plt.hist(np.minimum(dist, 0.5) * 100, bins=100, range=(0, 50))
 plt.axvline(5, ls=":", color="k")
 plt.yscale("log")
@@ -286,9 +312,16 @@ plt.ylabel("voxels")
 plt.show()
 ```
 
+The course's own copy of Step 4 is `SP.deskew`, which later chapters call:
+
+```{python}
+same = np.allclose(SP.deskew(a, ts, T)["p"], w, atol=1e-9)
+print("recon3d gives the same points for sweep 3000:", same)
+```
+
 ## Step 8. Your turn: which voxels miss the survey {#ch01-step-yourturn}
 
-Precision weighted by returns is higher than precision per voxel, so the voxels that miss the survey must hold few returns. Split the voxels into those holding a single return and those holding two or more, and compute the precision at 5 cm of each group. Predict first: which group has the lower precision, and by how much? Write down as well where you think the single-return voxels lie, near the sensor or far from it.
+Precision is 0.885 when weighted by returns and 0.790 per voxel, so the voxels that miss the survey must hold few returns. Split the voxels into those with a single return and those with two or more, and compute the precision at 5 cm of each group. Before you run it, predict how much lower the first group scores, and whether its voxels lie near the sensor or far from it.
 
 ```python
 single = ...  # gap 1: a boolean per voxel
@@ -297,7 +330,7 @@ for name, m in (("one return", single), ("two or more", ~single)):
 ```
 
 ::: {.callout-note collapse="true"}
-## Solution and its output
+## Solution
 
 ```{python}
 single = count == 1
@@ -313,8 +346,10 @@ print(
 )
 ```
 
-The single-return voxels are the worse group: 70.1 % of them lie within 5 cm of the survey, against 92.9 % of the voxels holding two or more returns. They are also the majority, 738,160 of the voxels, so they pull the per-voxel precision down while adding little weight to the per-return one. They lie farther out: their median distance from where the sensor stood at sweep 3000 is 20.0 m, against 13.8 m. A far return lands where the beams are sparse and is rarely joined by a second return in the same 5 cm cube. Whether these far voxels miss the survey because of range, pose error or things the survey did not see is not tested on this page; Section 1.6 lists the candidates.
+Of the single-return voxels, 70 % lie within 5 cm of the survey, against 93 % of the others. They are 61 % of all voxels but hold only 27 % of the returns, so they lower the precision per voxel much more than the precision per return. They also lie farther out, because the beams are sparse there and rarely put a second return in the same 5 cm cube. Range noise, pose error and things the survey did not see could all make these far voxels miss, and this page does not tell them apart.
 
 :::
 
-The whole-walk run of the lab (`labs/ch01/build_data.py`, see [Run it yourself](run-it-yourself.qmd)) does steps 4 to 7 for all 6,825 sweeps with a reference pose. It finds 84 % of returns but only 55 % of voxels within 5 cm of the survey, for the same reason as here.
+## The whole walk {#ch01-whole-walk}
+
+The [lab](run-it-yourself.qmd) does steps 4 to 7 for all 6,825 sweeps with a reference pose. Its precision per voxel is 55 %, against 79 % for the 100 sweeps here ([Results](state-of-this-chapter.qmd)).

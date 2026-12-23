@@ -3,12 +3,73 @@ title: "4.2 Quaternion conventions"
 subtitle: "Chapter 4 · Rotations, rigid motion and coordinate frames"
 ---
 
-Two independent choices hide behind the word "quaternion", and texts and files rarely state either [@sola2017quaternion, sec. 3.1].
+```{python}
+#| include: false
+exec(open("../_setup.py").read())
+```
 
-The first is the order of storage. TUM trajectories [@sturm2012benchmark], ROS messages [@ros1-quaternion] and SciPy [@scipy-docs, `Rotation`] put the scalar last, $(x, y, z, w)$. Eigen's constructor [@eigen-docs] and texts that follow Hamilton's order put it first, $(w, x, y, z)$. The numbers do not tell you which, except when one of them is obviously the scalar. Read $(0, 0, 1, 0)$ scalar-first and it becomes $w = 0$, $y = 1$: a half turn about $y$, which turns the sensor upside down. The lab measures what that does to the map (variant V2).
+The calibration file says $(0, 0, 1, 0)$. With the scalar last this is a half turn about $z$, and the LiDAR faces backwards. With the scalar first the same four numbers are $w = 0$, $x = 0$, $y = 1$, $z = 0$, a half turn about $y$, and the LiDAR hangs upside down:
 
-The second is the multiplication rule. Hamilton's convention has $ij = k$. The JPL convention, used mostly in aerospace and in some visual–inertial work, has $ij = -k$ and also stores the scalar last [@sola2017quaternion, table 2]. For the same four numbers the JPL rotation matrix is the transpose of the Hamilton one. Code that takes a JPL quaternion of the same direction, body to world, as Hamilton therefore applies every rotation backwards (variant V5). JPL texts by default write the opposite direction, world to body, and then the four numbers are equal to Hamilton's body-to-world ones [@sola2017quaternion, eq. 156]. The direction has to be checked together with the multiplication rule.
+```{python}
+import numpy as np
+from recon3d.se3 import quat_to_rot  # <1>
 
-One combination is harmless, and it is the one this rig has. A half turn is its own inverse, so reading the calibration quaternion in the wrong multiplication convention changes nothing. The trajectory's quaternions describe general rotations and have no such luck.
+p = np.array([3, 4, 1])
+for order in ("xyzw", "wxyz"):
+    R = quat_to_rot([0, 0, 1, 0], order)
+    print(
+        f"{order}: diagonal {np.diag(R)}, (3, 4, 1) goes to {R @ p},"
+        f" R^T R = I: {np.allclose(R.T @ R, np.eye(3))}, det R = {np.linalg.det(R):.0f}"
+    )
+```
+1. `recon3d/se3.py` is the file you write in this chapter. If you type along, your own version is imported here
 
-The course stores Hamilton quaternions scalar-last everywhere, and `quat_to_rot` takes an explicit `order` argument. It does not guess.
+Both matrices are rotations, so no check of the matrix can tell which was meant. The two answers are $2\sqrt{4^2 + 1^2} = 8.2$ m apart.
+
+## Order {#ch04-order}
+
+Trajectory files in the TUM format, a text file with one pose per line [@sturm2012benchmark], messages of the robot middleware ROS [@ros1-quaternion] and SciPy [@scipy-docs, `Rotation`] store the scalar last, $(x, y, z, w)$. The constructor of the C++ library Eigen [@eigen-docs] and texts that follow Hamilton's order put it first, $(w, x, y, z)$. Files rarely say which they use.
+
+## Multiplication {#ch04-jpl}
+
+Hamilton's rule has $ij = k$. The JPL convention, used mostly in aerospace and in some visual–inertial work, has $ij = -k$ and also stores the scalar last [@sola2017quaternion, table 2]. The same four numbers then give the transposed matrix. The quarter turn to the left, $(0, 0, 0.7071, 0.7071)$, becomes a quarter turn to the right.
+
+By default a JPL text also describes the opposite direction, world to body where Hamilton's describes body to world, and the two changes cancel: the four numbers are the same [@sola2017quaternion, eq. 156]. The direction has to be checked together with the multiplication rule.
+
+For this rig's mounting the rule makes no difference, because a half turn is its own inverse. For the poses of the walk it does.
+
+## Finding out from the data {#ch04-which}
+
+What a file means can be tested if something is known about the motion. The rig is carried upright, so the body's $z$ axis should point up in the world. And a person mostly walks forwards, so the body's $x$ axis should point along the velocity. Try three readings of the trajectory file:
+
+```{python}
+from recon3d import spires as SP
+
+raw = np.loadtxt(SP.seq_dir("kb04") / "processed/trajectory/gt-tum.txt")
+t, pos, q = raw[:, 0], raw[:, 1:4], raw[:, 4:]  # time, position, four numbers
+i = np.arange(0, len(t) - 40, 40)
+step = pos[i + 40] - pos[i]
+walking = np.linalg.norm(step[:, :2], axis=1) > 0.7 * (t[i + 40] - t[i])  # <1>
+i, step = i[walking], step[walking]
+
+readings = {
+    "scalar last": quat_to_rot(q),
+    "scalar first": quat_to_rot(q, "wxyz"),
+    "scalar last, JPL": quat_to_rot(q).transpose(0, 2, 1),
+}
+print("                   tilt of z   x against the walking direction (median, deg)")
+for name, R in readings.items():
+    tilt = np.degrees(np.arccos(np.clip(R[:, 2, 2], -1, 1)))
+    x = R[i + 20][:, :2, 0]
+    turn = np.arctan2(
+        x[:, 0] * step[:, 1] - x[:, 1] * step[:, 0], (x * step[:, :2]).sum(1)
+    )
+    print(
+        f"{name:18s} {np.median(tilt):8.1f} {np.degrees(np.median(np.abs(turn))):12.1f}"
+    )
+```
+1. Stretches of 40 poses, about 1.6 s, on which the rig moves faster than 0.7 m/s
+
+The scalar-first reading lays the rig on its side. The transposed one keeps it upright, because $R$ and $R^\top$ share their diagonal and with it the tilt, and only the walking direction shows the mistake.
+
+The course stores Hamilton quaternions scalar-last everywhere. `quat_to_rot` takes the order as an argument, and whoever reads a new file has to decide it.

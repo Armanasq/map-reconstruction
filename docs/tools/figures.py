@@ -49,8 +49,17 @@ def _recolour(fig):
             return
         put = getattr(o, "set_" + name); put(night(old)); undo.append((put, old))
 
+    room = set()                                                # the walls and grid of a 3-D plot are drawn from settings of their own
+    for ax in (a for a in fig.axes if a.name == "3d"):
+        for axis in (ax.xaxis, ax.yaxis, ax.zaxis):
+            room |= {id(axis.pane), id(axis.gridlines)}; grid, old, face, edge = axis._axinfo["grid"], axis._axinfo["grid"]["color"], axis.pane.get_facecolor(), axis.pane.get_edgecolor()
+            undo += [(lambda c, g=grid: g.update(color=c), old), (axis.pane.set_facecolor, face), (axis.pane.set_edgecolor, edge)]
+            grid["color"] = "#3a3f46"; axis.pane.set_facecolor("#1d2024"); axis.pane.set_edgecolor("#3a3f46")
+            for bar in np.ravel(getattr(axis, "lines", None) or axis.line):
+                room.add(id(bar)); undo.append((bar.set_color, bar.get_color())); bar.set_color(night(bar.get_color()))
+
     drawn = {id(q) for ax in fig.axes if ax.images for o in [*ax.lines, *ax.collections, *ax.patches, *ax.texts] for q in o.findobj()}
-    found = [o for o in fig.findobj() if id(o) not in drawn]    # what lies on a picture was chosen for the picture
+    found = [o for o in fig.findobj() if id(o) not in drawn | room]    # what lies on a picture was chosen for the picture
     for o in found + [o.arrow_patch for o in found if getattr(o, "arrow_patch", None)]:
         if isinstance(o, text.Text):
             swap(o, "color")
@@ -60,16 +69,17 @@ def _recolour(fig):
                 if not (isinstance(c, str) and c in ("none", "auto")):
                     put = getattr(o, "set_" + n); put(night(c)); undo.append((put, c))
         elif isinstance(o, patches.Patch):
-            face, edge = o.get_facecolor(), o.get_edgecolor()
-            o.set_facecolor(night(face)); o.set_edgecolor(night(edge))
-            undo += [(o.set_facecolor, face), (o.set_edgecolor, edge)]
+            face, edge = o.get_facecolor(), o.get_edgecolor(); old = o._original_facecolor, o._original_edgecolor   # as given: a colour read back has lost "no edge"
+            o.set_facecolor(night(face)); o.set_edgecolor(night(edge) if edge[3] else "none")
+            undo += [(o.set_facecolor, old[0]), (o.set_edgecolor, old[1])]
         elif isinstance(o, collections.Collection):
-            for n in ("facecolor", "edgecolor"):
-                old = getattr(o, "get_" + n)()
-                if n == "facecolor" and o.get_array() is not None:
-                    continue                                    # coloured by a value through a colour map: data
-                if len(old) and len(np.unique(np.asarray(old), axis=0)) <= 12:      # more: the points' own colours
-                    put = getattr(o, "set_" + n); put([night(c) for c in old]); undo.append((put, old))
+            given = o._original_facecolor, o._original_edgecolor; face, edge = o.get_facecolor(), o.get_edgecolor()      # read both first: an edge that follows its face
+            follows = isinstance(given[1], str) and given[1] == "face"
+            for put, was, c in ((o.set_facecolor, given[0], face), (o.set_edgecolor, given[1], edge)):
+                if put == o.set_facecolor and o.get_array() is not None or put == o.set_edgecolor and follows:
+                    continue                                    # coloured by a value through a colour map: data; or by its face, whatever that is
+                if len(c) and len(np.unique(np.asarray(c), axis=0)) <= 12:      # more: the points' own colours
+                    put([night(k) for k in c]); undo.append((put, was))         # put back as given: "face" read back is a colour
     return undo
 
 
@@ -110,9 +120,9 @@ def _regrid(fig, grid, cells, cols, width):
     for spec, axes in cells:
         ax = axes[0]; b = ax.get_position(original=True); W, h = fig.get_size_inches()
         fixed = ax.get_aspect() != "auto" and ax.name != "3d"
-        r = ax.get_box_aspect() or (abs(ax.get_ylim()[1] - ax.get_ylim()[0]) * ax.get_aspect() /
+        r = ax.name != "3d" and ax.get_box_aspect() or (abs(ax.get_ylim()[1] - ax.get_ylim()[0]) * ax.get_aspect() /
                                     max(abs(ax.get_xlim()[1] - ax.get_xlim()[0]), 1e-12) if fixed else b.height * h / (b.width * W))
-        H.append(w * getattr(ax, "_phone_ratio", 0) if width < 600 / PX and hasattr(ax, "_phone_ratio") else w * (min(max(r, .3), 1.5) if fixed else min(max(r, .7), .85)))
+        H.append(w * getattr(ax, "_phone_ratio", 0) if width < 600 / PX and hasattr(ax, "_phone_ratio") else w * ((.75 if ax._colorbars and width < 600 / PX else 1) * min(max(r, .3), 1.5) if fixed else min(max(r, .7), .85)))
     heights = [max(H[i * cols:(i + 1) * cols]) for i in range(rows)]
     new = GridSpec(rows, cols, figure=fig, height_ratios=heights)
     names = {}
@@ -154,6 +164,7 @@ def _layout(fig, width, smallest):
     from matplotlib import text
     from matplotlib.layout_engine import ConstrainedLayoutEngine
     from matplotlib.transforms import ScaledTranslation
+    fig.set_layout_engine("none")                                # an engine of the figure's own would run again when it is saved and cut names off
     w0, h0 = fig.get_size_inches(); w = width / PX; phone = width < 600; found = _panels(fig)
     new, high = min(w0, w), h0 * min(1, w / w0)
     if phone:
@@ -163,7 +174,9 @@ def _layout(fig, width, smallest):
     if found and len({s.colspan.start for s, _ in found[1]}) > 1:
         cols = len({s.colspan.start for s, _ in found[1]}); n = len(found[1])
         images = all(a[0].get_aspect() != "auto" for _, a in found[1])
-        want = (2 if images and n > 4 else 1) if phone else (cols if cols <= 3 or images else 2)
+        span = lambda lim: abs(lim[1] - lim[0])
+        tall = images and all(span(a[0].get_ylim()) * float(a[0].get_aspect()) > 1.4 * span(a[0].get_xlim()) for _, a in found[1])
+        want = (2 if images and (n > 4 or n > 1 and tall) else 1) if phone else (cols if cols <= 3 or images else 2)
         if want < cols:
             high = _regrid(fig, *found, want, new)
         elif w0 > w:
@@ -201,7 +214,18 @@ def _layout(fig, width, smallest):
             if any(p.x1 + 3 > q.x0 > p.x0 for p, q in zip(b, b[1:])):
                 for t in ticks[-2::-2]:
                     t.set_visible(False)
-    engine.execute(fig)
+    engine.execute(fig); _fit_bars(fig)
+
+
+def _fit_bars(fig):
+    """A colour bar as long as its panel: a panel with a scale of its own (a map, a picture) is often smaller than its cell, and the bar filled the cell."""
+    for bar in fig.axes:
+        info = getattr(bar, "_colorbar_info", None) or {}; of = info.get("parents") or []
+        if hasattr(bar, "_colorbar") and len(of) == 1 and of[0].get_aspect() != "auto" and of[0].name != "3d" and of[0].get_box_aspect() is None:
+            of[0].apply_aspect(); p = of[0].get_position(); bar.apply_aspect(); now = bar.get_position()
+            upright = bar._colorbar.orientation == "vertical"; long, room = (now.height, p.height) if upright else (now.width, p.width)
+            if long > 1.02 * room:
+                bar.set_box_aspect(None); bar.set_aspect("auto"); bar.set_position([now.x0, p.y0, now.width, p.height] if upright else [p.x0, now.y0, p.width, now.height])
 
 
 def on_phone(ax, ratio=None, key_below=False):
@@ -346,6 +370,35 @@ def install(page):
     ip.display_formatter.formatters["text/html"].for_type(Figure, emit)
 
 
+def unchanged():
+    """The light pictures, wide and phone, of a figure that was also drawn dark equal those of a twin that never was, and a second
+    light picture equals the first: every kind of artist whose colour the dark theme changes."""
+    import io
+    import matplotlib.pyplot as plt
+    import numpy as np
+    from PIL import Image
+
+    def draw():
+        fig, ax = plt.subplots(2, 3, figsize=(8, 5)); x = np.arange(6.); a = ax.ravel()
+        a[0].scatter(x, x, s=80, c="k"); a[0].scatter(x, x[::-1], s=80, c="#257de0", edgecolors="k"); a[0].scatter(x, x * 0, s=80, c=x)
+        a[1].scatter(x, x, s=90, facecolors="none", edgecolors="#f47230"); a[1].plot(x, x, "o-", mfc="w", color="#00b894"); a[1].annotate("arrow", (1, 1), (3, 0), arrowprops=dict(arrowstyle="->"))
+        a[2].hist(x, bins=3, alpha=.5); a[2].bar(x, x, width=.3, edgecolor="k"); a[2].fill_between(x, x, 1, alpha=.3, color="#6a4ce2")
+        a[3].scatter(x, x, marker="x", c="k", label="a point"); a[3].legend(); a[3].text(1, 4, "boxed", bbox=dict(facecolor="w", edgecolor="k"))
+        a[4].quiver(x, x, 1, 1, color="#4a4741"); a[4].errorbar(x, x, .5, fmt="o"); a[5].contourf(np.outer(x, x), cmap="viridis"); a[5].contour(np.outer(x, x), colors="k")
+        return fig
+
+    def light(fig):
+        f = io.BytesIO(); fig.savefig(f, format="png", dpi=96); return np.asarray(Image.open(f))
+    keep = _recolour; fig, twin = draw(), draw()
+    try:
+        both = {k: d for k, d, w, h in variants(fig)}; globals()["_recolour"] = lambda f: []; never = {k: d for k, d, w, h in variants(twin)}
+    finally:
+        globals()["_recolour"] = keep
+    a = light(fig); [put(old) for put, old in reversed(_recolour(fig))]; same = np.array_equal(a, light(fig))
+    plt.close(fig); plt.close(twin)
+    return same and both[""] == never[""] and both["-narrow"] == never["-narrow"] and both["-dark"] != both[""]
+
+
 def smoke():
     """Known answers: pixel widths, smallest letters, order of stacked panels, ink of both themes, colours put back."""
     import io, matplotlib; matplotlib.use("Agg")
@@ -368,6 +421,12 @@ def smoke():
     ok.append(("colours put back after the dark drawing", ax[0].lines[0].get_color() == line and ax[0].lines[1].get_color() == "k"))
     im = Image.open(io.BytesIO(got["-dark"][0])).convert("RGBA"); px = im.getcolors(1 << 24)
     ok.append(("ground transparent, letters light in the dark drawing", im.getpixel((2, 2))[3] == 0 and max(px, key=lambda q: q[0] * (q[1][3] > 250 and q[1][:3] == (228, 226, 221)))[1][:3] == (228, 226, 221)))
+    fig, ax = plt.subplots(1, 2, figsize=(9, 3.8), gridspec_kw=dict(width_ratios=[1.2, 1])); s = ax[0].scatter([0, 1], [0, 1], c=[0, 1]); ax[0].set(aspect="equal", xlim=(-1, 1), ylim=(-1, 1))
+    bar = fig.colorbar(s, ax=ax[0], label="z (m)").ax; ax[1].plot([0, 1]); long = []
+    for k, d, w, h in variants(fig):
+        fig.canvas.draw(); long.append(bar.get_position().height / ax[0].get_position().height)
+    ok.append(("a colour bar as long as its map, wide and phone", max(abs(q - 1) for q in long) < .03))
+    ok.append(("the light drawing is the same before and after the dark ones, pixel for pixel", unchanged()))
     for name, good in ok:
         print("PASS" if good else "FAIL", name)
     return all(g for _, g in ok)

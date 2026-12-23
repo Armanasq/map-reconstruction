@@ -3,7 +3,7 @@ title: "26.3 One measurement at a time"
 subtitle: "Chapter 26 · State estimation"
 ---
 
-A moving robot cannot wait for the end of the walk. It needs its position now, and it cannot afford to solve for the whole past each time a reading arrives. @kalman1960new showed that for linear models it does not have to. With Gaussian noise, all that the past says about the present fits into one Gaussian, a mean $\mathbf m$ and a covariance $P$ [@barfoot2024state, sec. 3.3]. Two operations keep it up to date.
+A robot needs its position while it moves, and solving for the whole past at every reading takes longer and longer. For linear models this is not necessary [@kalman1960new]. With Gaussian noise, all that the past says about the present fits into one Gaussian, a mean $\mathbf m$ and a covariance $P$ [@barfoot2024state, sec. 3.3]. It is updated by two operations, one when the robot moves and one when a measurement arrives.
 
 ## Moving {#ch26-predict}
 
@@ -15,21 +15,37 @@ $$ {#eq-ch26-predict}
 
 ## Looking {#ch26-update}
 
-A measurement $z = H\mathbf x + \text{noise}$ with covariance $R$ arrives. Correct the mean by some share $K$ of the surprise, $\mathbf m \leftarrow \mathbf m + K(z - H\mathbf m)$. Which $K$ is best? Take one number first, with $H = 1$. The error after the correction is $(1-K)$ times the old error plus $K$ times the measurement's, and the two are independent, so its variance is
+When a measurement $z = H\mathbf x + \text{noise}$ with covariance $R$ arrives, the mean is corrected by a share $K$ of the difference between reading and expectation, $\mathbf m \leftarrow \mathbf m + K(z - H\mathbf m)$. The best $K$ makes the new variance smallest. For a single number with $H = 1$, the error after the correction is $(1-K)$ times the old error plus $K$ times the measurement's, and the two are independent, so its variance is
 
 $$
 P' = (1-K)^2 P + K^2 R .
 $$
 
-Differentiate and set to zero: $-2(1-K)P + 2KR = 0$, so $K = P/(P+R)$. Put it back in and the variance is $P' = (1-K)P$, smaller than both $P$ and $R$. The same steps with matrices give [@barfoot2024state, sec. 3.3.4]
+Setting the derivative to zero, $-2(1-K)P + 2KR = 0$, gives $K = P/(P+R)$ and the variance $P' = (1-K)P$, smaller than both $P$ and $R$.
+
+With matrices the error after the correction is $(I - KH)$ times the old error plus $K$ times the measurement's, so
 
 $$
-K = P H^\top (H P H^\top + R)^{-1}, \qquad \mathbf m \leftarrow \mathbf m + K(z - H\mathbf m), \qquad P \leftarrow (I - KH)P .
+\begin{aligned}
+P' &= (I-KH)P(I-KH)^\top + KRK^\top \\
+   &= P - KHP - PH^\top K^\top + KSK^\top, \\
+S &= HPH^\top + R .
+\end{aligned}
+$$
+
+The best $K$ minimises the sum of the variances of all unknowns, the trace $\operatorname{tr}P' = \operatorname{tr}P - 2\operatorname{tr}(KHP) + \operatorname{tr}(KSK^\top)$. Since $\operatorname{tr}(KA) = \sum_{ij}K_{ij}A_{ji}$ has the derivative $A^\top$ with respect to $K$, and $S$ is symmetric, the derivative of the trace is $-2PH^\top + 2KS$. It is zero for $K = PH^\top S^{-1}$. Then $KSK^\top = PH^\top K^\top$, two terms of $P'$ cancel, and what remains is [@barfoot2024state, sec. 3.3.4]
+
+$$
+\begin{aligned}
+K &= P H^\top (H P H^\top + R)^{-1} \\
+\mathbf m &\leftarrow \mathbf m + K(z - H\mathbf m) \\
+P &\leftarrow (I - KH)P .
+\end{aligned}
 $$ {#eq-ch26-update}
 
-$HPH^\top + R$ is the covariance of the surprise: how far off the filter expects to be, plus how far off the sensor may be. A surprise many times larger than this is the filter's way of finding a bad measurement before using it. A common limit is three standard deviations [@barfoot2024state, sec. 5.4].
+$S$ is the covariance of the difference $z - H\mathbf m$, the filter's own uncertainty plus that of the sensor. A measurement whose difference is much larger than this can be rejected before it is used. A common limit is three standard deviations [@barfoot2024state, sec. 5.4].
 
-$H$ is the traditional letter here for the row of a measurement. In Section 26.2 it was the information matrix. Both habits are too old to change.
+By convention $H$ is here the row of a measurement, while in Section 26.2 it was the information matrix.
 
 ## Build it {#ch26-build-filter}
 
@@ -39,17 +55,17 @@ $H$ is the traditional letter here for the row of a measurement. In Section 26.2
 <link rel="stylesheet" href="../assets/bench/bench.css"><script src="../assets/bench/bench.js" defer></script>
 ```
 
-## Which one do you need? {#ch26-which}
+## Filter or graph {#ch26-which}
 
-For linear problems the two agree on the present, to the last digit. They do not agree on the past. The filter's opinion about stop 1 dates from the moment it left stop 1.
+For linear problems the filter and the graph of Section 26.2 give the same present state. Their past states differ, because the filter's estimate of stop 1 dates from the moment it left stop 1.
 
 | | filter | graph |
 |---|---|---|
 | keeps | the present state and its covariance | every state and every measurement |
-| answers | where am I? | where was I, all along? |
+| answers | where am I now | where was I at every moment |
 | a revisit repairs | the present | the whole path in between |
-| a wrong measurement | is baked in for good | can be found and taken out later |
-| cost per new reading | constant | grows, unless the solver is clever |
+| a wrong measurement | stays in the state | can be found and removed later |
+| cost per new reading | constant | grows, unless solved incrementally |
 | used for | control, de-skewing the next sweep | drawing the map |
 
-There are bridges between them. Running a second pass backwards over a filter's results gives the graph's answer for every past state [@rauch1965maximum]. An incremental solver updates only the part of a graph that a new measurement touches [@dellaert2017factor, sec. 5.4]. Chapter 29 uses one, iSAM2 [@kaess2012isam2]. A filter for a nonlinear problem linearises each measurement once, at the guess of that moment, and can never return to do it better.
+Methods between the two exist. A second pass backwards over a filter's results gives the graph's estimate for every past state [@rauch1965maximum]. An incremental solver updates only the part of a graph that a new measurement touches [@dellaert2017factor, sec. 5.4]. Chapter 29 uses one, iSAM2 [@kaess2012isam2]. For a nonlinear problem a filter linearises each measurement once, at the guess of that moment, while a graph can repeat it at a better guess.

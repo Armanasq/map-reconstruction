@@ -3,8 +3,305 @@ title: "35.2 Positional encodings and hash grids"
 subtitle: "Chapter 35 · Neural radiance fields"
 ---
 
-A small network fed raw coordinates learns smooth functions first, and a scene's edges and textures are not smooth. The original NeRF lifts each coordinate into sines and cosines of increasing frequency before the network sees it [@mildenhall2020nerf, sec. 5.1], and needs a large network and one to two days of training per scene on one GPU [@mildenhall2020nerf, sec. 5.3].
+```{python}
+#| include: false
+exec(open("../_setup.py").read())
+```
 
-Instant-NGP [@muller2022instant, sec. 3] moves most of the capacity into a lookup table. Space is covered by $L$ grids of increasing resolution, here 16 levels from 16 to 4,096 cells across the scene. At each level the eight corners of the cell around a point index a table of feature vectors, two numbers each, and the point's features are the trilinear interpolation of those corners. The fine levels have far more corners than table entries ($2^{19} = 524{,}288$ per level in the lab), so corners are hashed into the table, $h(\mathbf v) = (v_x \pi_1 \oplus v_y \pi_2 \oplus v_z \pi_3) \bmod T$, and collisions are left to the gradient: corners that matter most for the training images dominate the shared entry. The concatenated 32 features go to a 64-wide network with one hidden layer for density and a second small network for colour.
+A radiance field is a density and a colour at every point of space, and a program has to store it as a list of numbers that can be adjusted. This section compares three ways to do that on a problem small enough to see: a piece of the facade, 64 by 64 pixels, of which a random half is hidden. A function of position is fitted to the visible pixels and judged on the hidden ones.
 
-An outdoor scene has no bounding box. The lab scales the camera centres so that each coordinate lies in $[-1, 1]$ and contracts everything outside the unit ball, $\mathbf x \mapsto (2 - 1/\|\mathbf x\|)\,\mathbf x/\|\mathbf x\|$, so that the whole of space fits in a ball of radius 2 and the far buildings and sky get coarse cells [@barron2022mip, eq. 10]. Colour depends on the viewing direction through spherical harmonics up to degree 3, and on a 16-number appearance code per training image, which lets the model absorb brightness differences between images instead of painting them into the scene [@martinbrualla2021nerf, sec. 4.1]. Test images have no code of their own; the lab uses the mean of the training codes, as nerfacto, the default method of nerfstudio [@tancik2023nerfstudio], does [@tao2025oxford, fig. 12].
+```{python}
+import numpy as np
+import matplotlib.pyplot as plt
+from recon3d.render import Adam, Facade, by_differences, psnr, reading, squash
+
+picture, _ = Facade().photo(820)
+patch = picture[8:72, 62:126]
+n = len(patch)
+row, col = np.mgrid[:n, :n]
+x = (np.stack([col, row], -1).reshape(-1, 2) + 0.5) / n  # <1>
+wanted = patch.reshape(-1, 3)
+shown = np.random.default_rng(0).random(len(x)) < 0.5
+print(f"{shown.sum()} pixels shown, {(~shown).sum()} hidden")
+```
+1. The middle of each pixel, as a position between 0 and 1
+
+## A network fed with coordinates {#network}
+
+A neural network is a chain of layers. Each layer multiplies its input by a matrix, adds a vector, and sets the negative results to zero, except the last, which leaves out the zeroing. The entries of the matrices and vectors are the numbers to be found. The way forward keeps the input of every layer, because the derivative needs it.
+
+```{python}
+def new_network(sizes, rng):
+    """Random matrices and zero offsets for layers of the given widths."""
+    return [
+        [rng.normal(0, np.sqrt(2 / a), (a, b)), np.zeros(b)]
+        for a, b in zip(sizes[:-1], sizes[1:])
+    ]
+
+def forward(net, x):
+    """Output (n, channels) between 0 and 1, and the input of every layer."""
+    entered = [x]
+    for k, (W, b) in enumerate(net):
+        x = x @ W + b
+        entered.append(np.maximum(x, 0) if k < len(net) - 1 else x)
+        x = entered[-1]
+    return squash(x), entered
+```
+
+`squash` maps any number to one between 0 and 1, the range of a colour. It is $1/(1+e^{-x})$, written with `tanh` so that no exponential overflows:
+
+```python
+# recon3d/render.py
+import numpy as np
+
+def squash(x):
+    return 0.5 * (1 + np.tanh(x / 2))
+```
+
+The way back applies the chain rule once per layer. If $Y=XW+\mathbf b$ and $G=\partial L/\partial Y$ is known, then $\partial L/\partial W=X^\top G$, $\partial L/\partial\mathbf b$ is the sum of the rows of $G$, and $\partial L/\partial X=G\,W^\top$ is handed to the layer before. Where a number was set to zero nothing passes. The slope of `squash` is $c(1-c)$.
+
+```{python}
+def backward(net, entered, g):
+    """dL/d(matrix) and dL/d(offset) of every layer, from dL/d(output) g."""
+    c = squash(entered[-1])
+    g = g * c * (1 - c)
+    out = []
+    for (W, b), X in zip(net[::-1], entered[-2::-1]):
+        out.append((X.T @ g, g.sum(0)))
+        g = (g @ W.T) * (X > 0)
+    return out[::-1]
+
+rng = np.random.default_rng(1)
+net = new_network([2, 5, 3], rng)
+few, target = rng.random((7, 2)), rng.random((7, 3))
+c, entered = forward(net, few)
+mine = backward(net, entered, 2 * (c - target))[0][0]
+
+def loss(W):
+    return ((forward([[W, net[0][1]], net[1]], few)[0] - target) ** 2).sum()
+
+print(f"disagreement {np.abs(mine - by_differences(loss, net[0][0])).max():.1e}")
+```
+
+Going straight downhill, $p \leftarrow p-\eta\,g$, needs one step size $\eta$ for all numbers. In a field their derivatives differ by orders of magnitude, because a cell in front of a camera is crossed by thousands of rays and one in a corner by three. Adam [@kingma2014adam, algorithm 1] therefore scales each number's step. It keeps a running mean of the derivative and of its square, and moves by the first divided by the root of the second. A number whose derivative keeps its sign moves by about $\eta$ per step whatever the size of the derivative, and one whose derivative changes sign all the time hardly moves.
+
+```python
+# recon3d/render.py: Adam
+class Adam:
+    """Gradient descent with a step size of its own for every number."""
+
+    def __init__(self, p, rate):
+        self.p, self.rate, self.n = p, rate, 0
+        self.mean, self.square = np.zeros_like(p), np.zeros_like(p)
+
+    def step(self, g):
+        self.n += 1
+        self.mean += 0.1 * (g - self.mean)
+        self.square += 0.001 * (g * g - self.square)
+        size = np.sqrt(self.square / (1 - 0.999**self.n)) + 1e-8
+        self.p -= self.rate * self.mean / (1 - 0.9**self.n) / size
+```
+
+The factors $1-0.9^n$ and $1-0.999^n$ correct the first steps, in which the running means are still too small because they started at zero. `self.p` is the array itself and not a copy, so a step changes the numbers in place.
+
+```{python}
+def train(features, steps=1500, width=64, rate=3e-3):
+    """Fit a network with two hidden layers to the shown pixels; colours of all."""
+    net = new_network([features.shape[1], width, width, 3], np.random.default_rng(1))
+    movers = [[Adam(p, rate) for p in layer] for layer in net]
+    X, Y = features[shown], wanted[shown]
+    for _ in range(steps):
+        c, entered = forward(net, X)
+        for layer, g in zip(movers, backward(net, entered, 2 * (c - Y) / c.size)):
+            for mover, g_ in zip(layer, g):
+                mover.step(g_)
+    return forward(net, features)[0]
+
+def report(name, c):
+    print(
+        f"{name:28s} shown {psnr(c[shown], wanted[shown]):5.2f} dB,"
+        f" hidden {psnr(c[~shown], wanted[~shown]):5.2f} dB"
+    )
+
+plain = train(2 * x - 1)
+report("network on coordinates", plain)
+```
+
+After 1,500 steps the network gives a blurred picture. It reproduces the visible pixels at only 18.1 dB, with 4,547 numbers for their 6,252 colour values.
+
+## Waves as input {#waves}
+
+Two neighbouring pixels enter the network as almost the same pair of numbers. To give them different colours the network needs a steep function, and networks fitted by gradient descent learn slow changes first and fast ones very late [@tancik2020fourier, sec. 4, derives the rate for each frequency].
+
+The original radiance field [@mildenhall2020nerf, sec. 5.1] passes each coordinate as sines and cosines of doubling frequency:
+
+$$
+\gamma(x) = \big(\sin 2^0\pi x,\ \cos 2^0\pi x,\ \dots,\ \sin 2^{L-1}\pi x,\ \cos 2^{L-1}\pi x\big) .
+$$
+
+The product of the features of two positions shows how similar they look to the network. With $\sin a\sin b+\cos a\cos b=\cos(a-b)$,
+
+$$
+\gamma(x)\cdot\gamma(y) = \sum_{k<L}\cos\!\big(2^k\pi(x-y)\big) .
+$$ {#eq-kernel}
+
+This depends only on the distance. It is $L$ at zero, and the fastest wave has lost half of its term once it has turned by 60°, at $x-y=2^{-(L-1)}/3$. So $L$ sets how close two places can be and still be told apart. The next cell fits the patch with 2 to 8 waves per axis.
+
+```{python}
+def waves(x, L):
+    """Sines and cosines of pi 2^k x for k < L, for every coordinate."""
+    a = np.pi * 2.0 ** np.arange(L)[:, None] * x[:, None]  # (n, L, D)
+    return np.concatenate([np.sin(a), np.cos(a)], axis=1).reshape(len(x), -1)
+
+print("by hand, x = 1/2:", waves(np.array([[0.5]]), 2).round(3)[0])
+waved = {L: train(waves(x, L)) for L in (2, 4, 5, 8)}
+for L, c in waved.items():
+    report(f"network on waves, L = {L}", c)
+```
+
+More waves reproduce the visible pixels better, from 21.4 to 35.2 dB, and the hidden ones worse, from 18.7 to 15.6 dB. With $L=8$ the period of the fastest wave is one pixel, so the function can change between two visible pixels without any being there to contradict it. The right $L$ depends on the spacing of the data.
+
+## A table of values {#table}
+
+Each of the network's 4,547 numbers affects every pixel. Every sample therefore has to pass through all of them, and a change made for one corner of the picture disturbs the others. A grid gives each place its own numbers instead: a colour at every corner, and linear interpolation in between.
+
+In one dimension, a point $0.3$ of the way from corner 4 to corner 5 reads $0.7\,p_4+0.3\,p_5$. That is a row of numbers, zero except in two places, times the vector $\mathbf p$ of everything stored. For all points together, $\mathbf y=A\mathbf p$. If $\mathbf g=\partial L/\partial\mathbf y$, then $\partial L/\partial\mathbf p=A^\top\mathbf g$, so each point gives its derivative back to the corners it read from, in the same shares. In $D$ dimensions a row has $2^D$ entries, the products of the shares along each axis.
+
+```{python}
+print("a row of A: ", reading(np.array([[4.3]]), (8,)).toarray().round(2)[0])
+A = reading(np.array([[1.25, 0.5]]), (3, 3))
+print("on a 3 x 3 grid:\n", A.toarray().reshape(3, 3).round(3))
+```
+
+`reading` builds $A$ and stores only the entries that are not zero, as a `scipy.sparse.csr_matrix`. For each axis it doubles the list of corners, one step further along that axis, and splits every share in two.
+
+```python
+# recon3d/render.py: reading
+from scipy.sparse import csr_matrix
+
+def reading(x, shape):
+    """Sparse matrix (points, corners). Row n holds the 2^D weights with which the point
+    x[n], counted in cells, reads the corners of its cell by linear interpolation."""
+    n, D = x.shape
+    low = np.clip(np.floor(x), 0, np.array(shape) - 2).astype(np.int32)
+    along = (x - low).astype(np.float32)
+    corner = np.zeros((n, 1), np.int32)
+    weight = np.ones((n, 1), np.float32)
+    for k in range(D):
+        f = along[:, k : k + 1]
+        corner = corner * shape[k] + low[:, k : k + 1]
+        corner = np.concatenate([corner, corner + 1], axis=1)
+        weight = np.concatenate([weight * (1 - f), weight * f], axis=1)
+    row_ends = np.arange(n + 1) * 2**D
+    return csr_matrix(
+        (weight.ravel(), corner.ravel(), row_ends), (n, int(np.prod(shape)))
+    )
+```
+
+The patch is now fitted with a coarse grid, with one as fine as the pixels, and with five grids from coarse to fine whose readings are added.
+
+```{python}
+def train_grids(cells, steps=400, rate=0.05):
+    """Fit the sum of several grids to the shown pixels; colours of all pixels."""
+    A = [reading(x * m, (m + 1, m + 1)) for m in cells]
+    stored = [np.zeros((a.shape[1], 3)) for a in A]
+    movers = [Adam(p, rate) for p in stored]
+    A_shown = [a[shown] for a in A]
+    for _ in range(steps):
+        c = squash(sum(a @ p for a, p in zip(A_shown, stored)))
+        g = 2 * (c - wanted[shown]) / c.size * c * (1 - c)
+        for a, mover in zip(A_shown, movers):
+            mover.step(a.T @ g)
+    return squash(sum(a @ p for a, p in zip(A, stored)))
+
+grids = {}
+for name, cells in (
+    ("one grid, 16 cells", [16]),
+    ("one grid, 64 cells", [64]),
+    ("grids of 4, 8, 16, 32, 64", [4, 8, 16, 32, 64]),
+):
+    grids[name] = train_grids(cells)
+    report(name, grids[name])
+```
+
+```{python}
+#| label: fig-ch35-patch
+#| fig-cap: "The patch of the facade and four functions fitted to half of its pixels. The network sees the bare coordinates, then their waves with L = 5. The grids store colours at corners. Only the coordinates alone give a blurred picture, and the other three have wrong pixels where a pixel was hidden."
+#| fig-alt: "Five square pictures. The photograph shows windows, stone bands and brick courses. The network on coordinates gives a blur with streaks and a rough window. The other three are sharp, with windows, bands and bricks in place, and speckled with wrong pixels."
+show = [
+    ("photograph", wanted),
+    ("coordinates", plain),
+    ("waves, L = 5", waved[5]),
+    ("one fine grid", grids["one grid, 64 cells"]),
+    ("five grids", grids["grids of 4, 8, 16, 32, 64"]),
+]
+fig, ax = plt.subplots(1, 5, figsize=(10, 2.3))
+for a, (name, c) in zip(ax, show):
+    a.imshow(c.reshape(n, n, 3), interpolation="nearest")
+    a.set_title(name)
+    a.axis("off")
+plt.show()
+```
+
+The grids with 64 cells fit the visible pixels better than any of the networks, 46.1 dB for the five together. The finest grid alone stores 12,675 numbers for the 6,252 colour values, so it can almost copy them. A step is also cheaper than with a network, because a sample reads 4 numbers per grid and not all 4,547. On the hidden pixels all methods end between 15.6 and 18.7 dB. A corner of the finest grid that no visible pixel touches keeps its starting value, and adding coarser grids changes the score there by only 0.1 dB in this patch.
+
+## A hash table for three dimensions {#hash}
+
+In space the finest grid of the lab has 4,096 cells along each axis. Stored in full it would have $4097^3$ corners, 69 billion, nearly all of them in air or inside walls, because a surface touches about $n^2$ of $n^3$ cells. The LiDAR shows how many corners the facade needs. The cell counts the corners around its returns, for finer and finer grids over a cube of 12 m.
+
+```{python}
+_, p = Facade().returns(820)
+size = 12.0
+pick = np.unique(np.round(p, 3), axis=0) - [-6.0, -6.0, 0.0]
+print("cells per axis   corners in all     corners of cells with a return")
+for m in (16, 64, 256, 1024):
+    low = np.unique(np.floor(pick / size * m).astype(np.int64), axis=0)
+    eight = low[:, None] + np.stack(np.meshgrid(*[[0, 1]] * 3), -1).reshape(1, 8, 3)
+    corners = np.unique(eight.reshape(-1, 3), axis=0)
+    print(f"{m:8d} {(m + 1)**3:20,} {len(corners):16,}")
+```
+
+From 64 to 1,024 cells per axis the full grid grows by a factor of 3,900 and the number of corners at the facade by 10. The last step adds few, because one sweep has only so many returns. At 1,024 cells fewer than one corner in 10,000 is needed.
+
+Instant-NGP [@muller2022instant, sec. 3] keeps a table of fixed length for each level, whatever the resolution, and computes the place in the table from the corner's three indices. It multiplies the second and third by large odd constants, combines the results bit by bit (exclusive or, `^`), and takes the remainder after division by the length $M$ of the table. The table does not record which corner owns an entry, so two corners that land on the same entry share it. If the hash scatters $m$ corners evenly over $M$ entries, a corner is alone with probability $(1-1/M)^{m-1}\approx e^{-m/M}$.
+
+```{python}
+def entry(corner, M):
+    """Place in a table of M entries for integer corners (n, 3)."""
+    a, b, c = corner.astype(np.int64).T
+    return ((a * 1) ^ (b * 2654435761) ^ (c * 805459861)) % M
+
+for bits in (12, 14, 16, 19):
+    M = 2**bits
+    e = entry(corners, M)
+    owners = np.bincount(e, minlength=M)[e]
+    print(
+        f"table of 2^{bits}: {np.mean(owners > 1):6.1%} of the corners share,"
+        f" expected {1 - np.exp(-len(corners) / M):6.1%}"
+    )
+```
+
+The measured shares agree with the formula. In the lab's table of $2^{19}$ entries, 15 % of these corners would share their entry with another. Two corners that share an entry on one level are almost always separate on the other levels, so the network behind the table can still tell the places apart.
+
+## What the lab uses {#lab-settings}
+
+The lab's field has 16 levels, from 16 to 4,096 cells across the scene, with two numbers per corner and level and tables of $2^{19}=524{,}288$ entries. The 32 numbers read at a point go through a network with one hidden layer of 64, which gives the density, and a second small network gives the colour. The networks can be this small because the table holds the detail.
+
+The colour network has two more inputs. The first is the viewing direction, for things that shine, given as spherical harmonics up to degree 3. These are 16 fixed functions on the sphere, which do for directions what the waves above do for a line. The second is a list of 16 numbers for each training photograph, which can absorb that one photograph is brighter than the next [@martinbrualla2021nerf, sec. 4.1]. A test photograph has no such list. The lab gives it the mean of the others, as nerfacto does, the default method of nerfstudio [@tancik2023nerfstudio; @tao2025oxford, fig. 12].
+
+Outdoors no box contains the scene. The lab scales the camera positions into the unit ball and squeezes the rest of space into a shell of radius 2 [@barron2022mip, eq. 10]:
+
+$$
+\mathbf x \mapsto \Big(2-\frac1{\lVert\mathbf x\rVert}\Big)\frac{\mathbf x}{\lVert\mathbf x\rVert}\quad\text{for } \lVert\mathbf x\rVert>1 .
+$$
+
+Along a ray from the centre the new radius is $2-1/r$, with slope $1/r^2$, so equal cells in the squeezed space have a length proportional to $r^2$ in the real one. One unit of the lab's scene is 37.3 m, and the finest cell is 4/4096 of a unit:
+
+```{python}
+unit = 37.3
+print("distance (m)   finest cell along the ray (m)")
+for r in (10, 37.3, 100, 400):
+    print(f"{r:8.0f} {unit * 4 / 4096 * max(1, r / unit) ** 2:18.3f}")
+```
+
+Within the first 37 m, where the survey lies, the finest cell is 3.6 cm. The size of the cells therefore does not explain why the lab's field lies 30 cm from the survey ([Section 35.6](35-06-the-lab.qmd#results)).

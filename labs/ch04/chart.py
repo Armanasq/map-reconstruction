@@ -1,12 +1,12 @@
-"""Write the Chapter 4 charts and tables into docs/04-rotations-and-frames/ and copy the picture of the frames.
+"""Write the Chapter 4 charts and tables into docs/04-rotations-and-frames/; the maps of the frames come from figure.py.
 
     python labs/ch04/chart.py RUNS_CH04
 
-RUNS_CH04 holds extrinsic/full/, interp/, cov/ and frames.webp (left as it is when absent: results/ch04 has the numbers only).
-Figure 4.2 is drawn with matplotlib through docs/tools/figures.py; Figure 4.4 is an inline SVG. Series colours are the validated categorical slots 1-2
+RUNS_CH04 holds extrinsic/full/, interp/ and cov/.
+Figure 4.3 is drawn with matplotlib through docs/tools/figures.py; Figure 4.5 is an inline SVG. Series colours are the validated categorical slots 1-2
 of Chapters 1-3, every series is labelled directly and the values are in tables.
 """
-import json, math, shutil, sys
+import json, math, sys
 from pathlib import Path
 import numpy as np
 
@@ -33,7 +33,7 @@ def yaw(r):
          f'The median distance to the survey stays at the correct map\'s {floor:.1f} cm up to about 0.25 degrees, reaches 2.7 cm at 1 degree and only 72 cm at 180 degrees. Values in the table below.</desc>']
     for e in range(0, 4):
         v = 10 ** e; o.append(f'<line class="grid" x1="{L}" x2="{W - R}" y1="{y(v):.1f}" y2="{y(v):.1f}"/><text class="tick" x="{L - 8}" y="{y(v) + 4:.1f}" text-anchor="end">{v:,}</text>')
-    o.append(f'<text class="tick" x="{L - 8}" y="{T - 6}" text-anchor="end">cm</text>')
+    o.append(f'<text class="tick" x="{L}" y="{T - 6}" text-anchor="start">cm</text>')
     for d in (0.1, 1, 10, 100):
         o.append(f'<text class="tick" x="{x(d):.1f}" y="{H - B + 18}" text-anchor="middle">{d:g}°</text>')
     o.append(f'<text class="tick" x="{(L + W - R) / 2:.1f}" y="{H - 8}" text-anchor="middle">yaw error of the extrinsic</text>')
@@ -63,7 +63,7 @@ ALT = ("Two panels to one scale, for 10 and 30 degrees of rotation uncertainty, 
 
 
 def banana(c, s):
-    """Figure 4.2: samples, first-order ellipse and mean for two uncertainties, both panels to one scale; and the table."""
+    """Figure 4.3: samples, first-order ellipse and mean for two uncertainties, both panels to one scale; and the table."""
     import matplotlib; matplotlib.use("Agg")
     import matplotlib.pyplot as plt
     plt.rcParams.update({"font.size": 9, "axes.spines.top": False, "axes.spines.right": False, "axes.grid": True, "grid.color": "#d9d9d6",
@@ -80,7 +80,7 @@ def banana(c, s):
         ax.plot(0, 0, "o", color="#161616", ms=4); ax.annotate("sensor", (0, 0), (0, -5), textcoords="offset points", ha="center", va="top")
         ax.set_aspect("equal"); ax.set_xlim(-lim, lim); ax.set_ylim(-lim, lim); ax.set_xticks(range(-20, 21, 10)); ax.set_yticks(range(-20, 21, 10))
         ax.set_title(f"σ = {row['sr_deg']}° per axis"); ax.set_xlabel("along the ray (m)")
-    axes[0].set_ylabel("across the ray (m)"); key = axes[0].legend(loc="center", bbox_to_anchor=(.46, .27), frameon=False)
+    axes[0].set_ylabel("across the ray (m)"); figures.on_phone(axes[0], key_below=True); key = axes[0].legend(loc="center", bbox_to_anchor=(.46, .27), frameon=False)
     key.legend_handles[1].set_markersize(8); key.legend_handles[1].set_alpha(1)
     body = "\n".join(f"| {r['sr_deg']}° | {r['sd_across_m']['first_order']:.3g} | {r['sd_across_m']['mc']:.3g} | {r['sd_along_m']['first_order'] * 100:.3g} | {r['sd_along_m']['mc'] * 100:.3g} | "
                      f"{r['mean_shift_pred_m'] * 100:.3g} | {r['mean_shift_m'] * 100:.3g} | {r['frob_rel'] * 100:.2g} % |" for r in c["rows"])
@@ -89,20 +89,9 @@ def banana(c, s):
     return fig, table
 
 
-def interp_table(r):
-    mid = r["mid"]["median_mm_deg"]
-    rows = "\n".join(f"| {row['dt_s']:.1f} s | {mid[str(row['k'])][0]:.3g} | {mid[str(row['k'])][1]:.3g} | {row['pos_mm']['median']:.3g} | {row['pos_mm']['p95']:.3g} | "
-                     f"{row['rot_deg']['median']:.3g} | {row['rot_deg']['p95']:.3g} |" for row in r["rows"])
-    return ("| Pose spacing | midpoint, position (mm) | midpoint, rotation (°) | all dropped, position median (mm) | position 95th pct (mm) | "
-            "all dropped, rotation median (°) | rotation 95th pct (°) |\n|---:|---:|---:|---:|---:|---:|---:|\n" + rows)
-
-
 if __name__ == "__main__":
     run = Path(sys.argv[1]); doc = DOC.read_text()
     svg, tab = yaw(json.loads((run / "extrinsic/full/extrinsic.json").read_text())); doc = put(doc, "fig4-4-chart", svg); doc = put(doc, "fig4-4-table", tab)
     cv = json.loads((run / "cov/cov.json").read_text()); smp = np.load(run / "cov/samples.npz")
     fig, tab = banana(cv, smp); doc = put(doc, "fig4-2-chart", figures.save(fig, ROOT / "docs/assets/ch04/uncertainty", "../assets/ch04/uncertainty", ALT).rstrip()); doc = put(doc, "fig4-2-table", tab)
-    doc = put(doc, "interp-table", interp_table(json.loads((run / "interp/interp.json").read_text())))
-    if (run / "frames.webp").exists():
-        shutil.copy(run / "frames.webp", ROOT / "docs/assets/ch04/frames.webp")
     DOC.write_text(doc); print("updated", DOC)

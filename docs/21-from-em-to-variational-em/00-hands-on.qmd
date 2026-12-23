@@ -1,5 +1,5 @@
 ---
-title: "Hands-on: write EM for a voxel's distances, then break it on purpose"
+title: "Hands-on: fuse a square with the mean and with a mixture"
 subtitle: "Chapter 21 · From EM to variational EM"
 ---
 
@@ -8,528 +8,253 @@ subtitle: "Chapter 21 · From EM to variational EM"
 exec(open("../_setup.py").read())
 ```
 
-A TSDF voxel averages the signed distances its rays give it. If some of those distances are junk (a person, a mixed edge, a reflection), the mean is pulled. A mixture model can separate the good distances from the junk. On this page you write EM for that model one step at a time, the E-step, the M-step and the check that the likelihood never falls, each run first on three numbers you can follow by hand. Then you extend it to every voxel of a map, show two ways it goes wrong, write ECME for the Student $t$ model, and run the mixture on the distances real voxels receive. Each function is compared with the lab's version (`labs/ch21/em.py`) after yours has run. Every output was printed by the cell above it on the course machine.
+This page fuses a 10 m square of Keble four times, with the mean and with the mixture, on distances along the beam and perpendicular to the surface, and compares the four maps with the survey.
 
 ```{mermaid}
 flowchart LR
-  D["distances d of a voxel<br/>(|d| ≤ 15 cm)"] --> E["E-step: responsibility r<br/>of the Gaussian for each d"]
-  E --> M["M-step: μ, σ, π<br/>from weighted sums"]
-  M --> E
-  M --> L["log-likelihood<br/>never falls"]
+  A["returns of<br/>100 sweeps"] --> B["readings<br/>along the beam"]
+  A --> C["readings<br/>perpendicular"]
+  B --> D["mean or mixture<br/>per voxel"]
+  C --> D
+  D --> E["mesh"]
+  E --> F["survey:<br/>score only"]
 ```
 
-Start Python in the repository root, in the environment from [Setup](../setup/index.qmd), with these three lines. Every cell below assumes them.
+Run from the repository root, in the [course environment](../setup/index.qmd). `recon3d/mixture.py` holds the functions of the sections: `e_step`, `m_step` and `fit_mixture` with one position per voxel, `never_falls`, `missing_share`, `fit_t`, `fit_variational` and `Stream`.
 
-```python
+## Step 1. Check the fits against other programs {#ch21-step-derive}
+
+A log-likelihood that never falls does not show that its formula is right. The next cell therefore compares with three other programs. Numerical integration shows whether the density adds up to one over the band. A general minimiser, which only sees the log-likelihood, shows whether EM ends at the maximum. For the $t$, `scipy.stats.t.fit` fits the same readings.
+
+```{python}
 import numpy as np
 import matplotlib.pyplot as plt
-from pathlib import Path
-```
+from scipy import integrate, optimize, stats
+import recon3d.mixture as mix
 
-## Step 1. The model and the two steps {#ch21-step-derive}
+density = lambda x: np.exp(mix.e_step(np.array([x]), 0.01, 0.01, 0.7)[1][0])
+total = integrate.quad(density, -0.15, 0.15, points=[0.01])[0]
+print(f"the density adds up to {total:.8f}")
 
-Each distance is either from the surface, $d \sim N(\mu, \sigma^2)$, with probability $\pi$, or junk, uniform on $[-T, T]$ with $T = 0.15$ m:
+g = np.random.default_rng(21)
+n = 20_000
+wall = g.random(n) < 0.8
+d = np.where(wall, g.normal(0.013, 0.010, n), g.uniform(-0.15, 0.15, n))
+one = np.zeros(n, int)  # all readings belong to voxel 0
+start = np.array([d.mean()])
+mu, sigma, share, trace = mix.fit_mixture(one, d, start, free_sigma=True)
 
-$$
-p(d) = \pi\,N(d;\mu,\sigma^2) + (1-\pi)\,\frac{1}{2T}.
-$$ {#eq-ch21-hands-mix}
+def cost(q):  # free numbers, turned into a position, a width and a share
+    return -mix.e_step(d, q[0] / 100, np.exp(q[1]), 1 / (1 + np.exp(-q[2])))[1].sum()
 
-EM [@dempster1977maximum] alternates two steps, which Section [21.2](21-02-em-from-a-lower-bound.qmd) derives from a lower bound. The E-step computes, for each $d_i$, the posterior probability that it came from the Gaussian:
-
-$$
-r_i = \frac{\pi N(d_i;\mu,\sigma^2)}{\pi N(d_i;\mu,\sigma^2) + (1-\pi)/(2T)} .
-$$
-
-The M-step maximises the expected complete-data log-likelihood, which gives weighted versions of the usual estimates:
-
-$$
-\mu = \frac{\sum_i r_i d_i}{\sum_i r_i},\qquad
-\sigma^2 = \frac{\sum_i r_i (d_i-\mu)^2}{\sum_i r_i},\qquad
-\pi = \frac{1}{n}\sum_i r_i .
-$$
-
-Each iteration cannot lower the log-likelihood $\sum_i \log p(d_i)$ (Section [21.3](21-03-what-monotone-ascent-guarantees-and-what-it-does.qmd)). That is a check to run every time.
-
-## Step 2. Write the E-step, the M-step and the check {#ch21-step-code}
-
-A hand example first. Three distances, $d = (0, 0.02, 0.15)$ m, with $\mu = 0$, $\sigma = 1$ cm, $\pi = 0.5$. The Gaussian's density at $d = 0$ is $1/(\sqrt{2\pi}\cdot 0.01) = 39.89$, times $\pi$ gives 19.95; the uniform's is $1/0.3 = 3.333$, times $1 - \pi$ gives 1.667. So $r_1 = 19.95 / (19.95 + 1.667) = 0.9229$. At $d = 0.02$, two standard deviations out, the Gaussian term is $19.95\,e^{-2} = 2.700$ and $r_2 = 2.700 / 4.366 = 0.6183$. At $d = 0.15$, fifteen standard deviations out, it is $e^{-112.5}$ times smaller and $r_3 \approx 0$.
-
-The E-step's contract: distances `d` and the parameters in, responsibilities `r` and $\log p(d_i)$ per distance out. It is written in logarithms: $\log(\pi N)$ is a quadratic in $d$, and `np.logaddexp(a, b)` computes $\log(e^a + e^b)$ without forming $e^a$, which underflows to 0 once $a < -745$.
-
-```{python}
-T = 0.15
-
-def e_step(d, mu, sigma, pi):
-    lg = (
-        np.log(pi) - 0.5 * np.log(2 * np.pi * sigma**2) - 0.5 * (d - mu) ** 2 / sigma**2
-    )  # <1>
-    s = np.logaddexp(lg, np.log1p(-pi) - np.log(2 * T))  # <2>
-    return np.exp(lg - s), s  # <3>
-
-r, s = e_step(np.array([0.0, 0.02, 0.15]), 0.0, 0.01, 0.5)
-print("r =", np.round(r, 4), " log p(d) =", np.round(s, 3))
-```
-1. $\log \pi + \log N(d; \mu, \sigma^2)$, one value per distance
-2. $\log p(d_i)$, the log of the denominator of $r_i$. `np.log1p(-pi)` is $\log(1 - \pi)$, accurate when $\pi$ is close to 1
-3. $r_i$ is the numerator over the denominator, a difference of logarithms
-
-The hand values. Now the M-step: responsibilities in, new $\mu$, $\sigma$, $\pi$ out. By hand from the $r$ above: $\sum r = 1.5412$, $\mu = 0.6183 \times 0.02 / 1.5412 = 8.02$ mm, $\pi = 1.5412 / 3 = 0.5137$, and $\sigma^2 = (0.9229 \times 0.00802^2 + 0.6183 \times 0.01198^2) / 1.5412$, so $\sigma = 9.80$ mm.
-
-```{python}
-def m_step(d, r):
-    R0 = r.sum()
-    mu = (r * d).sum() / R0
-    sigma = np.sqrt((r * (d - mu) ** 2).sum() / R0)  # <1>
-    return mu, sigma, R0 / len(d)
-
-mu1, sigma1, pi1 = m_step(np.array([0.0, 0.02, 0.15]), r)
-print(f"mu {mu1 * 1000:.2f} mm, sigma {sigma1 * 1000:.2f} mm, pi {pi1:.4f}")
-```
-1. Uses the new $\mu$, as the M-step's $\sigma^2$ does: $\mu$ and $\sigma$ maximise the expected log-likelihood jointly, and for fixed $r$ the best $\sigma$ is measured about the best $\mu$
-
-The check the theory promises is that the log-likelihood never falls. In floating point a fall of one rounding step is not a failure, so the check allows a fall of $10^{-9}$ of the value's size and no more:
-
-```{python}
-def monotone(ll, rel=1e-9):
-    ll = np.asarray(ll)
-    return bool(np.all(np.diff(ll) >= -rel * np.abs(ll[1:])))
-
-print(
-    monotone([-10.0, -9.0, -9.0]),
-    monotone([-10.0, -9.0, -9.5]),
-    monotone([-1e6, -1e6 - 1e-7]),
+best = optimize.minimize(
+    cost, [1, np.log(0.02), 1], method="Nelder-Mead",
+    options=dict(xatol=1e-7, fatol=1e-7, maxiter=4000),
 )
+print(f"EM        {1000 * mu[0]:.4f} mm, {1000 * sigma:.4f} mm, {share:.5f}", end="")
+print(f", log-likelihood {trace[-1]:.4f}, {len(trace)} rounds")
+print(f"minimiser {10 * best.x[0]:.4f} mm, {1000 * np.exp(best.x[1]):.4f} mm,", end="")
+print(f" {1 / (1 + np.exp(-best.x[2])):.5f},", end=" ")
+print(f"log-likelihood {-best.fun:.4f}, {best.nfev} calls")
+
+d = 0.013 + 0.010 * g.standard_t(4, n)
+m, s, nu, _ = mix.fit_t(one, d, np.array([d.mean()]), free_sigma=True)
+print(f"ECME  mu {1000 * m[0]:.3f} mm, scale {1000 * s:.3f} mm, nu {nu:.3f}")
+nu, m, s = stats.t.fit(d)
+print(f"SciPy mu {1000 * m:.3f} mm, scale {1000 * s:.3f} mm, nu {nu:.3f}")
 ```
 
-A plateau passes, a fall of 0.5 fails, and a fall of $10^{-7}$ on $10^6$, a rounding step, passes. Now put the pieces together. The loop stops when one iteration raises the log-likelihood by less than $10^{-10}$ of its size, the lab's rule:
+The true values are 13 mm, 10 mm and 0.8, and $\nu$ = 4.
+
+## Step 2. Test a wrong M-step {#ch21-step-code}
+
+The sum of squares for $\sigma$ has to be divided by $\sum r_i$. The version below divides by the number of readings, which happens easily with `np.mean`.
 
 ```{python}
-def em(d, mu, sigma, pi, iters=300, tol=1e-10):
-    ll = []
-    for it in range(iters):
-        r, s = e_step(d, mu, sigma, pi)
-        ll.append(s.sum())  # <1>
-        mu, sigma, pi = m_step(d, r)
-        if it and ll[-1] - ll[-2] < tol * abs(ll[-1]):
-            break
-    return mu, sigma, pi, np.array(ll)
-```
-1. The log-likelihood of the parameters the E-step used, so `ll[t]` belongs to iteration `t`'s parameters, before the M-step changes them
+def m_step_wrong(cell, d, r, mu):
+    mu, _, share = mix.m_step(cell, d, r, mu)
+    return mu, np.sqrt(np.mean(r * (d - mu[cell]) ** 2)), share
 
-The known answer: 100,000 distances, 80 % from $N(13\text{ mm}, 10\text{ mm})$, 20 % uniform. The lab's check K1 asked for $\mu$ within 1 mm, $\sigma$ within 10 % and $\pi$ within 0.02 of the truth.
+wall = g.random(n) < 0.8
+d = np.where(wall, g.normal(0.013, 0.010, n), g.uniform(-0.15, 0.15, n))
+for name, step in (("right", mix.m_step), ("wrong", m_step_wrong)):
+    mu, sigma, share, trace = np.array([d.mean()]), 0.02, 0.9, []
+    for _ in range(60):
+        r, logp = mix.e_step(d, mu[one], sigma, share)
+        trace.append(logp.sum())
+        mu, sigma, share = step(one, d, r, mu)
+    print(f"{name}: {1000 * mu[0]:.2f} mm, {1000 * sigma:.2f} mm,", end=" ")
+    print(f"{share:.3f};", end=" ")
+    print(f"never falls: {mix.never_falls(trace)}", end="")
+    falls = np.flatnonzero(np.diff(trace) < 0)
+    shown = len(falls) and name == "wrong"
+    print(f", first fall in round {falls[0] + 1}" if shown else "")
+```
+
+The position is right and the share nearly so. A $\sigma$ of 8 mm instead of 10 would not be noticed on real data, but the log-likelihood falls in round 3.
+
+## Step 3. Compute the readings {#ch21-step-voxels}
+
+The square covers part of the north range and the lawn in front of it, in a third of the sweeps of Section 21.1. The cell measures each reading twice, once along the beam (`along`) and once perpendicular to the surface (`perp`). The normal of a return is the direction in which its 30 nearest neighbours vary least, turned away from the sensor. `perp` is the step from the centre of the voxel to the return, measured along that normal and cut at 15 cm.
 
 ```{python}
-#| label: fig-ch21-hands-ll
-#| fig-cap: "Log-likelihood of the synthetic distances at each EM iteration. It rises at every step and flattens at the maximum."
-rng = np.random.default_rng(21)
-n = 100_000
-z = rng.random(n) < 0.8
-d = np.where(z, rng.normal(0.013, 0.010, n), rng.uniform(-T, T, n))
+from scipy.spatial import cKDTree
+from recon3d.observations import square_returns
+from recon3d.tsdf import updates
+from recon3d.voxels import pack
 
-mu, sigma, pi, ll = em(d, d.mean(), 0.02, 0.9)
-print(
-    f"mu {mu * 1000:.2f} mm (true 13), sigma {sigma * 1000:.2f} mm (true 10), pi"
-    f" {pi:.4f} (true 0.8), {len(ll)} iterations"
-)
-print("log-likelihood never fell:", monotone(ll))
-print(f"plain mean of all distances: {d.mean() * 1000:.2f} mm")
-plt.plot(ll)
-plt.xlabel("iteration")
-plt.ylabel("log-likelihood")
-plt.show()
+VISITS = [(1, 210), (1789, 2016), (3787, 4099), (4100, 4498), (6594, 6827)]
+ids = np.concatenate([np.linspace(a, b, 60).astype(int) for a, b in VISITS])[::3]
+lo, size = np.array([-30.0, 5.0]), 10
+o, p, _ = square_returns("kb04", ids, lo, size)
+
+around = p[cKDTree(p).query(p, 30, workers=2)[1]]
+around -= around.mean(1, keepdims=True)
+spread = np.einsum("nki,nkj->nij", around, around)
+normal = np.linalg.eigh(spread)[1][:, :, 0]
+normal *= np.sign(np.einsum("ij,ij->i", normal, p - o))[:, None]
+del around, spread
+
+k, along, ray = updates(o, p)
+key, cell, count = np.unique(pack(k), return_inverse=True, return_counts=True)
+perp = np.einsum("ij,ij->i", p[ray] - (k + 0.5) * 0.05, normal[ray])
+perp = np.clip(perp, -0.15, 0.15)
+print(f"{len(p):,} returns, {len(along):,} readings, {len(key):,} voxels")
+print(f"a voxel has {np.median(count):.0f} readings in the middle case;", end=" ")
+print(f"{np.mean(count == 1):.0%} have one")
 ```
 
-All three within the tolerances. The plain mean is pulled towards zero by the junk, the centre of the uniform; EM recovers the surface. Now the same data through the lab's implementation, which threads the E-step over blocks of voxels:
+## Step 4. Compare four maps with the survey {#ch21-step-real}
 
-```{python}
-from labs.ch21 import em as EM
-
-e = EM.em_mix(np.zeros(n, np.int64), d, 1, np.array([d.mean()]))
-print(
-    f"lab em_mix: mu {e['mu'][0] * 1000:.2f} mm, sigma {e['sigma'] * 1000:.2f} mm, pi"
-    f" {e['pi']:.4f}, {e['iterations']} iterations"
-)
-print(
-    f"differences from yours: mu {abs(e['mu'][0] - mu):.1e} m, sigma"
-    f" {abs(e['sigma'] - sigma):.1e} m, pi {abs(e['pi'] - pi):.1e}"
-)
-```
-
-## Step 3. Every voxel its own surface, and the first way it breaks {#ch21-step-voxels}
-
-In a map every voxel $v$ has its own surface position $\mu_v$, while $\sigma$ and $\pi$ are shared. The data are now two arrays: the distances `d`, and `inv`, the number of the voxel each distance belongs to. The E-step needs no change: give it `mu[inv]`, each distance's own voxel's $\mu$, in place of one $\mu$. The M-step for $\mu_v$ uses only that voxel's distances,
-
-$$
-\begin{aligned}
-\mu_v &= \frac{\sum_{i \in v} r_i d_i}{\sum_{i \in v} r_i}, \\
-\sigma^2 &= \frac{\sum_i r_i (d_i - \mu_{v(i)})^2}{\sum_i r_i},\quad \pi = \frac1n \sum_i r_i ,
-\end{aligned}
-$$
-
-and the per-voxel sums are what `np.bincount(inv, weights)` computes in one pass.
-
-```{python}
-def m_step_voxels(inv, d, r, nv, mu, sigma, free_sigma):
-    R0, R1 = np.bincount(inv, r, nv), np.bincount(inv, r * d, nv)  # <1>
-    mu = mu.copy()
-    ok = R0 > 0
-    mu[ok] = R1[ok] / R0[ok]  # <2>
-    if free_sigma:
-        sigma = np.sqrt(max((r * (d - mu[inv]) ** 2).sum() / R0.sum(), 1e-12))  # <3>
-    return mu, sigma, min(R0.sum() / len(d), 1 - 1e-12)  # <4>
-
-def em_voxels(
-    inv, d, nv, mu, sigma=0.02, pi=0.9, free_sigma=False, iters=300, tol=1e-10
-):
-    ll = []
-    for it in range(iters):
-        r, s = e_step(d, mu[inv], sigma, pi)
-        ll.append(s.sum())
-        mu, sigma, pi = m_step_voxels(inv, d, r, nv, mu, sigma, free_sigma)
-        if it and ll[-1] - ll[-2] < tol * abs(ll[-1]):
-            break
-    return mu, sigma, pi, r, np.array(ll)
-```
-1. $\sum_{i\in v} r_i$ and $\sum_{i \in v} r_i d_i$ for every voxel at once
-2. A voxel whose distances all have $r_i = 0$ would divide by zero; it keeps its old $\mu_v$. The lab does the same
-3. The floor of $10^{-12}$ m$^2$ keeps $\sigma$ from reaching exactly 0, where the next E-step would divide by zero. Watch for it below
-4. $\pi = 1$ would make $\log(1 - \pi)$ infinite in the next E-step
-
-With one voxel, `em_voxels` must be `em`. Check on the synthetic distances:
-
-```{python}
-mu_v, sigma_v, pi_v, _, ll_v = em_voxels(
-    np.zeros(n, np.int64), d, 1, np.array([d.mean()]), free_sigma=True
-)
-print(
-    f"one voxel: mu differs from em's by {abs(mu_v[0] - mu):.1e} m, sigma by"
-    f" {abs(sigma_v - sigma):.1e} m, same iterations: {len(ll_v) == len(ll)}"
-)
-```
-
-Now leave $\sigma$ free in a map. A voxel with a single distance can put $\mu_v$ exactly on it, and as $\sigma \to 0$ that point's density $\pi / (\sqrt{2\pi}\sigma)$ grows without bound, while the voxel's other distances, if any, are absorbed by the uniform. The likelihood has no maximum. Build 1,000 synthetic voxels, half holding one distance and half three, and stop EM after 10, 100 and 300 iterations:
-
-```{python}
-# half the voxels hold 1 distance, half 3
-per = np.r_[np.ones(500, int), np.full(500, 3)]
-nvx = len(per)
-muv = rng.uniform(-0.05, 0.05, nvx)  # the true surface of each voxel
-inv = np.repeat(np.arange(nvx), per)
-zz = rng.random(len(inv)) < 0.8
-d2 = np.where(
-    zz, muv[inv] + rng.normal(0, 0.010, len(inv)), rng.uniform(-T, T, len(inv))
-)
-start = np.bincount(inv, d2, nvx) / per  # each voxel's plain mean
-for cap in (10, 100, 300):
-    _, s_free, p_free, _, ll_free = em_voxels(
-        inv, d2, nvx, start, free_sigma=True, iters=cap
-    )
-    print(
-        f"sigma free, {len(ll_free):3d} iterations: sigma {s_free * 1000:6.3f} mm (true"
-        f" 10), pi {p_free:.3f}, log-likelihood {ll_free[-1]:9.1f}, never fell"
-        f" {monotone(ll_free)}"
-    )
-mu_fix, *_ = em_voxels(inv, d2, nvx, start, sigma=0.02)
-print(
-    "sigma fixed at 2 cm: RMS error of mu_v"
-    f" {np.sqrt(np.mean((mu_fix - muv) ** 2)) * 1000:.2f} mm, plain means"
-    f" {np.sqrt(np.mean((start - muv) ** 2)) * 1000:.2f} mm"
-)
-```
-
-The likelihood rises at every step, as EM promises, while $\sigma$ shrinks: 5.17 mm after 10 iterations, 3.92 mm after 100, 3.53 mm when the loop stops by itself at iteration 258, its relative gain per step below $10^{-10}$. Ascent is all the theory guarantees; it does not promise that a maximum exists. The stopping rule reports convergence on a fit whose $\sigma$ is a third of the truth. With $\sigma$ fixed at 2 cm the mixture's $\mu_v$ are only slightly closer to the truth than the plain means, 36.78 against 37.96 mm RMS: a voxel with one or three distances holds little to separate surface from junk. The lab met this on its first smoke run, where $\sigma$ collapsed to 0.001 mm. It now fixes $\sigma$ at 2 cm, the manual's range precision [@hesai2024qt64, sec. 1.4], as `em_voxels` does by default.
-
-## Step 4. The Student $t$ by ECME, and the second way it breaks {#ch21-step-ecme}
-
-Section [21.4](21-04-generalised-em-and-conditional-maximisation.qmd) writes the $t$ model as a Gaussian whose precision is scaled by a hidden weight. Its observed log-likelihood, with $q_i = (d_i - \mu)^2 / \sigma^2$, is
-
-$$
-\ell(\mu, \sigma^2, \nu) = n\left[\log\Gamma\!\left(\tfrac{\nu+1}{2}\right) - \log\Gamma\!\left(\tfrac{\nu}{2}\right) - \tfrac12\log(\nu\pi\sigma^2)\right] - \frac{\nu+1}{2}\sum_i \log\!\left(1 + \frac{q_i}{\nu}\right).
-$$
-
-The E-step gives each distance a weight $w_i = (\nu+1)/(\nu + q_i)$, small for a distance far from $\mu$. The first conditional maximisation is closed form: $\mu = \sum w_i d_i / \sum w_i$ and $\sigma^2 = \sum w_i (d_i - \mu)^2 / n$. The second, for $\nu$, is not. ECME [@liu1994ecme] takes it on $\ell$ itself, here as one Newton step in $\log \nu$ per iteration. Write $\ell$ first, then its first and second derivatives in $\nu$:
-
-```{python}
-from scipy.special import gammaln, digamma, polygamma
-
-def t_loglik(d, m, s2, nu):
-    q = (d - m) ** 2 / s2
-    return (
-        len(d)
-        * (gammaln((nu + 1) / 2) - gammaln(nu / 2) - 0.5 * np.log(nu * np.pi * s2))
-        - (nu + 1) / 2 * np.log1p(q / nu).sum()
-    )  # <1>
-
-def t_dnu(d, m, s2, nu):
-    q = (d - m) ** 2 / s2
-    n_ = len(d)
-    g = (
-        n_ * (0.5 * digamma((nu + 1) / 2) - 0.5 * digamma(nu / 2) - 0.5 / nu)
-        + (-0.5 * np.log1p(q / nu) + (nu + 1) / 2 * q / (nu * (nu + q))).sum()
-    )
-    h = (
-        n_
-        * (
-            0.25 * polygamma(1, (nu + 1) / 2)
-            - 0.25 * polygamma(1, nu / 2)
-            + 0.5 / nu**2
-        )
-        + (
-            q / (nu * (nu + q)) - (nu + 1) / 2 * q * (2 * nu + q) / (nu * (nu + q)) ** 2
-        ).sum()
-    )
-    return g, h  # <2>
-```
-1. `gammaln` is $\log\Gamma$, computed without forming $\Gamma(\nu)$, which overflows for $\nu > 171$. `m` is the $\mu$ of each distance: one number, or `mu[inv]` for a map
-2. $\partial\ell/\partial\nu$ and $\partial^2\ell/\partial\nu^2$. `digamma` is $\psi = (\log\Gamma)'$ and `polygamma(1, ·)` is $\psi'$
-
-Derivatives written by hand are easy to get wrong, and a wrong one would still give a $\nu$, just not the best one. The independent check is a central finite difference of the function above it:
-
-```{python}
-# 100,000 distances from a t with nu = 4
-dt = 0.013 + 0.010 * rng.standard_t(4, n)
-for nu0 in (2.0, 4.0, 30.0):
-    g, h = t_dnu(dt, 0.013, 1e-4, nu0)
-    eps = 1e-4 * nu0
-    g_fd = (
-        t_loglik(dt, 0.013, 1e-4, nu0 + eps) - t_loglik(dt, 0.013, 1e-4, nu0 - eps)
-    ) / (2 * eps)
-    h_fd = (
-        t_dnu(dt, 0.013, 1e-4, nu0 + eps)[0] - t_dnu(dt, 0.013, 1e-4, nu0 - eps)[0]
-    ) / (2 * eps)
-    print(
-        f"nu {nu0:4.0f}: dl/dnu {g:12.4f} (difference quotient {g_fd:12.4f}), d2l/dnu2"
-        f" {h:12.4f} ({h_fd:12.4f})"
-    )
-```
-
-They agree to the precision a difference quotient of a number near $10^5$ allows. Note the sign of the second derivative at $\nu = 30$: positive. There $\ell$ is not concave in $\nu$, and a Newton step $-g/h$ would go downhill. The step below handles that case by taking a unit step in $\log\nu$ in the direction of the gradient, and then, with the check on, halves it until $\ell$ does not fall:
-
-```{python}
-def nu_step(d, m, s2, nu, check=True):
-    L0 = t_loglik(d, m, s2, nu)
-    g, h = t_dnu(d, m, s2, nu)
-    gl, hl = g * nu, h * nu * nu + g * nu  # <1>
-    step = -gl / hl if hl < 0 else np.sign(gl) * 1.0  # <2>
-    for _ in range(31):
-        new = float(np.clip(nu * np.exp(step), 0.05, 1e4))
-        L1 = t_loglik(d, m, s2, new)
-        if not check or L1 >= L0:
-            break
-        step /= 2  # <3>
-    return new, L1
-
-def ecme(
-    inv,
-    d,
-    nv,
-    mu,
-    sigma=0.02,
-    nu=30.0,
-    check=True,
-    free_sigma=True,
-    iters=300,
-    tol=1e-10,
-):
-    mu = mu.copy()
-    s2 = sigma**2
-    ll = [t_loglik(d, mu[inv], s2, nu)]
-    falls = 0
-    for it in range(iters):
-        w = (nu + 1) / (nu + (d - mu[inv]) ** 2 / s2)  # E-step
-        W0 = np.bincount(inv, w, nv)
-        ok = W0 > 0
-        # CM-step 1: mu, then sigma
-        mu[ok] = np.bincount(inv, w * d, nv)[ok] / W0[ok]
-        if free_sigma:
-            s2 = max((w * (d - mu[inv]) ** 2).sum() / len(d), 1e-12)
-        L1 = t_loglik(d, mu[inv], s2, nu)
-        # CM-step 2: nu, on l itself
-        nu, L2 = nu_step(d, mu[inv], s2, nu, check)
-        falls += int(L2 < L1)
-        ll += [L1, L2]
-        if ll[-1] - ll[-3] < tol * abs(ll[-1]):
-            break
-    return mu, np.sqrt(s2), nu, np.array(ll), falls
-```
-1. The derivatives in $x = \log\nu$: $d\ell/dx = \nu\, g$ and $d^2\ell/dx^2 = \nu^2 h + \nu g$. Working in $\log\nu$ keeps $\nu$ positive whatever the step
-2. Newton's step where $\ell$ is concave in $x$, a unit step uphill where it is not
-3. Without the check, the first proposal is taken whatever it does to $\ell$. The clip to $[0.05, 10^4]$ is the lab's
-
-From a poor start, $\nu = 200$, compare the steps taken as they come with steps halved until the likelihood does not fall. The lab's check K1 asks for $\nu$ within 1 of the true 4. Then run the lab's `ecme_t` on the same data:
-
-```{python}
-z1 = np.zeros(n, np.int64)
-for check in (False, True):
-    m_t, s_t, nu_t, ll_t, falls = ecme(
-        z1, dt, 1, np.array([dt.mean()]), nu=200.0, check=check
-    )
-    lab = EM.ecme_t(z1, dt, 1, np.array([dt.mean()]), nu=200.0, check=check)
-    print(
-        f"step check {check!s:5}: nu -> {nu_t:.3f}, likelihood fell {falls} times,"
-        f" never fell: {monotone(ll_t)}, mu {m_t[0] * 1000:.2f} mm | lab: nu"
-        f" {lab['nu']:.3f}, fell {lab['nu_falls']} times, mu differs by"
-        f" {abs(lab['mu'][0] - m_t[0]):.1e} m"
-    )
-```
-
-Without the check one Newton step overshoots, the likelihood falls once, and $\nu$ runs to the clip at 0.05, where the fit stops: your `monotone` catches it. With the check the likelihood never falls and $\nu$ ends at 3.978, within 1 of 4. Yours and the lab's end at the same $\nu$ to the printed digits, with the same number of falls, and their $\mu$ differ by less than $10^{-16}$ m.
+Each voxel stores its position $\mu$ as signed distance, and marching cubes draws the surface where the stored values change sign ([Section 18.6](../18-truncated-signed-distance-fusion/18-06-extracting-a-mesh-marching-cubes-its-ambiguities.qmd)). Precision is the part of the map within 5 cm of the survey, and recall the part of the survey within 5 cm of the map. "Off by" is the median signed distance from the surveyed surface, positive towards the sensor, and "rough by" the range that holds the middle half of these distances. The survey is used only for this comparison.
 
 ::: {.callout-tip appearance="simple"}
-## Predict before you run step 5
+## Predict
 
-On real voxels, the Gaussian mean and the mixture will give different $\mu_v$. Will the mixture make the map more accurate against the survey, or less?
+Perpendicular to the surface the readings of a voxel scatter by 17 mm instead of 46. Which of the four columns of scores will improve, and by how much?
 :::
 
-## Step 5. EM for every voxel of a real square {#ch21-step-real}
+```{python}
+from recon3d.observations import plane_offset, survey_square
+from recon3d.tsdf import mesh
 
-Plumbing first: the signed-distance updates of 100 sweeps in a 10 m square, with Chapter 18's projective rule. You wrote that function in [Chapter 18](../18-truncated-signed-distance-fusion/00-hands-on.qmd#ch18-step-ray) as `tsdf_updates` and checked it there against the lab's `F.updates`, called here; the returns are placed with Chapter 14's functions. Every update keeps the number of its voxel. Nothing in this cell is the method.
+survey = survey_square("kb04", lo, size)
+tree, seen = cKDTree(survey), cKDTree(p)
+inside = np.all((survey[:, :2] > lo) & (survey[:, :2] < lo + size), axis=1)
+core = survey[inside][::7]
+core = core[seen.query(core, distance_upper_bound=0.05)[0] < 0.05]  # <1>
+low = np.round(lo / 0.05).astype(int)
+
+def judge(D):
+    """Of the map D (one number per voxel): which vertices and which survey points
+    are within 5 cm of the other, where they are, and the signed errors."""
+    v, f = mesh(key, D, count, low, low + 200)
+    near = tree.query(v, workers=2)[0] < 0.05
+    e, _ = plane_offset(v, survey, tree, o[seen.query(v, workers=2)[1]])
+    found = cKDTree(v).query(core, workers=2)[0] < 0.05
+    return dict(v=v, faces=len(f), near=near, found=found, e=e[np.isfinite(e)])
+
+maps, fits = {}, {}
+for name, d in (("along the beam", along), ("perpendicular", perp)):
+    mean = np.bincount(cell, d) / count
+    mu, _, share, trace = mix.fit_mixture(cell, d, mean, rounds=60)
+    maps[name, "mean"], maps[name, "mixture"] = judge(mean), judge(mu)
+    fits[name] = mean, mu
+    print(f"{name}: {1 - share:.1%} in the uniform part,", end=" ")
+    print(f"rises: {mix.never_falls(trace)}")
+    print(f"  triangles: mean {maps[name, 'mean']['faces']:,}", end="")
+    print(f", mixture {maps[name, 'mixture']['faces']:,}")
+print("\n          precision  recall    off by  rough by")
+for (name, how), m in maps.items():
+    a, b, c = 1000 * np.percentile(m["e"], [25, 50, 75])
+    print(name + "\n" if how == "mean" else "", end="")
+    print(f"  {how:7s} {m['near'].mean():9.3f} {m['found'].mean():7.3f}", end="")
+    print(f"  {b:+5.1f} mm   {c - a:4.1f} mm")
+```
+1. Only surfaces that the 100 sweeps saw, since a wall nobody looked at says nothing about the voxel's estimate
+
+To judge whether the differences exceed chance, the next cell cuts the square into blocks of 2 m, draws blocks with replacement and scores all maps on the same draw ([Section 13.4](../13-experiments-statistics-and-reproducibility/13-04-paired-comparisons-of-two-maps.qmd)). "Error" is the standard error of a change, and "sees" the smallest true difference that this square would reveal four times in five.
 
 ```{python}
-from recon3d import spires as SP
-from labs.ch14.deskew import returns, world
-from labs.ch18 import fusion as F
-import labs.ch15.accumulate as A
+from recon3d.metrics import block_key, detectable, paired_boot
 
-ts, Tr = SP.tum(SP.seq_dir("kb04") / "processed/trajectory/gt-tum.txt")
-sw = SP.Sweeps("kb04")
-c = SP.interp(ts, Tr, [sw.t[3050]])[0][:3, 3]
-Ps, Os = [], []
-for i in range(3000, 3100):
-    pp, t, rr = returns(sw[i])
-    w = world(pp, t, ts, Tr, "point")
-    oo = (SP.interp(ts, Tr, t) @ SP.T_BASE_LIDAR)[:, :3, 3]
-    m = np.isfinite(w[:, 0]) & np.all(np.abs(w[:, :2] - c[:2]) < 5, 1)
-    Ps.append(w[m])
-    Os.append(oo[m])
-k, dd, _ = F.updates(np.concatenate(Os), np.concatenate(Ps), "proj")
-key, invv, cnt = np.unique(A.pack(k), return_inverse=True, return_counts=True)
-invv = invv.ravel()
-nvx = len(key)
-print(
-    f"{len(dd):,} updates in {nvx:,} voxels; median {np.median(cnt):.0f}, max"
-    f" {cnt.max()} per voxel"
-)
+base = maps["along the beam", "mean"]
+print("changes from the mean along the beam")
+for score, what, where in (("precision", "near", "v"), ("recall", "found", None)):
+    print(f"{score:26s} change  error   sees")
+    for name, m in maps.items():
+        if m is base:
+            continue
+        places = [x[where] if where else core for x in (base, m)]
+        keys = [block_key(x, 2.0, lo) for x in places]
+        a, b = paired_boot(keys, [base[what].astype(float), m[what].astype(float)])
+        gain, se = m[what].mean() - base[what].mean(), np.std(b - a)
+        print(f"  {', '.join(name):24s}{gain:+7.3f}{se:7.3f}{detectable(se):7.3f}")
 ```
 
-Step 3 showed why $\sigma$ cannot be left free here, so it stays at 2 cm, as in the lab. The start is the Gaussian model's answer, each voxel's plain mean, which is Chapter 18's fused distance:
+The mixture on distances along the beam gains 1.5 points of recall, twice what the square can resolve. Its loss of precision is within chance here. Both errors come from blocks of 2 m inside one square of 10 m and say nothing about other places. On a region 25 times as large we found the same two signs, both beyond chance. With the mean, perpendicular distances gain half a point of recall, and precision changes by no more than chance. The mixture on perpendicular distances gains 1.0 point of recall over the mean along the beam and loses 0.8 points of precision, both beyond chance.
+
+All four maps lie 11 to 13 mm in front of the survey. Every reading of a voxel contains this error, so neither the mean nor the mixture removes it. [Chapter 20](../20-error-against-the-number-of-observations/20-04-where-the-off-survey-returns-come-from.qmd) found the same offset on the walls of this square, and [Chapter 24](../24-range-error-and-identifiability/index.qmd) examines possible sources.
+
+## Step 5. Relate the changes to the angle of the beams {#ch21-step-junk}
+
+If the mixture mainly removes slanted readings, it should move voxels that are seen at a slant and leave the others. The next cell counts, by mean angle, how often mean and mixture differ by more than 2 cm.
 
 ```{python}
-g = np.bincount(invv, dd, nvx) / cnt
-mu_y, _, pi_y, r_y, ll_y = em_voxels(invv, dd, nvx, g)
-print(
-    f"your EM: shared pi {pi_y:.4f}, {len(ll_y)} iterations, log-likelihood never fell:"
-    f" {monotone(ll_y)}"
-)
-```
-
-Now the lab's version on the same updates, with the same start, $\sigma$ and stopping rule. Compare first after a fixed number of iterations, with the stopping rule switched off in both (`tol=-np.inf`), then at convergence:
-
-```{python}
-for n_it in (5, 20):
-    a, _, pa, _, _ = em_voxels(invv, dd, nvx, g, iters=n_it, tol=-np.inf)
-    # the lab's iteration cap and tolerance
-    EM.MAXIT, EM.TOL = n_it, -np.inf
-    b = EM.em_mix(invv, dd, nvx, g, sigma=0.02, free_sigma=False)
-    EM.MAXIT, EM.TOL = 300, 1e-10
-    dmu = np.abs(a - b["mu"])
-    print(
-        f"after {n_it:2d} iterations: mu_v agree to 1e-9 m in {(dmu < 1e-9).sum():,} of"
-        f" {nvx:,} voxels, largest difference {dmu.max():.1e} m; pi differs by"
-        f" {abs(pa - b['pi']):.1e}"
-    )
-mx = EM.em_mix(invv, dd, nvx, g, sigma=0.02, free_sigma=False)
-diff = np.abs(mx["mu"] - mu_y)
-print(
-    f"converged: lab {mx['iterations']} iterations, shared pi {mx['pi']:.4f}; yours"
-    f" {len(ll_y)}, {pi_y:.4f}"
-)
-print(
-    f"mu_v differ by more than 1e-6 m in {(diff > 1e-6).sum()} voxels, by more than 1"
-    f" cm in {(diff > 0.01).sum()}; largest {diff.max() * 100:.1f} cm"
-)
-```
-
-After 5 iterations your $\mu_v$ and the lab's agree in every voxel to $4.6 \times 10^{-15}$ m: the same arithmetic, with the sums taken in a different order. After 20 iterations 45 voxels differ, by up to 9.2 cm, and the shared $\pi$ by $1.2 \times 10^{-7}$. At convergence the two runs stop at different iterations, 243 and 232; 34 voxels differ by more than 1 cm, the largest by 20.8 cm, and all but 84 agree to $10^{-6}$ m. So the two implementations compute the same thing, and the gap at convergence grows from rounding of order $10^{-15}$ between iterations 5 and 20, in a few voxels. Section 21.3 found the same sensitivity on the lab's own run, and its cause test (`labs/ch21/diag_split.py`) traced it to voxels whose distances support two positions and which switch between them when the shared $\pi$ moves. This page does not repeat that test on these voxels.
-
-```{python}
-#| label: fig-ch21-hands-voxel
-#| fig-cap: "The signed distances one real 5 cm voxel received, with the Gaussian mean and the mixture's mu marked."
-shift = np.abs(mu_y - g)
-print(
-    f"|mixture mu - mean|: median {np.median(shift) * 1000:.2f} mm, 99th pct"
-    f" {np.percentile(shift, 99) * 1000:.1f} mm"
-)
-v = int(np.argmax(cnt * (shift > np.percentile(shift, 90))))
-plt.hist(dd[invv == v] * 1000, bins=40)
-plt.axvline(g[v] * 1000, c="k", label=f"mean {g[v] * 1000:.1f} mm")
-plt.axvline(mu_y[v] * 1000, c="#f47230", label=f"mixture {mu_y[v] * 1000:.1f} mm")
-plt.xlabel("signed distance (mm)")
-plt.ylabel("updates")
-plt.legend()
+#| label: fig-ch21-where
+#| fig-cap: "Share of voxels in which mean and mixture differ by more than 2 cm, against the mean angle of their beams, for voxels near a surface with at least five readings. Along the beam the share grows with the angle."
+#| fig-alt: "Two lines over angle from 10 to 80 degrees. Along the beam the share of moved voxels climbs from 5 per cent at 15 degrees to 72 per cent at 85. Perpendicular to the surface it stays at or below 4 per cent and falls to zero."
+beam = (p - o) / np.linalg.norm(p - o, axis=1, keepdims=True)
+cos = np.einsum("ij,ij->i", beam, normal)  # one per return
+angle = np.degrees(np.arccos(np.clip(np.bincount(cell, cos[ray]) / count, 0, 1)))
+edges = np.arange(0, 91, 10)
+fig, ax = plt.subplots(figsize=(6.6, 3.3))
+rows = []
+for name, style, c in (
+    ("along the beam", "-o", "#f47230"),
+    ("perpendicular", "--s", "#257de0"),
+):
+    mean, mu = fits[name]
+    at = (np.abs(mean) < 0.05) & (count >= 5)
+    bins = np.digitize(angle[at], edges) - 1
+    total = np.bincount(bins, minlength=9)
+    moved = np.bincount(bins, np.abs(mu - mean)[at] > 0.02, 9)
+    some = total >= 100
+    ax.plot((edges[:-1] + 5)[some], (100 * moved / np.maximum(total, 1))[some], style,
+            c=c, label=name)
+    rows.append([f"{100 * m / n:.1f} %" if n >= 100 else "-"
+                 for m, n in zip(moved, total)])
+ax.set(xlabel="mean angle between beam and normal (degrees)",
+       ylabel="moved by > 2 cm (%)")
+ax.set(ylim=(0, None))
+ax.legend()
 plt.show()
+print("mean angle   along the beam   perpendicular")
+for edge, a, b in zip(edges, *rows):
+    print(f"{edge:3d} to {edge + 10:2d}° {a:>16s} {b:>15s}")
 ```
 
-Most voxels hardly move: the median shift from the plain mean is 1.52 mm. A few move a lot, 59.3 mm at the 99th percentile. The figure shows the voxel with the most updates among the tenth that moved most.
+Along the beam the share rises from 5 % at 10 to 20° to 72 % beyond 80°. Perpendicular to the surface it stays below 5 % and falls with the angle.
 
-## Step 6. Your turn: which distances does the mixture call junk? {#ch21-step-junk}
+## Step 6. Correct the angle before fitting {#ch21-step-ecme}
 
-The responsibilities `r_y` from your last E-step say, for every update, how likely it came from the surface. Count the share of updates with $r < 0.5$, that the mixture treats as junk more than as surface, and compare it with $1 - \pi$. Then do the same for the one voxel of the figure.
-
-Predict first: is the share of updates with $r < 0.5$ larger or smaller than $1 - \pi$?
-
-```python
-junk = ...  # gap 1: updates the mixture calls junk
-print(f"r < 0.5: {junk.mean():.2%} of all updates; 1 - pi = {1 - pi_y:.2%}")
-print(f"in the voxel of the figure: {...} of {cnt[v]} updates")  # gap 2
-```
+By [Section 21.7](21-07-the-signed-distance-average-as-a-maximum-likelih.qmd#the-yardstick) a reading along the beam equals the perpendicular one divided by $\cos\theta$. Multiply each reading by the cosine of its return, which Step 5 computed as `cos`, fit the mixture, and compare the share of the uniform part with the two values of Step 4. Which readings can this not correct?
 
 ::: {.callout-note collapse="true"}
-## Solution and its output
+## Solution
 
 ```{python}
-junk = r_y < 0.5
-print(f"r < 0.5: {junk.mean():.2%} of all updates; 1 - pi = {1 - pi_y:.2%}")
-print(f"in the voxel of the figure: {junk[invv == v].sum()} of {cnt[v]} updates")
+d = along * cos[ray]
+mean = np.bincount(cell, d) / count
+mu, _, share, _ = mix.fit_mixture(cell, d, mean, rounds=60)
+cut = along >= 0.15 - 1e-9
+print(f"{1 - share:.1%} in the uniform part")
+print(f"cut at 15 cm: {cut.mean():.1%} of the readings,", end=" ")
+r, _ = mix.e_step(d, mu[cell], 0.02, share)
+print(f"{np.sum((1 - r)[cut]) / np.sum(1 - r):.0%} of what is left in the uniform part")
 ```
 
-13.86 % of the updates have $r < 0.5$, fewer than $1 - \pi = 20.20$ %. The two count different things. $1 - \pi$ is the mean of $1 - r$ over all updates, so it counts partial junk: an update with $r = 0.7$ adds 0.3 to it and nothing to the count of $r < 0.5$. In the voxel of the figure, 28 of its 130 updates are more junk than surface.
-
+A reading that was cut at 15 cm has lost its value, and multiplying the limit by the cosine does not restore it. The normal is also unreliable at edges and railings, where the 30 neighbours do not lie on one plane.
 :::
 
-## Run the full lab {#ch21-step-full}
-
-```bash
-EM_THREADS=8 python -W error -m labs.ch21.em runs --smoke
-EM_THREADS=8 python -W error -m labs.ch21.em runs
-python -m labs.ch21.diag_split runs
-```
-
-The lab's records of the full run:
-
-```{python}
-import json
-
-r = json.loads(Path("results/ch21/em/full/em.json").read_text())
-print(
-    f"updates {r['A1']['updates']:,}; checks K1 {r['K1']['PASS']}, K2 {r['K2']['PASS']}"
-    f" ({r['K2']['max_m']:.1e} m), K3 {r['K3']['PASS']}; VB coverage"
-    f" {r['coverage']['coverage']:.1%}"
-)
-print(
-    f"{'model':8s} {'precision':>9s} {'recall':>7s} {'median error':>13s}"
-    f" {'precision vs Gaussian (se)':>27s}"
-)
-for k, m in r["models"].items():
-    vs = "" if k == "gauss" else f"{m['d_precision']:+.3f} ({m['se_precision']:.3f})"
-    print(
-        f"{k:8s} {m['precision']:9.3f} {m['recall']:7.3f} {m['median_mm']:10.1f} mm"
-        f" {vs:>27s}"
-    )
-```
-
-On Chapter 20's 50 m region (712 million updates), every check passed: the synthetic recoveries (K1), the Gaussian equal to Chapter 18's fusion to $10^{-9}$ m (K2), no fall of any likelihood or bound (K3). Here `gauss` is Chapter 18's mean, `mix` the Gaussian plus uniform fitted by EM, `t` the Student $t$ by ECME, `vb` the variational mixture and `online` the mixture fitted in one pass. The prediction that the robust models would move precision and recall by less than 0.01 failed: precision fell by 0.011 to 0.022 for the three batch fits and by 0.102 for the online one.
-
-The three batch fits mesh more surface (recall up by 0.011 to 0.016) and place it slightly worse. Which voxels carry the change is not tested on this page. The variational model's 95 % intervals covered the true $\mu$ in 92.2 % of synthetic voxels, below 95 %. Too narrow a posterior is a common effect of the mean-field approximation [@blei2017variational, sec. 2.3].
-
-
+[The lab](the-lab.qmd) fits all five estimates to 713 million readings of a 50 m block, along the beam.

@@ -8,29 +8,15 @@ subtitle: "Chapter 34 · Multi-view stereo"
 exec(open("../_setup.py").read())
 ```
 
-## Two implementations disagree on a window with no texture {#constant-window}
+## A full run that exceeds its memory {#memory}
 
-Check V2 compares the box-filter ZNCC of the lab with a direct computation, window by window, at 200 random pixels. On its first run the direct version printed a warning and returned NaN for one pixel: the drawn window was uniform, its variance zero, and ZNCC was 0/0. The box-filter version returned a finite number there, because it raises each window's variance to at least $10^{-8}$ before it divides. Neither is right; the score is undefined. The check now draws again wherever either window's sum of squares is below $10^{-6}$, with its tolerance unchanged, and it passes at $2.8 \times 10^{-5}$. In the sweep itself such windows still score whatever the guard gives, and a threshold of 0.5 on the score is what keeps them out of the depth map.
+Merged in 1 cm voxels, the walk gives 157 million points. As three 64-bit numbers each they take 3.8 GB, and every copy, mask and search tree adds as much again. Three full runs of the lab held enough copies to exceed the limit of 20 GiB, after all depth maps had been computed. The fourth stores 32-bit numbers, frees the images before scoring and builds one tree. Its peak is 19.0 GiB.
 
-## The run that dies after the work is done {#memory}
+Twelve images had kept 184,000 pixels each, so 1,007 images would keep about 185 million, and the full run kept 202 million. Multiply the memory of a small run by the ratio of the sizes before you start the large one.
 
-The full run computed all 1,007 depth maps in about 13 minutes and was then killed at the lab's 20 GiB memory limit, three times, each time later:
+## More planes and more pixels help together {#plane-spacing}
 
-| Run | Where it stopped | What fusion held |
-|---|---|---|
-| 1 | merging points | all points as rows of three float64 coordinates, merged by `np.unique` over rows |
-| 2 | merging points | one sorted int64 key per voxel and its point, 32 bytes a point, copied at every merge |
-| 3 | scoring, after fusion | 64 shards of float32 points and keys, 20 bytes a point; 156,976,810 points at 15.0 GB resident |
-
-The third run printed the size of the problem: 202 million consistent pixels, 157 million points after merging in 1 cm voxels. The smoke run's 12 images had kept 184,000 pixels each and the full run kept 201,000 each, so the smoke run predicted the full count to within 9 %, and the memory with it: 157 million float64 points are 3.8 GB, and each copy, region mask and search tree adds as much again. The fourth run frees the depth maps and images before scoring, keeps the cloud in float32 and builds one tree. Each change was checked against the smoke run: the second gave identical results, the third and fourth the same points with scores changed in the sixth decimal by float32 storage.
-
-The fourth run finished, with a peak of 19.0 GiB, a margin of 5 %.
-
-The lesson is to read the smoke run as a budget: multiply its counts by the size of the full run before starting it.
-
-## The sweep that more planes do not improve {#plane-spacing}
-
-A sweep of one image at a quarter of its resolution missed the LiDAR by a median of a few percent. The first suspect is the spacing of the planes. If it were the cause, the error would be spread evenly over half a step to either side, its median would be a quarter of a step, and three times as many planes would divide it by three. The second suspect is the resolution: a match that is off by a third of a pixel is off by four times the angle when the pixels are four times as large. Each suspect predicts what its own cure would do. Try both cures, on two images.
+A sweep of one image at a quarter of its resolution missed the LiDAR by a median of a few percent. If the spacing of the planes were the cause, the error would be spread evenly over half a step to either side, its median would be a quarter of a step, and three times as many planes would divide it by three. The resolution matters too, because a match that is off by a third of a pixel is off by four times the angle when the pixels are four times as large. We change both on two images.
 
 ```{python}
 import numpy as np
@@ -79,19 +65,23 @@ def errors(i, factor, planes):
 
 print("image  size  planes   best plane   with parabola   if spacing were all")
 for i in (300, 100):
-    for factor, planes in ((4, 64), (4, 192), (2, 192)):
+    for factor, planes in ((4, 64), (4, 192), (2, 64), (2, 192)):
         a, b, q = errors(i, factor, planes)
         print(f"{i:5d}   1/{factor} {planes:7d} {a:11.1%} {b:14.1%} {q:18.1%}")
 ```
 
-Look at the column of the best plane first. On image 100 with 64 planes the error is what the spacing predicts, 5.2 %, because the LiDAR's returns are further away there and the steps are coarser. On image 300 it is twice the prediction, so spacing is not all. The parabola then removes most of what the spacing did: with it, three times as many planes gain 0.5 and 0.7 percentage points. Halving the pixels gains more on both images, from 2.8 to 1.5 % and from 1.7 to 1.0 %, nearly the factor of two that the second suspect promised. Resolution was the larger cause. The lab, at the full resolution, comes to a median of 0.66 % on the twelve images of its smoke run, which are other images than these two.
+For the best plane on image 100 with 64 planes, the error is what the spacing predicts, 5.2 %, because the LiDAR's returns are further away there and the steps are larger. On image 300 it is twice the prediction, so the spacing is not the only cause. With the parabola, three times as many planes lower the error by 15 % on image 300 and by 29 % on image 100. Twice the resolution lowers it by 39 % and 12 %, so neither is the larger cause on both images. Together they more than halve it, from 3.3 to 1.5 % and from 2.4 to 1.0 %. In a finer image the same planes lie more pixels apart, so the resolution pays off fully only with more planes. The lab, at full resolution, has a median of 0.91 % on twelve images spread over the walk (Section 34.5).
 
 ## Higher recall than the published method, lower precision {#vs-openmvs}
 
-The lab's image map has recall 0.743 and precision 0.569 at 5 cm; the paper's OpenMVS on the same sequence has 0.606 and 0.766 [@tao2025oxford, Table 4]. The prediction was that both would be lower. Three differences are known and not tested here as causes. The images need not be the same: the lab uses the 1,007 of the novel-view benchmark, from the first 355 s, and the COLMAP model published with the sequence has 2,154 from the whole walk (Section 34.5). The lab scores recall against every 20th survey point within 25 m of a camera and inside the footprint rule of Chapter 35; the paper removes the points of the reconstruction that lie outside the region its survey covers and thins the survey to 1 cm. And the lab keeps every fused point at 1 cm, 155 million of them, where OpenMVS drops uncertain points by a check of photo-consistency [@tao2025oxford{}, section "3D reconstruction benchmark"]. A method that keeps more points with a weaker filter would be expected to move recall up and precision down together, which is the pattern here, but the expectation is not a test. Exercise 3 changes the fusion rule and measures how the two move.
+At 5 cm the lab's image map has recall 0.743 and precision 0.569, and the paper's OpenMVS on the same sequence 0.606 and 0.766 [@tao2025oxford, Table 4]. Three differences are known:
 
-Comparing with a published number is only as good as the match between the two protocols; [Section 12.4](../12-evaluating-a-3d-reconstruction/12-04-recall-on-what-was-observed.qmd) shows how recall depends on which part of the reference is counted. Here the lab reproduces the scoring of Chapters 35 and 36, not the paper's.
+- The images need not be the same. The paper's result starts from COLMAP poses too [@tao2025oxford{}, section "3D reconstruction benchmark"], but the paper does not name the images. The lab uses the 1,007 of the novel-view benchmark, from the first 355 s, and the COLMAP model published with the sequence has 2,154 from the whole walk, about 1 m apart
+- The lab scores recall against every 20th survey point within 25 m of a camera and inside the footprint rule of Chapter 35. The paper removes the points of the reconstruction that lie outside the region its survey covers and thins the survey to 1 cm
+- The lab keeps every fused point at 1 cm, 155 million of them, where OpenMVS drops uncertain points by a check of photo-consistency [@tao2025oxford{}, section "3D reconstruction benchmark"]. A weaker filter would raise recall and lower precision, as seen here. Exercise 3 changes the number of votes and measures the number of points and the share within 5 cm
 
-## Where this stops {#where-this-stops}
+Two scores can be compared only if their protocols match, and [Section 12.4](../12-evaluating-a-3d-reconstruction/12-04-recall-on-what-was-observed.qmd) shows how much recall depends on which part of the reference is counted. The lab follows the scoring of Chapters 35 and 36, not the paper's.
 
-The image map covers 74 % of the surveyed surface within 5 cm, more than the LiDAR map built from every fifth sweep (69 %), but only 57 % of its points lie within 5 cm, against 87 % for the LiDAR. The lab has no PatchMatch propagation, no learned matching (Section 34.3) and no mesh. Chapter 37 asks how the two kinds of points can be combined.
+## Limits {#where-this-stops}
+
+The image map covers 74 % of the surveyed surface within 5 cm, and all sweeps of the LiDAR cover 77 % ([Section 34.5](34-05-the-lab.qmd#results)). Of the image points only 57 % lie within 5 cm, against 87 % for the LiDAR map of every fifth sweep. The lab has no PatchMatch propagation, no learned matching (Section 34.3) and no mesh. Chapter 37 combines the two kinds of points.

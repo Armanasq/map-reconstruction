@@ -3,20 +3,186 @@ title: "22.7 The probability of a reported event"
 subtitle: "Chapter 22 · The physical firing model"
 ---
 
-Write $E$ for the reported event: $\varnothing$, one echo at $\rho$, or first and last at $\rho_1 < \rho_2$. Write $H$ for the hidden configuration: which elements exist, whether there is a foreground object and where, whether there is clutter and where, and which returns are detected. Given $H$, the echoes are determined: the waveform of the detected returns has a set of peaks $p_1 < \dots < p_m$. The firing reports nothing if $m = 0$, one echo at $p_1$ if $m = 1$, and $p_1$ and $p_m$ otherwise. The peaks between them are the intermediate detections, and the event does not depend on them. Range noise is then added to what is reported.
+```{python}
+#| include: false
+exec(open("../_setup.py").read())
+```
 
-The probability of the event sums over the hidden configurations:
+A firing reports a first echo at 8 m and a last echo at 12 m. The map has an element at 10 m that may or may not exist. Although nothing was reported there, the event is evidence about it: if the element were opaque, no light would have reached 12 m. This section computes how strong such evidence is.
+
+## Sum over the hidden cases {#ch22-sum}
+
+Write $E$ for the reported event and $H$ for everything about the firing that is not reported: which elements exist, whether a foreground object or clutter is present and where, and which returns are detected. Given $H$, the waveform of the detected returns has maxima $p_1 < \dots < p_m$, and the event is determined: nothing for $m=0$, one echo at $p_1$ for $m=1$, and otherwise the echoes $p_1$ and $p_m$. Range noise is added to what is reported. The probability of the event is the sum over all cases:
 
 $$
-p(E \mid \theta) = \sum_H P(H \mid \theta)\; p(E \mid H).
-$$
+p(E \mid \theta) = \sum_H P(H \mid \theta)\; p(E \mid H) .
+$$ {#eq-ch22-event}
 
-Here $p(E \mid H)$ is 1 or 0 for $E = \varnothing$, a Gaussian density in $\rho$ for one echo, and a product of two Gaussian densities for two echoes.
+The first factor is a product, because existence, foreground, clutter and, given the signals, the detections are taken as independent. The second is 0 or 1 for "nothing", a normal density in the range for one echo, and a product of two normal densities for two echoes.
 
-The probabilities of the three kinds of event sum to one. The proof is short.
+With $m$ elements there are at most $2^m$ cases of existence and for each at most $2^m$ of detection, so a short program can go through all of them.
 
-1. $P(H \mid \theta)$ is a product of independent factors: existence $e_j$ or $1 - e_j$ for each element, the foreground and clutter probabilities, and for each return its detection probability $P(\text{detect} \mid S)$ or its complement. Detection is independent given the signals, and the signals are fixed once existence, foreground and clutter are fixed. Summing the detection factors over both outcomes of each return gives one, then the same holds for foreground and clutter, then for existence. So $\sum_H P(H \mid \theta) = 1$.
-2. For each $H$ exactly one kind of event happens, because the number of peaks $m$ is 0, 1, or at least 2. The density $p(E \mid H)$ integrates to one over that kind's ranges: a Gaussian over $\rho$, a product of Gaussians over $(\rho_1, \rho_2)$. The product needs one remark. The recorded pair is ordered by time, so the event space is $\rho_1 < \rho_2$, while the product of two Gaussians lives on the whole plane. Their means differ by at least the merge distance, about 0.3 m, against noise of 2 cm, so the mass on the wrong side is below $10^{-20}$. The model assigns it to the swapped event, which keeps the total at exactly one.
-3. Exchanging the finite sum over $H$ with the integral over ranges gives $\sum_{\text{kinds}} \int p(E \mid \theta)\, dE = \sum_H P(H \mid \theta) = 1$.
+```{python}
+# recon3d/firing.py: outcomes, events
+import itertools
+import numpy as np
+from recon3d.firing import detected, echoes, signals
 
-Summing out the intermediate detections is what makes the last echo informative. A last echo at 12 m behind a first echo at 8 m says that everything between them let enough light through, twice, for 12 m to be reached and detected. Each element in between has to have been either absent, transmissive, or present but not detected. That is evidence about the hedge's inner leaves even when none of them is reported.
+def outcomes(scene, **receiver):
+    """Every hidden case: its probability, which elements exist, the echoes (m,)."""
+    e = np.asarray(scene["e"])
+    for there in itertools.product((True, False), repeat=len(e)):
+        p_there = np.prod(np.where(there, e, 1 - e))
+        index, S = signals(scene, there)
+        p = detected(S)
+        for seen in itertools.product((True, False), repeat=len(S)):
+            seen = np.array(seen, bool)
+            p_seen = np.prod(np.where(seen, p, 1 - p))
+            r = np.asarray(scene["r"])[index[seen]]
+            yield p_there * p_seen, there, echoes(r, S[seen], **receiver)
+
+def events(scene, **receiver):
+    """Probabilities (3,) of no echo, one echo, two echoes."""
+    P = np.zeros(3)
+    for p, _, x in outcomes(scene, **receiver):
+        P[min(len(x), 2)] += p
+    return P
+
+dim = dict(
+    r=[8.0], e=[0.7], b=[0.02], t=[0.0], c=[0.9],
+    w=np.ones((1, 4)), a=np.full(4, 1 / 4),
+)
+S = 0.02 * 0.9 / 64
+print(f"signal {S:.2e}, detected with probability {detected(S):.4f}")
+print(f"nothing, by hand 1 - 0.7 x {detected(S):.4f} = {1 - 0.7 * detected(S):.4f}")
+print("enumerated:", events(dim).round(4))
+```
+
+The three probabilities add up to one for any scene. The factors of $P(H\mid\theta)$ are probabilities of a yes or no together with its complement, so summing first over the detections, then over foreground and clutter, then over existence gives $\sum_H P(H\mid\theta) = 1$. Each case leads to exactly one kind of event, and the densities integrate to one over their ranges. There is one approximation: the recorded pair is ordered, $\rho_1 < \rho_2$, while a product of two normal densities covers the whole plane. For echoes 0.3 m apart and a noise of 2 cm its mass on the wrong side is below $10^{-20}$. It matters only for the few pairs that lie within some centimetres of each other.
+
+## Three objects {#ch22-objects}
+
+The three objects of [Section 22.2](22-02-the-map.qmd), each with a pulse of 0.5 m and one of 0.155 m:
+
+```{python}
+rays = np.full(4, 1 / 4)
+wall = dict(r=[8.0], e=[1.0], b=[0.02], t=[0.0], c=[0.9], w=np.ones((1, 4)), a=rays)
+glass = dict(
+    r=[8.0, 10.0], e=[1.0, 1.0], b=[0.002, 0.5], t=[0.92, 0.0], c=[0.9, 0.9],
+    w=np.ones((2, 4)), a=rays,
+)
+hedge = dict(
+    r=[8.0, 8.4, 8.8], e=np.ones(3), b=[0.3] * 3, t=[0.5] * 3, c=[0.7] * 3, a=rays,
+    w=np.array([[1, 1, 0, 0], [0, 1, 1, 0], [0, 0, 1, 1.0]]),
+)
+print("             pulse   nothing  one    two     mean range of one echo")
+for name, scene in (("dark wall", wall), ("glass, wall", glass), ("hedge", hedge)):
+    for pulse in (0.5, 0.155):
+        P = events(scene, pulse=pulse)
+        cases = [(p, x[0]) for p, _, x in outcomes(scene, pulse=pulse) if len(x) == 1]
+        p, x = np.array(cases).T
+        print(f"{name:12s} {pulse:5.3f}", *(f"{v:7.4f}" for v in P), end="")
+        print(f"   {np.sum(p * x) / p.sum():.2f} m" if p.sum() > 1e-6 else "   -")
+```
+
+The dark wall is missed in 2 % of the firings. The glass returns too little to be noticed, and the one echo comes from the wall behind it, so a map made from these echoes has no window. The hedge gives one echo at 8.26 m, between its first and second layer. With a pulse three times shorter it would give two, from its front and its back.
+
+@fig-ch22-existence repeats the calculation for one element in front of a wall. Existence and transmittance both let light through to the wall, but only an existence below 1 makes the front echo disappear in some of the firings.
+
+::: {#fig-ch22-existence}
+```{=html}
+<div class="viz-firing"><noscript>This figure needs JavaScript. The table above contains the same calculation.</noscript></div>
+```
+
+An element at 8 m in front of a wall. The curves are the light that comes back with the element there and without it, on a logarithmic scale. A return whose peak is just at the threshold is detected in half of the firings. The bars are the probabilities of the three events over both cases.
+:::
+
+## Evidence for an element without an echo {#ch22-evidence}
+
+For the element at 10 m, Bayes' rule gives its existence after the event. The prior is 0.5. Among the cases that produce two echoes near 8 and 12 m, add up those in which the element exists and divide by the total.
+
+```{python}
+def after(scene, first, last, element, reach=0.1):
+    """Existence of an element after a first and a last echo within reach of these."""
+    total = there_too = 0.0
+    for p, there, x in outcomes(scene):
+        if len(x) >= 2 and abs(x[0] - first) < reach and abs(x[-1] - last) < reach:
+            total += p
+            there_too += p * there[element]
+    return there_too / total
+
+row = dict(
+    r=[8.0, 10.0, 12.0], e=[1.0, 0.5, 1.0], c=[0.9] * 3, a=rays,
+    w=np.array([[1, 1, 0, 0], [1, 1, 1, 1], [1, 1, 1, 1.0]]),
+)
+print("transmittance at 10 m   existence before   after")
+for t in (0.0, 0.1, 0.2, 0.3, 0.5, 0.9):
+    scene = dict(row, b=[0.05, 0.05, 0.1], t=[0.3, t, 0.0])
+    print(f"{t:21.1f} {0.5:18.2f} {after(scene, 8, 12, 1):7.3f}")
+```
+
+An opaque element is excluded by the echo behind it. One that lets half of the light through is still possible, with 27 %, and one that lets nearly all of it through keeps its prior, because the last echo is then as likely with it as without it. The sensor never reports a middle layer, but the echo behind it carries information about it. To use this information a fit has to know the transmittance.
+
+## Object and clutter among the cases {#ch22-sources}
+
+The two sources of [Section 22.6](22-06-sources-the-map-does-not-hold.qmd) add two more loops. A scene may now carry the probability `pf` of an unmapped object with backscatter `bf` and transmittance `tf`, and the probability `pc` of a stray echo. Without them `outcomes` lists the same cases as before, so this version replaces the first one in `recon3d/firing.py`.
+
+```{python}
+# recon3d/firing.py
+import itertools
+import numpy as np
+from recon3d.firing import detected, echoes, signals
+
+NEAREST, FARTHEST, PLACES = 0.1, 60.0, 16
+
+def with_object(scene, r, b, t):
+    """The scene behind an object at range r that fills the beam (Section 22.6)."""
+    front = dict(r=r, e=1.0, b=b, t=t, c=1.0)
+    out = {k: np.r_[v, scene[k]] for k, v in front.items()}
+    w = np.vstack([np.ones(len(scene["a"])), scene["w"]])
+    return dict(out, w=w, a=scene["a"])
+
+def spots(far):
+    """Equally likely ranges for something that is not in the map."""
+    return NEAREST + (np.arange(PLACES) + 0.5) / PLACES * (far - NEAREST)
+
+def outcomes(scene, **receiver):
+    """Every hidden case: its probability, which elements exist, the echoes (m,)."""
+    e, pf, pc = np.asarray(scene["e"]), scene.get("pf", 0), scene.get("pc", 0)
+    fronts, strays = [(1 - pf, scene, ())], [(1 - pc, [])]
+    if pf > 0:
+        for r in spots(np.min(scene["r"])):
+            behind = with_object(scene, r, scene["bf"], scene["tf"])
+            fronts.append((pf / PLACES, behind, (True,)))
+    if pc > 0:
+        strays += [(pc / PLACES, [r]) for r in spots(FARTHEST)]
+    for p_front, full, front in fronts:
+        for there in itertools.product((True, False), repeat=len(e)):
+            p_there = p_front * np.prod(np.where(there, e, 1 - e))
+            index, S = signals(full, front + there)
+            p = detected(S)
+            for seen in itertools.product((True, False), repeat=len(S)):
+                seen = np.array(seen, bool)
+                p_seen = p_there * np.prod(np.where(seen, p, 1 - p))
+                r = np.asarray(full["r"], float)[index[seen]]
+                for p_stray, place in strays:
+                    height = [np.median(S) if len(S) else 1e-4] * len(place)  # <1>
+                    x = echoes(np.r_[r, place], np.r_[S[seen], height], **receiver)
+                    yield p_seen * p_stray, there, x
+
+twigs = dict(
+    r=[8.0], e=[1.0], b=[0.3], t=[0.0], c=[0.9], w=np.ones((1, 4)), a=rays,
+    pf=0.02, bf=0.1, tf=0.8,
+)
+for pc in (0.0, 0.01):
+    P = events(dict(twigs, pc=pc))
+    print(f"pc {pc:.2f}: nothing {P[0]:.2e}, one {P[1]:.4f}, two {P[2]:.4f}", end="")
+    print(f", sum - 1 = {P.sum() - 1:.0e}")
+```
+1. A stray echo is given the middle height of the real ones
+
+The first line repeats the twigs of Section 22.6, where the mixture was formed by hand. With a stray echo in every hundredth firing, about one more in a hundred reports two.
+
+```{=html}
+<script src="../assets/viz/firing.js" defer></script>
+```

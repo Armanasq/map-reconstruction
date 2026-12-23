@@ -34,22 +34,8 @@ from recon3d.runrec import RunRecord
 
 
 def components(f):
-    """Edge-connected components of a triangle list, by union-find over faces sharing an edge."""
-    par = np.arange(len(f))
-    def find(a):
-        while par[a] != a:
-            par[a] = par[par[a]]; a = par[a]
-        return a
-    e = np.sort(np.r_[f[:, [0, 1]], f[:, [1, 2]], f[:, [2, 0]]], 1); fid = np.tile(np.arange(len(f)), 3)
-    o = np.lexsort((e[:, 1], e[:, 0])); e, fid = e[o], fid[o]
-    same = np.all(e[1:] == e[:-1], 1)
-    for a, b in zip(fid[:-1][same], fid[1:][same]):
-        ra, rb = find(a), find(b)
-        if ra != rb:
-            par[ra] = rb
-    roots = np.array([find(i) for i in range(len(f))])
-    u, cnt = np.unique(e, axis=0, return_counts=True)
-    return len(np.unique(roots)), int((cnt == 1).sum()), int((cnt > 2).sum()), len(u)
+    """(pieces, boundary edges, non-manifold edges, edges) of a triangle list."""
+    e, uses = geom.mesh_edges(f); return int(geom.mesh_components(f).max()) + 1, int((uses == 1).sum()), int((uses > 2).sum()), len(e)
 
 
 def main(ch01, labels, out):

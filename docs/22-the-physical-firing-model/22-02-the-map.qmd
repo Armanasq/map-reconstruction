@@ -3,17 +3,68 @@ title: "22.2 The map"
 subtitle: "Chapter 22 · The physical firing model"
 ---
 
-The map is a sparse grid of surface elements. Element $j$ carries four quantities:
+```{python}
+#| include: false
+exec(open("../_setup.py").read())
+```
+
+A parked bicycle that is there on half of the days and a hedge that lets half of the light through look the same to an average. In both cases about half of the firings return from the object and half from the wall behind. They differ in how the firings are spread over the walks:
+
+```{python}
+import numpy as np
+
+g = np.random.default_rng(22)
+walks, firings = 2000, 50
+bicycle = g.random((walks, 1)) < 0.5  # one draw per walk
+bicycle = np.repeat(bicycle, firings, axis=1)
+hedge = g.random((walks, firings)) < 0.5  # one draw per firing
+for name, hits in (("bicycle", bicycle), ("hedge", hedge)):
+    per_walk = hits.mean(axis=1)
+    print(f"{name:8s} hit in {hits.mean():.0%} of all firings;", end=" ")
+    print("first walks", per_walk[:6].round(2), f"spread {per_walk.std():.3f}")
+print(f"expected spread: {np.sqrt(0.25):.3f} and {np.sqrt(0.25 / firings):.3f}")
+```
+
+The map therefore needs more than one number per place. It is a sparse grid of surface elements, and element $j$ has four:
 
 $$
 \theta_j = (d_j, e_j, \beta_j, t_j).
 $$
 
-- $d_j$, the signed distance of Chapters 18 to 21, places the surface inside its voxel
-- $e_j \in [0, 1]$, its latent existence, is the probability that a surface is there at all
-- $\beta_j \ge 0$, its effective backscatter, is the share of incident light it sends back towards the sensor, with reflectance and the receiver's gain folded in
-- $t_j \in [0, 1]$, its transmittance, is the share of light that passes through it
+- $d_j$ is the signed distance of Chapters 18 to 21, which places the surface inside its voxel
+- $e_j \in [0, 1]$ is the probability that the surface exists. The bicycle has $e = 0.5$
+- $\beta_j \ge 0$ is the effective backscatter, the share of the incident light that returns to the sensor, with reflectance and receiver gain combined
+- $t_j \in [0, 1]$ is the transmittance, the share of light that passes through. A layer of the hedge has $t$ around 0.5 and $e = 1$
 
-Three materials of the college show why all four are needed. A dark stone wall has $e = 1$, small $\beta$ and $t = 0$: it is there, it returns little, and nothing behind it is seen. A glass pane has $e = 1$, very small $\beta$ and a high $t$, which this chapter's scenes set to 0.92: a beam crosses it and returns from the room behind. A hedge has no single surface. It is several elements in depth, each with $t$ around one half, so that some sub-rays stop at the front leaves and others reach the inner ones. An occupancy map (Chapter 17) gives each of these one number, and a TSDF gives it one surface. Neither can say that a firing was expected to return from behind the glass.
+An occupancy map (Chapter 17) has one number for all of this, and a TSDF has one surface. Three objects of the college, with values chosen for this chapter:
 
-Existence is kept apart from transmittance because they predict different things over time. A surface that exists with $e = 0.5$ is there in about half of the walks, like a parked bicycle. A surface with $t = 0.5$ is there in every walk and passes about half of the light every time, like a hedge.
+| Object | Elements | $e$ | $\beta$ | $t$ |
+|---|---|---:|---:|---:|
+| dark stone wall | one at 8 m | 1 | 0.02 | 0 |
+| glass pane, wall 2 m behind | two at 8 and 10 m | 1 each | 0.002 and 0.5 | 0.92 and 0 |
+| hedge | three at 8.0, 8.4 and 8.8 m | 1 each | 0.3 each | 0.5 each |
+
+: Three objects as surface elements {#tbl-ch22-elements}
+
+In code a scene is a dictionary with one entry per element, nearest first. The array `w` says how much of each sub-ray an element covers, and `a` how much light each sub-ray carries. The leaves of the hedge cover different halves of the beam.
+
+```{python}
+rays = np.full(4, 1 / 4)
+wall = dict(
+    r=np.array([8.0]), e=np.array([1.0]), b=np.array([0.02]), t=np.array([0.0]),
+    c=np.array([0.9]), w=np.ones((1, 4)), a=rays,
+)
+glass = dict(
+    r=np.array([8.0, 10.0]), e=np.ones(2), b=np.array([0.002, 0.5]),
+    t=np.array([0.92, 0.0]), c=np.full(2, 0.9), w=np.ones((2, 4)), a=rays,
+)
+hedge = dict(
+    r=np.array([8.0, 8.4, 8.8]), e=np.ones(3), b=np.full(3, 0.3), t=np.full(3, 0.5),
+    c=np.full(3, 0.7), a=rays,
+    w=np.array([[1, 1, 0, 0], [0, 1, 1, 0], [0, 0, 1, 1.0]]),
+)
+for name, s in (("wall", wall), ("glass", glass), ("hedge", hedge)):
+    print(f"{name:6s}", {k: v.shape for k, v in s.items()})
+```
+
+The entry `c` is the cosine of the angle of incidence. It is computed from the direction of the beam and the orientation of the surface, so it is not a parameter of the map. A single firing cannot separate everything else either. An element with $t = 0$ that covers half of the sub-rays, and one with $t^2 = 0.5$ that covers all of them, let the same light through to the wall. They differ in other firings, because a surface that covers half of this beam covers all or nothing of the next.

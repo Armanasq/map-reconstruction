@@ -3,10 +3,167 @@ title: "9.2 Time offsets"
 subtitle: "Chapter 9 · Calibration and time synchronisation of a sensor rig"
 ---
 
-Every sensor stamps its data with its own clock, at its own moment in the measurement. A camera may stamp the start of the exposure, its middle, or the moment the frame reached the computer. On a moving rig an offset $\delta t$ between two clocks is a motion error:
+```{python}
+#| include: false
+exec(open("../_setup.py").read())
+```
 
-$$\delta\theta = \omega\,\delta t, \qquad \delta p = v\,\delta t.$$
+A camera may stamp an image when the shutter opens, in the middle of the exposure or when the image reaches the computer, and the computer's clock may differ from the LiDAR's. On a moving rig, a wrong time $\delta t$ gives a wrong pose:
 
-On this sequence the rig turns at a median 0.3 rad/s, measured at the 360 images of the lab, and walks at a median 1.2 m/s (Chapter 8). An offset of 10 ms is then 3 mrad of rotation, 2 px at the centre of these cameras, plus 1.2 cm of position. During a fast turn, 2 rad/s, the same 10 ms is 14 px.
+$$
+\delta\theta = \omega\,\delta t, \qquad \delta p = v\,\delta t .
+$$
 
-The dataset paper describes the clocks [@tao2025oxford, sec. 3.1]. The cameras and the IMU are hardware-synchronised, and each image is stamped at the middle of its exposure. The LiDAR is not triggered; its clock and the host's are tied by the Precision Time Protocol, to "sub-microsecond accuracy". Chapter 8 found the IMU and the trajectory 1 ms apart, the resolution of its search. The camera is the clock left to check.
+This rig turns at a median of 0.3 rad/s and moves at 1.2 m/s. Ten milliseconds are then 3 mrad, or 2 px at the centre of its cameras, and 1.2 cm of position. In a fast turn of 2 rad/s the same 10 ms are 14 px.
+
+The dataset's paper describes the clocks [@tao2025oxford, sec. 3.1]. The cameras and the IMU share a hardware trigger, and an image is stamped at the middle of its exposure. The LiDAR runs free, and its clock is tied to the computer's by a network protocol, to "sub-microsecond accuracy". The recording allows a test of these statements.
+
+```{python}
+import numpy as np
+import matplotlib.pyplot as plt
+from pathlib import Path
+```
+
+## Estimating a delay {#ch09-offset}
+
+Let two sensors on the rig report the same angular rate, already in the same axes. If the second one is late by $\delta$, it gives the time $t + \delta$ to a movement that the first one puts at $t$, so $\mathbf a(t) = \mathbf b(t + \delta)$ plus noise. A negative $\delta$ means that it is early. To first order in $\delta$
+
+$$
+\mathbf a(t) - \mathbf b(t) = \delta\,\dot{\mathbf b}(t) + \text{noise},
+$$
+
+which is a straight line through zero with the slope $\delta$. Least squares gives the slope and its variance:
+
+$$
+\begin{aligned}
+\hat\delta &= \frac{\sum_k \dot{\mathbf b}_k\cdot(\mathbf a_k - \mathbf b_k)}{\sum_k|\dot{\mathbf b}_k|^2}, \\[1ex]
+\operatorname{var}\hat\delta &= \frac{\sigma^2}{\sum_k|\dot{\mathbf b}_k|^2} .
+\end{aligned}
+$$ {#eq-ch09-delay}
+
+The variance depends on $\dot{\mathbf b}$, the change of the rate, so steady turning does not help, however fast it is. The steps of a person who walks change the rate all the time.
+
+In practice the axes of the two sensors also differ by a small rotation $\boldsymbol\epsilon$, and the difference of their biases is a constant $\mathbf c$. Left out, either would change the estimate of $\delta$, so all three are estimated together:
+
+$$
+\mathbf a_k - \mathbf b_k = \boldsymbol\epsilon\times\mathbf b_k + \delta\,\dot{\mathbf b}_k + \mathbf c .
+$$ {#eq-ch09-joint}
+
+This is still linear, with seven unknowns and three equations for every moment.
+
+```{python}
+# recon3d/imu.py
+def small_changes(a, b, db):
+    """Least squares for a = b + e × b + late * db + c. Returns the 7 numbers (e, late, c).
+
+    a, b (n, 3): turns or rates of two sensors in the same axes.
+    db (n, 3): how b changes per second of delay.
+    """
+    J = np.zeros((len(a), 3, 7))
+    x, y, z = b.T
+    J[:, 0, 1], J[:, 0, 2] = z, -y  # e × b, written as a matrix times e
+    J[:, 1, 0], J[:, 1, 2] = -z, x
+    J[:, 2, 0], J[:, 2, 1] = y, -x
+    J[:, :, 3] = db
+    J[:, [0, 1, 2], [4, 5, 6]] = 1
+    return np.linalg.lstsq(J.reshape(-1, 7), (a - b).ravel(), rcond=None)[0]
+```
+
+## The IMU against the trajectory {#ch09-imu-trajectory}
+
+The reference trajectory was computed from the LiDAR and has the LiDAR's times. `perfect_readings` of [Section 8.1](../08-inertial-sensing/08-01-what-an-accelerometer-and-a-gyroscope-measure.qmd) gives the rates of a gyroscope moving along it, and the cell compares them with the real gyroscope, both smoothed over 0.1 s. To test the method, it then repeats the estimate with the IMU's clock moved by 7.3 ms and its axes turned by $(0.3, -0.2, 0.5)$ degrees. The delay should change by 7.3 ms and the rotation by the negative of those angles:
+
+```{python}
+from scipy.ndimage import gaussian_filter1d
+from recon3d import spires as SP
+from recon3d.imu import perfect_readings, smooth_at
+from recon3d.se3 import exp_so3, log_so3
+
+seq = SP.seq_dir("kb04")
+ti, _, gyr = SP.imu("kb04")
+ts, T = SP.tum(seq / "processed/trajectory/gt-tum.txt")
+step = 0.05
+grid = np.arange(max(ti[0], ts[0]) + 1, min(ti[-1], ts[-1]) - 1, step)
+P = SP.interp(ts, T, grid)
+R_BI = SP.T_BASE_IMU[:3, :3]
+_, (when, ideal) = perfect_readings(grid, P[:, :3, :3] @ R_BI, P[:, :3, 3], step)
+ideal = gaussian_filter1d(ideal, 2, axis=0)
+
+def compare(moved=0.0, turned=np.eye(3)):
+    """Per block of a minute and for all: rotation (deg), delay (ms) of the gyroscope."""
+    read = lambda s: smooth_at(ti + moved, gyr @ turned.T, 0.1, when + s)
+    b, db = read(0), (read(0.005) - read(-0.005)) / 0.01
+    k = np.arange(len(when))
+    out = [small_changes(ideal[i], b[i], db[i]) for i in [k, *np.array_split(k, 11)]]
+    out = np.array(out)[:, :4] * np.r_[np.degrees([1, 1, 1]), 1000]
+    return out[0], out[1:].std(axis=0, ddof=1) / np.sqrt(11)
+
+x, se = compare()
+planted, _ = compare(0.0073, exp_so3(np.radians([0.3, -0.2, 0.5])))
+print("rotation about the IMU's x, y, z (deg), delay (ms)")
+print("  as recorded     ", x.round(3), "±", se.round(3))
+print("  after the change", planted.round(3))
+print("  difference      ", (planted - x).round(3))
+```
+
+The planted changes come back to within 2 %. The first-order formula is not what is missing. Its error would shrink with the delay, but plants of 0.5, 2 and 7.3 ms all come back at 98.1 % (`labs/ch09/diag_delay.py`). The cause is the smoothing. The ideal rates come from poses that are interpolated and then differenced over 0.05 s, which smooths them a little more than the gyroscope. When the gyroscope goes through the same steps, the planted delays come back to 0.1 %, and the recording gives 1.20 ms instead of 1.27.
+
+In the recording, the IMU's time stamps are 1.2 to 1.3 ms early against the trajectory, depending on the smoothing. At 1.2 m/s that is 1.5 mm. The rotation is less easy to accept. The two sets of axes differ by 0.86° about the vertical, and the standard error is a hundred times smaller.
+
+Between the trajectory and the gyroscope lie three mountings, and each was tested by itself:
+
+- Between camera and IMU, the images of Section 9.1 show 0.2° about the vertical, with the opposite sign
+- Between LiDAR and camera, the edges of [Section 9.3](09-03-checking-a-calibration-with-the-data.qmd#rotation) ask for a yaw of 0.15°
+- Between base and LiDAR, sweeps taken near one place at different headings fit together best with a turn of −0.25 ± 0.06° (`labs/ch09/diag_base.py`, 60 pairs). The true uncertainty is larger than 0.06°, since two sets of 20 pairs gave +0.09° and −0.30°
+
+None of them comes near 0.86°. The third test also uses the headings of the trajectory, so it speaks against a large error there. We do not know the cause.
+
+## The cameras against the IMU {#ch09-camera-clock}
+
+The same estimate works with the turns between images of [Section 9.1](09-01-what-an-extrinsic-calibration-estimates.qmd#ch09-camera-imu). A delay moves both ends of the interval over which the gyroscope is added up, and so changes $\mathbf b$. The LiDAR is not used.
+
+```{python}
+import json
+from recon3d.deskew import integrate  # Chapter 14
+from recon3d.imu import rotation_between  # Section 9.1
+
+turned = integrate(ti, gyr - np.array([4.36, 1.64, 0.29]) / 1000)
+stored = json.loads((seq / "processed/colmap/transforms_colmap.json").read_text())
+
+def photo_turns(c):
+    """Times of neighbouring images of camera c, and the turn between them."""
+    rows = []
+    for f in stored["frames"]:
+        if f"_cam{c}" in f["file_path"]:
+            R = np.array(f["transform_matrix"])[:3, :3] @ np.diag([1, -1, -1])
+            rows.append((float(Path(f["file_path"]).stem), R))
+    t, R = zip(*sorted(rows, key=lambda p: p[0]))
+    t = np.array(t)
+    k = np.nonzero((np.diff(t) < 1.5) & (t[:-1] > ti[0] + 1) & (t[1:] < ti[-1] - 1))[0]
+    return t[k], t[k + 1], np.array([log_so3(R[i].T @ R[i + 1]) for i in k])
+
+def camera_delay(c, moved=0.0):
+    t0, t1, a = photo_turns(c)
+    gyro = lambda s: (turned(t0 + s).inv() * turned(t1 + s)).as_rotvec()
+    b, db = gyro(moved), (gyro(moved + 0.005) - gyro(moved - 0.005)) / 0.01
+    X = rotation_between(a, b)
+    b, db = b @ X.T, db @ X.T
+    for _ in range(2):  # the second time without the tenth that fits worst
+        x = small_changes(a, b, db)
+        off = np.linalg.norm(a - b - np.cross(x[:3], b) - x[3] * db - x[4:], axis=1)
+        good = off < np.quantile(off, 0.9)
+        x = small_changes(a[good], b[good], db[good])
+    parts = [small_changes(a[i][good[i]], b[i][good[i]], db[i][good[i]])[3]
+             for i in np.array_split(np.arange(len(a)), 11)]
+    return 1000 * x[3], 1000 * np.std(parts, ddof=1) / np.sqrt(11)
+
+for c in range(3):
+    d, e = camera_delay(c)
+    shifted, _ = camera_delay(c, moved=0.004)
+    print(f"cam{c}: the IMU is {d:+.2f} ± {e:.2f} ms late against the images;"
+          f" with 4 ms taken off {shifted:+.2f}")
+```
+
+The IMU is 1.8 ms late against the images, by the same amount for all three cameras. This does not have to be an error of the clocks. The spectrum in [Section 8.2](../08-inertial-sensing/08-02-error-models.qmd#noise-without-a-still-sensor) suggests a low-pass filter inside the IMU, and a filtered reading describes the motion of a moment earlier. The simplest such filter, with the cut-off frequency $f_c$, delays slow motion by $1/(2\pi f_c)$. For 100 Hz that is 1.6 ms, close to the 1.8 ms measured.
+
+Together, the two results put the time stamps of the images about 3 ms early against the trajectory. At the median turning rate of 0.3 rad/s that is 0.6 px. [Section 9.3](09-03-checking-a-calibration-with-the-data.qmd#time) compares the images with the LiDAR's returns, and finds them within 2 ms of each other.

@@ -1,14 +1,328 @@
 ---
-title: "40.3 Where the pipeline stops"
+title: "40.3 Two whole walks"
 subtitle: "Chapter 40 · Capstone: a full map from raw data"
 ---
 
-After loop closure the trajectories are within 0.13 and 0.16 m of the reference, and yet the maps lose 0.15 to 0.19 of their precision at 10 cm. That loss is about what such trajectories should cost: if a point's position error is Gaussian and equal in all directions, with the same RMS, the part of it across the surface stays within 10 cm with a probability of 0.83 at Keble and 0.73 at Observatory Quarter. Multiplied by the precision of the reference maps, that gives 0.54 at both sites, against the measured 0.499 and 0.551. The estimate ignores rotation and how the error is spread along the walk. One candidate is rotation: an error of 0.1° moves a wall 30 m away by 5 cm, while it adds little to an RMS of positions. Tested on the Keble map, it is not the main cause: without the rotation errors 8 % of the lost precision comes back, without the position errors 91 %, because half of the returns come from less than 5.4 m away ([Chapter 42](../42-open-problems-and-how-to-extend-this-work/01-from-a-number-to-a-question.qmd)). Chapter 31 tried to close this gap by refining the trajectory against the map. On its full run, on an odometry without loop closure, the map became thinner (57.4 to 49.4 mm) and the ATE did not improve (0.381 to 0.385 m). Two faults of that refinement were found afterwards; the full run has not been repeated with them corrected (Section 31.5).
+```{python}
+#| include: false
+exec(open("../_setup.py").read())
+```
 
-What this chapter does not do:
+Both whole walks are run with the default settings, the same at both sites and none changed for the second. That site was not new to us, because an earlier pipeline had been scored there ([below](#ch40-lab)). The page reads the stored results of these runs:
 
-1. Colour and a mesh for Observatory Quarter. Chapter 37's colour needs camera poses and images, and Chapter 19's mesh the reference-pose export, which were not prepared for the second site. For Keble they are in their own chapters
-2. A third site. Christ Church 02 and Blenheim Palace 02 also have raw LiDAR, and the surveys of both sites are among the downloaded files. Their IMU files are not, and no run was planned
-3. The probabilistic reconstruction of Part F (Chapters 23 to 25), which is blocked by the failed checks of Chapter 23
+```bash
+python -W error -m labs.ch40.system runs/ch40/system kb04 --smoke   # 20 s, a few minutes
+python -W error -m labs.ch40.system runs/ch40/system kb04           # Keble College 04
+python -W error -m labs.ch40.system runs/ch40/system oq01           # Observatory Quarter 01
+```
 
-What it shows is that the same settings carry from one site to another without a change: the checks of every stage pass at Observatory Quarter as they did at Keble, and so does the ordering of the stages. What it does not show is that they would carry to a site unlike either, since both are squares with lawns and trees between university buildings, walked with the sensor on the walker's back [@tao2025oxford, section "Sequence description"].
+`labs/ch40/system.py` calls `recon3d.pipeline.run` and adds the checks that need a second program or a known answer.
+
+```{python}
+import json
+import numpy as np
+import matplotlib.pyplot as plt
+from pathlib import Path
+
+SITES = {"kb04": "Keble College", "oq01": "Observatory Quarter"}
+stored = "results/ch40/system"
+r = {q: json.loads(Path(f"{stored}/{q}/result.json").read_text()) for q in SITES}
+
+def row(name, f):
+    print(f"{name:24s}" + "".join(f"{f(r[q]):>12s}" for q in SITES))
+
+print(" " * 24 + "".join(f"{name.split()[0]:>12s}" for name in SITES.values()))
+row("path", lambda a: f"{a['path_m']:.0f} m")
+row("sweeps offered", lambda a: f"{a['offered']}")
+row("sweeps registered", lambda a: f"{a['poses']}")
+row("sweeps refused", lambda a: f"{a['refused']}")
+row("ATE of the odometry", lambda a: f"{100 * a['ate_m']['odometry']:.1f} cm")
+row("ATE with loops closed", lambda a: f"{100 * a['ate_m']['loops closed']:.1f} cm")
+row("largest error with loops", lambda a: f"{100 * a['worst_m']['loops closed']:.1f} cm")
+for k in ("candidates", "verified", "used"):
+    row(f"loops, {k}", lambda a: str(a["loops"][k]))
+row("points, millions", lambda a: f"{a['points'] / 1e6:.1f}")
+row("triangles, millions", lambda a: f"{a['triangles'] / 1e6:.1f}")
+```
+
+No sweep was refused at either site, and every sweep has its pose but the first, which began before the IMU recording did. The solver kept every verified loop, and the loops change the error by about a millimetre, from 5.87 to 5.74 cm at Keble.
+
+```{python}
+#| label: fig-ch40-error
+#| fig-cap: "Position error along both walks after one rigid alignment, for the odometry and after loop closure."
+#| fig-alt: "Two plots of error in centimetres against time. At Keble both curves wander between 1 and 14 centimetres for 680 seconds and nearly coincide. At Observatory Quarter they lie between 0 and 16 centimetres, with the highest peak in the middle."
+fig, ax = plt.subplots(1, 2, figsize=(9, 3.4))
+for a, (q, name) in zip(ax, SITES.items()):
+    e = np.load(f"{stored}/{q}/errors.npz")
+    s = e["t"] - e["t"][0]
+    a.plot(s, 100 * e["odometry"], color="#f47230", lw=1.2, label="odometry")
+    a.plot(s, 100 * e["closed"], color="#257de0", lw=1.2, label="loops closed")
+    a.set(xlabel="time (s)", ylabel="position error (cm)", title=name, ylim=(0, None))
+ax[0].legend()
+plt.tight_layout()
+plt.show()
+```
+
+## What the poses cost the map {#ch40-loss}
+
+For each site the first row is the map from the reference poses. The other rows are differences from it, with standard errors from squares of 40 m that are redrawn together for both maps.
+
+```{python}
+more = {q: json.loads(Path(f"results/ch40/rescore/{q}-maps.json").read_text())
+        for q in SITES}
+MEASURES = "precision 0.05", "precision 0.1", "recall 0.05", "recall 0.1"
+
+def change(by, k):
+    return f"{by[k]['change']:+.3f} ± {by[k]['se']['40']:.3f}"
+
+print(" " * 31 + "".join(f"{k + ' m':>17s}" for k in MEASURES))
+for q, name in SITES.items():
+    base = more[q]["maps"]["reference poses"]
+    print(f"{name + ', reference':31s}" + "".join(f"{base[k]:17.3f}" for k in MEASURES))
+    for pair, by in more[q]["differences"].items():
+        pair = pair.replace("loops closed", "loops").replace(" poses", "")
+        print(f"  {pair:29s}" + "".join(f"{change(by, k):>17s}" for k in MEASURES))
+```
+
+The system's own poses cost 0.030 of precision at 10 cm at Keble and 0.050 at Observatory Quarter, and 0.10 and 0.12 at 5 cm. Closing the loops changes none of this by more than 0.004, except the recall at 5 cm at Keble, where 0.013 lies near its error bar.
+
+With one point per 10 cm voxel the recall at 5 cm cannot reach 1. The survey itself, thinned in the same way, has 0.69 at Keble and 0.87 at Observatory Quarter. With our own poses this recall is higher at Keble and lower at the other site, and we have not looked for the reason.
+
+The mesh is more precise than these point maps and finds less of the survey within 10 cm. A voxel carries a surface only after three updates, and [below](#ch40-tune) the same kind of rule is tried on the points.
+
+The standard error depends on the size of the squares:
+
+```{python}
+print("standard error of the precision at 10 cm, odometry - reference poses")
+for q, name in SITES.items():
+    se = more[q]["differences"]["odometry - reference poses"]["precision 0.1"]["se"]
+    print(f"{name:20s}" + ", ".join(
+        f"{side} m: {se[side]:.4f} ({n} squares)" for side, n in more[q]["squares"].items()))
+```
+
+From 10 to 40 m the standard error doubles. For whole maps, Chapter 13 also began with squares of 10 m and found them too small ([Section 13.4](../13-experiments-statistics-and-reproducibility/13-04-paired-comparisons-of-two-maps.qmd#other-places)). The system takes 40 m, which leaves 24 and 21 squares, and with larger ones too few would remain.
+
+These error bars are about other ground like that of the walk. They do not contain what changes on another walk. Between the two sites the ATE with loops closed differs by 1.4 cm, and two values give no useful error bar for that ([Chapter 13](../13-experiments-statistics-and-reproducibility/index.qmd)).
+
+## Choose a setting by the score {#ch40-tune}
+
+`points` stores how many returns each voxel holds, and nothing has used that number yet. A voxel that was hit once may hold a person, a leaf or a mixed return. So ask for at least $k$ returns, which is one line, `P = m["P"][m["count"] >= k]`, and score again.
+
+A higher $k$ raises the precision and lowers the recall, so the choice needs a rule. Ours, fixed before the second site was scored with any $k$ but 1, is the largest F-score at 10 cm at Keble ([Section 12.2](../12-evaluating-a-3d-reconstruction/12-02-the-metrics.qmd)). It counts as right for the second site if it beats $k=1$ there by more than two standard errors.
+
+```{python}
+for q, name in SITES.items():
+    print(f"{name}, loops closed\n   k   voxels kept   precision, recall and F at 10 cm    F - F(k = 1)")
+    for k, by in more[q]["least_count"]["loops closed"].items():
+        first = more[q]["least_count"]["loops closed"]["1"]["F 0.1"]
+        print(f"{k:>4s} {by['kept']:12.0%} {by['precision 0.1']:13.3f} {by['recall 0.1']:8.3f} "
+              f"{by['F 0.1']:6.3f} {by['F 0.1'] - first:+14.3f} ± {by['se of F - F(1)']:.3f}")
+off = more["kb04"]["off_survey"]["loops closed"]
+print(f"Keble: {off['share']:.0%} of the points lie more than 10 cm from the survey; "
+      f"{off['of_these_single']:.0%} of these come from a single return")
+```
+
+At Keble $k=2$ wins, by 0.010. At Observatory Quarter the same setting makes the map worse, by 0.019. We had predicted that it would help there too, and that prediction failed. (With $k=10$ the map there covers too few squares for an error bar.)
+
+The gain in precision is the same at both sites, 0.08. The recall falls by 0.06 at Keble and by 0.09 at Observatory Quarter, where more of the voxels were hit only once. That walk took less than half the time, which is probably the reason. The system keeps $k=1$.
+
+## The evidence along the walk {#ch40-evidence}
+
+Without a reference, the only signs of trouble are those the tracker leaves with every pose. Draw them after every run:
+
+```{python}
+#| label: fig-ch40-evidence
+#| fig-cap: "What the tracker knew about each registration on the two walks. Dashed: the limits beyond which a sweep is refused."
+#| fig-alt: "Three graphs over time for both walks. The residual stays between 3 and 14 cm, below its limit of 20. The matched share stays above 0.33, its limit is 0.3. The least eigenvalue lies near 0.04 and falls to 0.006 at Keble College after 400 s."
+fig, ax = plt.subplots(1, 3, figsize=(9, 3.2))
+NAMES = "residual, RMS (cm)", "matched share", "least eigenvalue"
+for (q, name), color in zip(SITES.items(), ("#257de0", "#f47230")):
+    z = np.load(f"results/ch40/evidence/{q}.npz")
+    s, (rms, overlap, _, least) = z["t"] - z["t"][0], z["evidence"].T
+    for a, v in zip(ax, (100 * rms, overlap, least)):
+        a.plot(s, v, color=color, lw=0.6, label=name)
+for a, label, limit in zip(ax, NAMES, (20, 0.3, None)):
+    if limit:
+        a.axhline(limit, color="0.5", ls="--", lw=1)
+    a.set(xlabel="time (s)", ylabel=label, ylim=(0, None))
+ax[0].legend()
+plt.tight_layout()
+plt.show()
+```
+
+The residual and the matched share have limits, and no sweep on either walk came near the first. The second came close once, at the second sweep of Observatory Quarter, when the map held a single sweep.
+
+The least eigenvalue has no limit in the tracker. It falls below 0.01 for five seconds at Keble, 400 s after the start, and Chapter 27 would not trust such a registration without other evidence. There the surfaces leave one motion almost free. The error of the position stays between 4 and 7 cm throughout, probably because the IMU holds that motion meanwhile.
+
+A residual that steps up and stays, or a matched share that sinks for many seconds, suggests that the sweeps no longer fit the map. At Observatory Quarter the residual is raised, 12 cm against the usual 9, where the position is furthest off, 16 cm at 155 s. At Keble the worst place, 13 cm at 56 s, looks like any other. A bent map can fit the next sweep as well as a straight one.
+
+## Old places, found without a loop {#ch40-bend}
+
+At Keble the walk passes many places twice. If the remaining error had grown with time, it would differ between two visits to the same place. So compare the error vector at one visit with the one at the other:
+
+```{python}
+from recon3d import spires as SP
+from recon3d.pipeline import against_reference
+from recon3d.register import transform
+
+t, X = np.load(f"{stored}/kb04/track.npz")["t"], np.load(f"{stored}/kb04/loops.npz")["X"]
+reference = SP.tum(SP.seq_dir("kb04") / "processed/trajectory/gt-tum.txt")
+A, _ = against_reference(t, X, reference)
+G = SP.interp(*reference, t)
+known = np.flatnonzero(np.isfinite(G[:, 0, 0]))[::20]
+place = G[known, :3, 3]
+error = transform(A, X[known, :3, 3]) - place
+apart = np.linalg.norm(place[:, None] - place, axis=2)
+later = t[known][:, None] - t[known] > 60
+size = lambda e: 100 * np.median(np.linalg.norm(e, axis=1))
+i, j = np.nonzero((apart < 1) & later)
+print(f"{len(i)} pairs of visits within 1 m and more than a minute apart")
+print(f"the error at one of them: {size(error[i]):.1f} cm")
+print(f"its difference between the two: {size(error[i] - error[j]):.1f} cm")
+print("RMS along x, y and z:", *np.round(100 * np.sqrt(np.mean(error**2, 0)), 1), "cm")
+```
+
+Two visits to one place have almost the same error. That is because the tracker has closed the loop already. Its local map drops only what is further than 80 m away, and between two visits to a place this walk never gets that far. The points of the first visit are still in the map when the walker returns, the new sweep is registered to them, and any drift since then is gone. The loops then measure what the tracker has already used.
+
+You can test this by letting the map forget. The class below is Chapter 28's `LocalMap` with a time for every point:
+
+```{python}
+from scipy.spatial import cKDTree
+from recon3d.odometry import LocalMap, cube_number
+
+class Forgetful(LocalMap):
+    """A LocalMap that also drops points older than `life` s. Set `now` before a sweep."""
+
+    def __init__(self, life):
+        super().__init__()
+        self.life, self.now, self.born = life, 0.0, np.zeros(0)
+
+    def add(self, P, centre):
+        P = np.vstack([self.points, P])
+        born = np.r_[self.born, np.full(len(P) - len(self.born), self.now)]
+        young = born >= self.now - self.life
+        P, born = P[young], born[young]
+        cube = cube_number(P, self.cell)
+        order = np.argsort(cube, kind="stable")
+        c = cube[order]
+        keep = np.zeros(len(P), bool)
+        keep[order] = np.arange(len(c)) - np.searchsorted(c, c) < self.limit
+        keep &= np.linalg.norm(P - centre, axis=1) <= self.radius
+        self.points, self.born = P[keep], born[keep]
+        self.tree = cKDTree(self.points)
+
+m = Forgetful(life=60)
+for m.now in (0, 40, 80):
+    m.add(np.array([[m.now / 10, 0, 0.0]]), np.zeros(3))
+    print(f"at {m.now} s the map holds the points of {m.born} s")
+```
+
+Give it to a tracker with `o.map = Forgetful(60)` and set `o.map.now` to the median time of each sweep before `o.step`. We did so on the 200 s of Keble that begin after 95 s, and then closed loops on the result:
+
+```bash
+python -W error -m labs.ch40.forget runs/ch40/forget keep      # then: forget, loops, sum
+```
+
+```{python}
+f = json.loads(Path("results/ch40/forget/forget.json").read_text())
+print(f"{f['keep']['pairs']} pairs of visits" + " " * 18
+      + "ATE   between two visits   neighbours older than 60 s")
+for name, what in (("keep", "map as it is"), ("forget", "older than 60 s forgotten"),
+                   ("loops", "the same, loops closed")):
+    old = f[name].get("old_neighbours")
+    print(f"{what:28s} {100 * f[name]['ate_m']:9.1f} cm "
+          f"{100 * f[name]['difference_m']:15.1f} cm" + (f"{old:22.0%}" if old is not None else ""))
+```
+
+The error between two visits grows from 1.3 to 40 cm when the map forgets, so the old points had held the two visits together. After loop closure they lie 3 mm apart.
+
+So you need the loop stage when the tracker can lose the first visit. That can happen on a walk that goes more than 80 m away before it comes back, or when you make the local map smaller to save time. At Keble the walker was never more than 77 m away between two visits. At Observatory Quarter it was up to 85 m, and closing loops gained nothing there either.
+
+What is left at the end is an error that both visits share. The trajectory is bent by some centimetres against the reference, and a loop cannot show that, because both of its ends are displaced together. Only a measurement that does not come from the walk can, such as GNSS or a few surveyed points. The bend may also be in the reference, which was made by registering sweeps to the survey and has errors of its own.
+
+## Time, memory and disk {#ch40-time}
+
+```{python}
+row("walk", lambda a: f"{a['offered'] / 10:.0f} s")
+for k in ("track", "loops", "points", "surface"):
+    row(k, lambda a: f"{a['seconds'][k]:.0f} s")
+row("track, per sweep", lambda a: f"{1000 * a['seconds']['track'] / a['offered']:.0f} ms")
+record = {q: json.loads(Path(f"{stored}/{q}/run.json").read_text()) for q in SITES}
+print(f"{'largest memory':24s}" + "".join(
+    f"{record[q]['memory']['peak_self_bytes'] / 1e9:9.1f} GB" for q in SITES))
+```
+
+Both runs shared the computer with other programs, so these times are upper values. The memory is needed at the end, when the maps are compared with the survey, and the machine should have 10 GB free. The 5.6 GB were measured on this comparison alone. On disk a run leaves 1.7 GB at Keble, 1.1 of them the rays in `tiles/`, which you can delete when the surface is made. The surface is the stage that grows with the number of returns, and loop closure with the number of candidates. At Keble 63 of 247 candidates failed, and for each of these the expensive search without a guess was run.
+
+## The lab's pipeline {#ch40-lab}
+
+Before this system existed, `labs/ch40/capstone.py` had scored a row of finished runs: the odometry of Chapter 29's lab, the loop closure of Chapter 30's, and a point map.
+
+```bash
+# Keble College 04: the stage runs are Chapters 29 and 30's
+python -W error -m labs.ch29.lio runs/ch29                                       # odometry
+python -W error -m labs.ch30.loops runs/ch30 runs/ch29/full/lio-tum.txt --name lio
+# Observatory Quarter 01: the same commands and settings, another sequence
+python -W error -m labs.ch29.lio runs/ch40/oq01 --variant lio --seq oq01
+python -W error -m labs.ch30.loops runs/ch40/oq01/loops runs/ch40/oq01/full/lio-tum.txt --name lio --seq oq01
+python -W error -m labs.ch40.capstone runs/ch40/capstone \
+    kb04:runs/ch29/full/lio-tum.txt:runs/ch30/full/lio \
+    oq01:runs/ch40/oq01/full/lio-tum.txt:runs/ch40/oq01/loops/full/lio
+```
+
+| The lab's pipeline | Keble 04 | Observatory Quarter 01 |
+|:---|---:|---:|
+| path length | 782.0 m | 396.7 m |
+| ATE, odometry | 0.353 m | 1.418 m |
+| ATE, after loop closure | 0.125 m | 0.157 m |
+| precision at 10 cm, reference poses | 0.652 | 0.740 |
+| loss with the odometry | −0.234 | −0.417 |
+| loss after loop closure | −0.153 | −0.189 |
+
+We had predicted a loss of less than 0.1 after loop closure, and it was larger at both sites. A short calculation shows that this was to be expected. Take a point's position error as Gaussian and equal in all directions, with the RMS of the trajectory, and let every point that is moved across its surface by more than 10 cm be lost:
+
+```{python}
+from scipy.stats import norm
+
+for name, ate, best, own in (
+    ("lab, Keble", 0.125, 0.652, 0.499), ("lab, Observatory", 0.157, 0.740, 0.551),
+    ("system, Keble", 0.057, 0.792, 0.762), ("system, Observatory", 0.071, 0.798, 0.748),
+):
+    stays = 2 * norm.cdf(0.10 / (ate / 3**0.5)) - 1
+    print(f"{name:20s} predicted loss {best * (1 - stays):.3f}, measured {best - own:.3f}")
+```
+
+For the lab's trajectories the rule comes within 0.05. For the system's the rule predicts far too little, because it treats a point as either on the survey or lost. Many points lie 5 to 10 cm off already, and a few centimetres more move them over the limit. [Chapter 42](../42-open-problems-and-how-to-extend-this-work/01-from-a-number-to-a-question.qmd) replaces the rule by an experiment and finds that the position errors cause nearly all of the lab's loss, and the rotation errors little.
+
+The two systems cannot be compared line by line, because they also make the map differently. With the reference poses the new system reaches 0.792 at Keble where the lab reached 0.652. We had required the two to agree within 0.05. They do not, and neither do they at Observatory Quarter, with 0.798 against 0.740. We looked for the cause on 1,000 sweeps of Keble, one difference at a time, and not at the second site. On these sweeps the lab's map scores 0.738 and the system's 0.901. The lab carries the motion from the sweep before on through the sweep, where the system uses the gyroscope, and 97 % of the difference comes from that. Half of the returns move by less than 2 cm between the two methods, and one in a hundred by more than half a metre.
+
+The odometry differs too, 0.059 m against 0.353 m at Keble. We did not test which of the differences between Chapter 29's lab and `recon3d/inertial.py` is responsible.
+
+## The second site's survey {#ch40-survey}
+
+The survey of Observatory Quarter is published as `merged-clouds-1cm-no-colour.pcd`, 122,096,566 points. The file is 3,893 bytes longer than its header and 16-byte records account for. All 3,893 are zero bytes after the last record, and Open3D [@zhou2018open3d] reads the same number of points as the course's reader.
+
+Its header also carries a VIEWPOINT rotation of 90° about x, which Keble's file does not. The format defines the field as the pose from which the points were acquired, and leaves its use to the reader [@pcl-pcd]. A person walks a metre or two from the nearest surface, the ground, so the reference poses show which frame is right. With the points as stored, the poses lie a median of 1.7 m from the survey, and with the rotation applied 7.2 m. We had demanded less than 3 m in the right frame, which holds, and more than 10 m in the wrong one, which does not. We still use the survey as stored, because nobody walks 7 m from the ground.
+
+## Good enough for a site plan? {#ch40-use}
+
+Suppose the grounds office wants a site plan at 1:500. A line 0.2 mm wide covers 10 cm there, so we require that 95 % of the points lie within 10 cm of the survey, and that 80 % of the surveyed surface within 15 m of the path is found within 10 cm. Both must hold at both sites by more than two standard errors, with one $k$ for both. This was fixed before the second site was scored with any $k$ but 1.
+
+```{python}
+for q, name in SITES.items():
+    for poses in ("loops closed", "reference poses"):
+        by = more[q]["least_count"][poses]
+        print(f"{name}, {poses}\n{'k':>11s}" + "".join(f"{k:>7s}" for k in by))
+        for score in ("precision", "recall"):
+            print(f"  {score:9s}" + "".join(f"{b[score + ' 0.1']:7.2f}" for b in by.values()))
+```
+
+No setting passes at either site, so for this plan the answer is no. A strict $k$ brings the precision to 0.95 at Keble and leaves half of the surface out. The map from the reference poses fails as well, so exchanging our poses for those is not enough. A longer walk that passes more places twice might find the missing surface, and a filter that tells people and edges from walls ([Chapter 17](../17-occupancy-and-free-space/index.qmd)) might remove the wrong points. We tried neither.
+
+## Where the system stops {#ch40-stops}
+
+Colour is missing. Chapter 37 computes it for Keble from camera poses and images, which were not prepared for the second site.
+
+Both sites are squares with lawns and trees between university buildings, walked with the sensor on the walker's back [@tao2025oxford{}, section "Sequence description"]. That the same settings work at both says little about a tunnel, a forest or a car. Christ Church 02 and Blenheim Palace 02 also have raw LiDAR and a survey. This course did not download their IMU files, so the system has not been run there.
+
+The probabilistic reconstruction of Part F (Chapters 23 to 25) is not a stage of the system, because the checks of Chapter 23 failed. Neither is the refinement of Chapter 31, which made the map thinner on its one full run and the trajectory no better.

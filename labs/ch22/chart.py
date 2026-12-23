@@ -1,43 +1,34 @@
-"""Figure 22.1: how far apart the two echoes of one firing are, over every sweep of the walk.
+"""Figure of the Chapter 22 lab page: how far apart the two echoes of one firing are, over every sweep of the walk.
 
-    python labs/ch22/chart.py RUNS_DIR
+    python labs/ch22/chart.py FIRING_MODEL.json STEM         # STEM.webp, -dark, -narrow, -narrow-dark; prints the HTML
 
-RUNS_DIR holds ch22/firing/full/firing_model.json. Writes docs/assets/ch22/separation.webp and separation-dark.webp:
-the count of two-echo slots per 1 cm of separation, on a log scale, with the separation at which two equal Gaussian
-pulses of SP = 0.155 m split (2 SP). One series, so no legend.
-"""
+FIRING_MODEL.json is the record of labs.ch22.firing_model (results/ch22/firing/full/firing_model.json). The outline is the count
+of firings with two echoes per 1 cm of separation, on a log scale; an empty bin lies on the bottom of the plot."""
 import json, sys
 from pathlib import Path
+import numpy as np
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT))
-from labs.ch01.chart import themed                                           # noqa: E402
+sys.path.insert(0, str(ROOT / "docs/tools"))
+import figures                                                               # noqa: E402
+
+ALT = ("Histogram of the separation between the two echoes of a firing over all sweeps, log scale. Below 0.3 m each bin of 1 cm holds at most four "
+       "firings. From 0.3 m the count rises steeply to about 22,000 near 1.2 m, and then falls slowly to about 13,000 at 3 m.")
+FLOOR = 0.5
 
 
-def _figure(plt, T, m, dst):
-    import numpy as np
-    e = np.array(m["separation_hist"]["edges_m"]); c = np.array(m["separation_hist"]["counts"], float)
-    fig, ax = plt.subplots(figsize=(8.5, 3.6), dpi=150)
-    ax.bar(e[:-1], np.where(c > 0, c, np.nan), width=0.0085, align="edge", color=T["s1"], lw=0)
-    ax.set_yscale("log"); ax.set_xlim(0, 3); ax.set_xlabel("separation of the two echoes of a slot (m)"); ax.set_ylabel("slots per 1 cm")
-    ax.axvline(0.31, color=T["ink2"], lw=1.2, ls="--")
-    ax.set_ylim(0.5, 2e5); ax.text(0.33, 1.2e5, "2 SP = 0.31 m: two equal pulses split", color=T["ink2"], fontsize=8, va="top")
-    for sp in ("top", "right"):
-        ax.spines[sp].set_visible(False)
-    ax.grid(axis="y", color=T["rule"], lw=0.8); ax.set_axisbelow(True)
-    fig.tight_layout(); fig.savefig(dst, format="webp", pil_kwargs=dict(quality=85)); plt.close(fig)
-
-
-def main(runs):
-    import matplotlib; matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
-    m = json.loads((Path(runs) / "ch22/firing/full/firing_model.json").read_text())["measured"]
-    dst = ROOT / "docs/assets/ch22/separation.webp"; dst.parent.mkdir(parents=True, exist_ok=True)
-    for T, out, rc in themed(dst):
-        with plt.rc_context(rc):
-            _figure(plt, T, m, out)
-    print("wrote", dst)
+def figure(plt, hist):
+    plt.rcParams.update({"font.size": 9, "axes.spines.top": False, "axes.spines.right": False, "axes.grid": True, "axes.grid.axis": "y", "grid.color": "#d9d9d6"})
+    fig, ax = plt.subplots(figsize=(8.6, 3.6)); edges, n = np.array(hist["edges_m"]), np.array(hist["counts"], float)
+    assert len(edges) == len(n) + 1
+    ax.stairs(np.maximum(n, FLOOR), edges, baseline=FLOOR, fill=True, color="#1f6fc9", lw=0)
+    ax.set_yscale("log"); ax.set_xlim(0, 3); ax.set_ylim(FLOOR, 1e5)
+    ax.set_xlabel("distance between the two echoes (m)"); ax.set_ylabel("firings per 1 cm")
+    return fig
 
 
 if __name__ == "__main__":
-    main(sys.argv[1])
+    import matplotlib; matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    stem = Path(sys.argv[2])
+    print(figures.save(figure(plt, json.loads(Path(sys.argv[1]).read_text())["measured"]["separation_hist"]), stem, "../assets/ch22/" + stem.name, ALT))

@@ -1,59 +1,272 @@
 ---
-title: "40.2 The lab"
+title: "40.2 Tests and planted faults"
 subtitle: "Chapter 40 · Capstone: a full map from raw data"
 ---
 
-```bash
-# Keble College 04: the stage runs are Chapters 29 and 30's
-python -W error -m labs.ch29.lio runs/ch29                                       # odometry
-python -W error -m labs.ch30.loops runs/ch30 runs/ch29/full/lio-tum.txt --name lio
-# Observatory Quarter 01: the same commands and settings, another sequence
-python -W error -m labs.ch29.lio runs/ch40/oq01 --variant lio --seq oq01
-python -W error -m labs.ch30.loops runs/ch40/oq01/loops runs/ch40/oq01/full/lio-tum.txt --name lio --seq oq01
-# the capstone: scores every stage at both sites against the reference and the survey
-python -W error -m labs.ch40.capstone runs/ch40/capstone \
-    kb04:runs/ch29/full/lio-tum.txt:runs/ch30/full/lio \
-    oq01:runs/ch40/oq01/full/lio-tum.txt:runs/ch40/oq01/loops/full/lio
+```{python}
+#| include: false
+exec(open("../_setup.py").read())
 ```
 
-Observatory Quarter needs two files the earlier chapters did not: its IMU recording and its survey. The survey is published there as `merged-clouds-1cm-no-colour.pcd`, 122,096,566 points. Two tests were run on it before it was used:
+On a recorded walk the true poses are not known exactly, so a small mistake is hard to see. This section runs the system on a recording in which every pose is known, first as it should be and then with one mistake at a time in what one stage hands to the next. Afterwards it measures where the time of a sweep goes.
 
-1. Byte accounting. The file is 3,893 bytes longer than its header and 16-byte records account for. All 3,893 are zero bytes after the last record, and Open3D [@zhou2018open3d] reads the same 122,096,566 points as the course's reader
-2. Its frame. The header carries a VIEWPOINT rotation of 90° about x, which Keble's file does not. The format defines the field as the pose from which the points were acquired, and leaves its use to the reader [@pcl-pcd]. The criterion, written before the test: in the right frame the reference poses lie a median of less than 3 m from the survey, in the wrong one more than 10 m. As stored: 1.67 m (90th percentile 1.74 m). With the rotation applied: 7.22 m (24.27 m). The survey is used as stored. The second half of the criterion was not met, since 7.22 m is not more than 10 m; the first half decides the choice
+## A made-up recording {#ch40-made-up}
 
-## Checks
+The recording has to look like the real one at the interface: raw records with a time for each return, every return there twice, in the axes of the LiDAR. `made_up_walk` of [Section 29.2](../29-lidar-inertial-odometry/29-02-error-state-kalman-filtering.qmd) gives the IMU and the true states every 0.1 s. Between two of them the true pose follows from the IMU samples, so each return is measured from where the sensor was at that moment. In the code, `path` returns the times, rotations and positions at the 40 IMU samples of one sweep, 2.5 ms apart, and `b` is how far a return lies between two of them.
 
-| Check | Criterion, written before the first run | Result |
-|---|---|---|
-| L1–L3 (Chapter 29), Observatory Quarter | as in Chapter 29 | PASS on the smoke run and the full run |
-| C1–C4 (Chapter 30), Observatory Quarter | as in Chapter 30 | PASS on the smoke run and the full run |
-| K1 | the alignment of the reference onto itself is the identity, within 1e-9° and 1e-9 m | PASS at both sites |
-| K2 | the odometry and loop-closure settings are equal at both sites, apart from the sequence name, file names and the sequence's own sweep range | PASS |
+```{python}
+import numpy as np
+from recon3d.inertial import made_up_walk, path, steps
+from recon3d.pipeline import T_IMU_LIDAR
+from recon3d.register import transform
+from recon3d.se3 import make
 
-The first loop-closure smoke run at Observatory Quarter was stopped by its 14 GB memory limit while it scored the map, after C1–C4 had passed. The survey there holds 122 million points against Keble's 65 million. It was run again with a 24 GB limit, unchanged.
+NAMES = "x", "y", "z", "timestamp", "ring"
+RAW = np.dtype(list(zip(NAMES, ("f4", "f4", "f4", "f8", "u2"))))
 
-## Results
+def hall(n, rng):
+    """n points on the floor (twice as dense) and the walls of a hall, and on a pillar."""
+    u, v, k = rng.random(n), rng.random(n), rng.integers(0, 7, n)
+    x, y, z = 24 * u - 8, 18 * v - 9, 5 * v - 1.5
+    along, one = 18 * u - 9, np.ones(n)
+    faces = [np.c_[x, y, -1.5 * one], np.c_[x, y, -1.5 * one],
+             np.c_[-8 * one, along, z], np.c_[16 * one, along, z],
+             np.c_[x, -9 * one, z], np.c_[x, 9 * one, z],
+             np.c_[9 * one, 2 * u + 3, z]]
+    return np.stack(faces)[k, np.arange(n)]
 
-| | Keble 04 | Observatory Quarter 01 |
-|---|---|---|
-| path length | 782.0 m | 396.7 m |
-| ATE, odometry | 0.353 m (0.045 % of the path) | 1.418 m (0.358 %) |
-| ATE, after loop closure | 0.125 m (0.016 %) | 0.157 m (0.040 %) |
-| precision at 10 cm: reference poses, odometry, loop closure | 0.652, 0.418, 0.499 | 0.740, 0.324, 0.551 |
-| recall at 10 cm: reference poses, odometry, loop closure | 0.842, 0.683, 0.769 | 0.750, 0.479, 0.645 |
-| precision at 5 cm: reference poses, odometry, loop closure | 0.418, 0.221, 0.255 | 0.505, 0.180, 0.308 |
+class MadeUp:
+    """Five seconds of sweeps through the hall, as `spires.Sweeps` would give them."""
 
-Losses of precision at 10 cm against the map built with the reference poses:
+    def __init__(self, covered=()):
+        self.imu, self.truth = made_up_walk(5.0, seed=3)
+        self.t, self.covered = 0.1 * np.arange(50), covered
 
-| | Keble 04 | Observatory Quarter 01 |
-|---|---|---|
-| odometry | −0.234 | −0.417 |
-| odometry and loop closure | −0.153 | −0.189 |
+    def __len__(self):
+        return 50
 
-## Predictions
+    def __getitem__(self, k, n=6000):
+        rng = np.random.default_rng(k)
+        s = 0.1 * k + np.sort(rng.random(n)) * 0.0999
+        when, R, p = path(self.truth[k], *steps(*self.imu, 0.1 * k, 0.1 * k + 0.1))
+        j = np.searchsorted(when, s, "right") - 1
+        b = ((s - when[j]) / 0.0025)[:, None]
+        here = p[j] * (1 - b) + p[np.minimum(j + 1, 40)] * b
+        P = np.einsum("nji,nj->ni", R[j], hall(n, rng) - here)
+        P = transform(np.linalg.inv(T_IMU_LIDAR), P + rng.normal(0, 0.01, (n, 3)))
+        if k in self.covered:  # a hand 30 cm in front of the sensor
+            P *= 0.3 / np.linalg.norm(P, axis=1, keepdims=True)
+        a = np.zeros(n, RAW)
+        a["x"], a["y"], a["z"], a["timestamp"] = *P.T, s
+        a["ring"] = rng.integers(0, 64, n)
+        return np.repeat(a, 2)
+```
 
-1. At Observatory Quarter the LiDAR-inertial ATE is below 1 % of the path length: held, 0.358 %
-2. Loop closure does not lower map precision at 10 cm at either site: held, it raises it by 0.081 at Keble and 0.227 at Observatory Quarter
-3. The map from estimated poses loses less than 0.1 of precision at 10 cm against the reference-pose map: failed at both sites, with losses of 0.153 and 0.189 after loop closure
+The test of the whole tracker is one comparison, the motion from the first to the last pose against the true one:
 
-The odometry was eight times worse at Observatory Quarter than at Keble, as a share of the path (0.358 % against 0.045 %). Loop closure brought the two within a factor of 2.5. Why the odometry did worse there was not tested; the smoke run, over the first 60 s, had an ATE of 0.287 m.
+```{python}
+from recon3d import spires as SP
+from recon3d.pipeline import Settings, track
+from recon3d.register import difference
+
+quiet = lambda *words: None
+walk = MadeUp()
+
+def errors(z):
+    """Metres each pose is off, relative to the first one."""
+    k = np.round(z["t"] * 10 - 0.5).astype(int)
+    truth = []
+    for i, t in zip(k, z["t"]):
+        _, R, p = path(walk.truth[i], *steps(*walk.imu, 0.1 * i, t))
+        truth.append(make(R[-1], p[-1]) @ np.linalg.inv(SP.T_BASE_IMU))
+    relative = lambda X: np.linalg.inv(X[0]) @ X
+    return np.array([difference(A, B)[0]
+                     for A, B in zip(relative(np.array(truth)), relative(z["X"]))])
+
+s = Settings()
+z = track(s, walk, walk.imu, log=quiet)
+print(f"{len(z['t'])} poses, {len(z['refused'])} refused, "
+      f"at most {1000 * errors(z).max():.0f} mm off")
+```
+
+## One fault at each interface {#ch40-faults}
+
+Each fault below is easy to make and lets every function run. The line `checked` is what the system answers. For the line `unchecked` its checks are taken away, and the error of the trajectory shows what would have gone on to the next stage.
+
+::: {.callout-tip appearance="simple"}
+## Predict
+
+Which of these faults would ruin the trajectory, if nothing noticed them: returns that are there twice, a LiDAR clock that is 50 ms late, a mounting that is inverted?
+:::
+
+```{python}
+import recon3d.pipeline as system
+from recon3d.odometry import read_sweep
+
+T, a, w = walk.imu
+inverse = np.linalg.inv(T_IMU_LIDAR)
+
+def late(P, t):
+    return P, t + 0.05
+
+def twice(P, t):
+    return np.repeat(P, 2, axis=0), np.repeat(t, 2)
+
+faults = {  # name: (what happens to a sweep, the IMU, the mounting)
+    "none": (None, walk.imu, T_IMU_LIDAR),
+    "returns twice": (twice, walk.imu, T_IMU_LIDAR),
+    "force in g": (None, (T, a / 9.81, w), T_IMU_LIDAR),
+    "LiDAR clock 50 ms late": (late, walk.imu, T_IMU_LIDAR),
+    "mounting inverted": (None, walk.imu, inverse),
+}
+
+def run_with(change, imu, mount, checked):
+    """Five seconds with a fault. Returns the checks' answer, or the largest error."""
+    read = lambda raw: change(*read_sweep(raw)) if change else read_sweep(raw)
+    other = {"read_sweep": read, "T_IMU_LIDAR": mount}
+    if not checked:
+        other |= dict.fromkeys(("check_sweep", "check_imu"), lambda *anything: None)
+    kept = {name: getattr(system, name) for name in other}
+    for name, f in other.items():
+        setattr(system, name, f)
+    try:
+        if checked:
+            some = [read(walk[k]) for k in range(30)]
+            system.check_imu(*imu)
+            system.check_sweep(*some[0])
+            system.check_sensors(some, imu, mount)
+        z = track(s, walk, imu, log=quiet)
+        far = f"{1000 * errors(z).max():.0f} mm off"
+        return far + (f", lost after {len(z['t'])} sweeps" if z["lost"] else "")
+    except ValueError as why:
+        return str(why)
+    finally:
+        for name, f in kept.items():
+            setattr(system, name, f)
+
+for name, fault in faults.items():
+    print(f"{name}\n    checked:   {run_with(*fault, True)}"
+          f"\n    unchecked: {run_with(*fault, False)}")
+```
+
+The doubled returns do no harm to the trajectory, because the thinning to one point per cube removes the copies before the registration. The harm comes later, in every count of returns per voxel, because in dual-return mode only the points that had a single echo are doubled. The clock that is 50 ms late costs 14 cm in five seconds, and no sweep is refused, because the residual stays at 12 cm or less. With the inverted mounting the trajectory is 1 m off after half a second. No later sweep fits, and two seconds after that the tracker gives up.
+
+`check_sensors` said 54 ms for a true 50. That is good enough to refuse the data and not good enough to correct them.
+
+It compares turns, so it needs a sensor that turns, and about more than one axis. Here the mounting is right, and only the walk gets calmer:
+
+```{python}
+from recon3d.pipeline import TooStill, check_sensors
+
+for sway in (1.0, 0.1, 0.03, 0.0):
+    calm = MadeUp()
+    calm.imu, calm.truth = made_up_walk(5.0, seed=3, sway=sway)
+    some = [read_sweep(calm[k]) for k in range(50)]
+    off, _ = check_sensors(some, calm.imu, T_IMU_LIDAR, most_angle=360, most_late=9,
+                           least_turn=0)
+    try:
+        check_sensors(some, calm.imu, T_IMU_LIDAR)
+        answer = "passes"
+    except TooStill as why:
+        answer = str(why)
+    print(f"turns x {sway:4.2f}: measured {off:5.1f} deg off; {answer}")
+```
+
+Without the limit, a correct mounting on a sensor that stands still would be called 73° wrong. The error of the measured angle grows as the turning gets smaller. The limit is 3°/s about the second most used axis, and the quietest five seconds we found in the two real walks have 5.0. A cart on a flat floor turns about one axis only and never reaches it. `build` goes through the recording until it finds five seconds that turn enough, and says in its log if there are none.
+
+The stages after the tracker receive poses, and a pose is most often wrong by being the other way round. Two functions see that. `check_poses` compares sweeps a second apart, which show the same walls if the poses are right. In `close_loops`, the solver switches off an edge that contradicts the rest, and if that happens to most of them the stage stops.
+
+```{python}
+from recon3d.pipeline import Placed, agreement
+
+X = z["X"]
+handed_on = {
+    "right": X,
+    "inverted": np.linalg.inv(X),
+    "poses of the LiDAR": X @ SP.T_BASE_LIDAR,
+}
+for name, Y in handed_on.items():
+    placed = Placed(walk, walk.imu, z["t"], Y)
+    share = np.median([agreement(placed, i + 10, i) for i in range(0, 40, 5)])
+    print(f"{name:20s} sweeps a second apart agree in {share:.0%}")
+```
+
+Both mistakes give 1 %, against 26 % for the right poses. In the made-up hall a sweep has only 6,000 returns, and on the two real walks the right poses give about 50 %, at single places between 29 and 86 %. The limit of `check_poses` is 15 %.
+
+An edge of the pose graph can be inverted too, if `verify` returns the transform from B to A. `tests/test_pipeline.py` does that on a made-up walk of two laps with a drift of 0.5° per step. With the right edges `close_loops` brings the largest error from 3.9 m to 0.1 m. With the inverted ones the solver switches most of them off, and the stage refuses to go on.
+
+## A sensor that is covered {#ch40-covered}
+
+Now a hand covers the sensor for 0.7 s, and in a second run for good.
+
+```{python}
+#| label: fig-ch40-covered
+#| fig-cap: "Position error on the made-up walk with the sensor covered during the grey interval. The tracker leaves the seven sweeps out and goes on from the IMU's forecast."
+#| fig-alt: "Two curves of error in millimetres against time over five seconds. They are the same before a grey band from 2.5 to 3.2 seconds, the second has no points inside the band, and after it both stay at a similar level."
+import matplotlib.pyplot as plt
+
+hand = track(s, MadeUp(covered=range(25, 32)), walk.imu, log=quiet)
+gone = track(s, MadeUp(covered=range(25, 50)), walk.imu, log=quiet)
+print(f"0.7 s covered: {len(hand['t'])} poses, {len(hand['refused'])} refused, "
+      f"at the end {1000 * errors(hand)[-1]:.0f} mm off")
+print(f"covered for good: {len(gone['t'])} poses, lost: {gone['lost']}")
+
+fig, ax = plt.subplots(figsize=(7, 3))
+ax.axvspan(2.5, 3.2, color="0.88", lw=0)
+ax.plot(z["t"], 1000 * errors(z), ".-", color="#257de0", label="nothing covered")
+ax.plot(hand["t"], 1000 * errors(hand), ".", color="#f47230", label="covered for 0.7 s")
+ax.set(xlabel="time (s)", ylabel="position error (mm)", ylim=(0, None))
+ax.legend()
+plt.show()
+```
+
+The seven sweeps are missing from the trajectory and leave no trace in what follows. The IMU carried the state over the gap, and the first good sweep was registered from there. When the hand stays, the tracker stops after two seconds and hands on the 25 poses it had.
+
+Neither recorded walk has a covered stretch, so only a made-up one can test the line `now + 0.1` of `track`, without which the two seconds would never pass.
+
+## Where the time goes {#ch40-speed}
+
+The clock runs on real sweeps, because the cost depends on how many returns there are and how full the local map is. The first 30 sweeps are left out, since they include the start. Both trackers take every sweep in turn, so that a busy moment of the computer hits both. Python's profiler records how long each function ran, everything it called included.
+
+```{python}
+import cProfile
+import pstats
+from recon3d.pipeline import Tracker, check_sweep
+
+sweeps, imu = SP.Sweeps("kb04"), SP.imu("kb04")
+raw = [sweeps[k] for k in range(2550, 2640)]
+PARTS = ("read_sweep", "check_sweep", "preintegrate", "deskew_along",
+         "register_with_prior", "add", "step")
+
+def cost(both, skip=30):
+    """For two settings: ms per sweep spent in each function of PARTS, and the trackers."""
+    trackers = [Tracker(imu, T_IMU_LIDAR, s) for s in both]
+    clocks = [cProfile.Profile() for _ in both]
+    for k, sweep in enumerate(raw):
+        for o, clock in zip(trackers, clocks):
+            if k >= skip:
+                clock.enable()
+            P, t = read_sweep(sweep)
+            check_sweep(P, t)
+            o.step(P, t)
+            clock.disable()
+    spent = [{}, {}]
+    for clock, by in zip(clocks, spent):
+        for (file, _, name), row in pstats.Stats(clock).stats.items():
+            if "recon3d" in file and name in PARTS:
+                by[name] = max(by.get(name, 0), 1000 * row[3] / (len(raw) - skip))
+    return *spent, *trackers
+
+always, moved, often, seldom = cost([Settings(renew=0.0), Settings()])
+print(f"{'ms per sweep':22s} map grows: every sweep   after 30 cm")
+for name in PARTS:
+    print(f"{name:22s} {always[name]:23.0f} {moved[name]:13.0f}")
+apart = max(np.linalg.norm(a.p - b.p) for a, b in zip(often.states, seldom.states))
+print(f"the two trajectories are at most {1000 * apart:.0f} mm apart")
+```
+
+Growing the local map was the largest single item, about two fifths of `step`. The rule of 30 cm takes away more than half of it and moves the trajectory by 2 mm at most. Registration and de-skewing now make up more than half of `step`.
+
+A new sweep arrives every 100 ms. In our fastest run of this cell one took about 90 ms, which leaves almost no reserve. The table above was made while other programs ran. So were the whole walks, and they took 230 and 280 ms per sweep ([Section 40.3](40-03-where-the-pipeline-stops.qmd#ch40-time)). [Exercise 6](exercises.qmd#ch40-slow) is about what an online system does when it falls behind.
+
+The second change that mattered lies outside the tracker. Every stage after it places the sweeps again, and one pose per return would take at least a third of a second for each. With 101 poses and a blend in between ([Step 4](00-hands-on.qmd#ch40-step-placed)) it is a few hundredths. Three maps, a surface and 800 submaps place about 9,500 sweeps at Keble, so this saves most of an hour.

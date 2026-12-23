@@ -1,11 +1,11 @@
-"""Write the Chapter 5 chart (inline SVG) and tables into docs/05-geometry-of-3d-data/ and copy Figure 5.1.
+"""Write the Chapter 5 chart (inline SVG) and tables into docs/05-geometry-of-3d-data/; the picture of the labelled survey comes from figure.py.
 
     python labs/ch05/chart.py RUNS_CH05
 
-RUNS_CH05 holds classify/full/classify.json, geometry/geometry.json and labels.webp. Two series in the validated
+RUNS_CH05 holds classify/full/classify.json, geometry/geometry.json and knn/full/knn.json. Two series in the validated
 categorical slots 1-2, labelled in a legend row and at each bar; the values are also in a table.
 """
-import json, shutil, sys
+import json, sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -52,11 +52,10 @@ def voxel(g):
                         (("planar", "16 %", "4 %"), ("edge", "", ""), ("thin", "40 %", "20 %"), ("vegetated", "", ""), ("all", "", ""))))
 
 
-def knn(g):
-    k = g["knn"]; rows = "\n".join(f"| {r['n']:,} | {r['build_s']:.3g} s | {r['query_s_per_point'] * 1e6:.2g} µs |" for r in k["rows"])
-    return ("| Points in the tree | build | one nearest-neighbour query |\n|---:|---:|---:|\n" + rows
-            + f"\n| {g['G3']['n']:,} (the whole survey) | {k['build_s_full']:.2g} s | {k['query_s_per_point'] * 1e6:.2g} µs |"
-            + f"\n| the same, brute force, no tree | none | {k['brute_s_per_point']:.2g} s |")
+def knn(k):
+    """k: knn/full/knn.json of labs.ch05.knn."""
+    return ("| Points | build, file order | build, shuffled | one query, file order | one query, shuffled |\n|---:|---:|---:|---:|---:|\n"
+            + "\n".join(f"| {r['n']:,} | {r['file']['build_s']:.2f} s | {r['shuffled']['build_s']:.2f} s | {r['file']['query_us']:.1f} µs | {r['shuffled']['query_us']:.1f} µs |" for r in k["rows"]))
 
 
 def mesh(g):
@@ -83,6 +82,5 @@ if __name__ == "__main__":
     run = Path(sys.argv[1]); doc = DOC.read_text()
     g = json.loads((run / "geometry/geometry.json").read_text()); c = json.loads((run / "classify/full/classify.json").read_text())
     svg, tab = filters(g); doc = put(doc, "fig5-2-chart", svg); doc = put(doc, "fig5-2-table", tab)
-    doc = put(doc, "voxel-table", voxel(g)); doc = put(doc, "knn-table", knn(g)); doc = put(doc, "mesh-table", mesh(g)); doc = put(doc, "confusion", confusion(c))
-    (ROOT / "docs/assets/ch05").mkdir(parents=True, exist_ok=True); shutil.copy(run / "labels.webp", ROOT / "docs/assets/ch05/labels.webp")
+    doc = put(doc, "voxel-table", voxel(g)); doc = put(doc, "knn-table", knn(json.loads((run / "knn/full/knn.json").read_text()))); doc = put(doc, "mesh-table", mesh(g)); doc = put(doc, "confusion", confusion(c))
     DOC.write_text(doc); print("updated", DOC)

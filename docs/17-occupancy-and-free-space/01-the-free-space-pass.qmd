@@ -8,11 +8,11 @@ subtitle: "Chapter 17 · Occupancy and free space"
 exec(open("../_setup.py").read())
 ```
 
-The hands-on page traced rays, applied the update of OctoMap [@hornung2013octomap] and carved 300 sweeps, and the lab found that a filter which only counts returns beats carving on the whole walk. This page asks why, from the engineering side. It sizes the free-space pass from the walk's numbers, checks the voxel walk against an exact reference on real rays, and then builds a surface where nothing moves and nothing is measured wrong, to see how much of it carving erases anyway. The rest follows from that experiment: what the clamp does to the order of the sweeps, which coding mistakes the lab's checks would catch, and how a pose error reaches the carved map.
+Carving the walk with the update of OctoMap [@hornung2013octomap] removes good ground and good walls. The code is not at fault. A perfect plane, crossed by the real beams with no noise and no pose error, still loses 11 % of its points, because beams at a slant pass through the voxels of the surface they are about to hit. A synthetic room does not show this, since every wall there survives. The plane also finds a coding mistake that the room lets through.
 
-Everything below works on 100 sweeps of the walk (10 s) and on the 10 m square around the sensor's position at the middle one, the square of [Chapter 18's engineering page](../18-truncated-signed-distance-fusion/01-building-the-engine.qmd). Every return of the 100 sweeps is cast, wherever it ends, because rays from outside the square cross it. Loading is plumbing, as in the hands-on page:
+The data are 100 sweeps of the walk (10 s) and the 10 m square around the sensor's position at the middle one, as on [Chapter 18's engineering page](../18-truncated-signed-distance-fusion/01-building-the-engine.qmd). Every return of the 100 sweeps is cast, wherever it ends, because rays that end outside the square also cross it.
 
-Start Python in the repository root, in the environment from [Setup](../setup/index.qmd), with these three lines. Every cell below assumes them.
+Run from the repository root, in the [course environment](../setup/index.qmd):
 
 ```python
 import numpy as np
@@ -61,15 +61,13 @@ def map5(W, O):
 
 sq = np.all((Wall[:, :2] >= lo) & (Wall[:, :2] < hi), 1)
 P, Pv, u5, _, n5 = map5(Wall[sq], Oall[sq])
-print(
-    f"{len(Wall):,} returns in 100 sweeps, {sq.sum():,} of them end in the square;"
-    f" control: {len(P):,} points of 5 cm"
-)
+print(f"{len(Wall):,} returns in 100 sweeps, {sq.sum():,} of them end in the square")
+print(f"control: {len(P):,} points of 5 cm")
 ```
 
 ## The size of one pass {#ch17-eng-size}
 
-A return updates one voxel as occupied and every voxel its ray crosses as free. The first number to know is how many that is. One sweep, traversed by the lab's `ray_keys`:
+A return updates one voxel as occupied and every voxel its ray crosses as free. The next cell counts the crossings of one sweep and compares them with those of the whole walk.
 
 ```{python}
 o, w = sweeps[0]
@@ -79,18 +77,15 @@ k, r = C.ray_keys(o, w)
 dt = time.perf_counter() - t0
 _, rays_per_voxel = np.unique(A.pack(k), return_counts=True)
 manhattan = np.abs(np.floor(w / C.RES) - np.floor(o / C.RES)).sum()
+print(f"one sweep: {len(w):,} rays")
+print(f"  length: median {np.median(rho):.1f} m, longest {rho.max():.1f} m")
+print(f"voxels crossed: {len(k):,}, {len(k) / len(w):.0f} per ray")
+print(f"  Manhattan distances summed: {manhattan:,.0f}")
+print(f"distinct voxels among them: {len(rays_per_voxel):,}")
 print(
-    f"one sweep: {len(w):,} rays, median length {np.median(rho):.1f} m, longest"
-    f" {rho.max():.1f} m"
-)
-print(
-    f"voxels crossed: {len(k):,}, {len(k) / len(w):.0f} per ray (Manhattan distances"
-    f" summed: {manhattan:,.0f})"
-)
-print(
-    f"distinct voxels among them: {len(rays_per_voxel):,}; rays through one voxel:"
-    f" median {np.median(rays_per_voxel):.0f}, 99th percentile"
-    f" {np.percentile(rays_per_voxel, 99):.0f}, most {rays_per_voxel.max():,}"
+    f"  rays through one voxel: median {np.median(rays_per_voxel):.0f},"
+    f" 99th percentile {np.percentile(rays_per_voxel, 99):.0f},"
+    f" most {rays_per_voxel.max():,}"
 )
 print(f"traversal: {dt / len(k) * 1e9:.0f} ns per crossing")
 
@@ -100,29 +95,21 @@ n_rays, n_cross, n_tr = (
     cv["A1"]["crossings"],
     cv["voxels"]["tracked"],
 )
-print(
-    f"whole walk: {n_rays:,} rays, {n_cross / 1e9:.1f} billion crossings,"
-    f" {n_cross / n_rays:.0f} per ray"
-)
-print(
-    f"the crossings kept as three int64 per key: {n_cross * 24 / 1e12:.2f} TB; "
-    f"the tracked voxels with a key and a float32 each: {n_tr * 12 / 1e6:.0f} MB"
-)
-print(
-    f"traversing the walk on one core at this rate: {dt / len(k) * n_cross / 3600:.1f}"
-    f" h; the lab's carving took {cv['carve_s'] / 3600:.1f} h with 8 processes"
-)
+print(f"whole walk: {n_rays:,} rays, {n_cross / 1e9:.1f} billion crossings")
+print(f"  per ray: {n_cross / n_rays:.0f} crossings")
+print(f"crossings kept as three int64 per key: {n_cross * 24 / 1e12:.2f} TB")
+print(f"tracked voxels, a key and a float32 each: {n_tr * 12 / 1e6:.0f} MB")
+print(f"the walk on one core at this rate: {dt / len(k) * n_cross / 3600:.1f} h")
+print(f"the lab's carving, 8 processes: {cv['carve_s'] / 3600:.1f} h")
 ```
 
-Each number decides part of the design.
+Storing the walk's 26.9 billion crossings would take 0.65 TB. Each sweep is therefore traversed, reduced to a set of voxels, applied and dropped.
 
-At 145 voxels per ray on this sweep and 133 over the walk, one sweep produces four million crossings and the walk 26.9 billion. Kept, they would fill 0.65 TB. So the crossings must never be stored: each sweep is traversed, reduced to a set of voxels, applied and dropped.
+The busiest voxel, near the sensor, is crossed by 15,786 of the sweep's 28,728 rays. If each crossing counted as an observation, such a voxel would collect thousands of misses per sweep, and the number would depend on the beam pattern and not on the world. OctoMap counts each voxel once per scan, in its function `computeUpdate` [@hornung2013octomap, sec. 5.1], and so does the lab. [Below](#ch17-eng-mistakes) we measure what happens without this rule.
 
-The same voxel is crossed by many rays of one sweep: the median voxel by one ray, the 99th percentile by 15, and the busiest voxel, near the sensor, by 15,786 of the sweep's 28,728 rays. If each crossing counted as one observation, a voxel near the sensor would gather thousands of misses per sweep, and how many it gathered would depend on the beam pattern, not on the world. OctoMap counts each voxel once per scan, in its function `computeUpdate` [@hornung2013octomap, sec. 5.1], and so does the lab. That choice turns out to matter more than any other on this page, and the mistakes section measures it.
+Most crossings fall in voxels that hold no return at all, and their update can never change a map point. The lab tracks only the voxels that hold an end point, as described in Section 17.3, in a sorted array of 71 MB for the walk.
 
-Most crossings land in voxels that hold no return at all. Their update can never change a map point, so the lab tracks only the voxels that hold an end point, a sorted array of 71 MB for the walk, and drops every other crossing after one `searchsorted`. Section 17.3 described this; here is what it saves on the 100 sweeps.
-
-The last line of the output is a warning about where the time goes. Traversal alone, on one core, would take about 1.3 to 1.4 h for the walk (the printed figure moves a little between runs), and the lab's whole carving took 1.0 h on eight processes. This page did not profile the lab's run, so it does not say which part of that hour is traversal and which is the serial update; the section on order explains why the update has to be serial.
+Traversing the walk on one core would take 5.6 hours at this rate, and 1.3 hours at the 179 ns per crossing of an earlier run. The lab's whole carving took 1.0 h on eight processes. Only the traversal can be divided freely among processes, for a reason that the section on [order](#ch17-eng-order) gives.
 
 ```{python}
 tracked = np.unique(A.pack(np.floor(Wall / C.RES).astype(np.int64)))
@@ -177,16 +164,16 @@ for j in (0, 57):
         f"{np.array_equal(f_lab, lab_free(real[j])) and np.array_equal(o_lab, real[j]['hit'])}"
     )
 ```
-1. How far before the end point the crossed voxel's centre lies, measured along the ray. Unused by the lab; the "Your turn" exercise needs it
-2. The lab's rule: free in this sweep means crossed by some ray and holding none of this sweep's end points
+1. How far before the end point the crossed voxel's centre lies, measured along the ray. Only the exercise at the end of the page uses it
+2. Free in this sweep are the voxels crossed by some ray that hold none of this sweep's end points
 
-Fewer than two crossings in a hundred can change the map. The equality on two sweeps is consistency with the lab, not verification: the next section is the verification.
+Fewer than two crossings in a hundred can change the map. Two versions of our own code agree here, which would also be the case if both were wrong. The next section compares the walk with an independent calculation.
 
-## Is the walk exact on real rays? {#ch17-eng-walk}
+## The voxel walk against exact geometry {#ch17-eng-walk}
 
-The lab's K1 compared `ray_keys` with an exact reference on 2,000 random rays, short ones that start within 3 m of the origin. Real rays are up to 60 m long and start tens of metres from the origin, and the walk adds $t_\delta$ to $t_\text{max}$ once per voxel, so rounding has hundreds of steps to accumulate on the longest ones. The reference is the lab's `inside_length`, which intersects the segment with each candidate voxel's slabs and returns the exact length inside it; it shares no code with the walk. The prediction: no ray differs.
+Real rays are up to 60 m long and start tens of metres from the origin. Since the walk adds $t_\delta$ to $t_\text{max}$ once per voxel, rounding errors have hundreds of steps to build up. The reference is `inside_length`, which intersects the segment with the faces of each candidate voxel and returns the exact length inside it. It shares no code with the walk.
 
-The same reference also answers a question Chapter 18's engineering page left open, whether sampling the ray every $v/2$ could replace the exact walk. A sampler with step $s$ and a random start misses a voxel whose chord along the ray is $\ell$ with probability $\max(0, 1 - \ell/s)$: the chord is an interval, and the samples are a comb of spacing $s$ with a uniform offset. Summing that over the exact chords predicts the misses before the sampler runs.
+The exact lengths also predict what a cheaper method would miss, one that samples the ray at a fixed step $s$. A voxel that the ray crosses over a length $\ell$ is missed by samples with a random start with probability $\max(0, 1 - \ell/s)$. The cell sums this over all voxels and then counts the misses of a real sampler.
 
 ```{python}
 rng = np.random.default_rng(5)
@@ -227,23 +214,22 @@ for j in range(len(sel)):
         missed[s] += len(inner - got)
         extra[s] += len(got - set(exact))
         predicted[s] += sum(max(0.0, 1 - exact[v] / s) for v in inner)
-print(
-    f"rays whose voxels differ from the exact reference: {differ} of {len(sel)} "
-    f" (lengths up to {np.linalg.norm(w[sel] - o[sel], axis=1).max():.1f} m)"
-)
+longest = np.linalg.norm(w[sel] - o[sel], axis=1).max()
+print(f"rays whose voxels differ from the exact reference: {differ} of {len(sel)}")
+print(f"longest ray: {longest:.1f} m; voxels crossed: {n_inner:,}")
+print("sampling step   missed   predicted from the chords   added wrongly")
 for s in steps:
     print(
-        f"sampling every {s * 100:3.1f} cm: misses {missed[s] / n_inner:6.2%} of"
-        f" {n_inner:,} voxels, predicted from the chords {predicted[s] / n_inner:6.2%};"
-        f" voxels it adds that the ray does not cross: {extra[s]}"
+        f"{s * 100:10.1f} cm  {missed[s] / n_inner:7.2%}"
+        f"   {predicted[s] / n_inner:25.2%}   {extra[s]:13d}"
     )
 ```
-1. Length of the segment inside each candidate voxel: the neighbours of points every 1 cm along it, so no voxel the segment enters can be left out
-2. A comb of samples with a random offset, as a sampler that does not know the grid would place them
+1. Length of the segment inside each candidate voxel. The candidates are all neighbours of points every 1 cm along it, so no voxel the segment enters can be left out
+2. Evenly spaced samples with a random start
 
-The walk is exact on all 1,000 real rays, so float accumulation over long rays at these coordinates does not change a voxel here. The sampler at $v/2$ misses one crossed voxel in five, and the prediction from the chords comes within 0.12 percentage points of the count at every step. At 1 cm steps, a tenth of a voxel, it still misses 4.2 %: a voxel whose corner the ray clips holds a chord shorter than any step one would choose. A sampler never adds a voxel the ray does not cross, so all its error is in one direction: less free space, which in carving means fewer points removed. That is a bias a comparison between two carvings would inherit silently, which is the reason to keep the exact walk.
+The walk is exact on all 1,000 real rays. The sampler misses one crossed voxel in five at half a voxel, as the formula says, and still 4 % at a tenth of a voxel, because a ray that clips a corner is inside for less than any practical step. A sampler never adds a voxel that the ray does not cross, so its error always means less free space, and carving with it would remove too few points.
 
-There is one place where the walk itself departs from the geometry. A ray that passes exactly through a voxel edge has a tie between two axes, and the walk breaks it by stepping in the later axis first:
+The walk departs from the geometry in one case. A ray that passes exactly through a voxel edge has a tie between two axes, and the walk then steps along the later axis first.
 
 ```{python}
 a, b = np.array([0.05, 0.05, 0.05]), np.array([0.25, 0.25, 0.05])
@@ -252,13 +238,15 @@ for v, l in zip(kk.tolist(), C.inside_length(a, b, kk)):
     print(f"voxel {v}: length inside {l * 100:.2f} cm")
 ```
 
-Two of the four voxels it marks free are touched only at a corner, with zero length inside. The Manhattan count of K1 is still right, so K1 would not see this. On real data a tie needs coordinates that sit exactly on a voxel edge, and the 1,000 rays above had none. On synthetic tests with round numbers it is the common case, so a test suite written with round numbers tests a path the data never takes.
+Two of the four voxels it marks free are touched only at an edge. The number of crossings is still the Manhattan distance, so a test that counts them does not see this. On real data a tie needs coordinates that sit exactly on a voxel edge, and none of the 1,000 rays had one. Synthetic tests with round numbers have many, and then they test a path that the data do not take.
 
 ## A perfect surface still loses voxels {#ch17-eng-plane}
 
-Section 17.4 found that carving removes surfaces seen at grazing angles. Range noise and pose error would both cause that, and so could geometry alone. To separate them, replace the world with a horizontal plane at the ground's height and keep everything else real: each real ray of the 100 sweeps, from its real origin in its real direction, is cut where it meets the plane. No noise, no pose error, nothing moves. Rays that meet the plane more than 1 m outside the square are left out; such a ray crosses the plane's voxels only near its own end point.
+Section 17.4 found that carving removes surfaces seen at grazing angles. Range noise and pose error could cause that, and so could geometry alone. To separate them, the world is replaced by a horizontal plane at the ground's height. Each real ray of the 100 sweeps keeps its origin and direction and is cut where it meets the plane. Rays that meet the plane more than 1 m outside the square are left out, because such a ray crosses the plane's voxels only near its own end point.
 
-Before carving, count what one ray does near its end. The plane lies inside a layer of voxels one voxel thick. A ray coming down at angle $\theta$ from the normal enters the layer, travels sideways inside it, and stops in its end voxel. Every voxel of the layer it enters before that is marked free, and each holds part of the plane. The derivation written before the first run: if the plane lies $h_0$ above the floor of its layer, the ray stays in the layer over a horizontal distance $h_0 \tan\theta$, and a segment of horizontal length $d$ in direction $(\cos\varphi, \sin\varphi)$, placed at random on a grid of spacing $v$, crosses on average $d(|\cos\varphi| + |\sin\varphi|)/v$ grid lines. So the expected number of plane voxels a ray frees is $h_0 \tan\theta\,(|\cos\varphi| + |\sin\varphi|)/v$.
+Consider first what one ray does near its end. The plane lies inside a layer of voxels one voxel thick. A ray at angle $\theta$ from the normal enters the layer, travels sideways inside it and stops in its end voxel. Every voxel of the layer that it crosses before the end voxel is marked free.
+
+A segment of horizontal length $d$ in direction $(\cos\varphi, \sin\varphi)$, placed at random on a grid of spacing $v$, crosses on average $d(|\cos\varphi| + |\sin\varphi|)/v$ grid lines. It is tempting to say that a plane at height $h_0$ above the floor of its layer keeps the ray in the layer over a horizontal distance $h_0 \tan\theta$, which gives $h_0 \tan\theta\,(|\cos\varphi| + |\sin\varphi|)/v$ voxels per ray. Two heights are enough to test it.
 
 ```{python}
 near = (np.linalg.norm(Wall[:, :2] - c[:2], axis=1) < 4) & (Wall[:, 2] < c[2] - 0.5)
@@ -287,18 +275,27 @@ for h0 in (0.037, 0.08):
     n_layer = np.bincount(r[k[:, 2] == kz], minlength=len(s_))
     # (|cos φ| + |sin φ|) tan θ / v
     side = (np.abs(U[s_, 0]) + np.abs(U[s_, 1])) / (np.abs(U[s_, 2]) * C.RES)
-    print(
-        f"h0 = {h0 * 100:.1f} cm, {len(s_):,} rays: plane voxels freed per ray"
-        f" {n_layer.mean():.3f}; derivation with h0 {(h0 * side).mean():.3f} (measured"
-        f" / derived {n_layer.mean() / (h0 * side).mean():.2f}); with v - h0"
-        f" {((C.RES - h0) * side).mean():.3f}"
-        f" ({n_layer.mean() / ((C.RES - h0) * side).mean():.3f})"
-    )
+    wrong, right = (h0 * side).mean(), ((C.RES - h0) * side).mean()
+    print(f"h0 = {h0 * 100:.1f} cm, {len(s_):,} rays")
+    print(f"  plane voxels freed per ray, measured: {n_layer.mean():.3f}")
+    print(f"  derived with h0:     {wrong:.3f}, ratio {n_layer.mean() / wrong:.2f}")
+    print(f"  derived with v - h0: {right:.3f}, ratio {n_layer.mean() / right:.3f}")
 ```
 
-The prediction failed: at $h_0$ = 3.7 cm the rays free 1.416 plane voxels each where the derivation said 0.833, 1.70 times as many. That ratio is $(v - h_0)/h_0$ = 6.3/3.7, which points at the error. The rays come from above, so the part of the layer they travel through is the part above the plane, $v - h_0$, not the part below it. The test that separates the two is the second offset: at $h_0$ = 8 cm the two formulas disagree by a factor of four in the other direction, and the measurement follows $v - h_0$ to within half a percent at both offsets. Corrected, the derivation says that each ray at angle $\theta$ frees on average $(v-h_0)\tan\theta \cdot 4/(\pi v)$ voxels of a perfect plane, averaged over directions, before any noise is added. The count grows without bound towards grazing angles.
+The derivation with $h_0$ is wrong. At $h_0$ = 3.7 cm the rays free 1.7 times as many plane voxels as it says. The rays come from above, so the thickness to use is $v - h_0$, and with it the formula is right to within half a percent at both heights. One height alone near the middle of the layer would not have shown the mistake.
 
-Whether that erases the plane depends on what else each voxel gets. In each sweep, a voxel that holds an end point of the sweep is hit and not freed; a voxel crossed but not hit gets a miss. The prediction for the carved perfect plane, written before the run: below 45° from the normal less than 2 % of the plane's points are removed, above 75° at least 25 %.
+::: {#fig-ch17-layer}
+<div>
+<a class="cn-full" href="../assets/ch17/layer.webp" title="Open at full size"><picture class="light-content"><source media="(max-width: 44em)" srcset="../assets/ch17/layer-narrow.webp" width="354" height="103"><img class="light-content" src="../assets/ch17/layer.webp" width="710" height="202" style="background: none" loading="lazy" alt="Side view of one layer of voxels, 10 cm high, with a plane 3.7 cm above its floor. A ray at 75 degrees from the vertical comes from above, enters the layer at its ceiling and ends on the plane 23.5 cm further on. The two voxels it crossed before the last one are marked free. The height from the plane to the ceiling is labelled v minus h0, the height below the plane h0."></picture></a>
+<a class="cn-full" href="../assets/ch17/layer-dark.webp" title="Open at full size"><picture class="dark-content"><source media="(max-width: 44em)" srcset="../assets/ch17/layer-narrow-dark.webp" width="354" height="103"><img class="dark-content" src="../assets/ch17/layer-dark.webp" width="710" height="202" style="background: none" loading="lazy" alt="Side view of one layer of voxels, 10 cm high, with a plane 3.7 cm above its floor. A ray at 75 degrees from the vertical comes from above, enters the layer at its ceiling and ends on the plane 23.5 cm further on. The two voxels it crossed before the last one are marked free. The height from the plane to the ceiling is labelled v minus h0, the height below the plane h0."></picture></a>
+</div>
+
+Side view of the voxel layer that holds the plane, with a ray at θ = 75° from the normal, voxels of side <em>v</em> = 10 cm and <em>h</em><sub>0</sub> = 3.7 cm. The ray crosses only the part of the layer above the plane, and the voxels on its way are marked free although each holds part of the plane.
+:::
+
+Averaged over directions, each ray at angle $\theta$ therefore frees $(v-h_0)\tan\theta \cdot 4/(\pi v)$ voxels of a perfect plane, a number that grows without bound towards grazing angles.
+
+Whether this erases the plane depends on the other rays. In each sweep, a voxel that holds an end point gets a hit, and a voxel that is only crossed gets a miss. Carve the plane and sort the loss by angle:
 
 ```{python}
 ok, Wp = plane_returns(0.037)
@@ -340,7 +337,6 @@ def incidence_bins(inc, keep, edges=(0, 45, 60, 75, 91)):
         for a, b in zip(edges[:-1], edges[1:])
     ]
 
-print("prediction: below 45° under 2 % removed; above 75° at least 25 %")
 t0 = time.perf_counter()
 plane = free_space_pass(plane_sweeps, tracked_plane)
 t_plane = time.perf_counter() - t0
@@ -356,12 +352,10 @@ print(
 for a, b, n, rm in incidence_bins(inc_p, keep_p):
     print(f"  {a:2d}-{min(b, 90)}°: {n:6,} points, {rm:6.1%} removed")
 ```
-1. The first mistake of the mistakes section: every crossing is a miss and every return a hit, with no once-per-sweep rule. Misses are applied before hits
-2. A plane point's incidence is exact here: the mean angle between the plane's normal and the rays that ended in its 5 cm voxel
+1. Used [further down](#ch17-eng-mistakes), where every crossing counts as a miss and every return as a hit. Misses are applied before hits
+2. The mean angle between the plane's normal and the rays that ended in the point's 5 cm voxel
 
-Half of the prediction failed. Above 75° the perfect plane loses 47 % of its points, as predicted, but there are only 170 of them. Below 45° it loses 8.5 %, four times the bound, and between 45° and 60°, where most of the square's ground lies, 7.5 %. With no noise and no pose error, carving removes 11 % of a flat, static ground.
-
-The prediction assumed that a voxel's misses come from rays at the same angle as its hits. They do not have to: the sensor walks across the square in these 10 s, so a voxel hit steeply from nearby can be crossed later, at a shallower angle, by rays aimed past it. The cell below measures the angle of the rays that freed each voxel:
+Above 75° the plane loses about half of its points, though only 170 points lie there. It also loses 8.5 % below 45°, more than the angle of those returns would suggest. A likely reason is that the sensor walks across the square in these 10 s. A voxel hit steeply from nearby can be crossed later by rays at a shallower angle, aimed past it. This can be measured, since the angle of every ray that crossed a voxel is known.
 
 ```{python}
 ti_all = np.concatenate([s["ti"] for s in plane])
@@ -387,15 +381,16 @@ for a, b in ((0, 45), (45, 60), (60, 75)):
         f" {np.nanmedian(med[m & keep_p]):.1f}°"
     )
 ```
-1. The angle from the normal of every ray that crossed a tracked voxel of the plane; the pass recorded which ray each crossing came from
+1. The angle from the normal of every ray that crossed a tracked voxel of the plane
 
-For the points hit below 45°, the rays that crossed the removed ones came in at a median of 58.5°, and those that crossed the kept ones at 51.4°. The direction agrees with the explanation, but the gap is seven degrees and the test did not isolate it from other differences between the two groups, for instance where in the square they lie. The explanation is supported weakly, not shown.
+Among the points hit below 45°, the removed ones were crossed at shallower angles than the kept ones, by seven degrees at the median. This agrees with the explanation, but only weakly, because the two groups may also differ in their position in the square.
 
-Now the real square, with the real returns. The incidence of a real point comes from its PCA normal (20 neighbours, as `diag_incidence.py` does it; [Chapter 16's engineering page](../16-surfaces-from-points/01-normals-and-the-solver.qmd) measures how wrong those normals are). The survey labels each point as within 5 cm of it or not, and is used for nothing else:
+The same measurement on the real returns needs a normal for each point, which comes from PCA over 20 neighbours, as in `diag_incidence.py`. [Chapter 16's engineering page](../16-surfaces-from-points/01-normals-and-the-solver.qmd) measures how wrong those normals are. The survey is used only to tell which points lie within 5 cm of it.
 
 ```{python}
 #| label: fig-ch17-eng-incidence
-#| fig-cap: "Share of the control's points that carving removes, by angle of incidence, on the 10 m square. Grey: the perfect plane, cut from the real rays, with no noise and no pose error. Blue: the real points within 5 cm of the survey; orange: those farther from it. Dashed: the share of real points whose voxel was crossed in more than 2.09 sweeps for each sweep that hit it, the count at which the unclamped log-odds turns negative. Bins with fewer than 100 points are left out."
+#| fig-cap: "Share of the points that carving removes on the 10 m square, by angle of incidence. The dashed line counts the points whose voxel was crossed in more than 2.09 sweeps for each sweep that hit it, where the unclamped log-odds turns negative; bins under 100 points are left out."
+#| fig-alt: "Share of points removed against the angle between surface normal and beam. The three curves of the real square lie near 5 to 10 percent up to 45 degrees and rise to between 65 and 80 percent at 85 degrees, with the dashed curve close to that of the points near the survey. The curve of the perfect plane rises later and reaches 28 percent at 75 degrees."
 from scipy.spatial import cKDTree
 from recon3d.pcd import read_pcd, xyz
 
@@ -424,10 +419,11 @@ print(
 print(f"precision {good.mean():.3f} before carving, {good[keep].mean():.3f} after")
 for a, b, n, rm in incidence_bins(inc, keep):
     m = (inc >= a) & (inc < b)
+    if a == 0:
+        print("  angle      points   removed   outvoted   sweeps hit   crossed")
     print(
-        f"  {a:2d}-{min(b, 90)}°: {n:6,} points, {rm:6.1%} removed; outvoted by misses"
-        f" {outvoted[m].mean():6.1%}; median sweeps hit"
-        f" {np.median(hits[vox_r][m]):.0f}, crossed {np.median(misses[vox_r][m]):.0f}"
+        f"  {a:2d}-{min(b, 90)}°   {n:7,}   {rm:7.1%}   {outvoted[m].mean():8.1%}"
+        f"   {np.median(hits[vox_r][m]):10.0f}   {np.median(misses[vox_r][m]):7.0f}"
     )
 
 edges = np.arange(0, 91, 10)
@@ -462,13 +458,17 @@ plt.show()
 ```
 1. Without the clamp, the log-odds is $0.847\,h - 0.405\,m$ for $h$ hit sweeps and $m$ crossed sweeps, negative when $m > 2.09\,h$
 
-Three things in that output. First, on this square carving is blind to correctness: it removes 23.7 % of the points that lie on the survey and 22.2 % of those that do not, and precision falls from 0.936 to 0.934. Second, the real curve has the shape of the perfect plane's and sits above it: 14.8 % against 7.5 % between 45° and 60°, 32.1 % against 15.7 % between 60° and 75°. So geometry alone accounts for a large share of the erosion, and something else (noise, pose error, the real scene's shape) for the rest; this page did not split that remainder. The two incidences are not measured the same way, exact ray angles on the plane and PCA normals on the real points, which is one more reason not to read the gap too finely. The figure adds that above 60° the points off the survey are removed more often than those on it, and below 60° at about the same rate. Third, the dashed line follows the removal closely: whether a voxel survives is decided by how many sweeps crossed it per sweep that hit it, and at grazing angles the median point was crossed in more sweeps than it was hit.
+Carving does not distinguish good points from bad ones on this square. It removes between a fifth and a quarter of both, and precision goes from 0.936 to 0.934. On the whole walk it gained 0.10, on a map of which only 55 % lay near the survey before, against 94 % here.
 
-That is a limit of the inverse sensor model at a fixed voxel size, not a bug, and none of the lab's checks could see it: K3's walls are seen face-on from inside the room. @schauer2018peopleremover [fig. 3] describe the same failure for shallow angles, and DUFOMap [@duberg2024dufomap, sec. III‑B] protects a stretch of each ray before its end point. The "Your turn" at the end measures what that protection buys.
+The real curve in @fig-ch17-eng-incidence has the shape of the perfect plane's and lies above it, at about twice the loss between 45° and 75°. Geometry alone thus accounts for about half of the loss at these angles. Noise, pose error and the shape of the real scene are left for the rest. The comparison is rough, because the angles are exact on the plane and come from estimated normals on the real points.
 
-## The clamp makes order matter {#ch17-eng-order}
+The dashed line follows the removal closely, so the number of sweeps that crossed a voxel per sweep that hit it decides whether it survives. Above 60° the median point was crossed in more sweeps than it was hit.
 
-Chapter 18 required that fusion not depend on the order of the sweeps, and tested it. Occupancy cannot meet that requirement. Without the clamp, a voxel's log-odds is a sum, the same in any order. With it, a voxel that is hit five times and then missed nine times ends at the lower half of its range, and the same updates the other way round end at the upper half. The known answer from that algebra: reversing the sweeps can change a voxel's decision only if the voxel reached a clamp in one of the two orders.
+This is a limit of the inverse sensor model at a fixed voxel size and not a bug. A synthetic room does not show it, because its walls are seen face-on from inside. @schauer2018peopleremover [fig. 3] describe the same failure for shallow angles, and DUFOMap [@duberg2024dufomap, sec. III‑B] protects a stretch of each ray before its end point, which the exercise at the end of this page tries.
+
+## The order of the sweeps {#ch17-eng-order}
+
+Without the clamp, a voxel's log-odds is a sum and does not depend on the order of the sweeps. With it, five hits followed by nine misses end at −0.14, free, and nine misses followed by five hits end at 2.24, occupied. Reversing the sweeps can therefore change a voxel's decision, but only if the voxel reached a clamp in one of the two orders.
 
 ```{python}
 def clamp_touched(passes, n, order):
@@ -492,37 +492,31 @@ touched = clamp_touched(real, len(tracked), range(len(real))) | clamp_touched(
     real, len(tracked), rev
 )
 keep_rev = Lo_rev[vox_r] > 0
-print(
-    "tracked voxels whose decision changes when the sweeps run backwards:"
-    f" {flip.sum():,} of {len(tracked):,} ({flip.mean():.1%}); of these, touched a"
-    f" clamp: {(flip & touched).sum():,}"
-)
+print(f"decisions that change when the sweeps run backwards: {flip.sum():,}", end=" ")
+print(f"of {len(tracked):,} ({flip.mean():.1%})")
+print(f"  of these, touched a clamp: {(flip & touched).sum():,}")
 print(
     f"control points removed: {1 - keep.mean():.1%} forwards, {1 - keep_rev.mean():.1%}"
     " backwards"
 )
 Lo_64 = carve(real, len(tracked), dtype=np.float64)
 Lo_free = carve(real, len(tracked), clamp=False)
-print(
-    f"float64 instead of float32: {((Lo_64 > 0) != (Lo_real > 0)).sum()} decisions"
-    f" change, largest difference {np.abs(Lo_64 - Lo_real).max():.1e}"
-)
-print(
-    f"no clamp: {((Lo_free > 0) != (Lo_real > 0)).sum():,} decisions change; equals"
-    " 0.847 h - 0.405 m from the counts:"
-    f" {np.allclose(Lo_free, hits * C.LOCC + misses * C.LFREE, atol=1e-3)}"
-)
+print(f"float64 for float32: {((Lo_64 > 0) != (Lo_real > 0)).sum()} change", end=", ")
+print(f"largest difference {np.abs(Lo_64 - Lo_real).max():.1e}")
+from_counts = hits * C.LOCC + misses * C.LFREE
+print(f"no clamp: {((Lo_free > 0) != (Lo_real > 0)).sum():,} change", end="; ")
+print("equal to 0.847 h - 0.405 m:", np.allclose(Lo_free, from_counts, atol=1e-3))
 ```
 
-Run backwards, 14,319 tracked voxels end on the other side of zero, 3.9 % of them, and every one of those touched a clamp, as the algebra requires. On the map, carving removes 25.8 % of the points instead of 23.6 %. Two consequences for the program.
+Every voxel whose decision changes has touched a clamp, as it must. On the map, the reversed order removes about two points in a hundred more.
 
-The pass can be split by space but not by time. Voxels do not interact, so tiles of the map could be carved on separate processes and give the same answer. Chunks of the walk could not: two halves carved separately and then combined would not equal one pass over the whole. The lab therefore traverses rays on eight processes but applies their updates on one, in time order (`Pool.imap` keeps order). The traversal is the expensive part, so that costs little.
+The work can therefore be split by space but not by time. Voxels do not interact, so tiles of the map could be carved in separate processes with the same result, while two halves of the walk, carved separately and then combined, would differ from one pass over the whole. The lab traverses rays on eight processes and applies their updates on one, in time order (`Pool.imap` keeps the order).
 
-Float32 is enough here, unlike the unbounded sums of [Chapter 18](../18-truncated-signed-distance-fusion/01-building-the-engine.qmd#ch18-eng-float). The clamp keeps every value between −2.0 and 3.5, the largest difference float64 makes is $5.4 \times 10^{-7}$, and no decision changes. Rounding cannot accumulate past the clamp. The same bound is what OctoMap relies on when it stores log-odds in a `float`.
+Float32 is enough here, unlike for the unbounded sums of [Chapter 18](../18-truncated-signed-distance-fusion/01-building-the-engine.qmd#ch18-eng-float). The clamp keeps every value between −2.0 and 3.5, so rounding errors stay small. Float64 changes the values by at most $5.4 \times 10^{-7}$ and no decision.
 
-## Mistakes and which test sees them {#ch17-eng-mistakes}
+## Coding mistakes and the tests that find them {#ch17-eng-mistakes}
 
-Five mistakes a developer makes in this code, each a line or two. The lab's K3 (a room seen from three positions, with a cluster seen once in front of a wall: at least 95 % of the cluster removed, at least 99 % of the wall kept) runs against each, next to the effect on the real square or the perfect plane. K3's scene is rebuilt here exactly as `carve.py` builds it.
+A natural test of carving is a synthetic room, seen from three positions, with a cluster of points that only the first sweep sees in front of a wall. At least 95 % of the cluster must go and at least 99 % of the wall must stay. The next cell makes two easy mistakes and runs this test, named K3 in the code, and the real square with each. A third mistake, marking the end voxel free, is tried on the free voxels of the 100 sweeps and on a ray worked by hand.
 
 ```{python}
 rng = np.random.default_rng(17)
@@ -558,15 +552,11 @@ def square(Lo):
         f" points), precision {good[kp].mean():.3f}"
     )
 
-print(f"{'as in the lab':30s} {k3():48s} {square(Lo_real)}")
-print(
-    f"{'every crossing a miss':30s} {k3('per ray'):48s}"
-    f" {square(carve(real, len(tracked), mode='per ray'))}"
-)
-print(
-    f"{'hit and freed in one sweep':30s} {k3('both'):48s}"
-    f" {square(carve(real, len(tracked), mode='both'))}"
-)
+print(f"as in the lab\n    {k3()}\n    {square(Lo_real)}")
+print(f"every crossing a miss\n    {k3('per ray')}")
+print(f"    {square(carve(real, len(tracked), mode='per ray'))}")
+print(f"hit and freed in one sweep\n    {k3('both')}")
+print(f"    {square(carve(real, len(tracked), mode='both'))}")
 ends_free = all(
     np.array_equal(
         lab_free(s), np.setdiff1d(np.union1d(np.unique(s["ti"]), s["hit"]), s["hit"])
@@ -574,16 +564,16 @@ ends_free = all(
     for s in real
 )
 k_end, _ = C.ray_keys([[0.05] * 3], [[0.35, 0.05, 0.05]])
-print(
-    f"{'end voxel also marked free':30s} same free sets on all 100 sweeps: {ends_free};"
-    f" K1's hand ray then crosses {k_end.tolist() + [[3, 0, 0]]}, expected"
-    " [[0,0,0],[1,0,0],[2,0,0]]: FAIL"
-)
+print(f"end voxel also marked free\n    same free sets on all 100 sweeps: {ends_free}")
+print(f"    K1's hand ray crosses {k_end.tolist() + [[3, 0, 0]]}")
+print("    expected              [[0, 0, 0], [1, 0, 0], [2, 0, 0]]: FAIL")
 ```
 
-Counting every crossing as a miss passes K3 and removes 38.2 % of the real square instead of 23.6 %, good points (39.0 % of them) as readily as the rest, and precision falls to 0.923; nothing in the lab's checks would have stopped it, and only the survey score shows it. Updating a voxel as both free and hit in the same sweep passes K3 too, and removes 29.8 %. Marking the end voxel free changes nothing at all in this pipeline, because the once-per-sweep rule takes every hit voxel out of the free set; only K1's hand ray sees it. It would become a real error the day someone drops the "occupied wins" rule, which is a reason to keep K1 even though the pipeline masks the bug.
+The room test passes with the first two mistakes. Counting every crossing as a miss removes 38 % of the real square instead of 24 %, and it takes more of the good points (39 %) than of the rest (about 27 %). Updating a voxel as both free and hit in the same sweep removes 30 %. Without the correct result beside them, neither number would look wrong.
 
-The last two mistakes put the ray's origin in the wrong place. The sensor's position comes from the trajectory through `T_BASE_LIDAR`, which lifts the lidar 12.4 cm above the base frame's origin; leaving it out puts every origin there. And a per-sweep shortcut takes one origin for the whole sweep instead of the position at each return's own time. K3 cannot see either, because it takes origins as given, so they are measured on the perfect plane, where the truth is known:
+Marking the end voxel free changes nothing in this program, because the once-per-sweep rule takes every hit voxel out of the free set. A ray worked by hand, such as the one on the [hands-on page](00-hands-on.qmd#ch17-step-rays), does find it. The test is worth keeping, since the mistake would matter as soon as someone dropped that rule.
+
+Two more mistakes put the ray's origin in the wrong place. The transform `T_BASE_LIDAR` lifts the LiDAR 12.4 cm above the base frame, and leaving it out starts every ray too low. The other takes one origin for the whole sweep instead of the position at each return's own time. The room test takes origins as given, so both are measured on the perfect plane.
 
 ```{python}
 sweep_start = np.concatenate([np.full(b - a, a) for a, b in zip(cut[:-1], cut[1:])])
@@ -596,19 +586,20 @@ for name, O_wrong in (
         [(Ow[a:b], Wpl[a:b]) for a, b in zip(cut_p[:-1], cut_p[1:])], tracked_plane
     )
     kp = carve(ps, len(tracked_plane))[vox_p] > 0
-    print(
-        f"{name:26s} origins off by median"
-        f" {np.median(np.linalg.norm(Ow - Op, axis=1)) * 100:4.1f} cm: perfect plane"
-        f" loses {1 - kp.mean():.1%} (correct origins: {1 - keep_p.mean():.1%})"
-    )
-print("K3 with every origin 12.4 cm low:", k3(origin_shift=np.array([0, 0, -0.124])))
+    off = np.median(np.linalg.norm(Ow - Op, axis=1)) * 100
+    print(f"{name}: off by {off:.1f} cm at the median", end="; ")
+    print(f"plane loses {1 - kp.mean():.1%} (right: {1 - keep_p.mean():.1%})")
+print("K3 with every origin 12.4 cm low:")
+print("   ", k3(origin_shift=np.array([0, 0, -0.124])))
 ```
 
-Origins in the base frame raise the perfect plane's loss from 11.2 % to 14.2 %, and K3 passes with every origin 12.4 cm low: its room is seen face-on from 1.5 m, where a few centimetres of origin barely move a ray's last voxels. One origin per sweep, 7.2 cm off at the median, left the plane's loss at 11.2 %. Why the second mistake is harmless here was not tested; one candidate is that the error is mostly along the direction of walking, but on a scene with walls close to the sensor it need not be. A test that would catch the first needs a grazing surface with a known answer, which is what the perfect plane is. Its loss with correct origins, 11.2 %, is not an error but the method's own floor, so a regression test would pin that number rather than demand zero.
+Origins in the base frame raise the plane's loss from 11.2 % to 14.2 %. The room test passes with every origin 12.4 cm low, because its walls are seen face-on from 1.5 m, where such a shift hardly moves a ray's last voxels. One origin per sweep, 7 cm off at the median, leaves the plane's loss unchanged. This may be because the error lies mostly along the direction of walking, so do not rely on it with walls close to the sensor.
 
-## How pose error reaches the carved map {#ch17-eng-pose}
+Of the tests on this page only the perfect plane finds the origin in the base frame, because it is seen at a slant and its answer is known. Since the method itself removes 11.2 % of it, a regression test has to expect that number and not zero.
 
-Chapter 18's engineering page perturbed each sweep's pose and watched TSDF fusion thicken the surface. Carving reacts differently: a sweep placed 2 cm too high sends rays through voxels that the other sweeps hit. Perturb each sweep of the perfect plane rigidly, by $\sigma$ per axis in position and a tenth of a degree per centimetre of $\sigma$ in rotation, as Chapter 18 did. Each perturbed map is judged against the true plane, so "on the plane" means within 5 cm of it.
+## Pose error in the carved map {#ch17-eng-pose}
+
+A sweep whose pose is 2 cm too high sends its rays through voxels that the other sweeps hit. To see what this costs, move each sweep of the perfect plane rigidly, by $\sigma$ per axis in position and a tenth of a degree per centimetre of $\sigma$ in rotation, as Chapter 18's engineering page does. Points within 5 cm of the true plane count as on it.
 
 ```{python}
 from scipy.spatial.transform import Rotation
@@ -636,19 +627,20 @@ for sig in (0.0, 0.02, 0.05):
     P2, _, u52, _, _ = map5(W2[s2], O2[s2])
     kp = Lo2[np.searchsorted(tr2, A.pack(np.floor_divide(u52, 2)))] > 0
     on = np.abs(P2[:, 2] - zg) < 0.05
+    if sig == 0:
+        print("pose error        points  on plane | removed: all   on plane  off it")
+    lost_off = (1 - kp[~on].mean()) if (~on).any() else 0
     print(
-        f"pose error {sig * 100:.0f} cm, {10 * sig:.1f}°: {len(P2):7,} points,"
-        f" {on.mean():6.1%} on the plane; carving removes {1 - kp.mean():5.1%}:"
-        f" {1 - kp[on].mean():5.1%} of those on the plane,"
-        f" {(1 - kp[~on].mean()) if (~on).any() else 0:5.1%} of those off it"
+        f"{sig * 100:.0f} cm, {10 * sig:.1f}°   {len(P2):9,}  {on.mean():8.1%} |"
+        f"  {1 - kp.mean():11.1%}  {1 - kp[on].mean():9.1%}  {lost_off:6.1%}"
     )
 ```
 
-At 2 cm and 0.2°, 9 % of the points land more than 5 cm off the plane. Carving removes more of those (28.6 %) than of the points on the plane, but it also takes 17.7 % of the points on the plane, against 11.2 % with exact poses. At 5 cm and 0.5° more than half the points are off the plane, and carving removes 47.0 % of those on it and 43.4 % of those off it: no preference left. Pose error reaches the carved map mostly as more erosion of the surface, and the survey score sees that only as lower recall. This is why the lab carves with the reference trajectory and why the course scores trajectories separately (Section 12.8): carving with an odometry trajectory would mix two errors that this page shows to look alike.
+At 2 cm and 0.2°, carving still prefers the points that are off the plane, but it also takes 18 % of those on it, against 11 % with exact poses. At 5 cm and 0.5° the preference is gone. Pose error thus appears in the carved map mostly as a loss of good surface, the same symptom that carving produces with exact poses. For this reason the lab carves with the reference trajectory, and the course scores trajectories separately (Section 12.8).
 
-## Testing it {#ch17-eng-tests}
+## Tests to keep {#ch17-eng-tests}
 
-The checks of this page as tests a repository would keep. Each has an answer that does not come from the code under test: a hand calculation, the exact slab reference, or the algebra of sums.
+Each of these tests has an answer that does not come from the code under test. It is worked by hand, or comes from the exact lengths or from the algebra of sums.
 
 ```{python}
 def test_hand_rays():
@@ -725,13 +717,13 @@ for test in (
     print("passed:", test.__name__)
 ```
 
-The edge-tie test pins a behaviour rather than a correct answer: it fails if someone changes the tie rule, which would change voxels on synthetic tests but not on the data. The plane test uses a tolerance of 3 % because the derivation assumes the end points fall uniformly on the grid, which a finite sample of rays meets only approximately; at the offsets above the measurement agreed to half a percent. None of these tests catches the per-ray mistake of the previous section. A test that does needs a surface seen at grazing angles by many rays per sweep, with a known removal: the perfect plane's 11.2 % at this setting, pinned as a regression value.
+The edge-tie test fixes a behaviour and not a correct answer. It fails if someone changes the tie rule, which would change voxels in synthetic tests but not on the data. The plane test allows 3 % because the derivation assumes end points spread uniformly over the grid, which a finite sample meets only approximately. None of these tests finds the first mistake above, where every crossing counts as a miss. On this page only the real square and the survey showed it.
 
 ## Your turn: protect the end of each ray {#ch17-eng-yourturn}
 
-DUFOMap does not let a ray free the voxels just before its end point [@duberg2024dufomap, sec. III‑B]. Write `carve_with_margin`, which ignores a crossing when the crossed voxel's centre lies less than $\delta$ before the ray's end point along the ray (`free_space_pass` stores that distance as `before_end`), and otherwise applies the lab's update. Run it on the perfect plane and on the real square for $\delta$ = 0.1 and 0.2 m.
+DUFOMap does not let a ray free the voxels just before its end point [@duberg2024dufomap, sec. III‑B]. Write `carve_with_margin`, which ignores a crossing when the crossed voxel's centre lies less than $\delta$ before the ray's end point. `free_space_pass` stores that distance as `before_end`. Run it on the perfect plane and on the real square for $\delta$ = 0.1 and 0.2 m.
 
-Predict first. The corrected derivation says a ray at angle $\theta$ travels $(v - h_0)/\cos\theta$ along itself inside the plane's layer before its end. With $v - h_0$ = 6.3 cm, which margin should protect the perfect plane up to 75°? And on the real square, will the margin spare the points on the survey more than those off it, so that precision after carving rises?
+Before you run it, predict two results. By the corrected derivation, a ray at angle $\theta$ travels $(v - h_0)/\cos\theta$ along itself inside the plane's layer before its end. With $v - h_0$ = 6.3 cm, which margin should protect the perfect plane up to 75°? And will the margin on the real square spare the points on the survey more than those off it?
 
 ```python
 def carve_with_margin(passes, n, delta):
@@ -746,7 +738,7 @@ def carve_with_margin(passes, n, delta):
 ```
 
 ::: {.callout-note collapse="true"}
-## Solution and its output
+## Solution
 
 ```{python}
 def carve_with_margin(passes, n, delta):
@@ -757,30 +749,25 @@ def carve_with_margin(passes, n, delta):
         C.update(Lo, free, s["hit"])
     return Lo
 
-print(
-    "same as carve() at delta = -inf:"
-    f" {np.array_equal(carve_with_margin(real, len(tracked), -np.inf), Lo_real)}"
-)
+same = np.array_equal(carve_with_margin(real, len(tracked), -np.inf), Lo_real)
+print("same as carve() at delta = -inf:", same)
 for delta in (0.1, 0.2):
     kp = carve_with_margin(plane, len(tracked_plane), delta)[vox_p] > 0
     kr = carve_with_margin(real, len(tracked), delta)[vox_r] > 0
+    print(f"delta {delta:.1f} m: perfect plane loses {1 - kp.mean():.1%}")
+    bins = incidence_bins(inc_p, kp)
+    print("    " + ", ".join(f"{a}-{min(b, 90)}° {rm:.1%}" for a, b, n, rm in bins))
     print(
-        f"delta {delta:.1f} m: perfect plane loses {1 - kp.mean():5.1%} ("
-        + ", ".join(
-            f"{a}-{min(b, 90)}° {rm:.1%}" for a, b, n, rm in incidence_bins(inc_p, kp)
-        )
-        + ")"
+        f"  real square loses {1 - kr.mean():.1%}: {1 - kr[good].mean():.1%} of the"
+        f" good points, {1 - kr[~good].mean():.1%} of the others"
     )
-    print(
-        f"              real square: removed {1 - kr.mean():5.1%},"
-        f" {1 - kr[good].mean():5.1%} of good points, {1 - kr[~good].mean():5.1%} of"
-        f" the others; precision {good[kr].mean():.3f} (before carving"
-        f" {good.mean():.3f})"
-    )
+    print(f"    precision {good.mean():.3f} -> {good[kr].mean():.3f}")
 ```
 
-At $\delta$ = 0.1 m the perfect plane loses 5.1 %, against 11.2 % without the margin, and above 75° it still loses 30.6 %. That follows from the derivation: the ray's path inside the layer is $6.3/\cos\theta$ cm, 12.6 cm at 60° and 24 cm at 75°, longer than the margin. At 0.2 m it loses 0.1 %. That is better than the derivation suggests for 75°; the margin is measured to voxel centres, not to where the ray enters the layer, and the page did not test whether that difference explains it.
+At $\delta$ = 0.1 m the perfect plane loses 5.1 % instead of 11.2 %, and above 75° still 30.6 %. The ray's path inside the layer is $6.3/\cos\theta$ cm, which is 12.6 cm at 60° and 24 cm at 75°, longer than the margin. At 0.2 m the loss is 0.1 %, less than the derivation suggests for 75°, perhaps because the margin is measured to voxel centres and not to the point where the ray enters the layer.
 
-On the real square, 0.1 m removes 20.5 % instead of 23.6 %, the points on and off the survey at nearly the same rate, and precision stays at 0.936. At 0.2 m carving removes 12.4 %: 12.1 % of the points on the survey and 17.8 % of the others, so precision after carving rises to 0.940. The two margins were fixed before the survey scored them, and the page does not choose between them by that score, which would be tuning on the survey. A fixed margin trades erosion against the space it can still clear: a person standing within $\delta$ of a wall behind them is never carved. A margin that grows as $1/\cos\theta$ would protect grazing surfaces without giving up the face-on ones, but it needs a normal at every end point, which is the cost of the idea. This page did not test it.
+On the real square, the margin of 0.1 m removes points on and off the survey at nearly the same rate. With 0.2 m carving spares the good points, 12.1 % against 17.8 % of the others, and precision rises to 0.940. This is not a reason to choose 0.2 m, because that would be tuning on the survey.
+
+A margin also limits what can be cleared, since a person standing within $\delta$ of a wall behind them is never carved. A margin that grows as $1/\cos\theta$ would protect grazing surfaces and keep the face-on ones clear, but it needs a normal at every end point. We did not test it.
 
 :::

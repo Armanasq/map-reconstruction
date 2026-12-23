@@ -3,11 +3,125 @@ title: "5.6 Surfaces"
 subtitle: "Chapter 5 · Geometry of 3D data"
 ---
 
+```{python}
+#| include: false
+exec(open("../_setup.py").read())
+```
+
 ## Triangle meshes and their topology {#triangle-meshes-and-their-topology}
 
-A mesh is a vertex array and a triangle array of indices into it. Everything topological follows from which triangles share which edges. An edge used by one triangle is on a boundary. An edge used by two is interior, and an edge used by three or more is non-manifold, the kind that breaks many mesh algorithms. Triangles that share edges, directly or through a chain, form a component.
+A mesh is an array of vertices and an array of triangles, each triangle given by three indices into the vertices. How the triangles hang together, the *topology*, follows from the indices alone.
 
-The façade mesh of Chapter 1 was made by fusing LiDAR returns into a signed distance field and running marching cubes on it, skipping every cell that no return had updated. The geometry lab counts its topology with union-find over shared edges:
+Take two triangles (0, 1, 2) and (1, 3, 2) that form a square, and a third (4, 5, 6) away from them. They have nine sides. The side from 1 to 2 appears twice, so there are eight edges. An edge used by one triangle lies on a boundary, here seven of them, and an edge used by two is interior. Three or more triangles on one edge make it *non-manifold*, which breaks many mesh algorithms. Triangles that share an edge, directly or through a chain of others, form a component. Here there are two.
+
+Counting needs each edge written in one direction, since the square uses its diagonal as 1–2 and as 2–1:
+
+```{python}
+# recon3d/geom.py
+import numpy as np
+
+def mesh_edges(f):
+    """The distinct edges (m, 2) of the triangles f (n, 3) and how many use each."""
+    e = np.sort(np.concatenate([f[:, [0, 1]], f[:, [1, 2]], f[:, [2, 0]]]), axis=1)
+    return np.unique(e, axis=0, return_counts=True)
+
+small = np.array([[0, 1, 2], [1, 3, 2], [4, 5, 6]])
+edges, uses = mesh_edges(small)
+print(
+    f"{len(edges)} edges, {np.sum(uses == 1)} on a boundary, {np.sum(uses > 2)}"
+    " non-manifold"
+)
+```
+
+For the components, start with every triangle in a piece of its own. Go through all sides. When a side has been seen before, join the pieces of the two triangles. A piece is a chain of pointers that ends at one triangle, its root, and joining makes one root point to the other. This is called *union-find*:
+
+```{python}
+# recon3d/geom.py
+def mesh_components(f):
+    """For each triangle the number of its piece, 0, 1, ..."""
+    e = np.sort(np.concatenate([f[:, [0, 1]], f[:, [1, 2]], f[:, [2, 0]]]), axis=1)
+    parent, seen = list(range(len(f))), {}
+
+    def root(a):
+        while parent[a] != a:
+            parent[a] = parent[parent[a]]  # <1>
+            a = parent[a]
+        return a
+
+    for k, side in enumerate(map(tuple, e.tolist())):
+        t = k % len(f)  # the triangle this side belongs to
+        parent[root(t)] = root(seen.setdefault(side, t))  # <2>
+    return np.unique([root(t) for t in range(len(f))], return_inverse=True)[1]
+
+print("pieces of the three triangles:", mesh_components(small))
+```
+1. Each visit halves the chain, so the next one is short
+2. `setdefault` gives the first triangle that had this side, or enters `t` itself
+
+## The façade mesh {#ch05-facade-mesh}
+
+The façade mesh of Chapter 1 was made by fusing LiDAR returns into a signed distance field and running marching cubes on it, skipping every cell that no return had updated. The website shows it in Chapter 2 from a binary glTF file. That is a JSON header followed by plain arrays, and a few lines read it:
+
+```{python}
+import json
+import struct
+from pathlib import Path
+
+raw = Path("docs/assets/ch02/facade_mesh.glb").read_bytes()
+n = struct.unpack("<I", raw[12:16])[0]
+head, data = json.loads(raw[20 : 20 + n]), raw[28 + n :]
+
+def array(k, kind, columns):
+    a = head["accessors"][k]
+    view = head["bufferViews"][a["bufferView"]]
+    start = view["byteOffset"]
+    return np.frombuffer(data[start : start + view["byteLength"]], kind).reshape(
+        -1, columns
+    )
+
+what = head["meshes"][0]["primitives"][0]
+vertices = array(what["attributes"]["POSITION"], "<f4", 3)  # x along the wall, y up
+faces = array(what["indices"], "<u4", 3).astype(np.int64)
+
+edges, uses = mesh_edges(faces)
+piece = mesh_components(faces)
+sizes = np.bincount(piece)
+print(f"{len(vertices):,} vertices, {len(faces):,} triangles, {len(edges):,} edges")
+print(f"boundary edges {np.sum(uses == 1):,}, non-manifold {np.sum(uses > 2)}")
+print(
+    f"{len(sizes):,} pieces; the largest has {sizes.max() / len(faces):.0%} of the"
+    f" triangles, {np.sum(sizes < 10):,} have fewer than ten"
+)
+```
+
+Open3D's `cluster_connected_triangles` counted the same 1,838 pieces in Chapter 2's exercise 6. Draw the boundary edges to see where the surface ends:
+
+```{python}
+#| label: fig-ch05-boundary
+#| fig-cap: "Boundary edges of the façade mesh, seen from the quadrangle. Blue: edges of the largest piece, around the doorway, in gaps of the wall and along the rim. Orange: edges of the other 1,837 pieces, crowded in the shrubs at the foot of the wall and scattered over the rest of it."
+#| fig-alt: "Elevation of the façade, 8 m wide and 8.4 m high. Blue outlines trace the doorway, two vertical strips above it and the straight rim of the mesh. Orange outlines crowd below 3 m on the right, and small specks are spread over the wall."
+import matplotlib.pyplot as plt
+from matplotlib.collections import LineCollection
+
+largest = np.zeros(len(vertices), bool)
+largest[faces[piece == sizes.argmax()]] = True
+rim = edges[uses == 1]
+lines = vertices[rim][:, :, :2]
+main = largest[rim[:, 0]]
+fig, ax = plt.subplots(figsize=(6.4, 6.4))
+ax.add_collection(LineCollection(lines[~main], colors="#f47230", linewidths=0.6))
+ax.add_collection(LineCollection(lines[main], colors="#257de0", linewidths=0.8))
+ax.set(
+    xlim=(-4.1, 4.1),
+    ylim=(-0.1, 8.5),
+    aspect="equal",
+    xlabel="along the wall (m)",
+    ylabel="height (m)",
+)
+plt.show()
+```
+
+The marching cubes variant used here gives a manifold surface without cracks on a complete field [@lewiner2003efficient], so every boundary edge marks the end of the observed cells, such as a window that returned nothing, the rim of a shadow or the outline of a fragment of vegetation. Exercise 5 turns the counts into the number of holes. The lab adds the shape of the triangles. The aspect ratio $R/2r$ is the radius of the circle through the corners over twice the radius of the circle inside. It is 1 for an equilateral triangle and grows without bound as a triangle flattens:
 
 <!-- generated:mesh-table -->
 | Measure | Value |
@@ -23,20 +137,18 @@ The façade mesh of Chapter 1 was made by fusing LiDAR returns into a signed dis
 | triangles with an angle under 10° | 8.6 % |
 <!-- /generated:mesh-table -->
 
-Check G2 required 1,838 components, the number Open3D's `cluster_connected_triangles` gives in Chapter 2's exercise 6, and union-find found 1,838. The mesh has no non-manifold edges. One edge in thirteen lies on a boundary. The marching cubes variant used here gives a manifold surface without cracks on a complete field [@lewiner2003efficient], so every boundary edge marks the end of the observed cells: a window that returned nothing, the rim of a shadow, the outline of a fragment of vegetation. Exercise 5 turns these counts into the number of holes.
+There are also 3,796 triangles without area, almost all because two of their corners coincide. They are kept out of the shape statistics, because the aspect ratio would divide by zero.
 
-The 3,796 triangles of zero area were a warning in the first run (a division by zero in the aspect ratio). They are counted and kept out of the shape statistics. In 3,791 of them two corners coincide, and in the other five the three corners lie on a line.
+They come from voxels whose average distance is exactly 0. Chapter 1's fusion takes a sample at the end point of every ray, where the signed distance is 0, so a voxel that holds no other sample averages to 0. Marching cubes places a vertex on each cube edge where the distance changes sign, by linear interpolation. If one end of the edge is 0, the vertex falls on that end. All the edges that meet at such a voxel then put their vertices on its centre, and a triangle with two corners there has no area. A flat synthetic wall confirms the cause. It had 2,731 triangles without area, and none once the voxels at exactly 0 were moved to 0.1 mm.
 
-They come from voxels whose average distance is exactly 0. Chapter 1's fusion takes a sample at the end point of every ray, where the signed distance is 0, so a voxel that holds no other sample averages to 0. Marching cubes places a vertex on each cube edge where the distance changes sign, by linear interpolation; when one end of the edge is 0, the vertex falls on that end. All the edges that meet at such a voxel then put their vertices on its centre, and a triangle with two corners there has no area. In the façade mesh 3,794 of the 3,796 have a corner on a voxel's centre. A test on a flat synthetic wall with 20,000 rays confirms the cause: 1,155 voxels at exactly 0 gave 2,731 triangles without area, and with those voxels moved to 0.1 mm there were none.
-
-These triangles add nothing to the surface and do no harm to a distance computation that treats them as segments. They matter for any code that divides by a triangle's area or normalises its normal. The mesh functions of `recon3d.tsdf` (Chapter 18) and of Chapter 1's lab leave them out with `allow_degenerate=False`, an option they pass on to scikit-image's `marching_cubes`; the published mesh keeps them.
+A distance computation that treats these triangles as segments is not affected. Code that divides by a triangle's area or normalises its normal is. The mesh functions of `recon3d.tsdf` (Chapter 18) and of Chapter 1's lab leave them out by passing `allow_degenerate=False` to scikit-image's `marching_cubes`. The published mesh keeps them.
 
 ## Point-to-triangle distance {#point-to-triangle-distance}
 
-Every geometric score in the course reduces to a distance from a point to a surface. For a mesh this is the distance to the nearest point of the nearest triangle. The nearest point on one triangle lies in one of seven regions: the face, one of three edges or one of three vertices. `geom.point_triangle` decides the region from six dot products, following @ericson2005real [sec. 5.1.5], without a square root or a branch per point. The tests check it against hand-worked cases in all seven regions and against a dense sampling of the triangle.
+Every geometric score in the course needs the distance from a point to a surface. For a mesh this is the distance to the nearest point of the nearest triangle. The nearest point on one triangle lies in one of seven regions, the face, one of three edges or one of three vertices. `geom.point_triangle` decides the region from six dot products, following @ericson2005real [sec. 5.1.5]. The tests check it against hand-worked cases in all seven regions and against a dense sampling of the triangle.
 
-Check G1 compared it with an independent implementation. For 2,000 points within 1 m of the façade mesh's bounding box, the brute-force minimum over all 173,761 triangles agreed with Open3D's `RaycastingScene.compute_distance` to within $5.5\times10^{-7}$ m. Open3D works in single precision, and a difference of half a micrometre at a median distance of 1.09 m is what single precision leaves. The brute force took 114 s. Open3D answers the same queries through the bounding-volume hierarchy of Embree [@wald2014embree] instead, and Chapter 12 uses it.
+Open3D's `RaycastingScene.compute_distance` is an independent implementation. For 2,000 points around the façade mesh our minimum over all triangles agrees with it to half a micrometre, about the resolution of Open3D's single precision. Going through all triangles took 114 s. Open3D searches the bounding-volume hierarchy of Embree [@wald2014embree] instead, and Chapter 12 uses it.
 
 ## Mesh quality {#mesh-quality}
 
-The aspect ratio $R/2r$, circumradius over twice the inradius, is 1 for an equilateral triangle and grows without bound as a triangle flattens. The façade mesh has a median of 1.21. Its 99th percentile is 30, and 8.6 % of its triangles have an angle under 10°. Slivers like these do no harm to a distance computation. They do harm anything that solves a system on the mesh, such as a Laplacian, because small angles spoil its conditioning [@shewchuk2002good]. This mesh is used only for figures and distances.
+One triangle in twelve of the façade mesh has an angle under 10°. Such slivers do not affect a distance computation. They matter when a system of equations is solved on the mesh, for example to smooth it, because with small angles rounding errors in the solution grow [@shewchuk2002good]. This mesh is used only for figures and distances.

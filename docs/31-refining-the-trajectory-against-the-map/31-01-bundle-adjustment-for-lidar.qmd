@@ -3,16 +3,224 @@ title: "31.1 Bundle adjustment for LiDAR using planes and edges"
 subtitle: "Chapter 31 · Refining the trajectory against the map"
 ---
 
-In photogrammetry, bundle adjustment estimates the camera poses and the 3D points together, so that every point projects where it was observed [@triggs2000bundle, sec. 1]. LiDAR has no repeatable points: two sweeps never sample the same spot of a wall. What they share is the wall. LiDAR bundle adjustment therefore replaces points by features that every sweep samples: planes and edges, extracted as in LOAM [@zhang2014loam, sec. V.A].
+```{python}
+#| include: false
+exec(open("../_setup.py").read())
+```
 
-For a plane seen by sweeps $1, \dots, M$, put each sweep's points of that plane into the world with the current poses $T_1, \dots, T_M$. If the poses are right, all the points lie on one plane, and the smallest eigenvalue of their covariance is the plane's mean squared thickness:
+If twenty sweeps saw the same wall and their points do not lie in one plane, at least one of the twenty poses is wrong. Photogrammetry uses this kind of evidence in bundle adjustment, which estimates the camera poses and the 3D points together, so that every point projects where it was observed [@triggs2000bundle, sec. 1]. Two LiDAR sweeps never hit the same spot of a wall twice, so here the shared unknowns are the walls themselves.
+
+Run from the repository root, in the [course environment](../setup/index.qmd).
+
+```python
+import numpy as np
+import matplotlib.pyplot as plt
+from pathlib import Path
+```
+
+The next cell takes 20 sweeps, one every half second, with the poses of the reference trajectory, and disturbs every pose independently by 2 cm and 0.2° per axis. The rest of the page tries to undo this without using the reference poses. They have already removed the motion inside each sweep, a job that [Section 31.2](31-02-refining-poses-against-a-signed-distance-field.qmd#ch31-gyro) gives to the gyroscope.
+
+```{python}
+from recon3d import spires as SP
+from recon3d.cloud import thin
+from recon3d.graph import exp
+
+sweeps = SP.Sweeps("kb04")
+ts, T_ref = SP.tum(SP.seq_dir("kb04") / "processed/trajectory/gt-tum.txt")
+first = np.searchsorted(sweeps.t, ts[0] + 100)
+clouds, X_ref = [], []
+for k in range(first, first + 100, 5):
+    P, G = SP.sweep_in_lidar_frame(sweeps, k, ts, T_ref)
+    clouds.append(thin(P, 0.1))
+    X_ref.append(G)
+X_ref, m = np.array(X_ref), len(clouds)
+P = np.vstack(clouds)  # every point in the frame of its own sweep
+who = np.repeat(np.arange(m), [len(c) for c in clouds])  # <1>
+
+def world(X):
+    return np.einsum("nij,nj->ni", X[who, :3, :3], P) + X[who, :3, 3]
+
+rng = np.random.default_rng(31)
+size = np.r_[[0.02] * 3, np.radians([0.2] * 3)]
+X_start = X_ref @ exp(rng.standard_normal((m, 6)) * size)
+walked = np.linalg.norm(X_ref[-1, :3, 3] - X_ref[0, :3, 3])
+print(f"{m} sweeps, {len(P):,} points, {walked:.0f} m between the first and the last")
+```
+1. For every point the number of its sweep. `X[who]` is then a stack with one pose per point
+
+## The thickness of a wall as a cost {#ch31-plane}
+
+Describe a wall by a unit normal $\mathbf n$ and an offset $d$. The points $\mathbf p_k$ that the sweeps put on it, at their present poses, miss it by $\mathbf n\cdot\mathbf p_k - d$, and the sum of these squares should be small over all poses and walls. The walls can be eliminated. Whatever the poses are, the best offset makes the misses average to zero, $d = \mathbf n\cdot\bar{\mathbf p}$. What remains is
 
 $$
-\lambda_{\min}\Big(\operatorname{cov}\{\,T_m \mathbf p_{mk}\,\}_{m,k}\Big).
+\begin{aligned}
+&\min_{\lVert\mathbf n\rVert = 1} \frac1N\sum_k \big(\mathbf n\cdot(\mathbf p_k - \bar{\mathbf p})\big)^2 \\
+&\quad = \min_{\lVert\mathbf n\rVert = 1} \mathbf n^\top S\,\mathbf n = \lambda_{\min}(S),
+\end{aligned}
 $$ {#eq-ch31-balm}
 
-BALM [@liu2021balm, sec. III] minimises the sum of @eq-ch31-balm over all planes and edges (for an edge, the two smallest eigenvalues) with respect to the poses alone. The plane parameters have a closed form given the poses and are eliminated analytically, so the problem's size grows with the number of sweeps and not with the number of points. HBA [@liu2023large, sec. III] applies it hierarchically, to windows of sweeps and then to windows of windows, to reach whole sites.
+with $S$ the covariance of the points, because the smallest value of $\mathbf n^\top S\,\mathbf n$ over unit vectors is the smallest eigenvalue, and its eigenvector is the normal. The cost of one wall is therefore its mean squared thickness, which depends only on the poses. This is the cost of BALM [@liu2021balm, sec. III], which also uses edges, with the sum of the two smaller eigenvalues as their cost. Its square root, per 0.5 m voxel, is what Chapter 29 called the thickness of a map.
 
-Chapter 29 measured map thickness as the square root of the smallest covariance eigenvalue of each 0.5 m voxel: the same quantity as @eq-ch31-balm, computed per voxel instead of per plane. That is why the refinement lab of this chapter reports thickness before and after.
+To find points that belong to one wall, the code cuts space into cubes of 1 m and keeps those whose points are thin in one direction and spread out in the other two. Thin means a spread below 5 cm. In the second direction the spread has to be at least 10 cm and five times that of the thinnest, which is the factor 25 in the code because it compares variances. LOAM decides the same point by point, from how smooth the scan line is around each [@zhang2014loam, sec. V.A].
 
-This chapter's lab does not implement BALM. It implements the simpler alternative of Section 31.2, which uses the same principle (every sweep must agree with the surfaces the others see) one sweep at a time.
+```{python}
+def flat_cells(W, most=0.05, cell=1.0):
+    """Lists of points in one cube and near one plane, seen by 5 sweeps or more."""
+    cube = np.floor(W / cell).astype(int)
+    _, label = np.unique(cube, axis=0, return_inverse=True)
+    order = np.argsort(label.ravel(), kind="stable")
+    cuts = np.flatnonzero(np.diff(label.ravel()[order])) + 1
+    keep = []
+    for rows in np.split(order, cuts):  # <1>
+        if len(rows) < 30 or len(np.unique(who[rows])) < 5:
+            continue
+        thin2, middle2, _ = np.linalg.eigvalsh(np.cov(W[rows].T))
+        if thin2 < most**2 and middle2 > max(25 * thin2, 0.1**2):
+            keep.append(rows)
+    return keep
+
+def thickness(W, cells):
+    s = [np.linalg.eigvalsh(np.cov(W[rows].T))[0] for rows in cells]
+    return 1000 * np.median(np.sqrt(s))
+
+cells = flat_cells(world(X_start))
+h = thickness(world(X_start), cells)
+print(f"{len(cells)} flat cubes, median thickness {h:.1f} mm")
+```
+1. Sorting the points by cube puts each cube's points next to each other, and `split` cuts the sorted list where the cube changes
+
+## How the thickness changes with a pose {#ch31-jac}
+
+Move the pose of one sweep by a small step on the right, $\boldsymbol\xi = (\boldsymbol\rho, \boldsymbol\phi)$. A point $\mathbf q$ of that sweep, given in the sensor's frame, moves in the world by $R(\boldsymbol\rho + \boldsymbol\phi\times\mathbf q)$. Only the part across the wall changes the residual. With $\mathbf m = R^\top\mathbf n$, the normal as the sensor sees it,
+
+$$
+\delta r = \mathbf m\cdot\boldsymbol\rho + (\mathbf q\times\mathbf m)\cdot\boldsymbol\phi .
+$$ {#eq-ch31-row}
+
+This is the row of [Section 27.2](../27-point-cloud-registration/27-02-iterating-icp-and-its-variants.qmd#ch27-p2l), for a step on the other side. The fitted plane also moves when a sweep moves. It can shift and tilt about two axes, which changes the residual of a point at $(a, b)$ within the plane by $1$, $a$ and $b$. Removing the best combination of these three columns from the residuals and from every column of the Jacobian leaves the part that no adjustment of the wall can absorb. This is the elimination of [Section 30.2](../30-loop-closure-and-pose-graph-optimisation/30-02-pose-graphs-and-factor-graphs.qmd#ch30-order), with walls in place of poses.
+
+```{python}
+def normal_equations(X, cells):
+    """H (6m, 6m) and g (6m,) of all walls, for right steps of all poses."""
+    W, H, g = world(X), np.zeros((6 * m, 6 * m)), np.zeros(6 * m)
+    for rows in cells:
+        q = W[rows] - W[rows].mean(0)
+        _, V = np.linalg.eigh(q.T @ q)
+        s, r = who[rows], q @ V[:, 0]
+        normal = V[:, 0] @ X[s, :3, :3]  # <1>
+        J = np.zeros((len(rows), 6 * m))
+        mine = 6 * s[:, None] + np.arange(6)
+        J[np.arange(len(rows))[:, None], mine] = np.hstack(
+            [normal, np.cross(P[rows], normal)]
+        )  # <2>
+        plane = np.column_stack([np.ones(len(rows)), q @ V[:, 1], q @ V[:, 2]])
+        Q, _ = np.linalg.qr(plane)  # <3>
+        J -= Q @ (Q.T @ J)
+        r = r - Q @ (Q.T @ r)
+        H += J.T @ J
+        g += J.T @ r
+    return H, g
+```
+1. $R^\top\mathbf n$ for every point's own sweep: a row vector times a stack of matrices
+2. Each row of $J$ is empty except for the six columns of the pose the point was seen from
+3. Columns of $Q$ are orthonormal and span the same space as the three plane columns, so $QQ^\top$ is the projection onto what the wall can absorb
+
+## Directions the walls do not fix {#ch31-blind}
+
+One wall fixes 3 of the 6 numbers of a sweep, its distance to the wall and two tilts. The sweep can still slide along the wall and turn about its normal. A distance or tilt common to all sweeps is absorbed by the wall, which removes 3 more. For $m$ sweeps that all see it well, $3m - 3$ directions are fixed.
+
+```{python}
+def fixed(H):
+    size = np.linalg.eigvalsh(H)
+    return int(np.sum(size > 1e-10 * size[-1]))
+
+def expected_from(rows):
+    """3 numbers per sweep, fewer if it left a line or a point in the cube, less 3."""
+    q = world(X_start)[rows]
+    q = q - q.mean(0)
+    V = np.linalg.svd(q, full_matrices=False)[2]
+    ab1 = np.column_stack([np.ones(len(rows)), q @ V[0], q @ V[1]])
+    each = [np.linalg.matrix_rank(ab1[who[rows] == s], tol=1e-6) for s in range(m)]
+    return sum(each) - 3, sum(np.array(each) > 0)
+
+wall = max(cells, key=len)
+count, seen_by = expected_from(wall)
+H, _ = normal_equations(X_start, [wall])
+print(f"one cube, {seen_by} sweeps: {fixed(H)} directions fixed, by hand {count}")
+H, _ = normal_equations(X_start, cells)
+print(f"all {len(cells)} cubes: {fixed(H)} of {6 * m} directions fixed")
+```
+
+All walls together leave six directions free, the common motion of the building and the whole walk. The first pose is held, as in Chapter 30.
+
+## Recovering the poses {#ch31-solve}
+
+```{python}
+def refine(X, rounds=8):
+    for _ in range(rounds):
+        cells = flat_cells(world(X))  # <1>
+        H, g = normal_equations(X, cells)
+        A = H[6:, 6:]
+        step = np.zeros(6 * m)
+        step[6:] = np.linalg.solve(A + 1e-6 * np.diag(np.diag(A)), -g[6:])
+        X = X @ exp(step.reshape(m, 6))
+        if np.abs(step).max() < 1e-5:
+            break
+    return X
+
+from scipy.spatial.transform import Rotation
+
+def distance(X, Y):
+    """Median distance of the poses X from Y (cm, degrees) after one common motion."""
+    D = Y @ np.linalg.inv(X)
+    M = np.eye(4)
+    M[:3, :3] = Rotation.from_matrix(D[:, :3, :3]).mean().as_matrix()
+    M[:3, 3] = (Y[:, :3, 3] - X[:, :3, 3] @ M[:3, :3].T).mean(0)
+    E = np.linalg.inv(Y) @ M @ X
+    turn = np.degrees(Rotation.from_matrix(E[:, :3, :3]).magnitude())
+    return np.median(np.linalg.norm(E[:, :3, 3], axis=1)) * 100, np.median(turn)
+
+judge = flat_cells(world(X_ref))  # <2>
+X_new, X_from_ref = refine(X_start), refine(X_ref)
+print(f"{'':26s}  thickness    away from")
+print(f"{'poses':26s}      (mm)   the reference")
+for name, X in (
+    ("start", X_start),
+    ("refined", X_new),
+    ("the reference itself", X_ref),
+    ("refined from the reference", X_from_ref),
+):
+    e, h = distance(X, X_ref), thickness(world(X), judge)
+    print(f"{name:26s} {h:9.1f}   {e[0]:.2f} cm {e[1]:.3f}°")
+e = distance(X_new, X_from_ref)
+print(f"the two refined walks are {e[0]:.2f} cm and {e[1]:.3f} degrees apart")
+```
+1. Points change cubes as the poses move, so the walls are looked for again in every round
+2. All four walks are measured on the same cubes, those of the reference. The 36.0 mm printed earlier are for cubes picked at the disturbed poses, which leaves out walls that had become thicker than 5 cm
+
+The solver removed about 70 % of the pose error. The last two lines show a limit. Started from the reference itself, the poses also move away from it, by 0.77 cm. They arrive within 1 mm of where the disturbed poses arrived, with thinner walls than the reference gives.
+
+The remaining 0.7 cm could therefore be an error of the reference or of the method. The reference is good to one or two centimetres [@tao2025oxford, p. 847], which does not exclude either, and the thinner walls do not decide it, because thinness is what the method minimised. [Section 31.5](31-05-the-labs.qmd#the-verdict) asks the survey the same question for a stretch of 60 s, and the survey cannot tell the two apart either.
+
+```{python}
+#| label: fig-ch31-wall
+#| fig-cap: "The cube that is thinnest in the reference map among those all 20 sweeps saw, looking along the wall, one colour per sweep. At the start, and refined. The vertical axis is in centimetres."
+#| fig-alt: "Start: bands of points of different sweeps lie several centimetres apart. Refined: the bands have merged into one."
+seen_by_all = [r for r in judge if len(np.unique(who[r])) == m and len(r) > 500]
+rows = min(seen_by_all, key=lambda r: thickness(world(X_ref), [r]))
+fig, axes = plt.subplots(1, 2, sharey=True, figsize=(7.5, 3))
+for ax, X, name in zip(axes, (X_start, X_new), ("start", "refined")):
+    q = world(X)[rows]
+    q = q - q.mean(0)
+    V = np.linalg.svd(q, full_matrices=False)[2]
+    # vmin leaves out the darkest colours, which a dark page would hide
+    ax.scatter(q @ V[0], 100 * q @ V[2], s=3, c=who[rows], cmap="viridis", vmin=-12)
+    ax.set(xlabel="along the wall (m)", title=name)
+axes[0].set_ylabel("across the wall (cm)")
+plt.tight_layout()
+plt.show()
+```
+
+## Many sweeps {#ch31-many}
+
+The matrix here is 120 by 120. A walk of ten minutes has 6,000 sweeps, and every wall ties together all sweeps that saw it, so $H$ is much less empty than that of a pose graph. HBA [@liu2023large, sec. III] solves windows of sweeps first and then windows of windows. The lab of this chapter gives up the joint solution instead and moves one sweep at a time against a map that is held still. [Section 31.2](31-02-refining-poses-against-a-signed-distance-field.qmd) shows what this loses.

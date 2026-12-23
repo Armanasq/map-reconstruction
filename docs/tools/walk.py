@@ -39,7 +39,7 @@ def main(src):
     for s in steps:                                                       # works, and prints, without JavaScript
         x = s["expect"]
         o.append(f"<li><h4>{s['title']}</h4><div class='say'>{s['say']}</div><pre><code>{e(s['start'])}</code></pre>"
-                 f"<details><summary>One solution, and what it prints</summary><pre><code>{e(s['solution'])}</code></pre><pre>{e(x['out'])}</pre><p>{s.get('done', '')}</p></details></li>")
+                 f"<details><summary>Solution</summary><pre><code>{e(s['solution'])}</code></pre><pre>{e(x['out'])}</pre><p>{s.get('done', '')}</p></details></li>")
     o.append("</ol>")
     blob = dict(id=src.stem, file=w.FILE, setup=w.SETUP, steps=steps)
     o.append('<script type="application/json">' + json.dumps(blob, separators=(",", ":")).replace("</", "<\\/") + "</script></section>")

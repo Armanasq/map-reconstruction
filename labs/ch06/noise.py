@@ -37,6 +37,11 @@ Result: refuted, ratio 0.76. The noise does fall with range. All published value
 factors failed: two are 1.007 and 1.006. Tested cause: with 10,000 returns in patches of 373 a factor scatters by 0.009
 around 0.997, so an upper bound of exactly 1 left no room for sampling. The check stays failed.
 
+Corrected on 23 Dec: `shrink` and the verdict above are wrong. This program keeps both records of an echo that was written
+twice (96 % of the firings), so a patch of 14 records holds about 7 measurements, and unit noise drawn for each record
+corrects too little. labs/ch06/noise_copies.py counts every firing once: by pairs of returns the noise at 10 to 15 m is
+0.92 of that at 4 to 6 m. The program and its record are kept as they were run.
+
 History. The first full run used the PCA normal with its arbitrary sign, so neighbouring returns of one patch could
 have residuals of opposite sign, the per-patch centring was wrong and the median residual by range meant nothing. That
 run gave N1 = 1.61 cm and N2 = 3.45 cm (predicted 3.41), both passing. Normals now point towards the sensor and d > 0

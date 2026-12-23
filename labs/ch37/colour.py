@@ -1,6 +1,6 @@
 """Chapter 37.1: colour a LiDAR map from the three fisheye cameras, with and without an occlusion test.
 
-    python -W error -m labs.ch37.colour OUT_DIR [--smoke]
+    python -W error -m labs.ch37.colour OUT_DIR [--smoke] [--closed]
 
 Map: every 10th sweep of Keble College 04 (returns 1.5-40 m, identical dual-return copies dropped), each return
 placed with the reference pose at its own timestamp, thinned to one point per 5 cm voxel. The reference is used so
@@ -27,10 +27,17 @@ Checks, written before the first run:
     x, y, z, 4 pad bytes; rgb a float32 holding 0x00RRGGBB) equal the course reader's values; and the file size is the
     header plus 64,603,395 x 24 bytes
  C4 (accounting) every stored view lies inside its image and in front of its camera
+Note on C1, 22 Dec 2026: rays are drawn up to 95 deg from the axis, but only those in front of the camera (z > 0, below 90 deg) are
+compared; `rays` in the record counts them. The model beyond 90 deg is not tested by it.
 Predictions (not checks): the occlusion test lowers the 90th percentile of both measures; the median changes by less.
 Answerability: block bootstrap standard errors of the paired difference are measured on the smoke run and reported
 before the full run; an effect is claimed only beyond 3 of them.
 SMOKE (--smoke): 60 s (100-160 s after the start of the reference).
+
+Added on 22 December 2026: --closed. C2 samples its square every 2 cm, the map holds a point every 5 cm, and at that
+spacing the 4 x 4 pixel cells between the points of a near surface stay empty: what is behind shows through (diag_cell.py).
+The option replaces the cells by a depth image closed over the gap between map points (function `closed_image`), and C2
+is then run at both spacings with its criterion unchanged. Without the option everything is as in the published runs.
 """
 import io, json, os, struct, sys, time, zipfile
 from concurrent.futures import ProcessPoolExecutor
@@ -47,6 +54,8 @@ from recon3d.pcd import read_pcd, xyz
 from recon3d.runrec import RunRecord
 from recon3d.spires import ROOT, Sweeps, T_BASE_LIDAR, T_CAM_LIDAR, dual_duplicate_mask, interp, seq_dir, tls_path, tum
 
+FINE = 2                    # --closed: the depth image has FINE x FINE pixels per image pixel (reason: closed_image)
+SECOND = float(np.sqrt(2.75 / 3))      # --closed: second radius of the closing over the first (same place)
 KEY = "kb04"; VOX = 0.05; RMAX = 40.0; DMAX = 30.0; CELL = 4; TOL, TOL_REL = 0.10, 0.02; K = 6; EVERY = 10
 W = int(os.environ.get("WORKERS", "8")); _G = {}
 
@@ -55,12 +64,95 @@ def cameras():
     return [Fisheye.from_yaml(ROOT / f"calibration/cam{c}.yaml") for c in range(3)]
 
 
-def visible(cam, Pc, occlusion):
-    """Indices of camera-frame points that take a colour from this view, and their pixels."""
+def _jit():
+    """The two loops over discs of pixels, compiled on first use (numba is needed for --closed only)."""
+    if "jit" in _G:
+        return _G["jit"]
+    from numba import njit
+
+    @njit(nogil=True)
+    def dilate(u, v, d, R, w, h):
+        """Each point covers the disc of radius R around its pixel at its own range. Returns, for every pixel, the smallest
+        range covering it (inf: none) and the radius of the disc that gave it."""
+        f4 = np.float32; z = np.full((h, w), f4(np.inf)); rad = np.zeros((h, w), f4); z0 = np.full((h, w), f4(np.inf)); r0 = np.zeros((h, w), f4)
+        for i in range(len(u)):                                 # of several points in one pixel the nearest covers most
+            if d[i] < z0[v[i], u[i]]:
+                z0[v[i], u[i]] = d[i]; r0[v[i], u[i]] = R[i]
+        for y in range(h):
+            for x in range(w):
+                if z0[y, x] == np.inf:
+                    continue
+                a, r = z0[y, x], r0[y, x]; m = int(r)
+                for yy in range(max(0, y - m), min(h, y + m + 1)):
+                    c = int(np.sqrt(r * r - (yy - y) ** 2))
+                    for xx in range(max(0, x - c), min(w, x + c + 1)):
+                        if a < z[yy, xx]:
+                            z[yy, xx] = a; rad[yy, xx] = r
+        return z, rad
+
+    @njit(nogil=True)
+    def covered(z, rad, u, v, lim):
+        """True where every pixel of the disc around (u, v) is covered by something nearer than lim (the erosion that
+        completes the closing; it stops at the first pixel that is not)."""
+        h, w = z.shape; out = np.zeros(len(u), np.bool_)
+        for i in range(len(u)):
+            x, y = u[i], v[i]
+            if not z[y, x] < lim[i]:
+                continue
+            r = rad[y, x]; m = int(r); hid = True
+            for yy in range(max(0, y - m), min(h, y + m + 1)):
+                c = int(np.sqrt(r * r - (yy - y) ** 2))
+                for xx in range(max(0, x - c), min(w, x + c + 1)):
+                    if not z[yy, xx] < lim[i]:
+                        hid = False; break
+                if not hid:
+                    break
+            out[i] = hid
+        return out
+
+    _G["jit"] = dilate, covered; return _G["jit"]
+
+
+def pixel_radius(cam, Pc, vox):
+    """Radius in pixels of a map point's disc. A map with one point per voxel of side `vox` has, for every place on a
+    surface, a point in that place's own voxel, so at most sqrt(3) vox away; seen from range r that is an angle of at
+    most asin(sqrt(3) vox / r). The fisheye turns it into pixels with its larger local scale (across or along the radius);
+    sqrt(2) px cover the rounding of the two pixels compared. In pixels of the depth image, FINE to one image pixel."""
+    r = np.linalg.norm(Pc, axis=1); t = np.arctan2(np.hypot(Pc[:, 0], Pc[:, 1]), Pc[:, 2]); t = np.maximum(t, 1e-6)
+    t2 = t * t; k1, k2, k3, k4 = cam.k; along = 1 + t2 * (3 * k1 + t2 * (5 * k2 + t2 * (7 * k3 + t2 * 9 * k4)))
+    return FINE * max(cam.fx, cam.fy) * np.maximum(cam.theta_d(t) / np.sin(t), along) * np.arcsin(np.minimum(1.0, np.sqrt(3) * vox / r)) + np.sqrt(2)
+
+
+def fine_pixels(uv):
+    return np.rint((uv + 0.5) * FINE - 0.5).astype(np.int64)
+
+
+def closed_image(cam, px, d, R):
+    """Depth image of points at the fine pixels px and ranges d, each drawn as a disc of its radius R, and the radius
+    that `hidden` then looks around each pixel. The two steps are a morphological closing: gaps between map points are
+    filled, and the outline of a surface does not grow. The second radius is a little smaller than the first: between two
+    samples one voxel apart on a straight edge, discs of rho = sqrt(3) vox cover rho - sqrt(rho^2 - vox^2 / 4) less than
+    at the samples, so the second radius is sqrt(2.75) vox. Two pixels per image pixel, because at 30 m, the largest range
+    used, one image pixel spans 0.86 m of the ground seen from 1.5 m above it, more than the tolerance of 0.6 m."""
+    z, rad = _jit()[0](px[:, 0], px[:, 1], d, R, FINE * cam.w, FINE * cam.h)
+    return z, np.float32(np.sqrt(2)) + np.maximum(rad - np.float32(np.sqrt(2)), 0) * np.float32(SECOND)
+
+
+def hidden(image, px, lim):
+    """True for the points at fine pixels px whose surroundings are covered, without a gap, by something nearer than lim."""
+    return _jit()[1](*image, px[:, 0], px[:, 1], lim)
+
+
+def visible(cam, Pc, occlusion, vox=None):
+    """Indices of camera-frame points that take a colour from this view, and their pixels. vox: the map's voxel size,
+    for the depth image closed over that spacing; None: the 4 x 4 pixel cells of the published runs."""
     d = np.linalg.norm(Pc, axis=1); ok = np.nonzero((Pc[:, 2] > 0.2) & (d <= DMAX))[0]
     uv = cam.project(Pc[ok]); inside = (uv[:, 0] >= 0) & (uv[:, 0] < cam.w - 1) & (uv[:, 1] >= 0) & (uv[:, 1] < cam.h - 1)
     ok, uv, d = ok[inside], uv[inside], d[ok][inside]
-    if occlusion and len(ok):
+    if occlusion and len(ok) and vox is not None:
+        px = fine_pixels(uv); image = closed_image(cam, px, d, pixel_radius(cam, Pc[ok], vox))
+        keep = ~hidden(image, px, d - np.maximum(TOL, TOL_REL * d)); ok, uv = ok[keep], uv[keep]
+    elif occlusion and len(ok):
         cu, cv = (uv[:, 0] // CELL).astype(np.int64), (uv[:, 1] // CELL).astype(np.int64); nc = (cam.w + CELL - 1) // CELL
         cell = cv * nc + cu; zb = np.full(cell.max() + 1, np.inf); np.minimum.at(zb, cell, d)
         keep = d <= zb[cell] + np.maximum(TOL, TOL_REL * d); ok, uv = ok[keep], uv[keep]
@@ -79,13 +171,13 @@ def check_c1():
     out["PASS"] = all(v["PASS"] for v in out.values()); return out
 
 
-def check_c2():
+def check_c2(step=0.02, vox=None):
     cam = cameras()[1]; g = np.arange(-4, 4 + 1e-9, 0.02); X, Y = np.meshgrid(g, g); wall = np.c_[X.ravel(), Y.ravel(), np.full(X.size, 10.0)]
-    b = np.arange(-0.5, 0.5 + 1e-9, 0.02); BX, BY = np.meshgrid(b, b); box = np.c_[BX.ravel(), BY.ravel(), np.full(BX.size, 5.0)]
+    b = np.arange(-0.5, 0.5 + 1e-9, step); BX, BY = np.meshgrid(b, b); box = np.c_[BX.ravel(), BY.ravel(), np.full(BX.size, 5.0)]
     P = np.vstack([wall, box]); hidden = (np.abs(wall[:, 0]) <= 1.0) & (np.abs(wall[:, 1]) <= 1.0); nw = len(wall)
     res = {}
     for occ in (False, True):
-        idx, _ = visible(cam, P, occ); vis = np.zeros(len(P), bool); vis[idx] = True; seen = vis[:nw]
+        idx, _ = visible(cam, P, occ, vox); vis = np.zeros(len(P), bool); vis[idx] = True; seen = vis[:nw]
         inview = np.zeros(nw, bool); i0, _ = visible(cam, wall, False); inview[i0] = True
         res["with_test" if occ else "without_test"] = dict(hidden=int((hidden & inview).sum()), hidden_visible=int((seen & hidden & inview).sum()),
                                                          open=int((~hidden & inview).sum()), open_visible=int((seen & ~hidden & inview).sum()))
@@ -129,7 +221,7 @@ def _view(job):
     im = np.asarray(Image.open(io.BytesIO(_G["zip"].read(name))).convert("RGB"))
     out = {}
     for occ in (False, True):
-        idx, uv = visible(cam, Pc, occ); u, v = np.round(uv[:, 0]).astype(int), np.round(uv[:, 1]).astype(int)
+        idx, uv = visible(cam, Pc, occ, _G.get("vox")); u, v = np.round(uv[:, 0]).astype(int), np.round(uv[:, 1]).astype(int)
         assert np.all((u >= 0) & (u < cam.w) & (v >= 0) & (v < cam.h)) and np.all(Pc[idx, 2] > 0), "C4"
         out[occ] = (idx.astype(np.int64), im[v, u])
     return ti, out
@@ -153,13 +245,17 @@ def boot_diff(a, b, blk, rng, q, nb=200):
     return float(est), float(np.std(bs))
 
 
-def main(out, smoke):
+def main(out, smoke, closed=False):
     out = Path(out) / ("smoke" if smoke else "full"); out.mkdir(parents=True, exist_ok=True); seq = seq_dir(KEY)
     tj = seq / "processed/trajectory/gt-tum.txt"; ts, T = tum(tj)
-    cfg = dict(smoke=smoke, vox=VOX, rmax=RMAX, dmax=DMAX, cell=CELL, tol=[TOL, TOL_REL], views=K, every=EVERY, image_rate_hz=1)
+    cfg = dict(smoke=smoke, vox=VOX, rmax=RMAX, dmax=DMAX, cell=CELL, tol=[TOL, TOL_REL], views=K, every=EVERY, image_rate_hz=1, **(dict(occlusion="closed over the voxel size") if closed else {}))
     with RunRecord(out, cfg, [seq / "raw/images.zip", seq / "raw/lidar-clouds.zip", tj, tls_path(KEY)] + [ROOT / f"calibration/cam{c}.yaml" for c in range(3)]):
         res = dict(C1=check_c1()); print("C1", res["C1"], flush=True)
-        res["C2"] = check_c2(); print("C2", res["C2"], flush=True)
+        if closed:
+            c2 = {f"square every {int(100 * s)} cm": check_c2(s, VOX) for s in (0.02, VOX)}; res["C2"] = dict(c2, PASS=all(v["PASS"] for v in c2.values()))
+        else:
+            res["C2"] = check_c2()
+        print("C2", res["C2"], flush=True)
         survey, scol, res["C3"] = survey_colour(); print("C3", res["C3"], flush=True)
         t0w = time.time(); t0, t1 = (ts[0] + 100, ts[0] + 160) if smoke else (ts[0] + 1, ts[-1] - 1)
         S = Sweeps(KEY); M = build_map(S, ts, T, t0, t1); res["map_points"] = len(M); print("map", len(M), round(time.time() - t0w), "s", flush=True)
@@ -171,7 +267,7 @@ def main(out, smoke):
                 if abs(ti[i] - s) < 0.05:
                     jobs.append((c, nm[i], float(ti[i])))
         jobs.sort(key=lambda j: j[2]); res["images"] = len(jobs)
-        _G.update(cams=cameras(), ts=ts, T=T, M=M)
+        _G.update(cams=cameras(), ts=ts, T=T, M=M, vox=VOX if closed else None)
         slots = {o: (np.zeros((len(M), K, 3), np.uint8), np.full((len(M), K), np.nan), np.zeros(len(M), np.int64)) for o in (False, True)}
         views = {False: 0, True: 0}
         with ProcessPoolExecutor(W, mp_context=get_context("fork"), initializer=_reopen) as pool:
@@ -216,4 +312,4 @@ def main(out, smoke):
 
 
 if __name__ == "__main__":
-    main(sys.argv[1], "--smoke" in sys.argv)
+    main(sys.argv[1], "--smoke" in sys.argv, "--closed" in sys.argv)

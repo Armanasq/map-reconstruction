@@ -3,7 +3,7 @@
     python labs/ch07/chart.py RUNS_CH07
 
 RUNS_CH07 holds lines/full/lines.json and lines/full/figure.webp (left as it is when absent: results/ch07 has the numbers
-only). Figure 7.2 is drawn through docs/tools/figures.py. Two series in the validated categorical slots 1-2,
+only). Figure 7.7 is drawn through docs/tools/figures.py. Two series in the validated categorical slots 1-2,
 labelled at their ends; the values are also in a table.
 """
 import json, shutil, sys
@@ -26,7 +26,7 @@ ALT = ("Straightness of edges in pixels against a change of k1 from minus 0.03 t
 
 
 def scan(d):
-    """Figure 7.2 and its table."""
+    """Figure 7.7 and its table."""
     import matplotlib; matplotlib.use("Agg")
     import matplotlib.pyplot as plt
     plt.rcParams.update({"font.size": 9, "axes.spines.top": False, "axes.spines.right": False, "axes.grid": True, "grid.color": "#d9d9d6"})
@@ -45,22 +45,28 @@ def calib(d):
     rows = []
     for c, v in d["cameras"].items():
         K, C = v["kalibr"], v["colmap"]
-        rows.append(f"| {c} | Kalibr | {K['f'][0]:.2f}, {K['f'][1]:.2f} | {K['c'][0]:.2f}, {K['c'][1]:.2f} | {K['k'][0]:+.4f} | | |")
-        rows.append(f"| | COLMAP | {C['f'][0]:.2f}, {C['f'][1]:.2f} | {C['c'][0]:.2f}, {C['c'][1]:.2f} | {C['k'][0]:+.4f} | *{v['C2']['p95_px']:.2f}* ({v['C2']['max_px']:.1f}) | {v['C2']['p95_px_with_kalibr_principal_point']:.2f} |")
-    return ("| Camera | source | $f_x, f_y$ (px) | $c_x, c_y$ (px) | $k_1$ | C2: difference, 95th pct (max), px | with Kalibr's principal point |\n"
+        rows.append(f"| {c} | Kalibr | | | {K['k'][0]:+.4f} | {K['f'][0]:.2f}, {K['f'][1]:.2f} | {K['c'][0]:.2f}, {K['c'][1]:.2f} |")
+        rows.append(f"| | COLMAP | {v['C2']['p95_px']:.2f} ({v['C2']['max_px']:.1f}) | {v['C2']['p95_px_with_kalibr_principal_point']:.2f} | {C['k'][0]:+.4f} | {C['f'][0]:.2f}, {C['f'][1]:.2f} | {C['c'][0]:.2f}, {C['c'][1]:.2f} |")
+    return ("| Camera | source | difference, 95th pct (max), px | with Kalibr's principal point | $k_1$ | $f_x, f_y$ (px) | $c_x, c_y$ (px) |\n"
             "|---|---|---:|---:|---:|---:|---:|\n" + "\n".join(rows)).replace("+-", "−").replace("| +", "| ").replace(" -0", " −0")
 
 
 def straight(d):
-    return ("| Camera | chains | raw image, median (px) | undistorted with Kalibr | with COLMAP | colour R/G, median (5th–95th pct) | B/G |\n|---|---:|---:|---:|---:|---:|---:|\n"
-            + "\n".join(f"| {c} | {v['k1scan']['chains']} | {v['chain_rms_p10_p25_p50']['raw'][2]:.3f} | {v['chain_rms_p10_p25_p50']['kalibr'][2]:.3f} | {v['chain_rms_p10_p25_p50']['colmap'][2]:.3f} | "
-                        f"{v['rg'][1]:.3f} ({v['rg'][0]:.2f}–{v['rg'][2]:.2f}) | {v['bg'][1]:.3f} ({v['bg'][0]:.2f}–{v['bg'][2]:.2f}) |" for c, v in d["cameras"].items()))
+    return ("| Camera | chains | raw image, median (px) | undistorted with Kalibr | with COLMAP |\n|---|---:|---:|---:|---:|\n"
+            + "\n".join(f"| {c} | {v['k1scan']['chains']} | {v['chain_rms_p10_p25_p50']['raw'][2]:.3f} | {v['chain_rms_p10_p25_p50']['kalibr'][2]:.3f} | {v['chain_rms_p10_p25_p50']['colmap'][2]:.3f} |"
+                        for c, v in d["cameras"].items()))
+
+
+def colour(d):
+    """Mean colour of the images relative to green, for Section 7.5: median (5th to 95th percentile)."""
+    return ("| Camera | red / green | blue / green |\n|---|---:|---:|\n"
+            + "\n".join(f"| {c} | " + " | ".join(f"{q[1]:.3f} ({q[0]:.2f}–{q[2]:.2f})" for q in (v["rg"], v["bg"])) + " |" for c, v in d["cameras"].items()))
 
 
 if __name__ == "__main__":
     run = Path(sys.argv[1]); doc = DOC.read_text(); d = json.loads((run / "lines/full/lines.json").read_text())
     fig, tab = scan(d); doc = put(doc, "fig7-2-chart", figures.save(fig, ROOT / "docs/assets/ch07/k1scan", "../assets/ch07/k1scan", ALT).rstrip()); doc = put(doc, "fig7-2-table", tab)
-    doc = put(doc, "calib-table", calib(d)); doc = put(doc, "straight-table", straight(d))
+    doc = put(doc, "calib-table", calib(d)); doc = put(doc, "straight-table", straight(d)); doc = put(doc, "colour-table", colour(d))
     if (run / "lines/full/figure.webp").exists():
         shutil.copy(run / "lines/full/figure.webp", ROOT / "docs/assets/ch07/undistort.webp")
     DOC.write_text(doc); print("updated", DOC)

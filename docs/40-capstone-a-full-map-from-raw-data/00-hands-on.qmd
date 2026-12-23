@@ -1,5 +1,5 @@
 ---
-title: "Hands-on: two sites, three stages"
+title: "Hands-on: the system, from raw sweeps to a scored map"
 subtitle: "Chapter 40 · Capstone: a full map from raw data"
 ---
 
@@ -8,354 +8,1073 @@ subtitle: "Chapter 40 · Capstone: a full map from raw data"
 exec(open("../_setup.py").read())
 ```
 
-This page scores the pipeline of the course at a site none of its settings was chosen on, Observatory Quarter 01. You write the scoring yourself: put the estimated trajectory and the reference side by side, align them once, and measure what is left. Then you compute how much each stage costs the map. Every output below was printed by the cell above it on the course machine.
+First comes a complete system of simple parts: an odometry that guesses with the last motion, a heap of points, a score. Then one part after the other is replaced, and the score says what each replacement was worth. All of it runs on the twenty seconds of Keble College that begin 255 s into the walk, where the LiDAR-only odometry of [Chapter 28](../28-lidar-odometry/00-hands-on.qmd#ch28-step-hard) got lost.
 
-```{mermaid}
-flowchart LR
-  L["raw LiDAR + IMU"] --> O["odometry<br/>(Chapter 29)"]
-  O --> G["loop closure<br/>(Chapter 30)"]
-  G --> M["point map"]
-  R["reference trajectory"] -.->|evaluation only| S{"score each stage"}
-  O -.-> S
-  G -.-> S
-  M -.-> S
-```
+You need the `recon3d/` of the earlier chapters and the two cells for `recon3d/pipeline.py` from [Section 40.1](40-01-the-pipeline-and-how-it-is-evaluated.qmd). Run from the repository root, in the [course environment](../setup/index.qmd):
 
-Start Python in the repository root, in the environment from [Setup](../setup/index.qmd), with these three lines. Every cell below assumes them.
-
-```python
+```{python}
 import numpy as np
 import matplotlib.pyplot as plt
-from pathlib import Path
+from recon3d.pipeline import Settings, check_imu, check_sweep
 ```
 
-## Predict before you run
+## Step 1. The score {#ch40-step-score}
 
-- The trajectory after loop closure is within 0.16 m of the reference at both sites. How much of the reference-pose map's precision at 10 cm do you expect it to keep?
-
-## Step 1. Load the three trajectories {#ch40-step-load}
-
-Plumbing: the reference, the odometry's trajectory and the loop-closed one, all as TUM files (time, position, quaternion) [@sturm2012benchmark, sec. V]. Nothing here is the method.
+[]{#ch40-step-load}[]{#ch40-step-ate}Write the score before the system, so that no choice in it can favour a result already seen. The trajectory is moved onto the reference by the one rigid motion that fits best, and the distances that remain are its errors.
 
 ```{python}
+# recon3d/pipeline.py
 from recon3d import spires as SP
-import json
+from recon3d.register import kabsch, transform
 
-ref_t, ref_T = SP.tum(SP.seq_dir("oq01") / "processed/trajectory/gt-tum.txt")
-odo_t, odo_T = SP.tum("results/ch40/oq01/lio/full/lio-tum.txt")
-gnc_t, gnc_T = SP.tum("results/ch40/oq01/loops/gnc-tum.txt")
-print(
-    f"reference {len(ref_t):,} poses over {ref_t[-1] - ref_t[0]:.0f} s; odometry"
-    f" {len(odo_t):,}; loop closure {len(gnc_t):,}"
-)
+def against_reference(t, X, reference):
+    """The motion from the map frame to the reference's, and the position error of every
+    pose after it (m; NaN where there is no reference)."""
+    G = SP.interp(*reference, t)
+    known = np.isfinite(G[:, 0, 0])
+    A = kabsch(X[known, :3, 3], G[known, :3, 3], any_turn=True)
+    return A, np.linalg.norm(transform(A, X[:, :3, 3]) - G[:, :3, 3], axis=1)
 ```
 
-## Step 2. Write the trajectory score {#ch40-step-ate}
-
-The estimate and the reference live in different frames: the odometry starts wherever the sensor was switched on. To compare them, find the one rotation $R$ and translation $\mathbf t$ that bring the estimated positions $\mathbf p_i$ closest to the reference positions $\mathbf q_i$ taken at the same times, and report what is left, the absolute trajectory error [@sturm2012benchmark, eq. 5]:
-
-$$\text{ATE} = \sqrt{\tfrac1n \textstyle\sum_i \lVert R\mathbf p_i + \mathbf t - \mathbf q_i\rVert^2}.$$
-
-The best $R$ and $\mathbf t$ have a closed form [@umeyama1991least, eqs. 40-43]: centre both point sets, take the SVD of their cross-covariance, and guard against a reflection.
+The map is moved by the same motion. For its precision every point needs the distance to the nearest point of the survey, which has 65 million of them. A search tree over all would take several gigabytes, so the ground is cut into squares of 40 m and one tree is built at a time. A distance above 0.5 m is a miss at every threshold used here and is not searched for.
 
 ```{python}
-def reference_at(t):
-    q = np.column_stack([
-        np.interp(t, ref_t, ref_T[:, k, 3], left=np.nan, right=np.nan) for k in range(3)
-    ])  # <1>
-    return q
-
-def rigid_fit(P, Q):
-    mp, mq = P.mean(0), Q.mean(0)
-    U, _, Vt = np.linalg.svd((Q - mq).T @ (P - mp))  # <2>
-    D = np.diag([1, 1, np.sign(np.linalg.det(U @ Vt))])  # <3>
-    R = U @ D @ Vt
-    return R, mq - R @ mp
-
-def ate(t, T):
-    Q = reference_at(t)
-    ok = np.isfinite(Q[:, 0])  # <4>
-    P = T[ok, :3, 3]
-    R, tt = rigid_fit(P, Q[ok])
-    e = np.linalg.norm(P @ R.T + tt - Q[ok], axis=1)
-    return np.sqrt(np.mean(e**2)), e, t[ok]
-```
-1. Positions are interpolated linearly between reference poses; times outside the reference get NaN
-2. The cross-covariance $\sum (\mathbf q_i - \bar{\mathbf q})(\mathbf p_i - \bar{\mathbf p})^\top$; its SVD gives the rotation
-3. Without this, a nearly flat trajectory can be fitted by a mirror image, which is not a rotation
-4. Poses where the reference has no value are left out of the score, not counted as zero
-
-Now score both stages and compare with the capstone's record of the same trajectories.
-
-```{python}
-cap = json.loads(Path("results/ch40/capstone/capstone.json").read_text())["oq01"]
-for name, (t, T), key in (
-    ("odometry", (odo_t, odo_T), "odometry"),
-    ("loop closure", (gnc_t, gnc_T), "loop_closure"),
-):
-    a, e, te = ate(t, T)
-    print(
-        f"{name:13s} your ATE {a:.4f} m, the capstone's"
-        f" {cap['stages'][key]['ate_m']:.4f} m, over {len(e):,} poses"
-    )
-print(
-    f"odometry error as a share of the {cap['path_m']:.0f} m path:"
-    f" {cap['ate_pct_of_path']['odometry']:.3f} %"
-)
-```
-
-Your score and the capstone's agree to the fourth decimal: 1.4183 m for the odometry, 0.1573 m after loop closure, over the same 2,893 poses. Loop closure removes nine tenths of the error.
-
-## Step 3. Where the odometry went wrong {#ch40-step-time}
-
-```{python}
-#| label: fig-ch40-hands-error
-#| fig-cap: "Position error after one rigid alignment, along the walk at Observatory Quarter: odometry alone and after loop closure."
-for name, (t, T), c in (
-    ("odometry", (odo_t, odo_T), "#e45756"),
-    ("loop closure", (gnc_t, gnc_T), "#4c78a8"),
-):
-    a, e, te = ate(t, T)
-    plt.plot(te - ref_t[0], e, lw=1.4, c=c, label=f"{name} (ATE {a:.2f} m)")
-plt.xlabel("time since the reference starts (s)")
-plt.ylabel("position error (m)")
-plt.legend()
-plt.show()
-a, e, te = ate(odo_t, odo_T)
-mid = (te - ref_t[0] > 100) & (te - ref_t[0] < 160)
-print(
-    f"odometry error: {e[0]:.2f} m at the start, {e[-1]:.2f} m at the end, at most"
-    f" {e[mid].max():.2f} m between 100 and 160 s"
-)
-print(f"loop closure error: at most {ate(gnc_t, gnc_T)[1].max():.2f} m")
-smoke = json.loads(Path("results/ch40/oq01/lio/smoke/lio_lio.json").read_text())
-sc = smoke["lio"]["score"]
-print(
-    f"smoke run, first {sc['poses']} poses ({sc['path_m']:.0f} m) aligned on their own:"
-    f" ATE {sc['ate_m']:.3f} m"
-)
-```
-
-The odometry's error is largest at the two ends of the walk, 3.60 m at the start and 1.98 m at the end, and at most 0.23 m between 100 and 160 s. That shape comes from the scoring as much as from the odometry: one rigid alignment fits the whole walk at once, so a trajectory that drifts is matched best in its middle and worst at its ends. The smoke run, which scored only its first 600 poses (83 m) with an alignment of its own, reported 0.287 m. After loop closure the error is at most 0.34 m anywhere.
-
-## Step 4. Build and score the maps on a slice {#ch40-step-maps}
-
-The capstone's map scores come from maps of the whole walk. Rebuild them yourself on its first 60 s, for all three stages: the reference poses, the odometry's and the loop-closed ones. The map is the one of the [Chapter 30 page](../30-loop-closure-and-pose-graph-optimisation/00-hands-on.qmd#ch30-step-map): every fifth sweep, de-skewed with the trajectory's own motion, placed with its pose, the whole trajectory aligned once to the reference (evaluation only) and thinned to 0.1 m voxels. The sweep reader and the de-skew are the ones you wrote in Chapter 28 (plumbing here).
-
-```{python}
+# recon3d/pipeline.py
 from scipy.spatial import cKDTree
-from scipy.spatial.transform import Rotation
-from labs.ch28 import odom as O
-
-sw = SP.Sweeps("oq01")
-k = odo_t < odo_t[0] + 60.0  # <1>
-ts = odo_t[k]
-sid = np.searchsorted(sw.t, ts, "right") - 1  # <2>
-G = SP.interp(ref_t, ref_T, ts)
-lidar = {
-    "reference": G @ SP.T_BASE_LIDAR,
-    "odometry": odo_T[k] @ SP.T_BASE_LIDAR,
-    "loop_closure": gnc_T[k] @ SP.T_BASE_LIDAR,
-}  # <3>
-
-def map_points(Xs, ts, every=5):
-    pts = []
-    for i in range(1, len(ts), every):
-        p, tau = O.sweep_points(sw[sid[i]])
-        D1 = np.linalg.inv(Xs[i - 1]) @ Xs[i]
-        xi = np.r_[Rotation.from_matrix(D1[:3, :3]).as_rotvec(), D1[:3, 3]] / (
-            ts[i] - ts[i - 1]
-        )
-        pts.append(
-            O.deskew(p, tau, float(np.median(tau)), xi) @ Xs[i][:3, :3].T + Xs[i][:3, 3]
-        )
-    R, t = rigid_fit(O.to_base(Xs)[:, :3, 3], reference_at(ts))  # <4>
-    return O.voxel_down(np.vstack(pts) @ R.T + t, 0.1)
-
-maps = {st: map_points(X, ts) for st, X in lidar.items()}
-print(
-    f"{len(ts)} poses over {ts[-1] - ts[0]:.1f} s; map points:",
-    {st: f"{len(M):,}" for st, M in maps.items()},
-)
-R0, t0_ = rigid_fit(G[:, :3, 3], reference_at(ts))
-print(
-    "known answer, the reference aligned to itself: rotation"
-    f" {np.degrees(np.arccos(np.clip((np.trace(R0) - 1) / 2, -1, 1))):.1e} deg,"
-    f" translation {np.linalg.norm(t0_):.1e} m"
-)
-```
-1. The first 60 s, 601 poses. The full capstone uses all 2,893
-2. The sweep that starts last at or before each pose time, as in the capstone
-3. The trajectory files hold base poses; the sweeps are in the LiDAR frame, one fixed transform away
-4. Your `rigid_fit` from Step 2, fitted on this slice alone. The reference poses aligned to themselves must give the identity: that is the capstone's check K1
-
-The survey has 122 million points, and the scores use distances only up to 1 m (anything further is a miss at 5 and 10 cm). So read it in blocks and keep only what can matter: points in a 1 m grid cell next to a cell holding a map point (for precision), and points within the box 15 m around the path (for recall). Neither keeps out a survey point that could change a score.
-
-```{python}
+from recon3d.metrics import block_key, paired_boot
 from recon3d.pcd import read_pcd, xyz
+from recon3d.voxels import pack
 
-def cell_keys(p, size=1.0):
-    c = np.floor(p / size).astype(np.int64) + 2**20
-    return (c[:, 0] << 42) | (c[:, 1] << 21) | c[:, 2]  # <1>
-
-occ = np.unique(np.concatenate([cell_keys(M) for M in maps.values()]))
-c = np.stack(np.unravel_index(np.arange(27), (3, 3, 3)), 1) - 1
-nbr = np.unique(
-    (occ[:, None] + ((c[:, 0] << 42) + (c[:, 1] << 21) + c[:, 2])[None]).ravel()
-)  # <2>
-P = G[:, :3, 3]
-lo, hi = P.min(0) - 15, P.max(0) + 15
-a = read_pcd(SP.tls_path("oq01"))
-keep = []
-for j in range(0, len(a), 10_000_000):
-    q = xyz(a[j : j + 10_000_000]).astype(np.float64)
-    keep.append(q[np.isin(cell_keys(q), nbr) | np.all((q >= lo) & (q <= hi), axis=1)])
-survey = np.vstack(keep)
-del keep
-near = O.voxel_down(
-    survey[cKDTree(P).query(survey, distance_upper_bound=15.0, workers=-1)[0] < 15.0],
-    0.1,
-)  # <3>
-print(
-    f"survey {len(a):,} points, {len(survey):,} kept; within 15 m of the slice's path,"
-    f" 0.1 m voxels: {len(near):,}"
-)
-
-def map_scores(M, t_survey, near, taus=(0.05, 0.1)):
-    d_acc = t_survey.query(M, workers=-1, distance_upper_bound=1.0)[0]
-    d_cmp = cKDTree(M).query(near, workers=-1, distance_upper_bound=1.0)[0]
-    return {
-        f"{m}_{tau}": float(np.mean(d < tau))
-        for tau in taus
-        for m, d in (("precision", d_acc), ("recall", d_cmp))
-    }
-
-t_survey = cKDTree(survey)
-slice_stages = {st: map_scores(M, t_survey, near) for st, M in maps.items()}
-for st, v in slice_stages.items():
-    full = cap["stages"][st]
-    print(
-        f"{st:13s} slice: precision at 10 cm {v['precision_0.1']:.3f}, recall"
-        f" {v['recall_0.1']:.3f}   whole walk: {full['precision_0.1']:.3f},"
-        f" {full['recall_0.1']:.3f}"
-    )
-```
-1. One 64-bit key per cell, 21 bits per axis, the packing of the [Chapter 39 page](../39-mapping-a-whole-site/00-hands-on.qmd#ch39-step-maps)
-2. Adding a packed offset to a packed key moves each axis on its own as long as no axis leaves its 21 bits, which holds for a site a few hundred metres across
-3. Recall counts the survey within 15 m of this slice's path, so the slice has its own, smaller set of survey points to find
-
-Cross-check one stage against the lab's map scoring of Chapter 30, given the same slice and the same survey points:
-
-```{python}
-from labs.ch30 import loops as LP
-
-lab = LP.map_scores(sw, sid, ts, lidar["odometry"], (ref_t, ref_T), survey, near)
-print(
-    "odometry, yours vs the lab's:",
-    {
-        m: f"{slice_stages['odometry'][m]:.6f} / {lab[m]:.6f}"
-        for m in slice_stages["odometry"]
-    },
-    f"points {len(maps['odometry']):,} / {lab['points']:,}",
-)
-```
-
-The reference poses aligned to themselves give a rotation of 0 and a shift of $4.5\times10^{-14}$ m, the identity the capstone's K1 asks for. Your map of the odometry is the lab's to the point, 1,039,630 points, with the same four scores to six decimals. Of the survey's 122 million points, 74.7 million survive the reading rule, and the slice's path has 821,944 survey voxels within 15 m.
-
-The slice's numbers are not the whole walk's, and they should not be. With the reference poses the slice map reaches a precision of 0.800 at 10 cm against 0.740 for the whole walk. The odometry's slice map has about the whole walk's precision (0.333 against 0.324) though its trajectory is aligned on the slice alone. After loop closure the slice is worse than the whole walk (0.492 against 0.551): loop closure corrects the trajectory where the walk comes back, and the first 60 s may contain no revisit. Neither cause was tested on this page.
-
-## Step 5. Write the stage losses {#ch40-step-loss}
-
-The map from each stage is scored against the survey (Chapter 12): precision is the share of map points within a distance of the survey, recall the share of nearby survey points within that distance of the map. The capstone stored these scores per stage for the whole walk, and Step 4 computed them for the slice. The loss of a stage is its score minus the score of the stage before it, and the first stage is the map built with the reference poses, the best this map-making could do.
-
-```{python}
-def stage_losses(stages, order=("reference", "odometry", "loop_closure")):
-    out = {}
-    for a, b in zip(order[:-1], order[1:]):
-        out[f"{a}->{b}"] = {
-            m: stages[b][m] - stages[a][m]
-            for m in stages[a]
-            if m.startswith(("precision", "recall"))
-        }
+def nearest(clouds, others, cap=0.5, side=40.0):
+    """For every cloud of a list the distance from each point to the nearest of `others`,
+    `cap` if none is closer. Only one ground square's search tree is in memory at a time,
+    and it serves all the clouds."""
+    square = [np.floor(P[:, :2] / side).astype(np.int64) for P in clouds]
+    out = [np.full(len(P), cap) for P in clouds]
+    for c in np.unique(np.vstack(square), axis=0):
+        lo, hi = c * side - cap, (c + 1) * side + cap
+        near = np.all((others[:, :2] > lo) & (others[:, :2] < hi), axis=1)
+        if not near.any():
+            continue
+        Q = others[near].astype(np.float64)
+        tree = cKDTree(Q, balanced_tree=False, compact_nodes=False)
+        for P, k, d in zip(clouds, square, out):
+            mine = np.all(k == c, axis=1)
+            e = tree.query(P[mine], distance_upper_bound=cap, workers=4)[0]
+            d[mine] = np.minimum(e, cap)
     return out
 
-mine = stage_losses(cap["stages"])
-same = all(abs(mine[k][m] - cap["loss"][k][m]) < 1e-15 for k in mine for m in mine[k])
-print("your losses equal the capstone's:", same)
-for k, v in mine.items():
-    print(
-        f"{k:26s} precision at 10 cm {v['precision_0.1']:+.3f}, recall at 10 cm"
-        f" {v['recall_0.1']:+.3f}"
+def survey_near(file, lo, hi, block=10_000_000):
+    """The points of a survey file inside a box on the ground, read block by block."""
+    a, out = read_pcd(file), []
+    for k in range(0, len(a), block):
+        P = xyz(a[k : k + block]).astype(np.float32)
+        out.append(P[np.all((P[:, :2] > lo) & (P[:, :2] < hi), axis=1)])
+    return np.concatenate(out)
+
+def one_per_voxel(P, cell, block=10_000_000):
+    """The first point of P in every cube of side `cell`, block by block, because a
+    survey in float64 with the cubes' numbers takes several times its own memory."""
+    first = lambda Q: np.unique(
+        pack(np.floor(Q / cell).astype(np.int64)), return_index=True
+    )[1]
+    parts = []
+    for k in range(0, len(P), block):
+        Q = P[k : k + block].astype(np.float64)
+        parts.append(Q[np.sort(first(Q))])
+    Q = np.concatenate(parts)
+    return Q[first(Q)]
+
+def score(clouds, path, survey, thresholds=(0.05, 0.10), within=15.0, side=40.0):
+    """Precision and recall of maps of one walk, {name: points in the reference's frame},
+    and how much each differs from the first, with the standard error of the difference
+    over ground squares. Recall counts the survey within `within` of the path."""
+    lo, hi = path.min(0)[:2] - within, path.max(0)[:2] + within
+    box = np.all((survey[:, :2] > lo) & (survey[:, :2] < hi), axis=1)
+    near = one_per_voxel(survey[box], 0.1)
+    d = cKDTree(path).query(near, distance_upper_bound=within, workers=4)[0]
+    near = near[d < within]
+    out, hits, first = {}, {}, next(iter(clouds))
+    for (name, P), d in zip(clouds.items(), nearest(list(clouds.values()), survey)):
+        found = nearest([near], P)[0]
+        hits[name] = {}
+        for tau in thresholds:
+            hits[name][f"precision {tau}"] = block_key(P, side), d < tau
+            hits[name][f"recall {tau}"] = block_key(near, side), found < tau
+        out[name] = {q: float(np.mean(hit)) for q, (_, hit) in hits[name].items()}
+        for q in hits[name] if name != first else ():
+            (ka, a), (kb, b) = hits[first][q], hits[name][q]
+            out[name]["change of " + q] = out[name][q] - out[first][q]
+            A, B = np.nan, np.nan  # an error bar from a few squares says nothing
+            if min(len(np.unique(ka)), len(np.unique(kb))) >= 10:
+                A, B = paired_boot([ka, kb], [a, b])
+            out[name]["se of " + q] = float(np.std(B - A))
+    return out
+```
+
+The recall compares in the other direction, from the survey to the map. The survey's points are thinned to one per 10 cm for it, as those of the maps are, so that every piece of surface counts about the same. This is done in blocks, because without them the scoring at the second site, whose survey has 122 million points, needed more than 10 GB.
+
+`score` takes several maps at once, because their differences are what we want to know, and those have a much smaller error bar than each score alone when both maps are scored on the same squares ([Section 13.4](../13-experiments-statistics-and-reproducibility/13-04-paired-comparisons-of-two-maps.qmd)).
+
+The survey is cut to the 20 m around the walk. A cloud taken from the survey itself must score 1, and the same cloud 7 cm higher must drop to nearly nothing at 5 cm wherever the ground is flat:
+
+```{python}
+sweeps, imu = SP.Sweeps("kb04"), SP.imu("kb04")
+reference = SP.tum(SP.seq_dir("kb04") / "processed/trajectory/gt-tum.txt")
+first, count = 2550, 200
+path = SP.interp(*reference, sweeps.t[first : first + count])[:, :3, 3]
+low, high = path.min(0) - 20, path.max(0) + 20
+
+def crop(P):
+    return P[np.all((P[:, :2] > low[:2]) & (P[:, :2] < high[:2]), axis=1)]
+
+survey = survey_near(SP.tls_path("kb04"), low[:2] - 1, high[:2] + 1)
+print(f"{len(survey):,} survey points within 20 m of these 20 s")
+some = crop(survey)[::20].astype(np.float64)
+for name, q in score({"itself": some, "7 cm up": some + [0, 0, 0.07]}, path,
+                     survey).items():
+    print(f"{name:8s} precision at 5 cm {q['precision 0.05']:.3f}, "
+          f"at 10 cm {q['precision 0.1']:.3f}")
+```
+
+What is left of the raised cloud at 5 cm lies on walls, which slide along themselves when they are lifted. A map can be 7 cm too high and lose nothing there.
+
+## Step 2. A complete system of simple parts {#ch40-step-poor}
+
+Chapter 28's odometry with one pass registers each sweep to a local map and guesses its motion from the last one. The map is every fifth sweep, placed as a rigid body at its pose, and thinned to one point per 10 cm voxel.
+
+```{python}
+from recon3d.cloud import thin
+from recon3d.odometry import Odometry, read_sweep
+
+poor = Odometry(passes=1)
+for k in range(first, first + count):
+    poor.step(*read_sweep(sweeps[k]))
+
+T_lidar_base = np.linalg.inv(SP.T_BASE_LIDAR)
+X_poor = SP.T_BASE_LIDAR @ np.array(poor.poses) @ T_lidar_base  # <1>
+heap = np.vstack([
+    transform(X_poor[i] @ SP.T_BASE_LIDAR, read_sweep(sweeps[first + i])[0])
+    for i in range(0, count, 5)
+])
+results, clouds = {}, {}
+
+def judge(name, t, X, P):
+    """Score a trajectory of the base and its map, and remember both."""
+    A, e = against_reference(np.array(t), X, reference)
+    clouds[name] = crop(transform(A, P))
+    q = score({name: clouds[name]}, path, survey)[name]
+    results[name] = [np.sqrt(np.nanmean(e**2)), e, q]
+    print(f"{name:22s} ATE {100 * results[name][0]:6.1f} cm   precision "
+          f"{q['precision 0.05']:.3f} {q['precision 0.1']:.3f}   recall "
+          f"{q['recall 0.05']:.3f} {q['recall 0.1']:.3f}")
+
+print(" " * 40 + "at 5 cm, 10 cm" + " " * 7 + "5 cm, 10 cm")
+judge("poor", poor.times, X_poor, thin(heap, 0.1))
+```
+1. The odometry's poses are of the LiDAR, relative to its first. The interface asks for the base
+
+```{python}
+#| label: fig-ch40-poor
+#| fig-cap: "The map of the poor system from above, after the best rigid fit to the reference. Every façade stands several times. The estimated path is orange, the reference path grey."
+#| fig-alt: "A plan of points. Lines that should be single walls appear as fans of lines at different angles, and the estimated path in orange leaves the grey reference path and zigzags."
+def plan(ax, name, X, t):
+    """Points between 1 and 4 m above the sensor's path, seen from above."""
+    P = clouds[name]
+    z = P[:, 2] - np.median(path[:, 2])
+    P = P[(z > 1) & (z < 4)]
+    A, _ = against_reference(np.array(t), X, reference)
+    way = transform(A, X[:, :3, 3])
+    ax.plot(P[:, 0], P[:, 1], ",", color="#4a4741", alpha=0.6)
+    ax.plot(path[:, 0], path[:, 1], color="0.6", lw=4)
+    ax.plot(way[:, 0], way[:, 1], color="#f47230", lw=1.5)
+    ax.set(xlabel="x (m)", ylabel="y (m)", aspect="equal", title=name)
+    ax.grid(False)
+
+fig, ax = plt.subplots(figsize=(6, 5))
+plan(ax, "poor", X_poor, poor.times)
+plt.show()
+```
+
+## Step 3. An odometry that uses the IMU {#ch40-step-track}
+
+Chapter 29's estimator needs the mounting of the LiDAR on the IMU and a common clock. If either is wrong it still runs. Both can be tested beforehand with data that the system has anyway. For a few seconds the LiDAR alone gives the turn from sweep to sweep, and so does the gyroscope. If the mounting is right the two turn about the same axes, and if the clocks agree they turn at the same time ([Section 9.2](../09-calibration-and-time-synchronisation/09-02-time-offsets.qmd)).
+
+```{python}
+# recon3d/pipeline.py
+from scipy.spatial.transform import Rotation
+from recon3d.imu import rotation_between, small_changes
+from recon3d.inertial import preintegrate, steps
+from recon3d.odometry import Odometry, read_sweep
+
+T_IMU_LIDAR = np.linalg.inv(SP.T_BASE_IMU) @ SP.T_BASE_LIDAR
+
+class TooStill(ValueError):
+    """The sensor turned too little for its mounting and clock to be judged."""
+
+def check_sensors(sweeps, imu, mount, most_angle=10.0, most_late=0.03, least_turn=3.0):
+    """Compare the turns of a few seconds of sweeps [(P, t)] with the gyroscope's.
+
+    Returns how far the mounting is off (degrees) and how late the LiDAR's clock is (s).
+    Raises ValueError if either is more than allowed, and TooStill if the turns about the
+    second most used axis stay below least_turn (deg/s, RMS)."""
+    times = [float(np.median(t)) for _, t in sweeps]
+    pairs, span = list(zip(times, times[1:])), np.diff(times)[:, None]
+    turn = lambda R: Rotation.from_matrix(R).as_rotvec() / span
+    gyro = turn(np.array([preintegrate(*steps(*imu, a, b)[1:]).R for a, b in pairs]))
+    second = np.degrees(np.linalg.svd(gyro, compute_uv=False)[1] / len(gyro) ** 0.5)
+    if second < least_turn:
+        raise TooStill(f"only {second:.1f} deg/s about a second axis, too still to judge")
+    o = Odometry()
+    for P, t in sweeps:
+        o.step(P, t)
+    X = np.array(o.poses)[:, :3, :3]
+    lidar = turn(np.einsum("nji,njk->nik", X[:-1], X[1:])) @ mount[:3, :3].T
+    off = Rotation.from_matrix(rotation_between(gyro, lidar)).magnitude()
+    if np.degrees(off) > most_angle:
+        raise ValueError(
+            f"LiDAR and gyroscope turn about axes {np.degrees(off):.0f} deg apart"
+        )
+    change = np.gradient(lidar, np.mean(pairs, axis=1), axis=0)
+    late = float(small_changes(gyro[1:-1], lidar[1:-1], change[1:-1])[3])
+    if abs(late) > most_late:
+        raise ValueError(f"the LiDAR's clock is {1000 * late:.0f} ms late")
+    return np.degrees(off), late
+```
+
+```{python}
+some = [read_sweep(sweeps[k]) for k in range(first, first + 50)]
+angle, late = check_sensors(some, imu, T_IMU_LIDAR)
+print(f"axes {angle:.1f} deg apart, the LiDAR {1000 * late:.0f} ms late")
+```
+
+In `check_sensors`, `second` is the RMS turn rate about the second most used axis, from the singular values of the gyroscope's turns. `rotation_between` finds the rotation that fits one list of turns best to the other, and `small_changes` the small delay that is then left ([Section 9.2](../09-calibration-and-time-synchronisation/09-02-time-offsets.qmd)).
+
+On 24 other stretches of the two walks the same test gave 0.7 to 3.7° and −6 to 14 ms. This spread is its noise, because the turn of a single sweep is uncertain by tenths of a degree. The limits of 10° and 30 ms lie well outside it, so the check finds an inverted mounting or a wrong clock and cannot replace a calibration.
+
+A sensor that stands still, or turns about one axis only, gives nothing to compare, and the function raises `TooStill`. Step 9 lets the system look for a later stretch in that case.
+
+The tracker is Chapter 29's class with two additions. It overrides `remember`, which is called with every new state, and first checks the residual and the matched share.
+
+```{python}
+# recon3d/pipeline.py
+from recon3d.inertial import InertialOdometry, State
+from recon3d.se3 import make
+
+class Lost(RuntimeError):
+    """No sweep could be registered for longer than the settings allow."""
+
+class Tracker(InertialOdometry):
+    """Chapter 29's odometry, which does not believe a bad registration."""
+
+    def __init__(self, imu, mount, s=Settings()):
+        super().__init__(imu, mount, cell=s.cell, sigma=s.sigma, enough=s.enough)
+        self.s, self.refused, self.renewed = s, [], None
+
+    def step(self, P, t):
+        try:
+            super().step(P, t)
+        except ValueError as why:  # too few planes under the sweep
+            if not self.states:
+                raise
+            self.refuse(float(np.median(t)), str(why))
+
+    def remember(self, t0, x, C, Q):
+        """Called with every new state. After a bad one the last good state stays, and
+        the next forecast starts from there."""
+        if self.states:
+            fit = self.fits[-1]
+            if fit.rms > self.s.worst_rms or fit.overlap < self.s.least_overlap:
+                self.fits.pop()
+                self.refuse(t0, f"rms {fit.rms:.2f} m, overlap {fit.overlap:.2f}")
+                return
+        self.times.append(t0)
+        self.states.append(x)
+        self.covariances.append(C)
+        if len(self.times) < 20 or self.moved(x) > self.s.renew:
+            self.map.add(Q @ x.R.T + x.p, x.p)
+            self.renewed = x
+
+    def moved(self, x):
+        """Metres since the map last got a sweep. A turn counts as the way of a point
+        2 m off."""
+        turn = Rotation.from_matrix(self.renewed.R.T @ x.R).magnitude()
+        return np.linalg.norm(x.p - self.renewed.p) + 2 * turn
+
+    def refuse(self, t0, why):
+        self.refused.append((t0, why))
+        if t0 - self.times[-1] > self.s.patience:
+            raise Lost(f"no usable sweep since {self.times[-1]:.2f}; last: {why}")
+```
+
+The second addition is about time. Adding a sweep to the local map means sorting 130,000 points and building a new search tree, and it was the most expensive part of Chapter 29's `step`. Most of that work changes nothing, because a cube that has its 20 points takes no more. The map now gets a sweep only after 30 cm of motion or the turn that moves a point 2 m away by as much.
+
+The tracker works in the frame of the IMU at the first sweep. What it hands on are poses of the base in a frame with $z$ up:
+
+```{python}
+# recon3d/pipeline.py
+def found(o):
+    """A tracker's trajectory so far (of the IMU), and the evidence for each pose."""
+    fits = [(f.rms, f.overlap, f.weakest, f.least) for f in o.fits]
+    return dict(
+        t=np.array(o.times),
+        poses=np.array([make(x.R, x.p) for x in o.states]),
+        evidence=np.array([(np.nan,) * 4] + fits),
+        gravity=np.array([x.g for x in o.states]),
+        refused=np.array([a for a, _ in o.refused]),
     )
-for k, v in stage_losses(slice_stages).items():
-    print(
-        f"{k:26s} on the 60 s slice: precision at 10 cm {v['precision_0.1']:+.3f},"
-        f" recall at 10 cm {v['recall_0.1']:+.3f}"
+
+def levelled(poses, gravity):
+    """IMU poses in the frame of the first one -> base poses in the map frame."""
+    down = gravity / np.linalg.norm(gravity)
+    up = Rotation.align_vectors([[0, 0, -1.0]], [down])[0].as_matrix()
+    X = make(up, np.zeros(3)) @ poses @ np.linalg.inv(SP.T_BASE_IMU)
+    X[:, :3, 3] -= X[0, :3, 3]
+    return X
+```
+
+```{python}
+import time
+
+s = Settings(sequence="kb04", first=first, count=count)
+o, clock = Tracker(imu, T_IMU_LIDAR, s), time.perf_counter()
+for k in range(first, first + count):
+    o.step(*read_sweep(sweeps[k]))
+each = (time.perf_counter() - clock) / count
+z = found(o)
+t, X = z["t"], levelled(z["poses"], z["gravity"][-1])
+rms, overlap, weakest, least = z["evidence"][1:].T
+print(f"{len(t)} poses, {len(o.refused)} refused, {1000 * each:.0f} ms per sweep")
+print(f"residual at most {100 * rms.max():.1f} cm, matched share at least "
+      f"{overlap.min():.2f}, least eigenvalue at least {least.min():.3f}")
+
+rigid = lambda X: thin(np.vstack([
+    transform(X[i] @ SP.T_BASE_LIDAR, read_sweep(sweeps[first + i])[0])
+    for i in range(0, count, 5)
+]), 0.1)
+judge("with the IMU", t, X, rigid(X))
+```
+
+Other programs ran on our computer during this cell, and [Section 40.2](40-02-the-lab.qmd#ch40-speed) measures the time per sweep more carefully.
+
+Four numbers are kept with every pose. The residual and the matched share decide about a refusal. `weakest` and `least` tell how well the sweep fixes the pose, `weakest` for shifts alone and `least` for shifts and turns together. This least eigenvalue of [Section 27.3](../27-point-cloud-registration/27-03-basins-degeneracy-and-the-precision-of-one-regis.qmd#ch27-information) would be zero if some motion moved no point off its plane. It decides nothing here, because the IMU's forecast holds such a motion for a while, and it tells you where to look when a walk goes wrong.
+
+The trajectory is good to a centimetre now. The map has gained less than the trajectory, because each sweep still goes into it as a rigid body although the sensor moved for a tenth of a second while it was recorded.
+
+## Step 4. Every return at its own pose {#ch40-step-placed}
+
+`gyro_poses` of [Chapter 14](../14-motion-distortion-and-de-skewing/index.qmd) gives a pose for any time between two sweeps: positions on a straight line between the two poses, turns as the gyroscope measured them. One call for every return of a sweep takes at least a third of a second on our computer, and more when other programs run. But within a millisecond the sensor turns by at most 0.2° on these walks, so 101 poses per sweep are enough, and the returns in between get a blend of the two matrices next to them. The blend of two rotations by a small angle $\theta$ is a rotation up to a relative error of $\theta^2/8$. The measured rate also changes from one gyroscope sample to the next, and the cell after the next one measures what both cost together.
+
+```{python}
+# recon3d/pipeline.py
+from recon3d.deskew import gyro_poses, integrate, place
+
+def between(G, t):
+    """Poses at the times t from poses G at equal steps over the span of t, each matrix
+    blended from its two neighbours."""
+    x = (t - t.min()) / np.ptp(t) * (len(G) - 1)
+    k = np.minimum(x.astype(int), len(G) - 2)
+    b = (x - k)[:, None, None]
+    return (1 - b) * G[k] + b * G[k + 1]
+
+class Placed:
+    """The sweeps of a trajectory in the map frame, each return with its own pose."""
+
+    def __init__(self, sweeps, imu, t, X):
+        self.sweeps, self.t, self.X = sweeps, t, X
+        self.turned = integrate(imu[0], imu[2])
+        self.number = np.searchsorted(sweeps.t, t, "right") - 1
+
+    def __len__(self):
+        return len(self.t)
+
+    def __getitem__(self, i):
+        """The returns of pose i's sweep (n, 3), and where the LiDAR was for each."""
+        P, t = read_sweep(self.sweeps[self.number[i]])
+        grid = np.linspace(t.min(), t.max(), 101)
+        G = between(gyro_poses(self.t, self.X, self.turned, grid), t)
+        ok = np.isfinite(G[:, 0, 0])
+        return place(P[ok], G[ok]), (G[ok] @ SP.T_BASE_LIDAR)[:, :3, 3]
+```
+
+`Placed` is written so that `placed[i]` reads one sweep from the recording and forgets it again. Every later stage takes its points from such an object, and a new trajectory means a new object and no copy of any points.
+
+```{python}
+placed = Placed(sweeps, imu, t, X)
+P, when = read_sweep(sweeps[first + 100])
+clock = time.perf_counter()
+exact = gyro_poses(t, X, placed.turned, when)
+middle = time.perf_counter()
+grid = np.linspace(when.min(), when.max(), 101)
+quick = between(gyro_poses(t, X, placed.turned, grid), when)
+end = time.perf_counter()
+apart = np.linalg.norm(place(P, exact) - place(P, quick), axis=1)
+print(f"a pose per return {1000 * (middle - clock):.0f} ms, blended "
+      f"{1000 * (end - middle):.0f} ms, the points at most {1000 * apart.max():.2f} mm "
+      "apart")
+
+own = thin(np.vstack([placed[i][0] for i in range(0, count, 5)]), 0.1)
+judge("returns de-skewed", t, X, own)
+```
+
+## Step 5. A map that does not grow with the walk {#ch40-step-points}
+
+[]{#ch40-step-maps}`np.vstack` above held all the points at once. For 40 sweeps that is 1 million, and for the whole walk 40 million, a gigabyte before the thinning starts. Chapter 15's table of sums takes them sweep by sweep, and its result is the same:
+
+```{python}
+# recon3d/pipeline.py
+from recon3d.accumulate import accumulate
+
+def points(s, placed):
+    """One point per voxel from every s.every-th sweep, and the returns in it."""
+    clouds = (placed[i][0] for i in range(0, len(placed), s.every))
+    m = accumulate(clouds, s.voxel)
+    return dict(P=m.means(), count=m.count)
+```
+
+```{python}
+m = points(s, placed)
+same = len(m["P"]) == len(own) and np.allclose(
+    m["P"][np.lexsort(m["P"].round(6).T)], own[np.lexsort(own.round(6).T)], atol=1e-6
+)
+print(f"{m['count'].sum():,} returns in {len(m['P']):,} voxels, as before: {same}")
+```
+
+```{python}
+#| label: fig-ch40-slices
+#| fig-cap: "The same plan after Step 5. The façade is one line, with the rooms behind its windows, and the estimated path (orange) covers the reference (grey)."
+#| fig-alt: "A plan of points. One thin straight wall crosses the lower part of the picture, a few short walls stand behind it, and the orange path lies in the middle of the grey reference path."
+fig, ax = plt.subplots(figsize=(6, 5))
+plan(ax, "returns de-skewed", X, t)
+plt.show()
+```
+
+## Step 6. Places passed twice {#ch40-step-loops}
+
+These twenty seconds pass no place twice, so loop closure has nothing to do here. The functions are written now, tried on one pair of visits, and used on the whole walk.
+
+With poses that are inverted, or belong to another sensor, the submaps would be useless and their registrations would fail one after the other. `check_poses` asks first whether sweeps a second apart show the same walls. A keyframe's submap is made of five sweeps, taken from a `Placed`, so its axes are already those of the map and $z$ is up. [Chapter 30](../30-loop-closure-and-pose-graph-optimisation/00-hands-on.qmd) needed a separate levelling for each submap.
+
+```{python}
+# recon3d/pipeline.py
+from recon3d.cloud import thin
+from recon3d.coarse import coarse
+from recon3d.graph import (
+    Edge,
+    carry,
+    describe_place,
+    keyframes,
+    loop_candidates,
+    odometry_edges,
+    solve_robust,
+)
+from recon3d.register import icp
+
+def agreement(placed, i, j, reach=0.1):
+    """Share of sweep i's points that have a point of sweep j within `reach`."""
+    A, B = thin(placed[i][0], 0.1), placed[j][0]
+    return float(np.mean(cKDTree(B).query(A, distance_upper_bound=reach)[0] < reach))
+
+def check_poses(placed, later=10, places=20, least=0.15):
+    """Refuse poses under which sweeps a second apart do not show the same walls.
+
+    Returns the median share of a sweep that lies on the other one."""
+    some = np.linspace(0, len(placed) - later - 1, places).astype(int)
+    share = float(np.median([agreement(placed, i + later, i) for i in some]))
+    if share < least:
+        raise ValueError(f"sweeps {later} apart agree in {share:.0%} of their points")
+    return share
+
+def submap(placed, i, around, cell=0.2):
+    """The sweeps around pose i as one cloud, its origin at the sensor, its axes the
+    map's."""
+    near = range(max(i - around, 0), min(i + around + 1, len(placed)))
+    return thin(np.vstack([placed[j][0] for j in near]) - placed.X[i, :3, 3], cell)
+
+def verify(A, B, guesses, same, reach=0.2):
+    """Register submap A to B from several guesses. Returns the best T_B_A and the share
+    of A that then lies within `reach` of B."""
+    tree, best = cKDTree(B), (None, 0.0)
+    for guess in guesses:
+        if callable(guess):  # an expensive one, for when the others have failed
+            if best[1] >= same:
+                break
+            guess = guess()
+        try:
+            T = icp(A, B, guess, max_distance=1.0, iterations=30, tolerance=1e-4).T
+            T = icp(A, B, T, max_distance=0.3, iterations=30, tolerance=1e-4).T
+        except (ValueError, np.linalg.LinAlgError):
+            continue
+        d = tree.query(transform(T, A), distance_upper_bound=reach)[0]
+        if np.mean(d < reach) > best[1]:
+            best = T, float(np.mean(d < reach))
+    return best
+```
+
+`verify` gets several guesses, the cheap ones first. After a good odometry the trajectory's own answer is the best start. The descriptor's heading helps when the trajectory has drifted by metres, and the search without any guess of [Section 27.5](../27-point-cloud-registration/27-05-global-registration.qmd) is run only when both have failed.
+
+For a real pair we need a trajectory of the whole walk. It comes from the run described in [Section 40.3](40-03-where-the-pipeline-stops.qmd), whose `track` file is stored in the repository.
+
+```{python}
+walk = dict(np.load("results/ch40/system/kb04/track.npz"))
+whole = Placed(sweeps, imu, walk["t"], walk["X"])
+where, some = whole.X[:, :3, 3], np.arange(0, len(whole), 25)
+apart = np.linalg.norm(where[some, None] - where[some], axis=2)
+apart[whole.t[some, None] - whole.t[some] < 60] = np.inf  # the row is the later visit
+now, then = some[list(np.unravel_index(np.argmin(apart), apart.shape))]
+A, B = submap(whole, now, 2), submap(whole, then, 2)
+here = make(np.eye(3), where[now] - where[then])
+T, share = verify(A, B, [here], 0.6)
+print(f"poses at {whole.t[now] - whole.t[0]:.0f} s and "
+      f"{whole.t[then] - whole.t[0]:.0f} s, {np.linalg.norm(here[:3, 3]):.2f} m apart")
+moved = 100 * np.linalg.norm(T[:3, 3] - here[:3, 3])
+print(f"{share:.0%} of the later submap lies on the earlier one; "
+      f"the trajectory was off by {moved:.1f} cm between them")
+```
+
+The last number is how far the trajectory and the registration disagree about the two visits. It is small because the tracker's local map still held the points of the first visit ([Section 40.3](40-03-where-the-pipeline-stops.qmd#ch40-bend)). `close_loops` collects such measurements over the walk and gives them to Chapter 30's robust solver.
+
+```{python}
+# recon3d/pipeline.py
+def close_loops(s, placed, log=print):
+    """Find places passed twice, measure how the two visits lie to each other, and bend
+    the trajectory to fit."""
+    t, X = placed.t, placed.X
+    key = keyframes(X, s.key_distance, np.radians(s.key_angle))
+    Xk = X[key]
+    sub = [submap(placed, i, s.around) for i in key]
+    places = np.array([describe_place(q) for q in sub])
+    found = loop_candidates(places, t[key], s.gap, limit=s.alike)
+    log(f"{len(key)} keyframes, {len(found)} candidates")
+    sigma = np.r_[[s.sd_place] * 3, np.radians([s.sd_turn] * 3)]
+    loops, shares = [], []
+    for a, b, shift, _ in found:
+        here = make(np.eye(3), Xk[a, :3, 3] - Xk[b, :3, 3])
+        turn = Rotation.from_euler("z", -2 * np.pi * shift / 60).as_matrix()
+        guesses = [here, make(turn, np.zeros(3)), lambda: coarse(sub[a], sub[b])]
+        T, share = verify(sub[a], sub[b], guesses, s.same)
+        shares.append(share)
+        if share >= s.same:  # from the map's axes back to those of the two poses
+            Ra, Rb = (make(Xk[i, :3, :3], np.zeros(3)) for i in (a, b))
+            loops.append(Edge(b, a, np.linalg.inv(Rb) @ T @ Ra, sigma, loop=True))
+    chain = odometry_edges(Xk, sigma)
+    solution, _ = solve_robust(chain + loops, Xk)
+    weights = solution.weights[len(chain) :]
+    log(f"{len(loops)} verified, {int(np.sum(weights == 0))} of them switched off")
+    if len(loops) >= 10 and np.mean(weights) < 0.5:
+        raise ValueError("most loops contradict the odometry and each other")
+    return dict(
+        X=carry(X, key, solution.X),
+        keyframes=key,
+        ends=np.array([(e.i, e.j) for e in loops], int).reshape(-1, 2),
+        Z=np.array([e.Z for e in loops]).reshape(-1, 4, 4),
+        weights=weights,
+        shares=np.array(shares),
+        cost=solution.cost,
+        freedom=solution.freedom,
     )
 ```
 
-Your losses equal the capstone's. The odometry costs the map 0.417 of its precision at 10 cm, and loop closure gives back 0.227 of it, leaving a loss of about 0.19 against the map built with the reference poses. On the 60 s slice the same function gives a loss of 0.467 for the odometry and a gain of 0.159 from loop closure: the same direction at both stages, with a smaller gain on the slice.
+The descriptor divides the horizon into 60 sectors, and `shift` is the number of sectors by which the two visits are turned against each other, so `-2 * np.pi * shift / 60` is that turn in radians. `verify` works between two clouds whose axes are those of the map. An edge of the graph holds the pose of one base in the frame of the other, so the rotations of the two poses are put back in on either side. This is the place in the program where a transform is most easily taken the wrong way round, and [Section 40.2](40-02-the-lab.qmd#ch40-faults) does so on purpose.
 
-## Step 6. Your turn: the same at Keble {#ch40-step-keble}
+Building 800 submaps takes minutes, so the edges are read from the same stored run. The graph is solved here:
 
-Load Keble 04's odometry (`results/ch29/full/lio-tum.txt`) and its loop-closed trajectory (`results/ch30/full/lio/gnc-tum.txt`), score both with your `ate`, and compute the losses from `capstone.json`. Predict first: Keble's walk is twice as long. Will its odometry error, as a share of the path, be larger or smaller than Observatory Quarter's?
+```{python}
+stored = dict(np.load("results/ch40/system/kb04/loops.npz"))
+key = keyframes(walk["X"], s.key_distance, np.radians(s.key_angle))
+sigma = np.r_[[s.sd_place] * 3, np.radians([s.sd_turn] * 3)]
+chain = odometry_edges(walk["X"][key], sigma)
+loops = [Edge(i, j, Z, sigma, loop=True) for (i, j), Z in
+         zip(stored["ends"], stored["Z"])]
+clock = time.perf_counter()
+solution, _ = solve_robust(chain + loops, walk["X"][key])
+closed = carry(walk["X"], key, solution.X)
+print(f"{len(key)} keyframes, {len(loops)} loops, solved in "
+      f"{time.perf_counter() - clock:.1f} s")
+for name, Y in (("odometry", walk["X"]), ("loops closed", closed)):
+    _, e = against_reference(walk["t"], Y, reference)
+    print(f"{name:13s} ATE {100 * np.sqrt(np.nanmean(e**2)):5.1f} cm, "
+          f"at worst {100 * np.nanmax(e):5.1f}")
+```
+
+The loops hardly change the error, although every one of them fits. [Section 40.3](40-03-where-the-pipeline-stops.qmd#ch40-bend) shows why.
+
+## Step 7. A surface {#ch40-step-surface}
+
+Fusing signed distances needs, for every return, the place it was measured from, which is the second thing `placed[i]` returns. The voxels of a whole site do not fit in memory at 5 cm. So the ground is cut into tiles of 10 m, each ray is written to the file of its tile, and then one tile after the other is fused and meshed.
+
+```{python}
+# recon3d/pipeline.py
+from pathlib import Path
+from recon3d.tsdf import fuse, mesh
+
+def one_tile(s, rays, lo, hi, batch=500_000):
+    """Fuse the rays (n, 6) of a tile and mesh its voxel columns lo to hi. hi is the
+    first column of the next tile, so that no gap is left between them."""
+    key, total, W = np.zeros(0, np.int64), np.zeros(0), np.zeros(0)
+    for a in range(0, len(rays), batch):
+        O, P = np.hsplit(rays[a : a + batch], 2)
+        k, d, w = fuse(O, P, s.mesh_voxel, s.trunc)
+        key, row = np.unique(np.r_[key, k], return_inverse=True)
+        total = np.bincount(row, np.r_[total, d * w])
+        W = np.bincount(row, np.r_[W, w])
+    return mesh(key, total / W, W, lo, hi, s.mesh_voxel, s.trunc, least=s.least_weight)
+
+def surface(s, placed, folder, inside=(-np.inf, -np.inf, np.inf, np.inf)):
+    """Triangles from fused distances, one ground tile at a time. Meanwhile the rays wait
+    on disk, sorted by tile. inside: the part of the ground to mesh, x0, y0, x1, y1."""
+    folder = Path(folder)
+    folder.mkdir(parents=True, exist_ok=True)
+    file = lambda c: folder / f"rays_{c[0]}_{c[1]}.f32"
+    halo, started = s.trunc + 2 * s.mesh_voxel, set()
+    for i in range(0, len(placed), s.every):
+        P, O = placed[i]
+        lo = np.floor((P[:, :2] - halo) / s.tile).astype(int)
+        hi = np.floor((P[:, :2] + halo) / s.tile).astype(int)
+        corners = [lo, hi, np.c_[lo[:, 0], hi[:, 1]], np.c_[hi[:, 0], lo[:, 1]]]
+        for c in np.unique(np.vstack(corners), axis=0):
+            if np.any((c + 1) * s.tile <= inside[:2]) or np.any(c * s.tile >= inside[2:]):
+                continue
+            mine = np.all((lo <= c) & (c <= hi), axis=1)  # at an edge: in both tiles
+            with open(file(c), "ab" if tuple(c) in started else "wb") as f:
+                np.hstack([O[mine], P[mine]]).astype(np.float32).tofile(f)
+            started.add(tuple(c))
+    V, F, before = [np.zeros((0, 3))], [np.zeros((0, 3), int)], 0
+    n = int(round(s.tile / s.mesh_voxel))
+    for c in sorted(started):
+        rays = np.fromfile(file(c), np.float32).reshape(-1, 6).astype(np.float64)
+        try:
+            v, f = one_tile(s, rays, np.array(c) * n, (np.array(c) + 1) * n)
+        except ValueError:  # from marching cubes: no surface in this tile
+            continue
+        V.append(v)
+        F.append(f + before)
+        before += len(v)
+    return dict(V=np.vstack(V).astype(np.float32), F=np.vstack(F).astype(np.int32))
+
+def sample(V, F, area=0.0025, seed=0, batch=1_000_000):
+    """Random points on the triangles, on average one per `area` (m^2)."""
+    rng, out = np.random.default_rng(seed), [np.zeros((0, 3))]
+    for k in range(0, len(F), batch):
+        a, b, c = np.moveaxis(V[F[k : k + batch]].astype(np.float64), 1, 0)
+        size = np.linalg.norm(np.cross(b - a, c - a), axis=1) / 2
+        many = np.floor(size / area + rng.random(len(a))).astype(int)
+        j = np.repeat(np.arange(len(a)), many)
+        u, v = rng.random((2, len(j), 1))
+        flip = u + v > 1
+        u[flip], v[flip] = 1 - u[flip], 1 - v[flip]
+        out.append(a[j] + u * (b[j] - a[j]) + v * (c[j] - a[j]))
+    return np.vstack(out)
+```
+
+A return within 25 cm of an edge changes voxels on both sides of it, so it goes into the files of both tiles, up to four at a corner. The rays are stored in float32, half the size, which rounds a coordinate of 100 m to 8 μm. `one_tile` meshes its own voxel columns and the first of the next tile, and its neighbour starts at that column, so the triangles of two tiles meet without a gap or an overlap.
+
+```{python}
+corner = np.floor(X[100, :2, 3] / 10) * 10
+inside = (*(corner - 10), *(corner + 20))
+clock = time.perf_counter()
+w = surface(s, placed, "runs/ch40/hands-on", inside)
+print(f"{len(w['F']):,} triangles on 30 x 30 m in {time.perf_counter() - clock:.0f} s")
+A, _ = against_reference(t, X, reference)
+Q = crop(transform(A, sample(w["V"], w["F"])))
+q = score({"surface": Q}, path, survey)["surface"]
+print(f"precision at 5 cm {q['precision 0.05']:.3f}, at 10 cm {q['precision 0.1']:.3f}")
+```
+
+```{python}
+#| label: fig-ch40-surface
+#| fig-cap: "The mesh of 30 × 30 m from twenty seconds of walking, seen from above the walk. The shade is the angle between a triangle and the light."
+#| fig-alt: "A shaded surface: a lawn, steps up to a second level, and behind them a brick façade with windows and an arched doorway between two buttresses. Towards the left and at the bottom the surface breaks up into scattered pieces."
+a, b, c = (w["V"][w["F"][:, k]].astype(float) for k in range(3))
+N = np.cross(b - a, c - a)
+size = np.linalg.norm(N, axis=1)
+shade = np.abs(N @ [0.1, 0.6, 0.8]) / np.maximum(size, 1e-12)
+turn, tilt = np.radians(215), np.radians(30)
+side = np.array([np.cos(turn), np.sin(turn), 0])
+into = np.array([-np.sin(turn) * np.cos(tilt), np.cos(turn) * np.cos(tilt),
+                 -np.sin(tilt)])
+up = np.cross(side, into)
+mid = (a + b + c) / 3
+far = np.argsort(-(mid @ into))
+fig, ax = plt.subplots(figsize=(8, 5))
+ax.scatter(mid[far] @ side, mid[far] @ up, c=shade[far], s=0.4, cmap="gray", vmin=0.1,
+           vmax=1.05, lw=0)
+ax.set(aspect="equal", xlabel="to the right (m)", ylabel="up in the picture (m)")
+ax.grid(False)
+plt.show()
+```
+
+## Step 8. Stop and go on {#ch40-step-restart}
+
+`track` needed 26 minutes for the walk on our computer, with other programs running. It saves the tracker every 500 sweeps, and after a stop goes on from the last saving.
+
+```{python}
+# recon3d/pipeline.py
+import os
+import time
+from dataclasses import dataclass
+
+def write(file, **arrays):
+    """An .npz that is either complete or not there."""
+    part = Path(file).with_suffix(".part")
+    with open(part, "wb") as f:
+        np.savez(f, **arrays)
+    os.replace(part, file)
+
+@dataclass
+class Evidence:
+    """What is kept of a Fit when the tracker is saved."""
+
+    rms: float
+    overlap: float
+    weakest: float
+    least: float
+
+def save(o, file, following):
+    """What a tracker needs for sweep number `following`, and what it has found."""
+    x, r = o.states[-1], o.renewed
+    write(
+        file,
+        following=following,
+        points=o.map.points,
+        C=o.covariances[-1],
+        last=np.r_[x.R.ravel(), x.v, x.p, x.bg, x.ba, x.g],
+        renewed=np.r_[r.R.ravel(), r.p],
+        **found(o),
+    )
+
+def load(file, imu, mount, s):
+    """The tracker as it was saved, and the number of the next sweep."""
+    z, o = dict(np.load(file)), Tracker(imu, mount, s)
+    q, r = z["last"], z["renewed"]
+    o.map.add(z["points"], r[9:])
+    o.renewed = State(r[:9].reshape(3, 3), np.zeros(3), r[9:])
+    o.states = [
+        State(T[:3, :3], np.zeros(3), T[:3, 3], g=g)
+        for T, g in zip(z["poses"], z["gravity"])
+    ]
+    o.states[-1] = State(q[:9].reshape(3, 3), *q[9:].reshape(5, 3))
+    o.times, o.covariances = z["t"].tolist(), [z["C"]]
+    o.fits = [Evidence(*e) for e in z["evidence"][1:]]
+    o.refused = [(a, "before the restart") for a in z["refused"]]
+    return o, int(z["following"])
+
+def track(s, sweeps, imu, saved=None, log=print):
+    """Raw sweeps and IMU -> t, X (map from base), evidence, times of refused sweeps.
+
+    saved: the file in which the tracker is kept every s.save_every sweeps."""
+    check_imu(*imu)
+    end = min(len(sweeps), s.first + s.count) if s.count else len(sweeps)
+    if saved and saved.exists():
+        o, begin = load(saved, imu, T_IMU_LIDAR, s)
+        log(f"going on with sweep {begin}")
+    else:
+        o, begin = Tracker(imu, T_IMU_LIDAR, s), s.first
+    before = now = o.times[-1] if o.times else -np.inf
+    clock, lost = time.perf_counter(), ""
+    for k in range(begin, end):
+        P, t = read_sweep(sweeps[k])
+        if k == s.first and t.min() < imu[0][0]:  # it began before the IMU did
+            continue
+        now = np.median(t) if len(t) else now + 0.1
+        try:
+            try:
+                check_sweep(P, t, before)
+                before = now
+                o.step(P, t)
+            except ValueError as why:
+                if not o.states:
+                    raise
+                o.refuse(now, str(why))
+        except Lost as why:
+            lost = str(why)
+            log("LOST:", lost)
+            break
+        if saved and (k + 1) % s.save_every == 0 and o.states:
+            save(o, saved, k + 1)
+            each = (time.perf_counter() - clock) / (k + 1 - begin)
+            log(f"sweep {k + 1}: {each:.3f} s each, {len(o.refused)} refused")
+    z = found(o)
+    X = levelled(z.pop("poses"), z.pop("gravity")[-1])
+    x = o.states[-1]
+    return z | dict(X=X, lost=lost, offered=end - s.first, bias=np.r_[x.bg, x.ba])
+```
+
+If the machine stops while a file is being written, the next run would read half a file. `write` therefore gives the file its name only when it is complete.
+
+`track` also decides about a sweep that is empty. It has no time stamp, but time went on, and without the line `now + 0.1` a covered sensor would never be reported as lost.
+
+The following cell stops a run of 60 sweeps after 47, starts it again, and compares it with a run that was not disturbed.
+
+```{python}
+import tempfile
+
+class PullsThePlug:
+    """The recording, on a machine that stops at one sweep."""
+
+    t = sweeps.t
+
+    def __len__(self):
+        return len(sweeps)
+
+    def __getitem__(self, k):
+        if k == first + 47:
+            raise KeyboardInterrupt
+        return sweeps[k]
+
+short = Settings(sequence="kb04", first=first, count=60, save_every=25)
+saved = Path(tempfile.mkdtemp()) / "tracker.npz"
+say = lambda *words: None
+undisturbed = track(short, sweeps, imu, log=say)
+try:
+    track(short, PullsThePlug(), imu, saved, log=say)
+except KeyboardInterrupt:
+    print(f"stopped; {saved.name} holds {saved.stat().st_size / 1e6:.1f} MB")
+again = track(short, sweeps, imu, saved)
+print("the same poses, bit for bit:", np.array_equal(again["X"], undisturbed["X"]))
+```
+
+The poses have to be equal and not only close, because a variable missing from the saved state could move the poses by a millimetre in this short run and by an unknown amount after half an hour.
+
+## Step 9. One command {#ch40-step-run}
+
+[]{#ch40-step-time}[]{#ch40-step-keble}A stage is run through one function that knows about the file and its fingerprint:
+
+```{python}
+# recon3d/pipeline.py
+import hashlib
+import json
+import time
+
+VERSION = 2  # raise it when a change of the code changes what a stage returns
+
+def stage(out, name, needs, make, log=print):
+    """What make(key) returns, read from OUT/name.npz if that was made from the same
+    settings and the same earlier stages."""
+    text = json.dumps(needs | dict(version=VERSION), sort_keys=True)
+    key, file = hashlib.sha256(text.encode()).hexdigest()[:16], Path(out) / f"{name}.npz"
+    if file.exists():
+        z = dict(np.load(file))
+        if str(z["made_from"]) == key:
+            log(f"{name}: read from {file.name}")
+            return z
+    clock = time.perf_counter()
+    z = make(key)
+    z = z | dict(made_from=key, seconds=time.perf_counter() - clock)
+    write(file, **z)
+    log(f"{name}: {z['seconds']:.0f} s")
+    return z
+```
+
+The fingerprint covers the settings and not the program. When you change what a stage computes, raise `VERSION`, or the old file will be read as if nothing had happened.
+
+`build` makes the map from raw data and `evaluate` judges it:
+
+```{python}
+# recon3d/pipeline.py
+from dataclasses import asdict
+from recon3d.runrec import RunRecord
+
+def build(out, s, sweeps, imu, log=print):
+    """The four stages that make the map. They read the raw files and nothing else."""
+    d, out = asdict(s), Path(out)
+    needs = lambda names, **earlier: {n: d[n] for n in names.split()} | earlier
+
+    def begin(key):
+        check_imu(*imu)
+        for k in range(s.first + 1, len(sweeps) - 49, 50):
+            some = [read_sweep(sweeps[i]) for i in range(k, k + 50)]
+            try:
+                off, late = check_sensors(some, imu, T_IMU_LIDAR)
+            except TooStill:  # look at the next five seconds
+                continue
+            log(f"axes {off:.1f} deg apart, LiDAR {1000 * late:.0f} ms late")
+            break
+        else:
+            log("mounting and clock NOT CHECKED: the sensor turns too little")
+        return track(s, sweeps, imu, out / f"tracker-{key}.npz", log)
+
+    a = stage(
+        out,
+        "track",
+        needs("sequence first count cell sigma enough renew worst_rms least_overlap")
+        | needs("patience"),
+        begin,
+        log,
+    )
+
+    def bend(key):
+        placed = Placed(sweeps, imu, a["t"], a["X"])
+        log(f"sweeps a second apart agree in {check_poses(placed):.0%} of their points")
+        return close_loops(s, placed, log)
+
+    b = stage(
+        out,
+        "loops",
+        needs("key_distance key_angle around gap alike same sd_place sd_turn")
+        | dict(track=str(a["made_from"])),
+        bend,
+        log,
+    )
+    placed, loops = Placed(sweeps, imu, a["t"], b["X"]), str(b["made_from"])
+    c = stage(
+        out,
+        "points",
+        needs("every voxel", loops=loops),
+        lambda key: points(s, placed),
+        log,
+    )
+    m = stage(
+        out,
+        "surface",
+        needs("every mesh_voxel trunc least_weight tile", loops=loops),
+        lambda key: surface(s, placed, out / "tiles"),
+        log,
+    )
+    return a, b, c, m
+
+def evaluate(out, s, sweeps, imu, built, log=print):
+    """Compare what build() made with the reference and the survey, and with the maps
+    that the odometry alone and the reference itself would have given."""
+    (a, b, c, m), d = built, dict(every=s.every, voxel=s.voxel)
+    folder = SP.seq_dir(s.sequence) / "processed/trajectory"
+    reference = SP.tum(folder / "gt-tum.txt")
+    G = SP.interp(*reference, a["t"])
+    known = np.isfinite(G[:, 0, 0])
+    origin = dict(d, track=str(a["made_from"]))
+    other = lambda t, X: lambda key: points(s, Placed(sweeps, imu, t, X))
+    open_ = stage(out, "points_open", origin, other(a["t"], a["X"]), log)
+    ideal = dict(origin, poses="reference")
+    best = stage(out, "points_reference", ideal, other(a["t"][known], G[known]), log)
+    A, e = against_reference(a["t"], a["X"], reference)
+    B, f = against_reference(a["t"], b["X"], reference)
+    write(Path(out) / "errors.npz", t=a["t"], odometry=e, closed=f, A=A, B=B)
+    maps = {
+        "reference poses": best["P"],
+        "odometry": transform(A, open_["P"]),
+        "loops closed": transform(B, c["P"]),
+        "mesh": transform(B, sample(m["V"], m["F"])),
+    }
+    way = G[known][:, :3, 3]
+    lo = np.min([P.min(0) for P in maps.values()] + [way.min(0) - 15], axis=0)[:2] - 1
+    hi = np.max([P.max(0) for P in maps.values()] + [way.max(0) + 15], axis=0)[:2] + 1
+    survey = survey_near(SP.tls_path(s.sequence), lo, hi)
+    rms = lambda e: float(np.sqrt(np.nanmean(e**2)))
+    stages = dict(track=a, loops=b, points=c, surface=m)
+    return dict(
+        offered=int(a["offered"]),
+        poses=len(a["t"]),
+        refused=len(a["refused"]),
+        lost=str(a["lost"]),
+        path_m=float(np.linalg.norm(np.diff(way, axis=0), axis=1).sum()),
+        ate_m={"odometry": rms(e), "loops closed": rms(f)},
+        worst_m={"odometry": float(np.nanmax(e)), "loops closed": float(np.nanmax(f))},
+        loops=dict(
+            candidates=len(b["shares"]),
+            verified=len(b["ends"]),
+            used=int(np.sum(b["weights"] > 0)),
+            cost=float(b["cost"]),
+            freedom=int(b["freedom"]),
+        ),
+        returns=int(c["count"].sum()),
+        points=len(c["P"]),
+        triangles=len(m["F"]),
+        seconds={name: float(z["seconds"]) for name, z in stages.items()},
+        maps=score(maps, way, survey),
+    )
+
+def run(out, s, log=print):
+    """Build, evaluate, and leave a record of what was run on what."""
+    folder = SP.seq_dir(s.sequence)
+    inputs = [folder / "raw/lidar-clouds.zip", folder / "raw/imu.csv"]
+    with RunRecord(out, asdict(s), inputs) as record:
+        sweeps, imu = SP.Sweeps(s.sequence), SP.imu(s.sequence)
+        built = build(out, s, sweeps, imu, log)
+        result = evaluate(out, s, sweeps, imu, built, log)
+        record.extra.update(result)
+        (Path(out) / "result.json").write_text(json.dumps(result, indent=1))
+    return result
+```
+
+The end of the file turns every setting into an option of the command line:
 
 ```python
-# reference_at reads these names
-ref_t, ref_T = SP.tum(SP.seq_dir("kb04") / "processed/trajectory/gt-tum.txt")
-for name, f in (("odometry", ...), ("loop closure", ...)):
-    t, T = SP.tum(f)
-    a, e, te = ate(t, T)
-    path = ...  # length of the reference path over the same times
-    print(f"{name}: ATE {a:.3f} m, {100 * a / path:.3f} % of {path:.0f} m")
-print(stage_losses(...))
+# recon3d/pipeline.py
+import argparse
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser(description="From raw sweeps and IMU to a scored map.")
+    p.add_argument("out")
+    for name, default in asdict(Settings()).items():
+        option = "--" + name.replace("_", "-")
+        p.add_argument(option, type=type(default), default=default)
+    chosen = vars(p.parse_args())
+    result = run(chosen.pop("out"), Settings(**chosen), lambda *x: print(*x, flush=True))
+    print(json.dumps(result, indent=1))
 ```
 
-::: {.callout-note collapse="true"}
-## Solution and its output
+## What each part was worth {#ch40-step-worth}
 
 ```{python}
-ref_t, ref_T = SP.tum(SP.seq_dir("kb04") / "processed/trajectory/gt-tum.txt")
-for name, f in (
-    ("odometry", "results/ch29/full/lio-tum.txt"),
-    ("loop closure", "results/ch30/full/lio/gnc-tum.txt"),
-):
-    t, T = SP.tum(f)
-    a, e, te = ate(t, T)
-    Q = reference_at(te)
-    path = np.linalg.norm(np.diff(Q, axis=0), axis=1).sum()
-    print(f"{name:13s} ATE {a:.3f} m, {100 * a / path:.3f} % of {path:.0f} m")
-kb = json.loads(Path("results/ch40/capstone/capstone.json").read_text())["kb04"]
-for k, v in stage_losses(kb["stages"]).items():
-    print(
-        f"{k:26s} precision at 10 cm {v['precision_0.1']:+.3f}, recall at 10 cm"
-        f" {v['recall_0.1']:+.3f}"
-    )
+print(f"{'':20s}  ATE (cm)   precision 5 cm, 10 cm   recall 5 cm, 10 cm")
+for name, (off, _, q) in results.items():
+    print(f"{name:20s} {100 * off:9.1f}  {q['precision 0.05']:11.3f} "
+          f"{q['precision 0.1']:7.3f}  {q['recall 0.05']:12.3f} {q['recall 0.1']:7.3f}")
 ```
 
-Keble's odometry error is 0.045 % of its 782 m path, against 0.358 % at Observatory Quarter: eight times smaller as a share, although the walk is twice as long. Loop closure gives back less of the map there (0.081 of precision at 10 cm against 0.227), because there was less to give back. Why the odometry did so much better at Keble was not tested.
-:::
+[]{#ch40-step-loss}The largest step is the odometry's. The de-skewing changed no pose and still raised the precision at 5 cm from about a half to 0.80. The recall at 10 cm stays at about two thirds, because the survey around the path also contains walls and roofs that nobody could see in these twenty seconds.
 
-## The whole capstone {#ch40-step-records}
+At 5 cm there is a second reason. A map with one point per 10 cm voxel leaves places further than 5 cm from any of its points, however good it is. The survey itself, reduced to such a map, shows the limit:
 
 ```{python}
-r = json.loads(Path("results/ch40/capstone/capstone.json").read_text())
-print(
-    "checks:", {k: r[k]["K1"]["PASS"] for k in ("kb04", "oq01")}, "K2", r["K2"]["PASS"]
-)
-print(f"{'':28s} {'Keble 04':>10s} {'Obs. Quarter':>13s}")
-for st in ("reference", "odometry", "loop_closure"):
-    for m in ("precision_0.1", "recall_0.1"):
-        print(
-            f"{st + ' ' + m:28s} {r['kb04']['stages'][st][m]:10.3f}"
-            f" {r['oq01']['stages'][st][m]:13.3f}"
-        )
+ideal = accumulate([crop(survey).astype(np.float64)], 0.1).means()
+q = score({"survey, thinned": ideal}, path, survey)["survey, thinned"]
+print(f"recall at 5 cm {q['recall 0.05']:.3f}, at 10 cm {q['recall 0.1']:.3f}")
 ```
 
-## Run the full lab {#ch40-step-full}
+Loop closure has no row here. What it is worth shows only on a walk that comes back ([Section 40.3](40-03-where-the-pipeline-stops.qmd)).
+
+## Compare with the repository {#ch40-step-compare}
+
+```{python}
+import recon3d.pipeline as course
+
+theirs = course.track(short, sweeps, imu, log=say)
+print("same poses:", np.array_equal(theirs["X"], undisturbed["X"]))
+print("same points:", np.array_equal(course.points(s, placed)["P"], m["P"]))
+```
+
+## The whole walk {#ch40-step-full}
+
+First these twenty seconds as one command, then the walk, then the second site:
 
 ```bash
-python -W error -m labs.ch40.capstone runs/ch40/capstone \
-    kb04:runs/ch29/full/lio-tum.txt:runs/ch30/full/lio \
-    oq01:runs/ch40/oq01/full/lio-tum.txt:runs/ch40/oq01/loops/full/lio
+python -m recon3d.pipeline runs/ch40/first --first 2550 --count 200
+python -m recon3d.pipeline runs/ch40/keble
+python -m recon3d.pipeline runs/ch40/observatory --sequence oq01
 ```
+
+On our computer, which other programs used as well, the first site took 80 minutes and the second half an hour, most of it in the tracker and in the registration of loops. The memory in use reaches 7.3 GB at the first site and 5.6 GB at the second, at the end, when the maps are compared with the survey. The files take 1.7 and 0.9 GB.
+
+The first command took four minutes. When all is well it prints this, with other times:
+
+```text
+axes 1.0 deg apart, LiDAR -7 ms late
+track: 46 s
+sweeps a second apart agree in 43% of their points
+25 keyframes, 0 candidates
+0 verified, 0 of them switched off
+loops: 15 s
+points: 2 s
+surface: 66 s
+points_open: 3 s
+points_reference: 3 s
+```
+
+On a whole walk `track` adds a line every 500 sweeps with the number of refused ones, which should stay near zero. Many loops switched off by the solver mean that wrong places were accepted, or that the poses were already bad when they reached the stage. The scores follow. For these twenty seconds the odometry's map is 0.019 better in precision at 10 cm than the map from the reference poses, which have errors too.
+
+On the whole walks the error of the trajectory is 5.7 cm at Keble College and 7.1 cm at the second site, with loops closed. [Section 40.3](40-03-where-the-pipeline-stops.qmd) reads the results.
+
+## Save it {#ch40-step-records}
+
+Copy every cell that begins with `# recon3d/pipeline.py` into that file, first those of Section 40.1 and then those of this page, in the order in which they appear. Copy the whole `tests` folder of the repository next to it, because the tests use helpers from each other. `python -m pytest tests/test_pipeline.py` then checks your file on a made-up walk in about two minutes and needs no data. [Section 40.2](40-02-the-lab.qmd) uses such a walk to find out which mistakes the system notices.

@@ -3,24 +3,680 @@ title: "30.2 Pose graphs and factor graphs"
 subtitle: "Chapter 30 · Loop closure and pose-graph optimisation"
 ---
 
-@lu1997globally stated the problem that loop closure leads to: given many relative measurements between poses, some from consecutive scans and some from revisits, find the poses that agree with all of them best. A pose graph keeps one node per keyframe and one edge per relative measurement; the factor-graph view [@dellaert2017factor, ch. 1 and 2] of Chapter 29 writes the same thing as a product of factors.
+```{python}
+#| include: false
+exec(open("../_setup.py").read())
+```
 
-For keyframe poses $X_1, \dots, X_n \in SE(3)$ and measurements $Z_{ij}$ of the pose of $j$ in the frame of $i$, each with an information matrix $\Omega_{ij}$, the estimate minimises
+At 388 s the walker is back at a place passed at 9 s. Registering the two sweeps puts the second position 0.9 m beside the first and 3 cm higher. The odometry puts it 1.6 m higher. The registration measured the pair directly, so the error lies in the hundreds of odometry steps between them, and the correction has to be distributed over those steps. @lu1997globally were the first to pose this for a robot's scans as one estimation problem: keep every relative measurement, and look for the poses that agree with all of them as well as they can.
+
+Run from the repository root, in the [course environment](../setup/index.qmd).
+
+```python
+import numpy as np
+import matplotlib.pyplot as plt
+from pathlib import Path
+```
+
+## Distributing the misfit in a corridor {#ch30-corridor}
+
+Take a walk of 20 m down a corridor and 20 m back, in four steps of about 10 m. The steps are measured as $z_1 \dots z_4$, each with its own standard deviation $\sigma_k$, and their sum $m = \sum z_k$ should be zero, so $m$ is the misfit. If the loop is exact, the corrections $c_k$ must add up to $-m$, and the most probable ones make $\sum c_k^2/\sigma_k^2$ as small as possible. At the minimum, moving a little of the correction from one step to another must not lower the sum, so the slope $2c_k/\sigma_k^2$ is the same for all steps. With the total fixed,
 
 $$
-\sum_{(i,j)} \mathbf e_{ij}^\top\, \Omega_{ij}\, \mathbf e_{ij}, \qquad \mathbf e_{ij} = \operatorname{Log}\big(Z_{ij}^{-1}\, X_i^{-1} X_j\big),
+c_k = -m\,\frac{\sigma_k^2}{\sum_l \sigma_l^2} .
+$$ {#eq-ch30-share}
+
+Every step is corrected in proportion to its variance. A loop that is not exact is one more term of the same sum: with $\sigma_\ell^2$ added to the denominator it keeps the share $\sigma_\ell^2 / (\sigma_\ell^2 + \sum\sigma_l^2)$ of the misfit for itself. In the example three steps are good to 10 cm, the last one, over rough ground, to 20 cm, and the loop to 5 cm. The solver is that of Chapter 26.
+
+```{python}
+from recon3d.estimate import least_squares
+
+steps = np.array([10.3, 9.8, -10.1, -9.2])
+sigma = np.array([0.1, 0.1, 0.1, 0.2])
+loop_sigma = 0.05
+chain = [([0], [1], 0.0, 1e-4)]  # the walk starts at 0
+chain += [([k, k + 1], [-1, 1], steps[k], sigma[k]) for k in range(4)]
+loop = [([0, 4], [-1, 1], 0.0, loop_sigma)]
+x, C, _ = least_squares(chain + loop, 5)
+misfit = steps.sum()
+share = np.r_[sigma, loop_sigma] ** 2 / (np.sum(sigma**2) + loop_sigma**2)
+print(f"misfit {misfit:.2f} m")
+print("correction of each step, solver:", (np.diff(x) - steps).round(4))
+print("                       by hand :", (-misfit * share[:4]).round(4))
+print(f"end of the walk: {x[4]:.4f} m, by hand {misfit * share[4]:.4f} m")
+```
+
+The last step has twice the standard deviation of the others and is corrected four times as much, and the walk ends 3 cm from its start because the loop was not claimed to be exact.
+
+A loop also reduces the uncertainty of the poses. Without it the variance of the position after $k$ equal steps is $k\sigma^2$, which grows without end. With an exact loop at step $N$ there are two independent ways to pose $k$, one forward over $k$ steps and one backward over $N - k$, and their informations add:
+
+$$
+\frac{1}{\operatorname{var}(x_k)} = \frac{1}{k\sigma^2} + \frac{1}{(N-k)\sigma^2}
+\quad\Longrightarrow\quad \operatorname{var}(x_k) = \sigma^2\,\frac{k(N-k)}{N} .
+$$ {#eq-ch30-bridge}
+
+The variance is zero at both ends and largest in the middle, $N\sigma^2/4$, where the standard deviation is half of what the open chain has at its end. To make the middle of the walk better, it needs loops of its own.
+
+## Residual and derivatives for poses {#ch30-se3}
+
+Poses cannot be subtracted, so the residual needs another form. For poses $X_i$, $X_j$ (world from sensor) and a measured relative pose $Z$, the pose of $j$ seen from $i$, the difference is again a pose, $E = Z^{-1}X_i^{-1}X_j$, which is the identity if all three agree. Its logarithm turns it into six numbers ([Section 4.4](../04-rotations-and-frames/04-04-lie-groups-for-practitioners.qmd)):
+
+$$
+\mathbf e_{ij} = \operatorname{Log}\big(Z^{-1} X_i^{-1} X_j\big), \qquad
+\hat X = \arg\min_X \sum_{(i,j)} \mathbf e_{ij}^\top\,\Sigma_{ij}^{-1}\,\mathbf e_{ij} .
 $$ {#eq-ch30-pg}
 
-with one pose fixed by a prior, because the problem only constrains relative poses. @grisetti2010tutorial [sec. IV] give the Gauss–Newton steps on the manifold in tutorial form. The lab uses the `BetweenFactorPose3` of gtsam [@dellaert2012factor] and Levenberg–Marquardt [@dellaert2017factor, sec. 2.5.3].
+This is the cost of a pose graph: one node per pose, one edge per relative measurement [@grisetti2010tutorial, sec. IV]. In the language of factor graphs each edge is a factor between two unknowns [@dellaert2017factor, ch. 1 and 2]. Odometry steps and loops enter in the same way, and a loop is simply an edge between two poses far apart in time.
 
-## What the weights mean
+The order of the six numbers is a convention, and so is the side on which a pose is changed. Here, as in `recon3d/se3.py`, the translation comes first and a step is applied on the right, $X \leftarrow X\operatorname{Exp}(\boldsymbol\xi)$, which is a step in the sensor's own axes. gtsam [@dellaert2012factor] also works on the right and puts the rotation first.
 
-The weights decide where the loop's misfit goes. If the odometry is said to be good to 5 cm and 0.5° per keyframe and a loop says the walker is back where they started, the optimiser spreads the closing error over the odometry edges in proportion to their covariances. If the odometry is in fact much worse than its weights claim, the loop measurement and the odometry contradict each other. The optimiser then either moves the poses less than it should or, with a robust cost (Section 30.3), rejects the loop. The lab's first input, Chapter 28's LiDAR-only odometry, has keyframe edges that are off by a median of 15 cm against the reference. That is three times the assumed 5 cm. Sections 30.3 and 30.5 show the consequence.
+Gauss–Newton needs the derivative of $\mathbf e$ with respect to a small step of either pose. It follows from two facts. The first moves a step from one side of a pose to the other: $T\operatorname{Exp}(\boldsymbol\xi)\,T^{-1} = \operatorname{Exp}(\mathrm{Ad}_T\,\boldsymbol\xi)$, with
 
-## From keyframes back to every sweep
+$$
+\mathrm{Ad}_T = \begin{pmatrix} R & [\mathbf t]_\times R\\ 0 & R\end{pmatrix} .
+$$ {#eq-ch30-ad}
 
-The graph holds only keyframes, one per metre of travel or 15° of turn. Every sweep between two keyframes keeps its odometry pose relative to the last keyframe before it, and that keyframe's correction is applied to it.
+This is the same motion described from another frame. The rotation block turns the axes, and $[\mathbf t]_\times R$ is the lever arm, because a turn about a distant point also causes a shift [@sola2018micro, eqs. 30 and 175]. The second fact is how the logarithm changes. For small $\boldsymbol\xi$, $\operatorname{Log}(E\operatorname{Exp}(\boldsymbol\xi)) \approx \mathbf e + J_r^{-1}(\mathbf e)\,\boldsymbol\xi$. If $\mathbf e$ is zero, $J_r^{-1}$ is the identity. Otherwise it corrects for the fact that rotations do not add. With $\mathbf e = (\boldsymbol\rho, \boldsymbol\phi)$, the translation part and the rotation part, it is a power series in the matrix $\mathrm{ad}_{\mathbf e} = \begin{pmatrix}[\boldsymbol\phi]_\times & [\boldsymbol\rho]_\times\\ 0 & [\boldsymbol\phi]_\times\end{pmatrix}$ [@barfoot2024state, eq. 8.89a]:
 
-## A known answer
+$$
+J_r^{-1}(\mathbf e) = I + \tfrac12\mathrm{ad}_{\mathbf e} + \tfrac1{12}\mathrm{ad}_{\mathbf e}^2 - \tfrac1{720}\mathrm{ad}_{\mathbf e}^4 + \tfrac1{30240}\mathrm{ad}_{\mathbf e}^6 - \dots
+$$ {#eq-ch30-jr}
 
-A graph built from exact odometry and exact loops has the truth as its exact minimum: every residual in @eq-ch30-pg is zero there. Started from poses bent by 1° of yaw drift per side of a square walked four times, about 4.7 m off at worst, the solver must return the truth. Check C1 of the lab does this and gets it to $8 \times 10^{-12}$ m.
+A step of the second pose turns $E$ into $E\operatorname{Exp}(\boldsymbol\xi_j)$, so the second fact applies directly. A step of the first turns $X_i^{-1}$ into $\operatorname{Exp}(-\boldsymbol\xi_i)X_i^{-1}$, in the middle of the product. The first fact carries it to the right end, past $T = X_j^{-1}X_i$. This gives
+
+$$
+\frac{\partial\mathbf e}{\partial\boldsymbol\xi_j} = J_r^{-1}(\mathbf e), \qquad
+\frac{\partial\mathbf e}{\partial\boldsymbol\xi_i} = -J_r^{-1}(\mathbf e)\,\mathrm{Ad}_{X_j^{-1}X_i} .
+$$ {#eq-ch30-jac}
+
+In code, on top of `log_se3`, `exp_se3` and `skew` from Chapter 4:
+
+```{python}
+# recon3d/graph.py
+from recon3d.se3 import exp_se3, inv, log_se3, skew
+
+def adjoint(T):
+    R, t = T[:3, :3], T[:3, 3]
+    A = np.zeros((6, 6))
+    A[:3, :3] = A[3:, 3:] = R
+    A[:3, 3:] = skew(t) @ R
+    return A
+
+def right_jacobian_inverse(e):
+    a = np.zeros((6, 6))
+    a[:3, :3] = a[3:, 3:] = skew(e[3:])
+    a[:3, 3:] = skew(e[:3])
+    a2 = a @ a
+    a4 = a2 @ a2
+    return np.eye(6) + a / 2 + a2 / 12 - a4 / 720 + a4 @ a2 / 30240
+
+def linearize(Z, sigma, X_i, X_j):
+    """Whitened residual (6,) and its two derivatives (6, 6), for right steps."""
+    e = log_se3(inv(Z) @ inv(X_i) @ X_j)
+    J_j = right_jacobian_inverse(e)
+    J_i = -J_j @ adjoint(inv(X_j) @ X_i)
+    return e / sigma, J_i / sigma[:, None], J_j / sigma[:, None]  # <1>
+```
+1. Dividing each row by its $\sigma$ makes every residual a number of standard deviations. After that the cost is a plain sum of squares, and metres and radians can stand side by side
+
+A sign or a side is easy to get wrong here. The test uses none of the derivation: it moves one pose by a tiny step and measures how the residual changes.
+
+```{python}
+rng = np.random.default_rng(1)
+Z, A, B = (exp_se3(rng.normal(0, [1, 1, 1, 0.2, 0.2, 0.2])) for _ in range(3))
+unit, h = np.ones(6), 1e-6
+r, J_i, J_j = linearize(Z, unit, A, B)
+number = np.zeros((6, 12))
+for k in range(6):
+    up, down = exp_se3(h * np.eye(6)[k]), exp_se3(-h * np.eye(6)[k])
+    first = lambda X: linearize(Z, unit, X, B)[0]
+    second = lambda X: linearize(Z, unit, A, X)[0]
+    number[:, k] = (first(A @ up) - first(A @ down)) / (2 * h)
+    number[:, 6 + k] = (second(B @ up) - second(B @ down)) / (2 * h)
+gap = np.abs(np.hstack([J_i, J_j]) - number).max()
+print(
+    f"residual turned by {np.degrees(np.linalg.norm(r[3:])):.0f} degrees; largest"
+    f" derivative {np.abs(number).max():.2f}, largest disagreement {gap:.0e}"
+)
+```
+
+## Assembling all edges {#ch30-assemble}
+
+An edge touches two poses, 12 of the $6n$ unknowns. Its $J^\top J$ is a 12 by 12 block that belongs at the crossings of those rows and columns in $H = \sum J^\top J$, and its $J^\top\mathbf r$ goes to the same places of $\mathbf g$.
+
+```{python}
+# recon3d/graph.py
+import scipy.sparse as sp
+
+def normal_equations(edges, X):
+    """H (6n, 6n) sparse, g (6n,), cost. edges: rows (i, j, Z, sigma)."""
+    rows, cols, values = [], [], []
+    g, cost = np.zeros(6 * len(X)), 0.0
+    for i, j, Z, sigma in edges:
+        r, J_i, J_j = linearize(Z, sigma, X[i], X[j])
+        J = np.hstack([J_i, J_j])  # (6, 12)
+        place = np.r_[6 * i : 6 * i + 6, 6 * j : 6 * j + 6]
+        rows.append(np.repeat(place, 12))
+        cols.append(np.tile(place, 12))
+        values.append((J.T @ J).ravel())
+        g[place] += J.T @ r
+        cost += r @ r
+    index = (np.concatenate(rows), np.concatenate(cols))
+    n = 6 * len(X)
+    return sp.csc_matrix((np.concatenate(values), index), (n, n)), g, cost  # <1>
+```
+1. A sparse matrix built from lists of values, rows and columns. Entries that land in the same place are added, which is the sum over edges
+
+The graph of the whole walk has 803 keyframes of Chapter 29's trajectory, one per metre or 15° of turn. Each is tied to the next by the motion of the odometry, and the 166 loops that passed the verification of Section 30.1 are added. Every edge is given 5 cm and 0.5° per axis, which is a guess that the last output of this page tests.
+
+```{python}
+from recon3d import spires as SP
+
+z = np.load("results/ch30/full/lio/loops.npz")
+X, t = z["Xk"], z["t"] - z["t"][0]
+sigma6 = np.r_[[0.05] * 3, np.radians([0.5] * 3)]
+odometry = [(k, k + 1, inv(X[k]) @ X[k + 1], sigma6) for k in range(len(X) - 1)]
+loops = [(int(b), int(a), T, sigma6) for (a, b), T in zip(z["loops"], z["T"])]  # <1>
+edges = odometry + loops
+H, g, cost = normal_equations(edges, X)
+print(f"{len(X)} poses, {len(odometry)} steps, {len(loops)} loops")
+print(f"H is {H.shape[0]} x {H.shape[1]}, {H.nnz / H.shape[0]**2:.2%} of it filled")
+print(f"cost at the odometry {cost:,.0f}, all of it from the loops")
+```
+1. The record stores the pose of the later keyframe seen from the earlier one, so the earlier one is $i$
+
+## The free rigid motion {#ch30-gauge}
+
+If the whole walk is moved by one rigid motion $M$, $X_i \leftarrow MX_i$, every $X_i^{-1}X_j$ stays the same and no residual changes. Written as right steps, this common motion is a different step for each pose, $X_i\operatorname{Exp}(\boldsymbol\xi_i) = \operatorname{Exp}(\boldsymbol\mu)X_i$, that is $\boldsymbol\xi_i = \mathrm{Ad}_{X_i^{-1}}\boldsymbol\mu$. Stacking these 6 by 6 matrices gives six directions in which $H$ must be flat, known from geometry alone.
+
+```{python}
+flat = np.vstack([adjoint(inv(x)) for x in X])
+left = abs(H @ flat).max() / abs(H).max()
+print(f"H times the six motions, relative: {left:.0e}")
+size = np.linalg.eigvalsh(H.toarray())
+print("eight smallest eigenvalues over the largest:")
+print("  ", " ".join(f"{v:.0e}" for v in size[:8] / size[-1]))
+```
+Exactly six eigenvalues are zero to rounding, so the steps and loops fix everything else. This freedom is the gauge of [Section 26.4](../26-state-estimation/26-04-what-no-data-can-tell-you.qmd). It is removed by holding one pose, which leaves its six unknowns out of the equations [@grisetti2010tutorial, sec. IV.B].
+
+## The solver {#ch30-solve}
+
+Each iteration solves for a step and applies it. Far from the minimum a full step can overshoot and raise the cost. Levenberg–Marquardt then discards the step and adds a multiple of the diagonal to $H$, which shortens the step and turns it towards plain descent [@dellaert2017factor, sec. 2.5.3].
+
+```{python}
+# recon3d/graph.py: factorise, solve
+from scipy.sparse.linalg import splu
+
+def factorise(H):
+    return splu(
+        H.tocsc(),
+        permc_spec="MMD_AT_PLUS_A",
+        diag_pivot_thresh=0.0,
+        options=dict(SymmetricMode=True),
+    )  # <1>
+
+def solve(edges, X, hold=0, iterations=50, tolerance=1e-9, show=False):
+    n, damping = len(X), 0.0
+    free = np.delete(np.arange(6 * n), np.arange(6 * hold, 6 * hold + 6))
+    H, g, cost = normal_equations(edges, X)
+    for it in range(iterations):
+        A = H[free][:, free]
+        A = A + damping * sp.diags(A.diagonal())
+        step = np.zeros(6 * n)
+        step[free] = factorise(A).solve(-g[free])
+        trial = np.array([x @ exp_se3(s) for x, s in zip(X, step.reshape(n, 6))])
+        there = normal_equations(edges, trial)
+        if show:
+            print(f"  {it}: cost {there[2]:12.6f}, largest step {abs(step).max():.0e}")
+        if there[2] <= cost * (1 + 1e-12) + 1e-12:  # <2>
+            X, (H, g, cost), damping = trial, there, damping / 10 * (damping > 1e-6)
+            if np.abs(step).max() < tolerance:
+                break
+        else:
+            damping = max(10 * damping, 1e-4)
+    return X, cost
+
+# a square walked four times; the start poses turn by one more degree on every side
+corner = exp_se3([0, 0, 0, 0, 0, np.pi / 2])
+square = [np.eye(4)]
+for k in range(1, 80):
+    turn = corner if k % 5 == 0 else np.eye(4)
+    square.append(square[-1] @ exp_se3([1, 0, 0, 0, 0, 0]) @ turn)
+square = np.array(square)
+seen = lambda i, j: (i, j, inv(square[i]) @ square[j], sigma6)
+known = [seen(k, k + 1) for k in range(79)]
+known += [seen(k - 18, k) for k in range(18, 80, 4)]
+lean = lambda k: exp_se3([0, 0, 0, 0, 0, np.radians(k / 5)])
+bent = np.array([lean(k) @ x for k, x in enumerate(square)])
+found, cost = solve(known, bent)
+away = lambda A, B: np.linalg.norm(A[:, :3, 3] - B[:, :3, 3], axis=1).max()
+print(f"start {away(bent, square):.2f} m off, solved {away(found, square):.0e} m off")
+```
+1. SciPy's sparse solver. The three settings tell it that the matrix is symmetric, which order to eliminate in, and to stay with that order, which is the subject of [a section below](#ch30-order)
+2. The tiny allowance lets the last steps through, where the cost no longer changes in its last digits
+
+Measurements taken from a true square bring back the true square. The loops of this test tie each pose to one 18 steps earlier, not to the pose at the same spot 20 steps earlier. If the two poses of a loop coincided, its $Z$ would be the identity, and a program that confuses $Z$ with $Z^{-1}$ would pass.
+
+The same solver on the walk, once holding pose 0 and once holding pose 400:
+
+```{python}
+X_new, cost = solve(edges, X, show=True)
+moved = np.linalg.norm(X_new[:, :3, 3] - X[:, :3, 3], axis=1)
+print(f"poses moved by up to {moved.max():.2f} m")
+held_there, _ = solve(edges, X, hold=400)
+relative = lambda Y: np.linalg.inv(Y[0]) @ Y
+print(
+    f"holding pose 400 instead of 0: poses differ by {away(X_new, held_there):.2f} m,"
+    f" seen from their own first pose by"
+    f" {away(relative(X_new), relative(held_there)):.0e} m"
+)
+```
+
+The first step does nearly all the work, and each later one is many times smaller than the last. The remaining cost of 21.5 is the disagreement between the loops and the steps. Holding another pose moves the whole walk by 2 m and leaves its shape unchanged, so the held pose is only a choice of coordinates.
+
+gtsam, which shares no code with this page, should find the same minimum:
+
+```{python}
+import gtsam
+
+graph, start = gtsam.NonlinearFactorGraph(), gtsam.Values()
+swap = np.r_[3:6, 0:3]  # rotation first
+model = gtsam.noiseModel.Diagonal.Sigmas(sigma6[swap])
+hold = gtsam.noiseModel.Diagonal.Sigmas(np.full(6, 1e-6))
+graph.add(gtsam.PriorFactorPose3(0, gtsam.Pose3(X[0]), hold))
+for k, x in enumerate(X):
+    start.insert(k, gtsam.Pose3(x))
+for i, j, Z, _ in edges:
+    graph.add(gtsam.BetweenFactorPose3(i, j, gtsam.Pose3(Z), model))
+settings = gtsam.LevenbergMarquardtParams()
+settings.setRelativeErrorTol(1e-15)  # <1>
+settings.setAbsoluteErrorTol(1e-15)
+result = gtsam.LevenbergMarquardtOptimizer(graph, start, settings).optimize()
+theirs = np.array([result.atPose3(k).matrix() for k in range(len(X))])
+print(f"cost: this page {cost:.9f}, gtsam {2 * graph.error(result):.9f}")
+print(f"largest distance between the two solutions {away(X_new, theirs) * 1e9:.1f} nm")
+```
+1. With its default tolerances gtsam stops earlier. Tighter ones make this a comparison of the minimum and not of the stopping rule. gtsam reports half of the sum of squares
+
+## One loop on the real walk {#ch30-one}
+
+In the corridor the correction grows steadily from the first pose of the loop to the last. The next cell adds a single loop to the odometry, the longest in time, and plots how far each keyframe moves.
+
+```{python}
+#| label: fig-ch30-one-loop
+#| fig-cap: "How far each keyframe moves when one loop is added to the odometry (solid), and what a steady share per step would give (dotted). The shaded part is the stretch between the two ends of the loop."
+#| fig-alt: "Curve over the walk. Inside the loop it winds around the straight dotted line from 0 to 1.54 m and meets it at both ends. After the loop it goes on changing between 1.5 and 2.2 m."
+one = max(loops, key=lambda e: e[1] - e[0])
+i, j, Z, _ = one
+gap = log_se3(inv(Z) @ inv(X[i]) @ X[j])
+print(
+    f"loop from {t[i]:.0f} s to {t[j]:.0f} s, {j - i} steps; misfit"
+    f" {np.linalg.norm(gap[:3]):.2f} m and"
+    f" {np.degrees(np.linalg.norm(gap[3:])):.2f} degrees"
+)
+X_one, cost_one = solve(odometry + [one], X)
+shift = np.linalg.norm(X_one[:, :3, 3] - X[:, :3, 3], axis=1)
+left = log_se3(inv(Z) @ inv(X_one[i]) @ X_one[j])
+turn = [np.degrees(np.linalg.norm(log_se3(inv(a) @ b)[3:])) for a, b in zip(X_one, X)]
+print(
+    f"after: misfit {np.linalg.norm(left[:3]) * 1000:.1f} mm; largest shift inside the"
+    f" loop {shift[i:j + 1].max():.2f} m, at its end {shift[j]:.2f} m, after it"
+    f" {shift[j:].max():.2f} m; largest turn {max(turn):.2f} degrees"
+)
+plt.axvspan(t[i], t[j], color="0.5", alpha=0.15)
+plt.plot(t, shift, label="shift of the keyframe")
+plt.plot([t[i], t[j]], [0, np.linalg.norm(gap[:3])], ":", label="equal shares")
+plt.xlabel("time (s)")
+plt.ylabel("shift (m)")
+plt.legend()
+plt.show()
+```
+
+The curve starts at zero and arrives at the full 1.54 m, as in the corridor, but it does not follow the straight line. Part of the misfit is absorbed by turning, less than a degree in all, and a turn early in the walk moves everything after it. The shift of a keyframe then depends on its distance from the turn, which rises and falls as the walker goes away and comes back.
+
+After 388 s no loop holds the walk, so the rest of it turns with the last corrected pose and shifts by up to 2.21 m. The loop contains no information about whether that is an improvement.
+
+## Order of elimination {#ch30-order}
+
+$H$ has a block for every pair of poses that share an edge and is empty elsewhere. Solving fills some of the empty places. Eliminating a pose expresses it through its neighbours and inserts that into the remaining equations, so two neighbours of the eliminated pose become tied to each other. In a ring of four poses, 0-1-2-3-0, eliminating 0 ties 1 to 3, which is a new block. In the algebra, eliminating the unknowns $a$ from the rest $b$ leaves $H_{bb} - H_{ba}H_{aa}^{-1}H_{ab}$, and the product fills every place where two neighbours of $a$ meet [@dellaert2017factor, sec. 4.3].
+
+The size of the factor can therefore be counted on the graph, without any numbers:
+
+```{python}
+def blocks_after_elimination(pairs, order):
+    near = {k: set() for k in order}
+    for a, b in pairs:
+        near[a].add(b)
+        near[b].add(a)
+    total = 0
+    for k in order:
+        for a in near[k]:
+            near[a] |= near[k]  # <1>
+            near[a] -= {a, k}
+        total += 1 + len(near[k])
+    return total
+
+def smallest_first(pairs, n):
+    """Eliminate, again and again, the pose with the fewest neighbours."""
+    near = {k: set() for k in range(n)}
+    for a, b in pairs:
+        near[a].add(b)
+        near[b].add(a)
+    order = []
+    while near:
+        k = min(near, key=lambda q: len(near[q]))
+        for a in near[k]:
+            near[a] |= near[k]
+            near[a] -= {a, k}
+        order.append(k)
+        del near[k]
+    return order
+
+ring = [(0, 1), (1, 2), (2, 3), (3, 0)]
+after = blocks_after_elimination(ring, [0, 1, 2, 3])
+print("ring of four: 8 blocks before,", after, "after")
+steps_only = [(i, j) for i, j, *_ in odometry]
+pairs = [(i, j) for i, j, *_ in edges]
+n = len(X)
+some_order = list(np.random.default_rng(1).permutation(n))
+print("blocks in the factor        steps only   with loops")
+for name, order in (
+    ("in the order of the walk", lambda p: range(n)),
+    ("in random order", lambda p: some_order),
+    ("fewest neighbours first", lambda p: smallest_first(p, n)),
+):
+    a, b = (blocks_after_elimination(p, list(order(p))) for p in (steps_only, pairs))
+    print(f"{name:26s} {a:10,} {b:12,}")
+```
+1. Everyone who knew the eliminated pose now knows everyone else who did
+
+Without loops the order of the walk is ideal, because each pose has one neighbour left when its turn comes. With loops it is the worst of the three. A loop ties a pose to one from minutes ago, and eliminating in the order of time passes that tie through every pose in between. Taking the pose with the fewest neighbours first makes the factor thirteen times smaller. `MMD_AT_PLUS_A` in `factorise` asks SciPy [@virtanen2020scipy] for this kind of order, and the [engineering page](01-building-the-solver.qmd#ch30-eng-order) measures the time it saves.
+
+## Covariance of the solution {#ch30-honest}
+
+With correct sigmas, $H^{-1}$ is the covariance of the solution ([Section 26.2](../26-state-estimation/26-02-all-measurements-at-once.qmd#ch26-covariance)), and the cost at the minimum is a sum of squares of size one, as many as there are equations beyond the number of unknowns. A step brings six equations and one new pose with six unknowns, so only the loops leave equations over, six each.
+
+```{python}
+print(f"cost {cost:.1f}, expected about {6 * len(loops)} if the sigmas were right")
+print(f"so the sigmas are about {np.sqrt(6 * len(loops) / cost):.1f} times too large")
+
+def sigma_of(edges, X, k):
+    """Standard deviations of pose k (m, m, m, rad, rad, rad), pose 0 held."""
+    H, _, _ = normal_equations(edges, X)
+    want = np.zeros((6 * len(X) - 6, 6))
+    want[6 * k - 6 : 6 * k, :] = np.eye(6)
+    C = factorise(H[6:][:, 6:]).solve(want)[6 * k - 6 : 6 * k]  # <1>
+    return np.sqrt(np.diag(C))
+
+print("claimed sigma of the position (largest axis), metres:")
+print("  time     steps only   one loop   all loops")
+for k in (100, (i + j) // 2, j, 802):
+    three = ((odometry, X), (odometry + [one], X_one), (edges, X_new))
+    each = [sigma_of(e, Y, k)[:3].max() for e, Y in three]
+    print(f"{t[k]:5.0f} s {each[0]:10.2f} {each[1]:11.2f} {each[2]:11.2f}")
+```
+1. Six columns of the inverse, by solving for six columns of the identity. The whole inverse has 23 million numbers, and nearly all of them would be thrown away
+
+As in the corridor, one loop fixes its own end well and its middle poorly, and leaves the end of the walk uncertain by metres. The middle needs the other loops.
+
+The cost should be about 996 and is 21.5, so the measurements scatter nearly seven times less than the sigmas claim. The poses are unaffected, because multiplying every sigma by the same number does not move the minimum. The uncertainties are affected. Dividing the numbers of the table by 6.8 corrects them only roughly: compared with the reference, the graph with all loops then claims half of the real error over 5 to 20 keyframes and 1.6 times the real error over 400, with the three axes taken together. The [engineering page](01-building-the-solver.qmd#ch30-eng-weights) estimates the sigmas of steps and loops separately. In Section 30.3 the sigmas also decide which loops are accepted.
+
+## All edges in one call {#ch30-save}
+
+The robust solver of the next section calls `solve` about thirty times and gives every loop a weight. The solver above has no weights and spends most of its time in the Python loop over the edges. This section writes the same method for all edges at once. It adds nothing to the theory, and `recon3d/graph.py` contains the result.
+
+```{python}
+import time
+
+a = time.perf_counter()
+solve(edges, X)
+slow = time.perf_counter() - a
+print(f"one solve of {len(edges)} edges with the loop: {slow:.2f} s")
+```
+
+NumPy's `@` multiplies two stacks of matrices of shape $(m, 4, 4)$ pair by pair. The functions below take stacks in place of single matrices, and an index such as `T[..., :3, 3]` works for both. They replace the ones above in `recon3d/graph.py`.
+
+The edge comes first. It gets names, and a mark for loops, because only a loop may be switched off later. `odometry_edges` makes the chain of steps.
+
+```{python}
+# recon3d/graph.py
+from dataclasses import dataclass
+
+@dataclass
+class Edge:
+    """A measured motion between poses i and j: Z is T_i_j, sigma (6,) in m and rad."""
+    i: int
+    j: int
+    Z: np.ndarray
+    sigma: np.ndarray
+    loop: bool = False
+
+def odometry_edges(X, sigma):
+    """One edge between consecutive poses, holding the motion that X itself claims."""
+    return [Edge(k, k + 1, inv(X[k]) @ X[k + 1], sigma) for k in range(len(X) - 1)]
+```
+
+Chapter 4's `exp_se3` and `log_se3` choose a formula with `if`, which cannot be done for a whole stack at once. In a stack both formulas are computed, and `np.where` picks one for each entry. The rotation part is left to SciPy [@virtanen2020scipy], which accepts stacks. For the translation, Chapter 4 multiplies $\boldsymbol\rho$ by the left Jacobian of the angle $\theta = \lvert\boldsymbol\phi\rvert$. Written with cross products this is
+
+$$
+\mathbf t = \boldsymbol\rho + \frac{1 - \cos\theta}{\theta^2}\,\boldsymbol\phi\times\boldsymbol\rho
++ \frac{\theta - \sin\theta}{\theta^3}\,\boldsymbol\phi\times(\boldsymbol\phi\times\boldsymbol\rho) ,
+$$ {#eq-ch30-exp}
+
+and solved for $\boldsymbol\rho$ it has the same form:
+
+$$
+\boldsymbol\rho = \mathbf t - \tfrac12\,\boldsymbol\phi\times\mathbf t
++ \Big(\frac1{\theta^2} - \frac{\cos(\theta/2)}{2\theta\sin(\theta/2)}\Big)\,\boldsymbol\phi\times(\boldsymbol\phi\times\mathbf t) .
+$$ {#eq-ch30-log}
+
+The three fractions subtract nearly equal numbers when $\theta$ is small. The last one should go to $1/12$; the first line of the output shows what floating point makes of it at a millionth of a radian. Below $10^{-3}$ the functions therefore use the first two terms of the series.
+
+```{python}
+# recon3d/graph.py: exp, log
+from scipy.spatial.transform import Rotation
+
+def exp(xi):
+    """Poses (..., 4, 4) of steps xi (..., 6), translation first."""
+    xi = np.asarray(xi, float)
+    rho, phi = xi[..., :3], xi[..., 3:]
+    a = np.linalg.norm(phi, axis=-1, keepdims=True)
+    small = a < 1e-3
+    s = np.where(small, 1, a)  # <1>
+    B = np.where(small, 1 / 2 - a**2 / 24, (1 - np.cos(s)) / s**2)
+    C = np.where(small, 1 / 6 - a**2 / 120, (s - np.sin(s)) / s**3)
+    T = np.zeros(xi.shape[:-1] + (4, 4))
+    T[..., 3, 3] = 1
+    T[..., :3, :3] = Rotation.from_rotvec(phi).as_matrix()
+    turned = np.cross(phi, rho)
+    T[..., :3, 3] = rho + B * turned + C * np.cross(phi, turned)
+    return T
+
+def log(T):
+    """Steps (..., 6) of poses T (..., 4, 4), translation first."""
+    t = T[..., :3, 3]
+    phi = Rotation.from_matrix(T[..., :3, :3]).as_rotvec()
+    a = np.linalg.norm(phi, axis=-1, keepdims=True)
+    small = a < 1e-3
+    s = np.where(small, 1, a)
+    far = 1 / s**2 - np.cos(s / 2) / (2 * s * np.sin(s / 2))
+    c = np.where(small, 1 / 12 + a**2 / 720, far)
+    turned = np.cross(phi, t)
+    return np.concatenate([t - turned / 2 + c * np.cross(phi, turned), phi], -1)
+
+s = 1e-6
+c = 1 / s**2 - np.cos(s / 2) / (2 * s * np.sin(s / 2))
+print(f"last fraction at 1e-6 rad: {c:.6f}, should be {1 / 12:.6f}")
+xi = np.random.default_rng(0).normal(0, [3, 3, 3, 0.6, 0.6, 0.6], (1000, 6))
+one_by_one = np.array([exp_se3(x) for x in xi])
+print(f"1,000 poses against Chapter 4's exp_se3: {abs(exp(xi) - one_by_one).max():.0e}")
+print(f"there and back: {abs(log(exp(xi)) - xi).max():.0e}")
+```
+1. Both formulas are evaluated everywhere, so the one that is not used must not divide by zero either
+
+The derivatives change only in their indices.
+
+```{python}
+# recon3d/graph.py
+def cross_matrix(v):
+    """Matrices (..., 3, 3) of the cross products with v (..., 3)."""
+    x, y, z = np.moveaxis(np.asarray(v, float), -1, 0)
+    o = np.zeros_like(x)
+    rows = np.stack([o, -z, y, z, o, -x, -y, x, o], -1)
+    return rows.reshape(np.shape(v)[:-1] + (3, 3))
+
+def adjoint(T):
+    R, t = T[..., :3, :3], T[..., :3, 3]
+    A = np.zeros(T.shape[:-2] + (6, 6))
+    A[..., :3, :3] = A[..., 3:, 3:] = R
+    A[..., :3, 3:] = cross_matrix(t) @ R
+    return A
+
+def right_jacobian_inverse(e):
+    a = np.zeros(e.shape[:-1] + (6, 6))
+    a[..., :3, :3] = a[..., 3:, 3:] = cross_matrix(e[..., 3:])
+    a[..., :3, 3:] = cross_matrix(e[..., :3])
+    a2 = a @ a
+    a4 = a2 @ a2
+    return np.eye(6) + a / 2 + a2 / 12 - a4 / 720 + a4 @ a2 / 30240
+
+def linearize(Z, sigma, X_i, X_j):
+    """Whitened residuals (..., 6) and derivatives (..., 6, 6), for right steps."""
+    invert = np.linalg.inv  # <1>
+    e = log(invert(Z) @ invert(X_i) @ X_j)
+    J_j = right_jacobian_inverse(e)
+    J_i = -J_j @ adjoint(invert(X_j) @ X_i)
+    return e / sigma, J_i / sigma[..., None], J_j / sigma[..., None]
+```
+1. Chapter 4's `inv` takes one pose, `np.linalg.inv` a stack
+
+In `normal_equations` the array `place` holds, for every edge, its 12 places among the unknowns. Each edge also gets a weight $w$, which multiplies its $J^\top J$, its $J^\top\mathbf r$ and its $\mathbf r^\top\mathbf r$. A loop of weight 0 has no effect. `squared_residuals` returns $\mathbf r^\top\mathbf r$ for each edge, the number by which a loop will be judged.
+
+```{python}
+# recon3d/graph.py
+def stack(edges):
+    """End points (m, 2), motions (m, 4, 4) and sigmas (m, 6) of the edges."""
+    ends = np.array([(e.i, e.j) for e in edges], int).reshape(-1, 2)
+    Z = np.array([e.Z for e in edges], float).reshape(-1, 4, 4)
+    return ends, Z, np.array([e.sigma for e in edges], float).reshape(-1, 6)
+
+def normal_equations(edges, X, weights=None):
+    """H (6n, 6n) sparse, g (6n,) and the cost, the sum of w r^T r."""
+    ends, Z, sigma = stack(edges)
+    w = np.ones(len(ends)) if weights is None else np.asarray(weights, float)
+    n = 6 * len(X)
+    r, J_i, J_j = linearize(Z, sigma, X[ends[:, 0]], X[ends[:, 1]])
+    J = np.concatenate([J_i, J_j], axis=2)  # (m, 6, 12)
+    place = (6 * ends[:, :, None] + np.arange(6)).reshape(-1, 12)
+    g = np.zeros(n)
+    np.add.at(g, place, np.einsum("k,kra,kr->ka", w, J, r))  # <1>
+    blocks = np.einsum("k,kra,krb->kab", w, J, J)  # (m, 12, 12)
+    row, col = np.repeat(place, 12, axis=1), np.tile(place, (1, 12))
+    H = sp.csc_matrix((blocks.ravel(), (row.ravel(), col.ravel())), (n, n))
+    return H, g, float(np.einsum("k,kr,kr->", w, r, r))
+
+def squared_residuals(edges, X):
+    """r^T r of every edge."""
+    ends, Z, sigma = stack(edges)
+    r = linearize(Z, sigma, X[ends[:, 0]], X[ends[:, 1]])[0]
+    return np.sum(r**2, axis=1)
+```
+1. A pose has several edges, so its places occur several times in `place`. `g[place] += ...` would keep only one of the contributions; `add.at` adds them all
+
+The solver returns what is needed to judge its result: the cost, the number of equations left over (`freedom`), whether the last step was small, and the factor of $H$, from which covariances follow.
+
+A pose that no edge connects to the held one makes $H$ singular, and the sparse solver may still return numbers, so `check_graph` refuses such a graph before the first step.
+
+```{python}
+# recon3d/graph.py
+from scipy.sparse.csgraph import connected_components
+
+def check_graph(edges, weights, n, hold):
+    used = [(e.i, e.j) for e, w in zip(edges, weights) if w > 0]
+    ends = np.array(used, int).reshape(-1, 2)
+    known = len(ends) == 0 or (ends.min() >= 0 and ends.max() < n)
+    if len(weights) != len(edges) or not 0 <= hold < n or not known:
+        raise ValueError(f"edges, weights and the held pose must fit {n} poses")
+    ties = sp.coo_matrix((np.ones(len(ends)), (ends[:, 0], ends[:, 1])), (n, n))
+    pieces, label = connected_components(ties, directed=False)
+    if pieces > 1:
+        apart = np.sum(label != label[hold])
+        raise ValueError(f"{apart} of the {n} poses are not connected to pose {hold}")
+
+@dataclass
+class Solution:
+    X: np.ndarray  # (n, 4, 4)
+    cost: float
+    freedom: int  # equations minus unknowns
+    iterations: int
+    converged: bool
+    weights: np.ndarray  # one per edge
+    factor: object
+    free: np.ndarray  # unknowns that were solved for
+
+    def covariance(self, i, j=None):
+        """Covariance of pose i, (6, 6), or of i and j together, (12, 12)."""
+        both = [i] if j is None else [i, j]
+        want = np.concatenate([np.arange(6 * k, 6 * k + 6) for k in both])
+        place = np.full(6 * len(self.X), -1)
+        place[self.free] = np.arange(len(self.free))
+        ok = place[want] >= 0  # the held pose has no uncertainty
+        rhs = np.zeros((len(self.free), ok.sum()))
+        rhs[place[want][ok], np.arange(ok.sum())] = 1
+        C = np.zeros((len(want), len(want)))
+        C[np.ix_(ok, ok)] = self.factor.solve(rhs)[place[want][ok]]
+        return (C + C.T) / 2
+
+    def relative_covariance(self, i, j):
+        """Covariance of the pose of j seen from i."""
+        A = adjoint(inv(self.X[j]) @ self.X[i])
+        J = np.hstack([-A, np.eye(6)])  # <1>
+        return J @ self.covariance(i, j) @ J.T
+
+def solve(edges, X, hold=0, weights=None, iterations=50, tolerance=1e-9):
+    """The poses that fit the edges best, from the start X, pose `hold` kept."""
+    X, n = np.array(X, float), len(X)
+    w = np.ones(len(edges)) if weights is None else np.array(weights, float)
+    check_graph(edges, w, n, hold)
+    free = np.delete(np.arange(6 * n), np.arange(6 * hold, 6 * hold + 6))
+    H, g, cost = normal_equations(edges, X, w)
+    damping, converged, it = 0.0, False, 0
+    while it < iterations and not converged and damping < 1e8:
+        it += 1
+        A = H[free][:, free]
+        A = A + damping * sp.diags(A.diagonal())
+        step = np.zeros(6 * n)
+        step[free] = factorise(A).solve(-g[free])
+        trial = X @ exp(step.reshape(n, 6))
+        there = normal_equations(edges, trial, w)
+        if there[2] <= cost * (1 + 1e-12) + 1e-12:
+            X, (H, g, cost), damping = trial, there, damping / 10 * (damping > 1e-6)
+            converged = bool(np.abs(step).max() < tolerance)
+        else:
+            damping = max(10 * damping, 1e-4)
+    freedom = 6 * int(np.sum(w > 0)) - 6 * (n - 1)
+    factor = factorise(H[free][:, free])
+    return Solution(X, cost, freedom, it, converged, w, factor, free)
+```
+1. The derivatives of the relative pose with respect to steps of its two poses, by the argument of @eq-ch30-jac with a residual of zero
+
+The second version should find what the first one found.
+
+```{python}
+steps = odometry_edges(X, sigma6)
+E = steps + [Edge(i, j, Z, s, True) for i, j, Z, s in loops]
+a = time.perf_counter()
+s = solve(E, X)
+fast = time.perf_counter() - a
+print(
+    f"same poses to {away(s.X, X_new):.0e} m, cost {s.cost:.6f}, {s.freedom} surplus"
+    f" equations; {fast:.3f} s, {slow / fast:.0f} times faster"
+)
+print("sigma of pose 802:", np.sqrt(np.diag(s.covariance(802)))[:3].round(3), "m")
+try:
+    solve(steps[:400] + steps[401:], X)
+except ValueError as e:
+    print("one step taken out:", e)
+```
+
+The graph holds keyframes only. The sweeps between two keyframes keep their odometry motion since the last keyframe and move with it, which is one line on the [hands-on page](00-hands-on.qmd#ch30-step-graph).

@@ -3,16 +3,168 @@ title: "21.1 Latent-variable models"
 subtitle: "Chapter 21 · Mathematical foundations: from EM to variational EM"
 ---
 
-A latent-variable model has observations $x_1, \dots, x_n$, a hidden variable $z_i$ for each, and parameters $\theta$. The complete-data likelihood $p(x, z \mid \theta)$ is the probability of the observations together with their hidden causes. It is usually simple: if each cause were known, each component could be fitted on its own data. The observed-data likelihood sums the hidden variables out,
+```{python}
+#| include: false
+exec(open("../_setup.py").read())
+```
+
+@fig-ch21-voxel shows a wall of Keble's north range with a narrow rib in front of it, and one voxel, 5 cm wide, next to the rib. In a sample of 300 sweeps, 47 beams give this voxel a reading of the wall's position. Fusion stores their mean ([Section 18.4](../18-truncated-signed-distance-fusion/18-04-the-weighted-running-average-as-a-least-squares.qmd)), and the mean lies 16 mm in front of the wall.
+
+The sample is 60 sweeps from each of the walk's five visits to this wall, loaded with the function from [Section 20.4](../20-error-against-the-number-of-observations/20-04-where-the-off-survey-returns-come-from.qmd#the-error-on-the-building).
+
+```{python}
+import numpy as np
+import matplotlib.pyplot as plt
+from recon3d.observations import square_returns
+from recon3d.tsdf import updates
+
+VISITS = [(1, 210), (1789, 2016), (3787, 4099), (4100, 4498), (6594, 6827)]
+ids = np.concatenate([np.linspace(a, b, 60).astype(int) for a, b in VISITS])
+centre = np.array([-26.675, 10.175, -2.425])  # of the voxel, in the world frame
+o, p, s = square_returns("kb04", ids, centre[:2] - 0.8, 1.6, pad=0)
+near = np.abs(p[:, 2] - centre[2]) < 0.8
+o, p = o[near], p[near]
+print(f"{len(p):,} returns end within 80 cm")
+```
+
+Fusion measures along the beam. Here the readings are measured perpendicular to the wall, so that beams at different slants give comparable numbers. [Section 21.7](21-07-the-signed-distance-average-as-a-maximum-likelih.qmd#the-yardstick) shows how much this choice matters. The wall's direction comes from the returns 25 to 80 cm away from the voxel, on the side without the rib. The same plane, extended to the voxel, gives an independent estimate of where the wall is there.
+
+```{python}
+def plane(q):
+    """Centre (3,) and unit normal (3,) of the plane through the points q (n, 3)."""
+    c = q.mean(0)
+    return c, np.linalg.eigh(np.cov((q - c).T))[1][:, 0]  # <1>
+
+rough = np.array([-0.34, 0.94, 0])  # away from the lawn, read off a map
+along = np.array([rough[1], -rough[0], 0])
+side = (p - centre) @ along
+beside = (side > 0.25) & (np.abs((p - centre) @ rough) < 0.15)
+c, normal = plane(p[beside])
+normal *= np.sign(normal @ rough)
+print("normal", normal.round(3), " wall expected", end=" ")
+print(f"{1000 * normal @ (c - centre):.0f} mm behind the voxel's centre")
+
+k, _, ray = updates(o, p)  # which rays reach which voxels
+hit = np.all(k == np.floor(centre / 0.05).astype(int), axis=1)
+d = (p[ray[hit]] - centre) @ normal  # <2>
+print(len(d), "readings, in millimetres:")
+print(np.array2string(np.sort(1000 * d).round().astype(int), max_line_width=45))
+```
+1. The direction in which the points vary least, from [Section 5.4](../05-geometry-of-3d-data/05-04-local-geometry.qmd)
+2. How far behind the voxel's centre each return ended, along the wall's normal
+
+```{python}
+#| label: fig-ch21-voxel
+#| fig-cap: "First panel: the returns in a slice 10 cm high, seen from above, with the voxel as a square. The sensor is below the picture. Second panel: the 47 readings of the voxel. The dashed line is the wall beside the voxel, extended to it. The mean lies between this line and the readings from the rib."
+#| fig-alt: "First panel: a straight band of points with a bump about 15 cm wide that stands 8 cm out of it. The voxel sits to the right of the bump, just in front of the band. Second panel: a histogram with a tall group between 40 and 85 mm and a dozen readings scattered from minus 30 to 35. The mean, 47 mm, lies on the low side of the tall group."
+fig, ax = plt.subplots(
+    1, 2, figsize=(9, 3.2), width_ratios=(1.8, 1), layout="constrained")
+low = np.abs(p[:, 2] - centre[2]) < 0.05
+x, y = 1000 * (p[low] - centre) @ along, 1000 * (p[low] - centre) @ normal
+ax[0].plot(x, y, ".", ms=4)
+turn = np.array([along[:2], normal[:2]])
+corners = 25 * np.array([[-1, -1], [1, -1], [1, 1], [-1, 1], [-1, -1]]) @ turn.T
+ax[0].plot(*corners.T, c="#f47230")
+ax[0].set(xlabel="along the wall (mm)", ylabel="behind the centre (mm)")
+ax[0].set(aspect="equal", xlim=(-300, 300), ylim=(-130, 170), title="from above")
+for x, y, name in ((180, 130, "wall"), (-130, -95, "rib"), (0, -65, "voxel")):
+    ax[0].text(x, y, name, ha="center")
+ax[1].hist(1000 * d, np.arange(-60, 121, 10), color="#8a8780")
+ax[1].axvline(1000 * d.mean(), c="#f47230", label="mean")
+there = 1000 * normal @ (c - centre)
+ax[1].axvline(there, c="#257de0", ls="--", label="wall, extended")
+ax[1].set(xlabel="reading (mm)", ylabel="readings", title="one voxel")
+ax[1].legend(loc="upper left")
+plt.show()
+print(f"mean {1000 * d.mean():.1f} mm, median {1000 * np.median(d):.1f} mm")
+```
+
+The tall group is the wall. The rest are beams that ended on the side of the rib, or in the air between rib and wall, where a beam that touches both can end ([Section 6.4](../06-lidar-as-a-measuring-instrument/06-04-multiple-returns.qmd)). Each of them pulls the mean towards the sensor. More sweeps do not help, because they bring more beams of both kinds.
+
+## A model with two causes {#write-both-causes-down}
+
+The mean belongs to a model with one cause: every reading is the wall's position $\mu$ plus noise. Suppose instead that each reading has one of two causes. With probability $\pi$ it comes from the wall and is normally distributed about $\mu$ with standard deviation $\sigma$. Otherwise it comes from something we know little about, so it is taken to be uniform over the band that fusion uses, $T = 0.15$ m on either side.
+
+Let $z_i$ be 1 if reading $i$ came from the wall and 0 if not. The sensor does not record $z_i$, and a variable that exists but is not observed is called latent. The joint probability of a reading and its cause is
 
 $$
-\log p(x \mid \theta) = \sum_i \log \sum_{z_i} p(x_i, z_i \mid \theta).
+\begin{aligned}
+p(d_i, z_i{=}1) &= \pi\,\mathcal N(d_i;\mu,\sigma^2),\\
+p(d_i, z_i{=}0) &= (1-\pi)\,\frac{1}{2T}.
+\end{aligned}
 $$
 
-The logarithm of a sum couples the components, so the maximum has no closed form even when each component's has one.
-
-The voxel model of this chapter is a finite mixture [@dempster1977maximum, sec. 4.3] with one surface position $\mu_v$ per voxel $v$ and, for each distance $d_i$ of voxel $v(i)$, a hidden label: surface or not. With probability $\pi$ the distance comes from the surface, $d_i \sim \mathcal N(\mu_{v(i)}, \sigma^2)$, and otherwise it is spread evenly over the truncation band, $d_i \sim \mathcal U(-T, T)$ with $T$ = 15 cm:
+With known $z_i$ the best $\mu$ would be the mean of the readings that have $z_i = 1$. Since they are unknown, the probability of a reading is the sum over both cases:
 
 $$
-p(d_i \mid \theta) = \pi\, \mathcal N(d_i; \mu_{v(i)}, \sigma^2) + \frac{1 - \pi}{2T}.
+p(d_i) = \pi\,\mathcal N(d_i;\mu,\sigma^2) + \frac{1-\pi}{2T} .
+$$ {#eq-ch21-mixture}
+
+This is a mixture, one of the examples with which @dempster1977maximum [sec. 4.3] introduced the EM algorithm. It has three unknowns: the position $\mu$, the width $\sigma$ and the share $\pi$. If the readings are independent, an assumption that [Section 21.7](21-07-the-signed-distance-average-as-a-maximum-likelih.qmd#what-it-assumes) examines, their log-likelihood is
+
 $$
+\begin{aligned}
+\ell(\mu,\sigma,\pi) = \sum_i \log\Big[ & \pi\,\mathcal N(d_i;\mu,\sigma^2)\\
+& {}+ \frac{1-\pi}{2T}\Big] .
+\end{aligned}
+$$ {#eq-ch21-loglik}
+
+## The two likelihoods {#what-the-sum-does}
+
+With one cause, $\log\mathcal N$ is a parabola in $\mu$, and a sum of parabolas is a parabola with its top at the mean. With two causes the logarithm acts on a sum and cannot be split. @fig-ch21-likelihood compares the two for $\sigma$ = 2 cm and $\pi$ = 0.85.
+
+```{python}
+#| label: fig-ch21-likelihood
+#| fig-cap: "Log-likelihood of the wall's position for the 47 readings (ticks), each curve measured from its own top. With two causes the top moves towards the tall group and the sides level off."
+#| fig-alt: "Two curves over positions from minus 150 to 150 mm. The parabola peaks at 47 mm and drops out of the picture on both sides. The mixture's curve peaks at 54 mm, is wider, and levels off far from the readings at about 135 below its top."
+T = 0.15
+
+def log_normal(d, mu, sigma):
+    return -0.5 * np.log(2 * np.pi * sigma**2) - 0.5 * ((d - mu) / sigma) ** 2
+
+mu = np.linspace(-0.15, 0.15, 601)
+one = log_normal(d[:, None], mu, 0.02).sum(0)  # <1>
+two = np.log(0.85 * np.exp(log_normal(d[:, None], mu, 0.02)) + 0.15 / (2 * T)).sum(0)
+fig, ax = plt.subplots(figsize=(6.6, 3.4))
+ax.plot(1000 * mu, one - one.max(), "--", c="#f47230", label="one cause")
+ax.plot(1000 * mu, two - two.max(), c="#257de0", label="two causes")
+ax.plot(1000 * d, np.full(len(d), -193), "|", c="#4a4741")
+ax.set(ylim=(-200, 5), xlabel="wall at (mm)", ylabel="log-likelihood minus its maximum")
+ax.legend()
+plt.show()
+for name, curve in (("one cause", one), ("two causes", two)):
+    print(f"{name:10s} top at {1000 * mu[curve.argmax()]:.1f} mm")
+```
+1. `d[:, None]` is a column of 47 readings and `mu` a row of 601 positions. The result has one row per reading and one column per position, and `sum(0)` adds up the readings
+
+In the parabola a reading 8 cm from the wall costs sixteen times as much as one at 2 cm, so distant readings move the top. In the mixture no reading's log-probability can fall below that of the uniform part, $\log\frac{0.15}{0.3} = -0.69$, and a reading in that range no longer influences the position. The top therefore moves from 47 to 54 mm. The plane fitted beside the voxel passes 63 mm behind the centre, so the mixture is 9 mm from it and the mean 16 mm. The remaining 9 mm come from the readings of the rib, which are not spread evenly over the band as the model assumes. [Exercise 4](exercises.qmd) gives them a normal density of their own, and the wall comes out at 63 mm.
+
+## Responsibilities {#bayes-before-any-fitting}
+
+Given values for the three unknowns, Bayes' rule gives the probability that reading $i$ came from the wall:
+
+$$
+\begin{aligned}
+r_i &= p(z_i{=}1\mid d_i)\\
+&= \frac{\pi\,\mathcal N(d_i;\mu,\sigma^2)}{\pi\,\mathcal N(d_i;\mu,\sigma^2) + (1-\pi)/2T} .
+\end{aligned}
+$$ {#eq-ch21-resp}
+
+It is called the responsibility of the wall for the reading. For example, let $\mu = 0$, $\sigma = 1$ cm and $\pi = 0.5$. At 0 the wall's density is $1/(\sqrt{2\pi}\cdot 0.01) = 39.89$ per metre and the uniform density is $1/0.3 = 3.33$. The equal shares cancel, so $r = 39.89/(39.89 + 3.33) = 0.92$. At 2 cm the wall's density is smaller by $e^{-2}$, 5.40, and $r = 5.40/8.73 = 0.62$.
+
+```{python}
+def responsibility(d, mu, sigma, share):
+    wall = share * np.exp(log_normal(d, mu, sigma))
+    return wall / (wall + (1 - share) / (2 * T))
+
+by_hand = responsibility(np.array([0, 0.02, 0.15]), 0.0, 0.01, 0.5)
+print("0, 2 and 15 cm:", by_hand.round(2))
+r = responsibility(d, 0.054, 0.02, 0.85)
+print(" reading   probability of the wall")
+for a in (-28, 2, 16, 25, 40, 54, 84):
+    i = np.abs(1000 * d - a).argmin()
+    print(f"{1000 * d[i]:5.0f} mm {r[i]:10.2f}")
+print(f"{r.sum():.1f} of {len(d)} readings in all")
+```
+
+The responsibilities depend on the position, and the best position is the mean of the readings weighted by their responsibilities. [Section 21.2](21-02-em-from-a-lower-bound.qmd) alternates between the two and shows that each round increases the log-likelihood.

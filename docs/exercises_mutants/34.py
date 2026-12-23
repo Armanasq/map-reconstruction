@@ -1,0 +1,38 @@
+"""Mistakes that the tests of Chapter 34's programming exercises have to catch (docs/tools/check_exercises.py)."""
+MUTANTS = {
+    "slanted-sweep": {
+        "planes facing the camera after all": [("    back = np.linalg.inv(K)\n", "    back = np.linalg.inv(K)\n    n = np.array([0, 0, 1.0])\n")],
+        "depth of the plane in place of the pixel's": [("d / np.where(met, slope, 1)", "d")],
+        "distance along the ray in place of z": [("d / np.where(met, slope, 1)", "d / np.where(met, slope, 1) * np.linalg.norm(np.stack([u, v, np.ones_like(u)], -1) @ back.T, axis=-1)")],
+        "n and t exchanged": [("np.outer(T_src_ref[:3, 3], n)", "np.outer(n, T_src_ref[:3, 3])")],
+        "calibration of the reference used twice": [("H = K_src @", "H = K @")],
+        "sign of the step": [("T_src_ref[:3, :3] + np.outer", "T_src_ref[:3, :3] - np.outer")],
+        "rotation left out": [("(T_src_ref[:3, :3] + np.outer", "(np.eye(3) + np.outer")],
+        "planes behind the camera kept": [("whole & met", "whole"), ("np.where(met, slope, 1)", "slope"), ("        met = slope * d > 1e-9\n", "")],
+        "poor scores kept": [("best >= 0.5", "best >= -1")],
+        "normal in the world, level": [("    back = np.linalg.inv(K)\n", "    back = np.linalg.inv(K)\n    n = np.round(n)\n")],
+    },
+    "hidden-or-wrong": {
+        "hidden and wrong exchanged": [("there < z * (1 - share)", "there > z * (1 + share) + 0"), ("says[there > z * (1 + share)] = -1", "says[there < z * (1 - share)] = -1")],
+        "hidden taken for wrong, as in round_trip": [("(1 - share)] = 2", "(1 - share)] = -1")],
+        "depth of the first camera compared": [("uv, z = project(K_other, X)", "uv, _ = project(K_other, X)\n    z = depth")],
+        "distances compared, not depths": [("    h, w = other.shape\n", "    h, w = other.shape\n    z = np.linalg.norm(X, axis=-1)\n")],
+        "transform the wrong way round": [("points_of(depth, K) @ T_other_ref[:3, :3].T + T_other_ref[:3, 3]", "(points_of(depth, K) - T_other_ref[:3, 3]) @ T_other_ref[:3, :3]")],
+        "tolerance in metres": [("np.abs(there - z) <= share * z", "np.abs(there - z) <= share"), ("z * (1 - share)", "z - share"), ("z * (1 + share)", "z + share")],
+        "outside the image wrapped round": [("    ok = (c >= 0) & (c < w) & (r >= 0) & (r < h)\n", "    ok = np.isfinite(z)\n    c, r = c % w, r % h\n")],
+        "sky of the other map taken for empty": [("    says = np.zeros(depth.shape, int)\n", "    there = np.where(ok & np.isnan(there), np.inf, there)\n    says = np.zeros(depth.shape, int)\n")],
+        "rows and columns exchanged": [("other[r, c]", "other[c.clip(0, h - 1), r]")],
+    },
+    "mean-depth": {
+        "plain mean of the depths": [("    return depth, depth**2", "    depth = np.nanmean(z, 0)\n    return depth, depth**2")],
+        "depths averaged with the right weights": [("    return depth, depth**2", "    depth = np.where(any_, np.sum(weight * np.where(np.isfinite(z), z, 0), 0) / total, np.nan)\n    return depth, depth**2")],
+        "weights from each measured depth": [("    total = weight.sum(0)\n", "    keep = weight.sum(0)\n    weight = weight / np.where(np.isfinite(z), z, 1) ** 4\n    total = weight.sum(0)\n"), ("np.sqrt(total)", "np.sqrt(np.where(any_, keep, 1))")],
+        "weights by B, not by its square": [("[:, None] ** 2, 0.0)", "[:, None], 0.0)")],
+        "equal weights": [("    total = weight.sum(0)\n", "    keep = weight.sum(0)\n    weight = (weight > 0) * 1.0\n    total = weight.sum(0)\n"), ("np.sqrt(total)", "np.sqrt(np.where(any_, keep, 1))")],
+        "median": [("    return depth, depth**2", "    depth = np.nanmedian(z, 0)\n    return depth, depth**2")],
+        "longest baseline only": [("    total = weight.sum(0)\n", "    keep = weight.sum(0)\n    weight = weight * (weight == weight.max(0))\n    total = weight.sum(0)\n"), ("np.sqrt(total)", "np.sqrt(np.where(any_, keep, 1))")],
+        "error bar grows with z, not with its square": [("depth**2 * pixels", "depth * pixels")],
+        "error bar as if nothing had failed": [("np.sqrt(total)", "np.sqrt(np.sum(np.asarray(baselines) ** 2))")],
+        "failed matches counted in the weights": [("weight.sum(0)", "np.sum(np.asarray(baselines) ** 2) * np.ones(z.shape[1])")],
+    },
+}

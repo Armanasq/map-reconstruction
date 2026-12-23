@@ -11,7 +11,7 @@ from scipy.spatial.transform import Rotation, Slerp
 
 from .estimate import update
 from .odometry import LocalMap, Odometry, deskew, first_per_cell, spread, twist_between
-from .register import Fit, transform
+from .register import Fit, observability, transform
 from .se3 import exp_so3, log_so3, make, skew
 
 GRAVITY = np.array([0, 0, -9.81])
@@ -137,8 +137,10 @@ def register_with_prior(source, world, x, P, sigma=0.05, huber=0.1, iterations=3
             converged = True; break
     T = np.eye(4); T[:3, :3] = y.R; T[:3, 3] = y.p
     size, axis = np.linalg.eigh(N.T @ N / len(N))
-    r = np.einsum("ij,ij->i", source[i] @ y.R.T + y.p - middle, N)
-    return y, np.linalg.inv(H), Fit(T, float(np.sqrt(np.mean(r ** 2))), len(i) / len(source), float(size[0]), axis[:, 0], it, converged)
+    S = source[i] @ y.R.T + y.p; r = np.einsum("ij,ij->i", S - middle, N)
+    held, motions, centre, arm = observability(S, N)                     # the planes alone, without the prior
+    return y, np.linalg.inv(H), Fit(T, float(np.sqrt(np.mean(r ** 2))), len(i) / len(source), float(size[0]), axis[:, 0], it, converged,
+                                    float(held[0]), motions[:, 0], float(arm), centre)
 
 
 def path(x, begin, a, w, dt):

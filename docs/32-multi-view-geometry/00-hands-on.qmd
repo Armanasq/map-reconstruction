@@ -8,9 +8,9 @@ subtitle: "Chapter 32 · Multi-view geometry"
 exec(open("../_setup.py").read())
 ```
 
-Sections 32.1 to 32.5 wrote a function at a time. This page puts them into one file, `recon3d/multiview.py`, and treats the file as a stranger's: it gets questions whose answers are known, a second opinion from COLMAP [@schonberger2016structure], real images, and then a set of deliberate mistakes, to learn which check would notice each of them.
+This page puts the functions of Sections 32.1 to 32.5 into one file, `recon3d/multiview.py`, and tests it: on questions with known answers, against COLMAP [@schonberger2016structure] on real images, and with a set of deliberate mistakes, to see which check notices each of them.
 
-Start Python in the repository root, in the environment from [Setup](../setup/index.qmd), with these three lines. Every cell below assumes them.
+Run from the repository root, in the [course environment](../setup/index.qmd):
 
 ```python
 import numpy as np
@@ -18,9 +18,9 @@ import matplotlib.pyplot as plt
 from pathlib import Path
 ```
 
-## Step 1. The plumbing {#ch32-step-data}
+## Step 1. Images, times and poses {#ch32-step-data}
 
-Geometry needs images, times and poses. The images stay inside `raw/images.zip`, 16 GB of it, and are read one at a time. Each file name carries its time stamp.
+The images stay inside `raw/images.zip`, which holds 16 GB, and are read one at a time. Each file name carries its time stamp.
 
 ```{python}
 import io, re, zipfile
@@ -63,14 +63,14 @@ print("times used:", (img.t[0][frames] - img.t[0][0]).round(3), "s")
 1. The pose of the rig's base in the world, interpolated ([Chapter 14](../14-motion-distortion-and-de-skewing/00-hands-on.qmd#ch14-step-interp)). It is NaN where the reference has a gap
 2. Read from the right: base to world and LiDAR to base make "LiDAR to world". Its inverse brings world points to the LiDAR, and the extrinsic brings them to the camera
 
-Features are not this chapter's subject, so COLMAP's SIFT [@lowe2004distinctive] finds them, and the function around it is ours. A wrapper has one duty beyond calling the library: to agree with it on what the numbers mean. For the calibration, as for OpenCV, the *centre* of the first pixel is (0, 0). Ask COLMAP what it thinks, with a bright blob centred on row 200, column 300 of an array.
+COLMAP's SIFT [@lowe2004distinctive] finds the features, and our wrapper has to agree with it on what the numbers mean. For the calibration, as for OpenCV, the *centre* of the first pixel is (0, 0). A bright blob centred on row 200, column 300 of an array shows COLMAP's convention.
 
 ```{python}
 import pycolmap
 
 options = pycolmap.FeatureExtractionOptions()
-options.sift.max_num_features = 8000
-options.num_threads = 4  # <1>
+options.sift.max_num_features = 8000  # <1>
+options.num_threads = 4  # <2>
 extractor = pycolmap.FeatureExtractor.create(options, pycolmap.Device.cpu)
 
 def sift(gray, shift=0.5):
@@ -78,21 +78,22 @@ def sift(gray, shift=0.5):
     k, d = extractor.extract_from_uint8_array(np.ascontiguousarray(gray))
     uv = np.array([(p.x, p.y) for p in k], float).reshape(-1, 2) - shift
     d = np.asarray(d.data, np.float32) + 1e-12
-    return uv, d / np.linalg.norm(d, axis=1, keepdims=True)  # <2>
+    return uv, d / np.linalg.norm(d, axis=1, keepdims=True)  # <3>
 
 y, x = np.mgrid[0:480, 0:640]
 blob = 40 + 200 * np.exp(-((y - 200) ** 2 + (x - 300) ** 2) / 72)
 print("COLMAP says ", sift(blob.astype(np.uint8), shift=0)[0][0].round(2))
 print("we pass on  ", sift(blob.astype(np.uint8))[0][0].round(2))
 ```
-1. By default it takes every core
-2. COLMAP returns the square-root form of the descriptors [@arandjelovic2012three]. Unit length turns the dot product into a measure of distance, which `match` relies on
+1. COLMAP removes whole levels of scale until it is near this limit, so an image can keep more, here about 11,000
+2. By default it takes every core
+3. COLMAP returns the square-root form of the descriptors [@arandjelovic2012three]. Unit length turns the dot product into a measure of distance, which `match` relies on
 
-COLMAP counts from the *corner* of the first pixel, half a pixel away in both directions, and its documentation says so [@colmap-docs, FAQ]. The wrapper takes the half pixel off. Step 5 shows what happens to those who do not know.
+COLMAP counts from the *corner* of the first pixel, half a pixel away in both directions, as its documentation says [@colmap-docs, FAQ]. The wrapper takes the half pixel off. Step 5 shows what happens without this correction.
 
 ## Step 2. The file {#ch32-step-features}
 
-Put together what the sections wrote, in this order. Every later function uses only earlier ones.
+The file holds the functions of the sections in this order, so that every function uses only earlier ones.
 
 | From | Functions | Give and take |
 |---|---|---|
@@ -102,7 +103,7 @@ Put together what the sections wrote, in this order. Every later function uses o
 | 32.5 | `match`, `draws_needed`, `ransac`, `find_essential`, `find_pose` | with wrong matches among them |
 | above | `Images`, `camera_pose`, `sift` | the data |
 
-Some of them have only been used so far. The first four below are one idea each. `relative_pose` is the choice among four motions from Section 32.3. `find_essential` and `find_pose` are the loop of Section 32.5 around a model of this chapter, with a refusal where too little agrees, and `pose_from_sample` is what Section 32.4 found that a sample needs before it may vote.
+The sections used some functions without showing them. `relative_pose` makes the choice among four motions from Section 32.3. `find_essential` and `find_pose` run the loop of Section 32.5 with a model of this chapter and refuse when too few matches agree. `pose_from_sample` refines a sample's pose before the votes are counted (Section 32.4).
 
 ```{python}
 from recon3d.multiview import (
@@ -194,11 +195,11 @@ def find_pose(X, b, threshold, rng, most=500):
     return T, ok, draws
 ```
 1. Two unit vectors at the angle $\phi$ are $2\sin(\phi/2)$ apart. The arccos of their dot product would give 0 for every angle below $10^{-8}$, because a cosine near 1 has no digits left for it
-2. A better pose lets more points agree, and more points give a better pose. Three rounds settle it on every pair of this chapter
+2. A better pose lets more points agree, and more points give a better pose. Three rounds were enough on every pair of this chapter
 
 ## Step 3. Questions with known answers {#ch32-step-8pt}
 
-An invented scene has a truth. Two hundred points, a motion of our choice, exact bearings, and three matches in ten replaced by random directions. Everything that comes out must equal what went in, to rounding.
+The test scene has two hundred points, a motion of our choice and exact bearings, with three matches in ten replaced by random directions. Every result must equal what went in, to rounding.
 
 ```{python}
 def test_wrong_matches_do_not_matter():
@@ -228,7 +229,7 @@ def test_a_plane_defeats_the_linear_pose_but_not_the_refinement():
     assert linear > 0.1 and difference(T, near)[0] < 1e-9
     return f"linear pose off by {linear:.1f} m, refined from nearby exact"
 
-def test_no_motion_is_refused():
+def test_unrelated_images_are_refused():
     rng = np.random.default_rng(3)
     b = unit(rng.uniform([-5, -3, 4], [5, 3, 15], (200, 3)))
     try:
@@ -240,20 +241,18 @@ def test_no_motion_is_refused():
 for test in (
     test_wrong_matches_do_not_matter,
     test_a_plane_defeats_the_linear_pose_but_not_the_refinement,
-    test_no_motion_is_refused,
+    test_unrelated_images_are_refused,
 ):
     print("passed", test.__name__, "\n   ", test())
 ```
 
-The second test records a limit, not a success. Whoever makes `pose_linear` handle planes one day will see it fail and will know what to change. The repository keeps these tests and a few more in `tests/test_multiview.py`.
+The second test shows that `pose_linear` fails on a plane while the refinement does not.
 
-## Step 4. A second opinion {#ch32-step-decompose}
+## Step 4. COLMAP on the same images {#ch32-step-decompose}
 
-Now the real images, and two outside judges. The lab of this chapter has its own functions in `labs/ch32/geom.py`, written before the sections. COLMAP shares no line with either.
+On the real images we compare with COLMAP, which shares no line with our code.
 
 ```{python}
-from labs.ch32 import geom as lab
-
 cam, px, I = CAMS[0], 1 / 698, np.eye(4)
 (uv1, d1), (uv2, d2), (uv3, d3) = (sift(img.gray(0, i)) for i in frames)
 k = match(d1, d2)
@@ -263,11 +262,6 @@ E, ok, draws = find_essential(b1, b2, 2 * px, np.random.default_rng(1))
 T21, front = relative_pose(E, b1[ok], b2[ok])
 T21[:3, 3] *= np.linalg.norm(centre(P2) - centre(P1))  # <1>
 ref = P2 @ np.linalg.inv(P1)
-
-R_lab, t_lab = lab.decompose_E(lab.essential_8pt(b1[ok], b2[ok]), b1[ok], b2[ok])
-T_same, _ = relative_pose(eight_point(b1[ok], b2[ok]), b1[ok], b2[ok])
-same = max(np.abs(T_same[:3, :3] - R_lab).max(), np.abs(T_same[:3, 3] - t_lab).max())
-print(f"on the same matches, ours against the lab's: {same:.0e}")
 
 def colmap_camera(c):
     p = [c.fx, c.fy, c.cx + 0.5, c.cy + 0.5, *c.k]  # <2>
@@ -291,10 +285,10 @@ for name, A, B in (
     way = np.degrees(angle(A[None, :3, 3], B[None, :3, 3]))[0]
     print(f"{name:22s} {difference(A, B)[1]:9.3f} deg {way:9.2f} deg")
 ```
-1. One number from the reference gives the metres. Section 32.2 showed that the images cannot
-2. In COLMAP's pixels the principal point is half a pixel further, like everything else
+1. The length of the step comes from the reference, because the images cannot give it (Section 32.2)
+2. In COLMAP's pixels the principal point is half a pixel further
 
-The same for the third image. The points come from the first two, and COLMAP's solver for three points [@ding2023revisiting] with local optimisation [@chum2003locally] is the second opinion.
+For the third image the points come from the first two. COLMAP places it with its solver for three points [@ding2023revisiting] and local optimisation [@chum2003locally].
 
 ```{python}
 X = triangulate([I, T21], [b1[ok], b2[ok]])
@@ -322,13 +316,17 @@ for name, A, B in (
     print(f"{name:22s} {100 * d:5.1f} cm {a:6.3f} deg")
 ```
 
-On the same matches, ours and the lab's agree to rounding. In both problems our program and COLMAP are closer to each other than either is to the reference. Section 32.7 asks the LiDAR what to make of that.
+In both problems our program and COLMAP are closer to each other than either is to the reference. Section 32.7 tests with the LiDAR which side is right.
 
-## Step 5. What wrong versions look like {#ch32-step-epipolar}
+## Step 5. Deliberate mistakes {#ch32-step-epipolar}
 
-Each line below is a mistake that somebody makes every week, and none of them raises an error. For each, the page computes what a program could see by itself (how many matches agree, how closely, how many points lie in front) and what only outside instruments show (rotation against the reference, distance against the LiDAR).
+Each row of the table below is a common mistake, and none of them raises an error. A program can compute the first three columns by itself: the share of the matches that agree, the median miss over all matches, and the share of the points that lie in front. The last two need the reference for the rotation and the LiDAR for the distance.
 
-Before you read the table, decide for each mistake which column will give it away.
+::: {.callout-tip appearance="simple"}
+## Predict
+
+For each mistake, which column will show it?
+:::
 
 ```{python}
 from scipy.spatial import cKDTree
@@ -367,19 +365,17 @@ judge("x and y exchanged", *(cam.unproject(u[:, ::-1]) for u in (u1, u2)))
 judge("pose used the wrong way", b1, b2, invert=True)
 ```
 
-Take them one by one.
+The half pixel changes nothing in this table. Both images are shifted alike, which turns both cameras by the same amount and leaves their relative rotation as it was. It matters when images of *different* cameras are combined, as in [Chapter 33](../33-structure-from-motion/01-building-the-reconstruction.qmd#ch33-eng-halfpixel).
 
-The half pixel is invisible. Both images are shifted alike, which turns both cameras by the same amount and leaves their relative rotation as it was. It becomes visible when images of *different* cameras meet, which is where [Chapter 33](../33-structure-from-motion/01-building-the-reconstruction.qmd#ch33-eng-halfpixel) looks for it.
+The pinhole model loses a quarter of the matches, and the median miss over all matches is five times as large. Its motion is still only 0.29° from the reference. For the distance there is no value, because no LiDAR return lies beside a match that agrees under both models and has a usable angle. The lost matches are at the image edges, where the angles are largest.
 
-The pinhole model loses a quarter of the matches, and those that remain miss five times as much. It still returns a motion that would pass a glance, 0.29° from the reference. No return of the LiDAR lies beside a match that both survived and has an angle worth using: the lost matches are the ones at the edges, where the depth is. The inlier count alone does not say that the camera model is wrong. It only looks a little poor, and a poor count has many causes.
+Exchanging x and y gives nearly the same first two columns. A mirrored world is as consistent as the real one, and a fifth of the matches is lost only because the principal point does not lie on the diagonal of the image. The rotation is 3.4° off, more than the camera turned.
 
-Exchanging x and y gives nearly the same first two columns. A mirrored world is as consistent as the real one, and only the principal point, which does not lie on the diagonal of the image, costs a fifth of the matches. The rotation is 3.4° off, more than the camera turned at all.
-
-The pose used the wrong way round is the only one that a check without any outside instrument catches cleanly. Most of the points move behind a camera. That test costs one line, and this is why it stands in the module.
+The pose used the wrong way round is the only mistake that a check without an outside instrument finds clearly, because most of the points move behind a camera. `relative_pose` makes this check for every motion.
 
 ## Step 6. The three cameras at one instant {#ch32-step-rig}
 
-Cam1 faces left and cam2 right. Their images overlap cam0's only in strips at the edges, where a fisheye bends most and a calibration is easiest to get wrong. Matches there must fit the essential matrix that the calibration gives, with no motion involved. A pure rotation would predict $\mathbf b_c = R\,\mathbf b_0$. What it leaves unexplained is the 77 mm between the centres.
+Cam1 faces left and cam2 right. Their images overlap cam0's only in strips at the edges, where the fisheye distortion is largest and the calibration hardest. Matches there must fit the essential matrix that the calibration gives, without any motion. A pure rotation would predict $\mathbf b_c = R\,\mathbf b_0$, and what it leaves unexplained comes from the 77 mm between the centres.
 
 ```{python}
 i0 = frames[0]
@@ -400,17 +396,17 @@ for c in (1, 2):
 ```
 1. $\mathbf x_c = T_{cl}\,\mathbf x_l$ and $\mathbf x_l = T_{0l}^{-1}\,\mathbf x_0$
 
-The calibration explains the matches to a fraction of a pixel out to the image edges. How much the rotation leaves depends on how near the things are that both cameras see. These points come with metres, by the way, and with no help from the trajectory: the baseline is known from the calibration. It is short, so they are poor beyond a few metres, but the scale of a whole reconstruction can be taken from them. Chapter 33 does that.
+The calibration explains the matches to a fraction of a pixel out to the image edges. How much the rotation alone leaves depends on how near the surfaces are that both cameras see. The points of these matches come in metres without help from the trajectory, because the calibration gives the baseline. It is short, so they are inaccurate beyond a few metres.
 
 ## Step 7. Your turn: the middle of the gap {#ch32-step-yours}
 
 []{#ch32-step-tri}
 
-The linear method minimises a cross product. A more visual rule takes the two rays in camera 1's frame, $s\,\mathbf b_1$ and $\mathbf c + u\,\mathbf d$, with $\mathbf c$ the second centre and $\mathbf d$ the second ray turned back, finds the $s$ and $u$ that bring them closest, and returns the middle of the shortest segment between them. @hartley1997triangulation [sec. 1] find this mid-point method not to be optimal. Setting the two derivatives of $\lVert s\,\mathbf b_1-\mathbf c-u\,\mathbf d\rVert^2$ to zero gives, with $\beta = \mathbf b_1\cdot\mathbf d$, $e = \mathbf b_1\cdot\mathbf c$ and $f = \mathbf d\cdot\mathbf c$,
+The linear method minimises a cross product. The mid-point method takes the two rays in camera 1's frame, $s\,\mathbf b_1$ and $\mathbf c + u\,\mathbf d$, with $\mathbf c$ the second centre and $\mathbf d$ the second ray turned back, finds the $s$ and $u$ that bring them closest, and returns the middle of the shortest segment between them. @hartley1997triangulation [sec. 1] find this method not to be optimal. Setting the two derivatives of $\lVert s\,\mathbf b_1-\mathbf c-u\,\mathbf d\rVert^2$ to zero gives, with $\beta = \mathbf b_1\cdot\mathbf d$, $e = \mathbf b_1\cdot\mathbf c$ and $f = \mathbf d\cdot\mathbf c$,
 
 $$s = \frac{e - \beta f}{1 - \beta^2}, \qquad u = \frac{\beta e - f}{1 - \beta^2}.$$
 
-Write it and compare both methods with the LiDAR. Predict first: will the two methods differ from each other by more or by less than they differ from the LiDAR? Does the answer depend on the angle between the rays?
+Write it and compare both methods with the LiDAR. Predict first whether the two methods differ from each other by more or by less than they differ from the LiDAR, and whether this depends on the angle between the rays.
 
 ```python
 def midpoint(T, b1, b2):
@@ -422,7 +418,7 @@ def midpoint(T, b1, b2):
 ```
 
 ::: {.callout-note collapse="true"}
-## Solution and its output
+## Solution
 
 ```{python}
 def midpoint(T, b1, b2):
@@ -450,15 +446,10 @@ for name, w in (
     )
 ```
 
-Where the depth is worth having, the choice of method changes it by a few thousandths of a percent, and the error is a percent. Where the rays are nearly parallel, the two rules disagree two hundred times more, and still by only a twenty-fifth of what both are off. The information is not in the rays, and no formula adds it.
+Above 2°, the choice of method changes the depth by a few thousandths of a percent, and the error is about a percent. Where the rays are nearly parallel, the two methods differ two hundred times more, but still by only a twenty-fifth of the error of either.
 
 :::
 
-## The full lab {#ch32-step-full}
+## The whole walk {#ch32-step-full}
 
-The lab runs its own version of these steps over 60 pairs spread over the walk and adds the synthetic check M1.
-
-```bash
-python -W error -m labs.ch32.mvg runs/ch32/mvg --smoke     # 3 pairs, about 3 minutes
-python -W error -m labs.ch32.mvg runs/ch32/mvg             # 60 pairs, about 3 hours
-```
+[Section 32.6](32-06-the-lab.qmd) runs the lab's version of these steps on 60 pairs of images spread over the walk.

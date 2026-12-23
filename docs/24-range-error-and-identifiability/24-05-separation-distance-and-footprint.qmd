@@ -1,10 +1,126 @@
 ---
-title: "24.5 Separation distance and footprint"
+title: "24.5 Pulse length and footprint"
 subtitle: "Chapter 24 · Range error and identifiability"
 ---
 
-The first plan for this chapter was to calibrate the receiver's separation distance and the footprint from depth edges whose true gap the survey gives. That would make the survey an input to a tuning step, and the course uses the survey only for evaluation. So this chapter uses the recording alone. Chapter 22 measured the separations of the two echoes of a slot over every sweep. One pair in 100,000 is closer than 0.23 m, and one in 1,000 is closer than 0.58 m. This section first read the onset near 0.3 m as a pulse of about 0.15 m, and put the slow rise to a plateau at 1.1 m down to unequal pulse heights. A test in Chapter 6 has since refuted that reading.
+```{python}
+#| include: false
+exec(open("../_setup.py").read())
+```
 
-The test uses edges. A beam that straddles a depth step gives one range in between if the two echoes merge and two ranges if they do not. [Section 6.4](../06-lidar-as-a-measuring-instrument/06-04-multiple-returns.qmd) sorts 51,000 such beams by the height of the step. Merged ranges are the more common answer up to about a metre, which a pulse of 0.15 m cannot give. A simulation with two unknowns, the length of the pulse and the width of the spot, fits best between 0.45 and 0.70 m and between 0.54° and 0.66°.
+[Section 6.4](../06-lidar-as-a-measuring-instrument/06-04-multiple-returns.qmd#how-long-is-the-pulse) fitted two numbers of the receiver to the edges in the recording, the pulse length $\sigma_p$ and the width $w$ of the beam. Both blur the picture of an edge, and it is not obvious that they can be told apart. The Fisher information answers this too, although the data are counts and the model has no simple formula.
 
-It also answers the question of this chapter, which parameters the data can tell apart. The footprint broadens an echo from a slanted wall just as a longer pulse does, so echo separations alone cannot separate the two. Edges can. The width of the spot decides how many beams touch an edge at all, and the length of the pulse decides what those beams report. One changes the height of the curves in that section's figure and the other their position along the step. The model behind it is simple, a round and evenly lit spot and a Gaussian pulse, and its misfit is larger than the counting error, so the ranges above describe which values this model allows. They are not error bars of a calibration.
+## Information in counts {#ch24-counts}
+
+An edge gives one of three reports: one echo on a surface, one echo between the surfaces, or two echoes. For edges with step size $s$ let $P_{sk}(\sigma_p, w)$ be the model's probability of report $k$, and $n_s$ the number of such edges. The log-likelihood of the counts is $\sum_{s,k} n_{sk}\log P_{sk}$, and its expected curvature is
+
+$$
+F_{ab} = \sum_s n_s \sum_k \frac{1}{P_{sk}}\,\frac{\partial P_{sk}}{\partial\theta_a}\,\frac{\partial P_{sk}}{\partial\theta_b} .
+$$ {#eq-ch24-counts}
+
+It needs only the derivatives of the probabilities, and these can be computed by changing one parameter a little and calculating again.
+
+The model is that of [Section 22.4](../22-the-physical-firing-model/22-04-how-the-receiver-forms-echoes.qmd). A round beam of width $w$ lies at a random place relative to the edge, and the echoes are the maxima of the two pulses. A surface with less than 5 % of the light is not noticed. Firings are 0.6° apart, so a beam narrower than that sometimes misses the edge.
+
+```{python}
+import numpy as np
+import matplotlib.pyplot as plt
+from recon3d import spires as SP
+from recon3d.firing import echoes, firings, flanked
+
+def kind(first, last, step):
+    """0: one echo on a surface. 1: one echo between them. 2: two echoes."""
+    on = (np.abs(first) < 0.04) | (np.abs(first - step) < 0.04)
+    return np.where(last - first > 0.02, 2, np.where(on, 0, 1))
+
+def report(step, near, pulse):
+    """The kind of report when the near surface gets the share `near` of the light."""
+    light = np.array([near, 1 - near])
+    seen = light > 0.05  # a fainter return is not noticed
+    x = echoes(np.array([0, step])[seen], light[seen], pulse)
+    return kind(x[0], x[-1], step)
+
+def probabilities(steps, pulse, width, places=100):
+    """Probability of each kind (s, 3), averaged over the rows of steps (s, m) in
+    metres. Pulse in metres, width of the beam in degrees."""
+    u = (np.arange(places) + 0.5) / places * 2 - 1
+    u = np.clip(u * 0.6 / width, -1, 1)
+    share = (np.arccos(u) - u * np.sqrt(1 - u**2)) / np.pi  # <1>
+    return np.array([np.bincount([report(s, q, pulse) for s in row for q in share],
+                                 minlength=3) / len(row) / places for row in steps])
+
+sweeps = SP.Sweeps("kb04")
+rows = []
+for i in range(1000, 6000, 50):
+    near, far, near_i, _ = firings(sweeps[i])
+    before, after, _, _ = flanked(near, far, near_i)
+    low, step = np.fmin(before, after), np.abs(after - before)
+    use = (step > 0.3) & (step < 5) & (near > low - 0.04) & (far < low + step + 0.04)
+    rows.append(np.stack([step, near - low, far - low], axis=-1)[use])
+step, first, last = np.concatenate(rows).T
+bins = np.array([0.3, 0.5, 0.8, 1.0, 1.2, 1.5, 2, 3, 5])
+which = np.digitize(step, bins) - 1
+k = kind(first, last, step)
+counts = np.array([np.bincount(k[which == b], minlength=3) for b in range(8)])
+middle = np.array([np.median(step[which == b]) for b in range(8)])
+steps = np.array([np.quantile(step[which == b], np.arange(0.05, 1, 0.1))
+                  for b in range(8)])
+
+def slopes(steps, pulse, width, by=0.05):
+    """How the probabilities change per metre of pulse and per degree of width."""
+    P = lambda p, w: probabilities(steps, p, w)
+    longer = P(pulse + by, width) - P(pulse - by, width)
+    wider = P(pulse, width + by) - P(pulse, width - by)
+    return np.stack([longer, wider]) / (2 * by)
+
+def information(n, P, D):
+    """Fisher information (2, 2) of n (s,) edges with probabilities P (s, 3)."""
+    return np.einsum("s,ask,bsk,sk->ab", n, D, D, 1 / np.maximum(P, 1e-3))  # <2>
+
+P, D = probabilities(steps, 0.5, 0.6), slopes(steps, 0.5, 0.6)
+F = information(counts.sum(1), P, D)
+C = np.linalg.inv(F)
+se = np.sqrt(np.diag(C))
+print(f"{len(step):,} edges: standard errors {100 * se[0]:.2f} cm", end=" ")
+print(f"and {se[1]:.4f} degrees, correlation {C[0, 1] / se.prod():+.2f}")
+for name, part in (("steps below 1 m", slice(0, 3)), ("steps above 2 m", slice(6, 8))):
+    value = np.linalg.eigvalsh(information(counts.sum(1)[part], P[part], D[:, part]))
+    print(f"{name} alone: eigenvalues {value[0]:.1f} and {value[1]:.0f}")
+```
+1. The share of the round spot on the near side of an edge that passes its centre at $u$ radii. The edge cuts off a sector of the angle $2\arccos u$ less a triangle, which is $\arccos u - u\sqrt{1-u^2}$ of the area $\pi$
+2. Reports that the model excludes would divide by zero. For each group of steps the model averages 1,000 firings, so 0.001 is the smallest share above zero that it can give, and it is used in place of zero
+
+The two numbers can be told apart, and steps below a metre are enough for that. At steps above 2 m the two pulses no longer overlap, whatever their length in this range, so such edges tell only the width of the beam. In principle the 15,234 edges would give the pulse to 2 mm.
+
+## Model error {#ch24-model-error}
+
+The standard errors hold only if the model describes the edges. The next cell compares its shares of the three reports with those in the recording.
+
+```{python}
+#| label: fig-ch24-edges
+#| fig-cap: "Kinds of report at an edge against the height of the step: recording (dots) and the model with a pulse of 0.5 m and a beam of 0.6° (lines). The two agree up to a step of 1 m. Beyond it the recording still has single echoes between the surfaces, which the model does not, and only half as many double echoes."
+#| fig-alt: "Three curves with dots. One echo between the surfaces falls from about 0.6 at small steps to 0.25 in the recording and to 0 in the model. Two echoes rise from 0 to about 0.4 in the recording and to 0.8 in the model. One echo on a surface stays near 0.4 in the recording, while the model rises to 0.7 at a step of 1.3 m and falls to 0.2."
+fig, ax = plt.subplots(figsize=(6.6, 3.6))
+model = probabilities(steps, 0.5, 0.6)
+share = counts / counts.sum(1)[:, None]
+for j, (name, color) in enumerate((("one, on a surface", "#257de0"),
+                                   ("one, between", "#f47230"), ("two", "#00b894"))):
+    ax.plot(middle, share[:, j], "o", color=color, label=name)
+    ax.plot(middle, model[:, j], "-", color=color)
+ax.set(xscale="log", xlabel="step (m)", ylabel="share of the edges", ylim=(-0.03, 1))
+ax.set_xticks([0.4, 0.6, 1, 2, 4], ["0.4", "0.6", "1", "2", "4"])
+ax.minorticks_off()
+ax.legend()
+plt.show()
+error = np.sqrt(share * (1 - share) / counts.sum(1)[:, None])
+print(f"largest counting error {error.max():.3f},", end=" ")
+print(f"typical miss of the model {np.sqrt(np.mean((share - model) ** 2)):.2f}")
+for j, name in ((1, "one echo between"), (2, "two echoes")):
+    seen = np.mean(k[step > 2] == j)
+    print(f"steps above 2 m, {name}: recording {seen:.0%},", end=" ")
+    print(f"model {model[6:, j].mean():.0%}")
+```
+
+[Section 6.4](../06-lidar-as-a-measuring-instrument/06-04-multiple-returns.qmd#how-long-is-the-pulse) found that pulses from 0.45 to 0.70 m describe the steps below 1.5 m about equally well, all of them badly compared with the counting error. That range of 25 cm is the uncertainty to work with, more than a hundred times the formal one.
+
+The model describes the edges only up to a step of 1 m. Above 1.2 m the recording still has single echoes between the surfaces, at a quarter to a third of the edges, which two pulses of half a metre cannot produce. Above 2 m the model reports two echoes at 80 % of the edges and the recording at 38 %. A slightly longer or shorter pulse would not repair this, because at these steps it does not change the model's shares, as the zero eigenvalue shows.

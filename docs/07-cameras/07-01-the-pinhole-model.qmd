@@ -3,10 +3,156 @@ title: "7.1 The pinhole model"
 subtitle: "Chapter 7 · Cameras"
 ---
 
-A pinhole camera sends the point $(X, Y, Z)$ of its own frame, $Z$ along the optical axis, to the pixel [@szeliski2022computer, sec. 2.1.4]
+```{python}
+#| include: false
+exec(open("../_setup.py").read())
+```
 
-$$u = f_x \frac{X}{Z} + c_x, \qquad v = f_y \frac{Y}{Z} + c_y .$$
+The roof of this college library ends in a straight ridge. In the photograph that the rig's front camera took of it, the ridge is an arch.
 
-The focal lengths $f_x, f_y$ are in pixels. The principal point $(c_x, c_y)$ is where the optical axis meets the image, near but rarely at the centre. Together they form the intrinsic matrix $K$. A pixel defines a ray, not a point. Depth is what the rest of the course spends its effort recovering.
+Run from the repository root, in the [course environment](../setup/index.qmd).
 
-A ray at angle $\theta$ from the axis lands at $r = f\tan\theta$ from the principal point. At 60° that is 1,209 px for this camera's focal length of 698 px, already outside the image. A pinhole cannot show a wide field.
+```{python}
+import io
+import zipfile
+import numpy as np
+import matplotlib.pyplot as plt
+from recon3d import spires as SP
+```
+
+## A straight roof, bent {#ch07-ridge}
+
+The sky is bright and the tiles are dark, so the ridge can be located column by column as the first row, from the top, where the brightness falls below 200 of 255. Linear interpolation between the two rows places the crossing to a fraction of a pixel. Columns are left out where the bay window stands in front of the ridge and where the slates to the right of it reflect the sky and are as bright as the sky itself.
+
+Two functions of this page go into the camera module of the course, `recon3d/camera.py`. The second one fits a straight line to pixels. The centred pixels are the rows of a matrix, and its last right singular vector is the direction across the line ([Section 3.1](../03-mathematical-toolkit/03-01-linear-algebra-for-geometry.qmd)).
+
+```{python}
+# recon3d/camera.py
+import io
+import numpy as np
+from PIL import Image
+
+def image_array(jpeg):
+    """The bytes of an image file to (h, w, 3) numbers from 0 to 255."""
+    return np.asarray(Image.open(io.BytesIO(jpeg)).convert("RGB"), dtype=float)
+
+def off_line(uv):
+    """Signed distance (px) of each pixel (n, 2) from the straight line that fits best."""
+    c = uv - uv.mean(axis=0)
+    return c @ np.linalg.svd(c, full_matrices=False)[2][-1]
+```
+
+```{python}
+#| label: fig-ch07-ridge
+#| fig-cap: "The front camera's image as recorded, with the measured ridge of the roof (orange) and the straight line that fits it best (blue)."
+#| fig-alt: "A long brick college building behind a lawn. Its roof ridge, drawn in orange, rises from the left to the middle and falls to the right. The straight blue line crosses it twice, and runs below it in the middle and above it at both ends."
+archive = zipfile.ZipFile(SP.seq_dir("kb04") / "raw/images.zip")
+names = sorted(
+    n for n in archive.namelist() if n.startswith("cam0/") and n.endswith(".jpg")
+)
+image = image_array(archive.read(names[len(names) // 2]))
+grey = image @ [0.299, 0.587, 0.114]
+
+def skyline(grey, columns, level=200):
+    """Per column, the row at which the brightness first falls below the level."""
+    rows = []
+    for u in columns:
+        c = grey[:, u]
+        v = np.argmax(c < level)
+        rows.append(v - 1 + (c[v - 1] - level) / (c[v - 1] - c[v]))
+    return np.c_[columns, rows].astype(float)
+
+ridge = skyline(grey, np.r_[215:520, 920:1050])
+bow = off_line(ridge)
+print(f"{len(names)} images; this one has {image.shape} numbers")
+print(f"{len(ridge)} points on the ridge, columns 215 to 1049")
+print(
+    f"distance from the best straight line: RMS {np.sqrt((bow**2).mean()):.1f} px,"
+    f" from {bow.min():.1f} to {bow.max():.1f} px"
+)
+slope, height = np.polyfit(*ridge.T, 1)
+plt.figure(figsize=(7, 6.3))
+plt.imshow(image / 255)
+plt.plot(*ridge.T, ".", ms=2, color="#f47230", label="ridge, as measured")
+ends = np.array([200, 1075])
+plt.plot(ends, slope * ends + height, color="#257de0", label="best straight line")
+plt.xlabel("column u (px)")
+plt.ylabel("row v (px)")
+plt.legend(loc="lower right")
+plt.grid(False)
+plt.show()
+```
+
+## What a hole does to light {#ch07-pinhole}
+
+In a dark box with a small hole in one side, light from a point $\mathbf X$ in front of the box passes through the hole in a straight line and hits the back wall at one place. The hole is the camera's *centre*. The place on the wall depends only on the direction of the line from the centre to $\mathbf X$.
+
+Put the origin in the centre, $Z$ along the direction the camera looks (the *optical axis*), $X$ to the right and $Y$ down. The wall lies a distance $f$ behind the hole and shows the scene upside down, so it is usual to draw it at the distance $f$ in front instead, where the same rays give an upright image. The ray through $(X, Y, Z)$ is all points $s\,(X, Y, Z)$, and it meets the plane $Z = f$ at $s = f/Z$, so
+
+$$
+x = f\,\frac{X}{Z}, \qquad y = f\,\frac{Y}{Z} .
+$$ {#eq-ch07-similar}
+
+This is the pinhole model [@szeliski2022computer, sec. 2.1.4]. It assumes that all rays pass through one point and that nothing bends them. A lens keeps the first property approximately and gathers more light than a hole. A lens with a wide field gives up the second.
+
+A straight edge and the camera's centre lie in one plane, and all rays from the edge stay in that plane. It cuts the flat image in a straight line, so a pinhole camera draws every straight edge straight, however it is held. The ridge above departs from its best line by up to 30 px, many times the error of reading it. Either the roof is curved or this camera is not a pinhole, and [Section 7.2](07-02-lens-distortion-and-fisheye-models.qmd#ch07-ridge-straight) shows that it is the camera.
+
+## From metres on a plane to pixels {#ch07-intrinsics}
+
+Positions on a sensor are counted in pixels, from a corner. If a pixel is $p_x$ wide and $p_y$ high, and the optical axis meets the sensor at column $c_x$ and row $c_y$, then
+
+$$
+u = f_x\,\frac{X}{Z} + c_x, \qquad v = f_y\,\frac{Y}{Z} + c_y, \qquad f_x = \frac{f}{p_x},\ f_y = \frac{f}{p_y} .
+$$ {#eq-ch07-pinhole}
+
+The focal lengths are now in pixels, so the size of the sensor is no longer needed. $(c_x, c_y)$ is the *principal point*. In matrix form, with the pixel written as $(u, v, 1)$,
+
+$$
+Z\begin{pmatrix}u\\v\\1\end{pmatrix} = K\begin{pmatrix}X\\Y\\Z\end{pmatrix}, \qquad
+K = \begin{pmatrix} f_x & 0 & c_x\\ 0 & f_y & c_y\\ 0 & 0 & 1\end{pmatrix}.
+$$
+
+$K$ holds the camera's *intrinsic* parameters. The *extrinsic* parameters say where the camera sits on the rig, and are the subject of [Chapter 9](../09-calibration-and-time-synchronisation/index.qmd).
+
+In this course the centre of the first pixel is at $(0, 0)$, as in Kalibr and in an array index, so the image spans $-0.5$ to $1439.5$ across. COLMAP puts $(0, 0)$ at the corner of the first pixel, and the same point then has coordinates larger by one half. Mixing the two conventions moves everything by half a pixel, which cannot be seen in a picture but does affect a triangulation ([Chapter 33](../33-structure-from-motion/01-building-the-reconstruction.qmd#ch33-eng-halfpixel)).
+
+For example, let $f_x = f_y = 700$ and $(c_x, c_y) = (720, 540)$, and take a point 1.2 m to the right, 0.4 m up and 5 m ahead, $(1.2, -0.4, 5)$. Then $u = 700 \cdot 0.24 + 720 = 888$ and $v = 700 \cdot (-0.08) + 540 = 484$. The point at $(2.4, -0.8, 10)$ lands on the same pixel.
+
+```{python}
+def pinhole(K, X):
+    """Points (n, 3) in the camera's axes to pixels (n, 2)."""
+    q = X @ K.T
+    return q[:, :2] / q[:, 2:]
+
+def ray(K, uv):
+    """Pixels (n, 2) to directions (n, 3) with Z = 1."""
+    return np.c_[uv, np.ones(len(uv))] @ np.linalg.inv(K).T
+
+K = np.array([[700.0, 0, 720], [0, 700, 540], [0, 0, 1]])
+X = np.array([[1.2, -0.4, 5], [2.4, -0.8, 10]])
+print("pixels:\n", pinhole(K, X))
+print("ray of the first pixel:", ray(K, pinhole(K, X))[0], "and X/Z:", X[0] / 5)
+
+edge = np.array([-3, -2, 8.0]) + np.linspace(0, 1, 50)[:, None] * [7, 0.5, 4]
+print(f"a straight edge leaves a line by {np.abs(off_line(pinhole(K, edge))).max():.0e} px")
+```
+
+## One pixel is one ray {#ch07-ray}
+
+@eq-ch07-pinhole cannot be inverted. A pixel $(u, v)$ gives back $X/Z$ and $Y/Z$, which is a direction, and the distance is lost. Reconstruction from images alone therefore needs a camera that moves, and this rig carries a LiDAR as well.
+
+Near the axis, an error of $\delta$ pixels turns the ray by $\delta/f$ radians and moves a point at the distance $Z$ sideways by $Z\delta/f$. With this camera's focal length of 698 px, one pixel is 1.4 mrad, or 1.4 cm at 10 m. That is about the noise of one LiDAR range, 1.2 cm ([Section 6.8](../06-lidar-as-a-measuring-instrument/06-08-noise-models-for-range.qmd)), but in the directions across the ray.
+
+## How much a pinhole can see {#ch07-wide}
+
+A ray at the angle $\theta$ from the axis has $\sqrt{X^2 + Y^2}/Z = \tan\theta$ and lands $r = f\tan\theta$ from the principal point. The tangent grows without limit:
+
+```{python}
+f = 698.2
+print("angle (deg)   radius (px)   pixels per degree, outwards")
+for deg in (0, 15, 30, 45, 60, 75, 85):
+    t = np.radians(deg)
+    print(f"{deg:8d} {f * np.tan(t):14.0f} {f / np.cos(t) ** 2 * np.radians(1):14.1f}")
+```
+
+The image is 1440 px wide, so its edge is about 720 px from the middle, and a pinhole with this focal length would only see 46° to either side. The rig's paper gives the camera a field of 126° by 92.4° [@tao2025oxford, p. 844], about 63° to either side. A pinhole would need an image twice as wide for that, and at 60° it would give a degree four times as many pixels as at the centre. The cameras of this rig have fisheye lenses instead, which bend the outer rays inwards.

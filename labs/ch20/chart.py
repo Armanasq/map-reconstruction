@@ -1,4 +1,4 @@
-"""Figure 20.1 and the Chapter 20 tables.
+"""The figure of the five curves and the tables of Chapter 20.
 
     python labs/ch20/chart.py RUNS_DIR
     python labs/ch20/chart.py --figure RECORDS STEM      only the figure, from results/ch20 say, to STEM.webp and its variants
@@ -21,7 +21,7 @@ sys.path.insert(0, str(ROOT / "docs/tools"))
 import figures  # noqa: E402
 DOC = ChapterDoc("20-error-against-the-number-of-observations")
 CONDS = dict(static="1 static", walkers="2 walkers", bias="3 range bias", pose="4 pose error", real="5 real returns")
-METHODS = dict(real="baseline (duplicates removed)", every="every return", keyframes="keyframes only", huber="Huber weights",
+METHODS = dict(real="baseline", every="every return", keyframes="keyframes only", huber="Huber weights",
                countfilter="count filter")
 LEVELS = (32, 16, 8, 4, 2, 1)
 
@@ -62,28 +62,40 @@ def figure(c):
     return fig
 
 
-def curves(c, names):
-    out = ("| Condition or method | sweeps at k = 1 | median error, k = 32 to 1 (mm) | slope (se) | area (mm) | "
-           "subsets at k = 8 (mm) | slope, all vertices (se) | precision, recall at k = 1 |\n|---|---:|---|---:|---:|---|---:|---|\n")
+def medians(c, names, what):
+    """One column per level. Seven narrow columns are what a phone shows without scrolling, so slopes and scores have tables of their own."""
+    out = f"| {what} | " + " | ".join(map(str, LEVELS)) + " |\n|---|" + "---:|" * len(LEVELS) + "\n"
     for n, lab in names.items():
-        f, a = c["curves_footprint"][n], c["curves"][n]
-        med = ", ".join("–" if m != m else f"{m:.1f}" for m in f["medians_mm"])
-        sub = ", ".join(f"{m:.1f}" for m in f.get("subset_mm", []))
-        out += (f"| {lab} | {c['sweeps'][n][-1]:,} | {med} | {f['slope']:+.3f} ({f['slope_se']:.3f}) | {f['area_mm']:.1f} | {sub} | "
-                f"{a['slope']:+.3f} ({a['slope_se']:.3f}) | {a['precision'][-1]:.3f}, {a['recall'][-1]:.3f} |\n")
-    return out.rstrip("\n")
+        out += f"| {lab.replace('keyframes', 'key&shy;frames')} | " + " | ".join("–" if m != m else f"{m:.1f}" for m in c["curves_footprint"][n]["medians_mm"]) + " |\n"
+    return out + "\n: Median error in mm over the fixed footprint, when every $k$-th sweep is fused, for $k$ = 32 to 1"
+
+
+def slopes(c, names, what):
+    out = f"| {what} | slope (se) | every vertex (se) | area (mm) | sets 2 and 3 (mm) |\n|---|---:|---:|---:|---:|\n"
+    for n, lab in names.items():
+        f, a = c["curves_footprint"][n], c["curves"][n]; two = ", ".join(f"{m:.1f}" for m in f["subset_mm"][1:])
+        out += f"| {lab} | {f['slope']:+.3f} ({f['slope_se']:.3f}) | {a['slope']:+.3f} ({a['slope_se']:.3f}) | {f['area_mm']:.1f} | {two} |\n"
+    return out + "\n: Slope over the fixed footprint and over every vertex, area, and median error of the other two sets at $k = 8$"
+
+
+def scores(c, names, what):
+    out = f"| {what} | sweeps | precision | recall |\n|---|---:|---:|---:|\n"
+    for n, lab in names.items():
+        a = c["curves"][n]; out += f"| {lab} | {c['sweeps'][n][-1]:,} | {a['precision'][-1]:.3f} | {a['recall'][-1]:.3f} |\n"
+    return out + "\n: Precision and recall at 5 cm with all sweeps, $k = 1$"
 
 
 PAIRS = {"every - real": "every return − baseline", "keyframes - real": "keyframes only − baseline", "huber - real": "Huber weights − baseline",
-         "countfilter - real": "count filter − baseline", "walkers - static": "2 walkers − 1 static", "bias - static": "3 range bias − 1 static",
-         "pose - static": "4 pose error − 1 static"}
+         "countfilter - real": "count filter − baseline"}
+PAIRS_SIMULATED = {"walkers - static": "2 walkers − 1 static", "bias - static": "3 range bias − 1 static", "pose - static": "4 pose error − 1 static"}
 
 
-def pairs(p):
-    out = "| Comparison at every sweep | precision difference (se) | recall difference (se) |\n|---|---:|---:|\n"
-    for k, lab in PAIRS.items():
-        v = p["pairs"][k]; out += f"| {lab} | {v['precision']['diff']:+.4f} ({v['precision']['se']:.4f}) | {v['recall']['diff']:+.4f} ({v['recall']['se']:.4f}) |\n"
-    return out.rstrip("\n")
+def pairs(p, names, what):
+    signed = lambda v: f"{v:+.4f}" if abs(v) >= .00005 else "0.0000"
+    out = f"| {what} | precision, difference (se) | recall, difference (se) |\n|---|---:|---:|\n"
+    for k, lab in names.items():
+        v = p["pairs"][k]; out += f"| {lab} | {signed(v['precision']['diff'])} ({v['precision']['se']:.4f}) | {signed(v['recall']['diff'])} ({v['recall']['se']:.4f}) |\n"
+    return out + "\n: Differences between two maps of all sweeps, with standard errors from the paired block bootstrap"
 
 
 def attribution(c):
@@ -93,6 +105,12 @@ def attribution(c):
     return out + f"| all sampled | {n:,} | 100 % |"
 
 
+def tables(c, p):
+    """{name of the markers: table}"""
+    return {f"{group}-{f.__name__}": f(d, names, what) for group, names, sim, what in (("conditions", CONDS, PAIRS_SIMULATED, "Condition"), ("methods", METHODS, PAIRS, "Method"))
+            for f, d, names in ((medians, c, names), (slopes, c, names), (scores, c, names), (pairs, p, sim))}
+
+
 if __name__ == "__main__":
     if sys.argv[1] == "--figure":
         print(figures.save(figure(json.loads((Path(sys.argv[2]) / "obs/full/obs.json").read_text())), sys.argv[3])); sys.exit()
@@ -100,7 +118,6 @@ if __name__ == "__main__":
     dst = ROOT / "docs/assets/ch20"; dst.mkdir(parents=True, exist_ok=True); figures.save(figure(c), dst / "slopes")
     doc = DOC.read_text()
     p = json.loads((runs / "ch20/obs/full/pairs.json").read_text())
-    for name, body in (("conditions-table", curves(c, CONDS)), ("methods-table", curves(c, METHODS)), ("pairs-table", pairs(p)),
-                       ("attribution-table", attribution(c))):
+    for name, body in (*tables(c, p).items(), ("attribution-table", attribution(c))):
         doc = put(doc, name, body)
     DOC.write_text(doc); print("updated", DOC)

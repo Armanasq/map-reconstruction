@@ -3,30 +3,292 @@ title: "30.1 Place recognition for LiDAR"
 subtitle: "Chapter 30 · Loop closure and pose-graph optimisation"
 ---
 
-Odometry errors add up. After a few minutes of walking, Chapter 28's odometry puts the walker metres from where they are, and its map shows the same wall twice. The walk itself contains the remedy: it returns to places it has seen. If the odometry can tell that the scene in front of it now is a scene it saw two minutes ago, registering the two gives a constraint that the drift has to satisfy. Finding such pairs is place recognition, and its difficulty is that the estimated positions cannot be trusted to propose them. They are exactly what has drifted.
+```{python}
+#| include: false
+exec(open("../_setup.py").read())
+```
 
-## A descriptor that does not need the pose
+Odometry adds one small motion to the next, and the error of every step stays in all later poses. The walk returns to places it has seen, though. Two sweeps taken at one place, minutes apart, give a relative pose that does not depend on the steps between them. The first task is to find such pairs of sweeps.
 
-Scan Context [@kim2018scan, sec. III] turns a scan into a small image that depends only on the scene around the sensor. The plane around the sensor is cut into $N_r$ rings out to a maximum range and $N_s$ angular sectors. Each bin keeps the height of its highest point:
+Run from the repository root, in the [course environment](../setup/index.qmd).
+
+```python
+import numpy as np
+import matplotlib.pyplot as plt
+from pathlib import Path
+```
+
+## Why the estimated position is not enough {#ch30-why}
+
+The odometry has an estimate of every position, so a revisit could be found by looking for old poses near the new one. Whether that works depends on how far the estimate has drifted. The next cell takes one moment every 2 m of the walk and lists the pairs that lie within 1 m of each other in the reference trajectory and more than a minute apart. For each pair it asks how far apart the two odometries place it. The reference is used on this page only to score.
+
+```{python}
+from recon3d import spires as SP
+from recon3d.graph import keyframes
+
+ts, T_base = SP.tum("results/ch29/full/lio-tum.txt")  # <1>
+X = T_base @ SP.T_BASE_LIDAR
+key = keyframes(X, distance=2.0, angle=np.inf)  # <2>
+t = ts[key]
+ref = SP.tum(SP.seq_dir("kb04") / "processed/trajectory/gt-tum.txt")
+truth = (SP.interp(*ref, t) @ SP.T_BASE_LIDAR)[:, :3, 3]
+print(f"{len(X):,} poses, {len(key)} moments 2 m apart")
+
+later, earlier = np.nonzero(t[:, None] - t[None] >= 60)  # <3>
+apart = np.linalg.norm(truth[later] - truth[earlier], axis=1)
+same = apart < 1.0
+print(f"{len(later):,} pairs more than a minute apart, {same.sum()} of them within 1 m")
+cv = SP.tum("results/ch28/full/cv-tum.txt")
+for name, P in (
+    ("LiDAR only, Chapter 28", (SP.interp(*cv, t) @ SP.T_BASE_LIDAR)[:, :3, 3]),
+    ("LiDAR and IMU, Chapter 29", X[key][:, :3, 3]),
+):
+    ok = same & np.isfinite(P[later, 0]) & np.isfinite(P[earlier, 0])
+    claim = np.linalg.norm(P[later] - P[earlier], axis=1)[ok]
+    print(
+        f"{name:26s} {ok.sum()} revisits; believed distance: median"
+        f" {np.median(claim):5.2f} m, largest {claim.max():5.2f} m"
+    )
+```
+1. The trajectory estimated in [Chapter 29](../29-lidar-inertial-odometry/index.qmd), in the frame of the base. Multiplied by the fixed base-to-LiDAR transform it becomes the pose of the sensor
+2. The first pose, then every pose at least 2 m from the last one kept. The function is written on the [hands-on page](00-hands-on.qmd#ch30-step-kf). The angle limit is switched off here
+3. `t[:, None] - t[None]` is the table of all time differences, one row per later moment, one column per earlier one. `nonzero` turns the true cells into two lists of indices
+
+The LiDAR-only odometry places two visits to one spot 3 m apart in the median and 51 m in the worst case, while the LiDAR-inertial one stays below 2 m. A search radius of 2 m would therefore find every revisit in the second trajectory and miss most in the first. On a new site the drift is not known, and a radius large enough for the worst case would include most of the site. The search therefore compares the sweeps themselves.
+
+## A descriptor that survives a turn {#ch30-descriptor}
+
+On the second visit the walker may face the other way or stand a metre to the side, and the rings of the sensor hit other spots of the same walls. The layout of the walls around the sensor stays the same.
+
+Scan Context [@kim2018scan, sec. III] records that layout. It cuts the plane around the sensor into $N_r$ rings and $N_s$ sectors and keeps for each cell the height of its highest point:
 
 $$
 D_{rs} = \max\{\, z_p : p \text{ in ring } r \text{ and sector } s \,\}.
 $$ {#eq-ch30-sc}
 
-Walls, roof lines and trees give a pattern of heights that changes little when the walker stands a metre away. A change of heading only rotates the image's columns. Two descriptors are compared by the mean cosine distance of their non-empty columns, minimised over the column shift:
+The highest point is a better summary than the number of points, because the number depends on the distance and on how the rings fall, while the top of a wall has the same height from everywhere as long as one ring reaches it. A bench in front of a wall hides the bottom of the wall and leaves its top.
+
+The function is first tried on four points. Points must be given with $z$ up, which for a hand-held sensor takes a rotation, and heights are counted from 3 m below the sensor so that an empty cell, 0, is lower than any ground.
+
+```{python}
+# recon3d/graph.py: describe_place
+import numpy as np
+
+def describe_place(P, rings=20, sectors=60, radius=40.0, floor=-3.0):
+    """(rings, sectors) height of the highest point in each cell. P (n, 3), z up."""
+    r = np.hypot(P[:, 0], P[:, 1])
+    turn = np.arctan2(P[:, 1], P[:, 0]) % (2 * np.pi)  # <1>
+    near = r < radius
+    ring = (r[near] / radius * rings).astype(int)
+    sector = np.minimum((turn[near] / (2 * np.pi) * sectors).astype(int), sectors - 1)
+    D = np.zeros((rings, sectors))
+    np.maximum.at(D, (ring, sector), P[near, 2] - floor)  # <2>
+    return D
+
+four = np.array([[10, 0.1, 0], [10.5, 0.1, 5], [0.1, 10, 2], [50, 0, 9.0]])
+D = describe_place(four)
+for ring, sector in np.argwhere(D):
+    print(f"ring {ring}, sector {sector}: {D[ring, sector]:.0f} m above the floor")
+```
+1. The remainder folds angles from $-\pi..\pi$ to $0..2\pi$, so that sector 0 starts at the $x$ axis
+2. `maximum.at` visits the points one by one and keeps the largest value of a cell. `D[ring, sector] = ...` would keep whichever point came last
+
+The first two points lie 10 and 10.5 m out, both in the ring from 10 to 12 m and in the first sector. The higher one, 5 m above the sensor, counts 8. The third lies just short of 90°, in sector 14, and the last is out of range.
+
+The next cell computes a descriptor for each of the 374 moments. `sweep_in_lidar_frame` (Chapter 27) has already removed the motion inside the sweep. `upright` turns the sweep so that $z$ is up and the walker's heading is the $x$ axis. Roll and pitch come from the odometry, where gravity keeps them from drifting ([Section 29.2](../29-lidar-inertial-odometry/29-02-error-state-kalman-filtering.qmd)). The heading does drift, but any value would do, because the comparison below tries every heading.
+
+```{python}
+sweeps = SP.Sweeps("kb04")
+number = np.searchsorted(sweeps.t, ts, "right") - 1
+
+def upright(P, R):
+    """Points of the sensor frame with z up and x along the heading of rotation R."""
+    yaw = np.arctan2(R[1, 0], R[0, 0])
+    c, s = np.cos(yaw), np.sin(yaw)
+    heading = np.array([[c, -s, 0], [s, c, 0], [0, 0, 1]])
+    return P @ (heading.T @ R).T  # <1>
+
+places = []
+for k in key:
+    P, G = SP.sweep_in_lidar_frame(sweeps, number[k], ts, T_base)
+    places.append(describe_place(upright(P, G[:3, :3])))
+places = np.array(places)
+filled = (places > 0).mean(axis=(0, 2))
+print("descriptors", places.shape, "- share of cells filled, by distance:")
+for a in range(0, 20, 5):
+    print(f"  {2 * a:2d} to {2 * a + 10:2d} m: {filled[a:a + 5].mean():.0%}")
+```
+1. First $R$, into the world, then back by the heading alone. What remains of the rotation is roll and pitch
+
+Most cells within 20 m are filled. Further out three in four are empty, so the descriptor mostly describes what is near.
+
+## Comparing two descriptors {#ch30-compare}
+
+When the walker turns, every wall moves round the sensor by the same angle the other way, so the columns of the descriptor shift and their contents stay the same. The distance between two descriptors compares columns under every shift and takes the best:
 
 $$
-d(A, B) = \min_{s}\; \Big(1 - \frac1{|C|}\sum_{c \in C} \frac{\mathbf a_c \cdot \mathbf b_{c+s}}{\lVert\mathbf a_c\rVert\,\lVert\mathbf b_{c+s}\rVert}\Big).
+d(A, B) = \min_{s}\; \Big(1 - \frac1{|C|}\sum_{c \in C} \frac{\mathbf a_c \cdot \mathbf b_{c-s}}{\lVert\mathbf a_c\rVert\,\lVert\mathbf b_{c-s}\rVert}\Big),
 $$ {#eq-ch30-scd}
 
-The best shift is also a first guess of the heading difference. Comparing every pair is quadratic in the number of places. Scan Context first ranks candidates by a ring key, the occupancy of each ring, which does not depend on heading, and then compares the best few in full [@kim2018scan, sec. III.C].
+where $C$ holds the columns that are filled in both and column numbers wrap round. The cosine of two columns is 1 if they have the same profile, whatever common factor their heights have. This is the distance of @kim2018scan [sec. III.B] with one difference: they divide by all $N_s$ columns, so that an empty column counts as a difference.
 
-The descriptor needs a height, so the sensor's vertical has to be known. On a vehicle it is fixed. On the handheld rig of Spires it changes with every step: the lab levels each submap with the IMU's mean specific force over a second (Chapter 29), which needs no trajectory.
+All products of a column of $A$ with a column of $B$ fit in one 60 by 60 table, in which a shift is a diagonal, wrapped round at the edge. This avoids a double loop over sixty shifts and sixty columns.
 
-## Submaps instead of single sweeps
+```{python}
+# recon3d/graph.py: place_distance
+def place_distance(A, B):
+    """(distance, shift) of two descriptors; 0 is identical. A is B, `shift` on."""
+    a, b = np.linalg.norm(A, axis=0), np.linalg.norm(B, axis=0)
+    n = A.shape[1]
+    cosine = (A / np.where(a > 0, a, 1)).T @ (B / np.where(b > 0, b, 1))  # <1>
+    both = np.outer(a > 0, b > 0)
+    column = np.arange(n)
+    partner = (column[None] - column[:, None]) % n  # <2>
+    count = both[column, partner].sum(1)
+    total = cosine[column, partner].sum(1)
+    mean = np.where(count >= 3, total / np.maximum(count, 1), -1.0)
+    s = int(np.argmax(mean))
+    return float(1 - mean[s]), s
 
-The lab builds each place's descriptor from a submap rather than a single sweep: the keyframe's sweep and the two sweeps on either side, placed with the odometry. Five sweeps hold more of the scene than one, but the submap now carries the odometry's own error over half a second. Section 30.5 measures what that costs.
+print("rows are shifts 0 to 3, entries the partner of columns 0 to 3:")
+print((np.arange(4)[None] - np.arange(4)[:, None]) % 4)
+D = places[100]
+d, s = place_distance(np.roll(D, 7, axis=1), D)
+print(f"a descriptor and itself 7 sectors on: distance {d:.1e}, shift {s}")
+```
+1. Shape (60, 60): entry $(c, c')$ is the cosine of column $c$ of $A$ and column $c'$ of $B$. An empty column is divided by 1 and gives 0
+2. Row $s$ lists, for every column $c$ of $A$, its partner $c - s$ in $B$
 
-## A candidate is not a loop
+The cell prints the index table for four columns, which shows the wrapped diagonals. The best shift also tells how far the walker had turned between the visits, which gives the registration of the two clouds its first guess.
 
-A small descriptor distance only proposes a pair. Two different places that look alike give a small distance too. The pair is verified by registering the two submaps from scratch: FPFH features [@rusu2009fast] and RANSAC [@fischler1981random] (Chapter 27), then point-to-plane ICP. It is kept only if most points of one submap lie close to the other after the alignment. What passes still includes some wrong loops. Section 30.3 is about the optimiser surviving them.
+```{python}
+turned = []
+heading = np.unwrap(np.arctan2(*np.moveaxis(SP.interp(*ref, t)[:, [1, 0], 0], 1, 0)))
+for a, b in zip(later[same], earlier[same]):
+    d, s = place_distance(places[a], places[b])
+    turned.append((6 * s, np.degrees(heading[b] - heading[a]) % 360))
+turned = np.array(turned)
+wrap = lambda x: (x + 180) % 360 - 180
+print(
+    f"{same.sum()} revisits within 1 m: the walker had turned by a median of"
+    f" {np.median(np.abs(wrap(turned[:, 1]))):.0f} degrees since the first visit"
+)
+print(
+    "heading change from the shift against the reference: median difference"
+    f" {np.median(np.abs(wrap(turned[:, 0] - turned[:, 1]))):.1f} degrees"
+)
+```
+
+The median revisit is made facing almost the opposite direction, so a descriptor that depended on the heading would miss most of them. The shift recovers the turn to about a third of a sector.
+
+## How far away the second visit may be {#ch30-offset}
+
+A step to the side does change the descriptor. A wall at distance $r$ seen from a point $a$ to the side appears turned by about $a / r$. It leaves its sector when that angle reaches 6°, a tenth of a radian. For a step of 1 m, everything closer than 10 m has therefore moved to another sector and most of what is further away has not. The rings are 2 m deep, so the same step carries half of the walls ahead into the next ring. The distance between two descriptors should grow gradually over a few metres.
+
+```{python}
+#| label: fig-ch30-distance
+#| fig-cap: "Distance of two descriptors against the distance between the two places, for 6,000 pairs drawn at random and all pairs closer than 6 m. The line marks the limit used by the course, 0.3."
+#| fig-alt: "Scatter plot. Pairs less than 1 m apart have descriptor distances around 0.1 to 0.2; the cloud rises and flattens near 0.57 beyond 10 m, with a few far pairs reaching below 0.3."
+some = np.random.default_rng(0).permutation(len(later))[:6000]
+some = np.unique(np.r_[some, np.flatnonzero(apart < 6)])
+d = np.array([place_distance(places[later[k]], places[earlier[k]])[0] for k in some])
+far = apart[some] > 10
+print(f"pairs more than 10 m apart: {np.mean(d[far] < 0.3):.2%} are below 0.3")
+print("real distance   pairs   descriptor distance: 5 %, median, 95 %")
+for lo, hi in ((0, 1), (1, 2), (2, 4), (4, 10), (10, 100)):
+    m = (apart[some] >= lo) & (apart[some] < hi)
+    row = np.percentile(d[m], [5, 50, 95]).round(2)
+    print(f"{lo:3d} to {hi:3d} m {m.sum():8d}  ", row)
+plt.plot(np.maximum(apart[some], 0.1), d, ".", ms=2, alpha=0.5)
+plt.axhline(0.3, color="#f47230")
+plt.xscale("log")
+plt.xlabel("distance between the two places (m)")
+plt.ylabel("descriptor distance")
+plt.show()
+```
+
+The distance doubles within a few metres and beyond 10 m stays at the value of two unrelated places of this college. The points form one continuous cloud, so no limit separates near places from far ones.
+
+## Asking for candidates {#ch30-candidates}
+
+Comparing each new place with all old ones takes longer with every minute of the walk. Two cheaper tests come first. A place is only compared with places at least 60 s older, because its own neighbours in time always look like it. A shorter summary, the share of filled cells in each ring, then selects ten old places. It does not change when the columns shift, so no shifts have to be tried, and only these ten are compared in full [@kim2018scan, sec. III.C].
+
+```{python}
+# recon3d/graph.py: ring_key, loop_candidates
+def ring_key(D):
+    return (D > 0).mean(axis=1)
+
+def loop_candidates(places, times, gap=60.0, nearest=10, limit=0.3):
+    """Rows (later, earlier, shift, distance), at most one for each later place."""
+    keys, out = np.array([ring_key(D) for D in places]), []
+    for k in range(len(places)):
+        old = np.flatnonzero(times[k] - times[:k] >= gap)
+        if len(old) == 0:
+            continue
+        near = old[np.argsort(np.linalg.norm(keys[old] - keys[k], axis=1))[:nearest]]
+        found = [(place_distance(places[k], places[j]), int(j)) for j in near]
+        (d, shift), j = min(found, key=lambda f: f[0][0])
+        if d < limit:
+            out.append((k, j, shift, d))
+    return out
+
+chance = [np.any(apart[later == k] < 3) for k in range(len(places))]
+print(f"moments that are within 3 m of an old place: {sum(chance)}")
+print("limit   candidates   right (< 3 m)   wrong (> 10 m)")
+for limit in (0.15, 0.2, 0.25, 0.3, 0.4):
+    found = loop_candidates(places, t, limit=limit)
+    real = np.array([np.linalg.norm(truth[k] - truth[j]) for k, j, *_ in found])
+    print(
+        f"{limit:5.2f} {len(found):12d} {np.sum(real < 3):15d} {np.sum(real > 10):16d}"
+    )
+```
+
+At the limit of 0.3 used in the course, 78 of the 116 candidates are right and 38 are wrong. A stricter limit of 0.2 gives no wrong candidate but only 51 right ones. The looser limit is safe only if a second test removes the wrong ones, since a single wrong loop can bend the whole map (Section 30.3).
+
+## Verifying a candidate {#ch30-verify}
+
+Only 0.5 % of the pairs more than 10 m apart have a descriptor distance below 0.3. There are still 38 wrong candidates, because for every pair within 1 m the walk contains about a thousand that are not.
+
+The second test registers the two clouds and counts how much of one ends up on the other. As in Chapter 27, a rough pose comes from features [@rusu2009fast] and RANSAC [@fischler1981random] and is refined by point-to-plane ICP. A pair is accepted if at least 60 % of the points of one cloud end within 20 cm of the other. The figure shows this share for every candidate of the whole walk, against the distance that really lay between the two places. There are more candidates than above, because here a keyframe is taken every metre or 15° of turn, and each cloud joins five sweeps. The code of the registration is in [Step 4 of the hands-on page](00-hands-on.qmd#ch30-step-verify).
+
+```{python}
+#| label: fig-ch30-fit
+#| fig-cap: "All candidates of the whole walk: real distance of the two places against the share of points that found a partner within 20 cm after registration. Above the line a pair is accepted. One plot for the LiDAR-inertial input, one for the LiDAR-only input."
+#| fig-alt: "Two scatter plots. Left: two separate groups, near pairs with shares of 0.6 to 0.9 and far pairs near 0.35. Right: near pairs spread from 0.2 to 0.87, most of them below the line; far pairs stay near 0.35."
+fig, axes = plt.subplots(1, 2, sharey=True, figsize=(7.5, 3.4))
+for ax, name, title in (
+    (axes[0], "lio", "LiDAR and IMU"),
+    (axes[1], "cv", "LiDAR only"),
+):
+    z = np.load(f"results/ch30/full/{name}/loops.npz")
+    where = dict(zip(z["kf"], SP.interp(*ref, z["t"])[:, :3, 3]))
+    real = np.array([np.linalg.norm(where[a] - where[b]) for a, b in z["cand"]])
+    near, taken = real < 5, z["fit"] >= 0.6
+    when = np.sort(np.searchsorted(z["kf"], z["cand"][~near, 0]))  # keyframe numbers
+    print(
+        f"{name:4s} {len(real)} candidates: {near.sum()} near, of which"
+        f" {np.sum(near & taken)} accepted; {np.sum(real > 5)} far, of which"
+        f" {np.sum(~near & taken)} accepted (largest share {z['fit'][~near].max():.2f});"
+        f"\n     the far ones come in {1 + np.sum(np.diff(when) > 5)} runs of neighbouring keyframes"
+    )
+    ax.plot(np.maximum(real, 0.05), z["fit"], ".", ms=4)
+    ax.axhline(0.6, color="#f47230")
+    ax.set(xscale="log", xlabel="distance between the two places (m)", title=title)
+axes[0].set_ylabel("share of points with a partner")
+plt.tight_layout()
+plt.show()
+```
+
+With LiDAR and IMU the two groups are clearly separated, and the limit removes every wrong candidate. The registration compares all points, where the descriptor has only 1,200 numbers. The 66 wrong candidates are not 66 separate tests of the limit, though. They come from neighbouring keyframes in eight stretches of the walk.
+
+With LiDAR only, no wrong candidate is accepted either, but two thirds of the right ones are turned away. The five sweeps of each cloud are placed with the odometry, so a poor odometry blurs the cloud ([Section 30.5](30-05-the-lab.qmd)). This may be why right pairs are turned away, but we have not tested it on the rejected ones. The keyframes follow from each odometry, so the two plots do not show the same pairs.
+
+`describe_place`, `ring_key`, `place_distance` and `loop_candidates` go into `recon3d/graph.py`.
+
+```{python}
+from recon3d import graph
+
+mine = loop_candidates(places, t)
+theirs = graph.loop_candidates(places, t)
+print("the course's file gives the same candidates:", mine == theirs, len(theirs))
+```

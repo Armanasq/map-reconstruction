@@ -8,9 +8,9 @@ subtitle: "Chapter 34 · Multi-view stereo"
 exec(open("../_setup.py").read())
 ```
 
-Sections 34.1 and 34.2 wrote the sweep and the vote on one image. This page reads the images and poses from the dataset, assembles the file `recon3d/stereo.py`, tests it on a scene whose depth is known, and then builds a piece of the quad from twelve photographs, at a quarter of their resolution and without a graphics card. The survey says how good it is, and a sweep of the LiDAR is scored next to it. The lab does the same at full resolution on a GPU for all 1,007 images (Section 34.5).
+This page builds a piece of the quad from twelve photographs, at a quarter of their resolution and without a graphics card, and scores it against the survey next to twelve sweeps of the LiDAR. It reads the images and poses from the dataset, assembles the functions of Sections 34.1 and 34.2 in `recon3d/stereo.py`, and tests them first on a scene whose depth is known. The lab does the same at full resolution on a GPU for all 1,007 images (Section 34.5).
 
-Start Python in the repository root, in the environment from [Setup](../setup/index.qmd), with these three lines. Every cell below assumes them.
+Run from the repository root, in the [course environment](../setup/index.qmd):
 
 ```python
 import numpy as np
@@ -18,11 +18,11 @@ import matplotlib.pyplot as plt
 from pathlib import Path
 ```
 
-## Step 1. Read the poses, and put them in metres {#ch34-step-poses}
+## Step 1. Poses in metres {#ch34-step-poses}
 
-The images and poses come from the dataset's novel-view benchmark [@tao2025oxford]: undistorted pinhole images, 1,000 px wide, with COLMAP poses [@schonberger2016structure] in the `transforms.json` format of nerfstudio [@tancik2023nerfstudio]. Two conventions are buried in that file, and both differ from ours.
+The images and poses come from the dataset's novel-view benchmark [@tao2025oxford]: undistorted pinhole images, 1,000 px wide, with COLMAP poses [@schonberger2016structure] in the `transforms.json` format of nerfstudio [@tancik2023nerfstudio]. Two conventions of that file differ from ours.
 
-The camera axes are those of OpenGL: $x$ right, $y$ up, the camera looking along $-z$ [@nerfstudio-docs, data conventions]. This course has $y$ down and looks along $+z$. So $y$ and $z$ change sign on the camera's side of the pose.
+The camera axes are those of OpenGL, with $x$ right, $y$ up and the camera looking along $-z$ [@nerfstudio-docs, data conventions]. This course has $y$ down and looks along $+z$, so $y$ and $z$ change sign on the camera's side of the pose.
 
 The principal point is COLMAP's. It is counted from the corner of the first pixel, half a pixel from its centre ([Chapter 32](../32-multi-view-geometry/00-hands-on.qmd#ch32-step-data)). Our arrays have the centre of the first pixel at (0, 0), so 0.5 comes off.
 
@@ -66,9 +66,9 @@ print(
 1. Multiplied from the right, the matrix changes the camera's own axes and leaves its position alone
 2. Sorted, so that "image 300" means the same image every time
 
-The last line is a test with an answer from outside. The front camera looks where the walker goes. Without the flip of the axes it would come out at the same value with a minus sign, and nothing else on this page would have complained loudly.
+The last line is a test. The front camera looks where the walker goes, so the cosine must be near 1. Without the flip of the axes it would be near −1.
 
-The poses are in COLMAP's own unit. The similarity of [Section 33.4](../33-structure-from-motion/33-04-scale-and-gauge-freedom.qmd#alignment), fitted to the camera centres of the reference trajectory, brings them to metres. The survey takes no part in that.
+The poses are in COLMAP's own unit. The similarity of [Section 33.4](../33-structure-from-motion/33-04-scale-and-gauge-freedom.qmd#alignment), fitted to the camera centres of the reference trajectory, brings them to metres. The survey is not used for this.
 
 ```{python}
 from recon3d import spires as SP
@@ -93,17 +93,12 @@ def metric_poses(views, ts, T_world_base):
 ts, T_ref = SP.tum(SP.seq_dir("kb04") / "processed/trajectory/gt-tum.txt")
 poses, scale, rms = metric_poses(views, ts, T_ref)
 print(f"one unit is {scale:.3f} m; centres {100 * rms:.2f} cm RMS from the reference")
-
-from labs.ch35 import nvs
-
-(s_lab, _, _), _ = nvs.to_survey(nvs.frames())
-print(f"scale against the lab's: {abs(scale - s_lab):.0e}")
 ```
 1. A few images fall into gaps of the reference and take no part in the fit
 
 ## Step 2. Smaller images {#ch34-step-small}
 
-Averaging blocks of 4 by 4 pixels divides the focal length by 4. The principal point needs a second look. Counted from the corner of the first pixel it is divided by 4 as well, because corners go to corners. Counted from the centre of the first pixel it is not. So go to the corner, divide, and come back.
+Averaging blocks of 4 by 4 pixels divides the focal length by 4. The principal point is divided by 4 only if it is counted from the corner of the first pixel, because corners go to corners. Counted from the centre of the first pixel it has to be moved to the corner, divided, and moved back.
 
 ```{python}
 from PIL import Image
@@ -130,11 +125,13 @@ pixel = np.linalg.inv(k) @ [7, 3, 1]
 print("ray of a block and of its pixel:", block.round(6), pixel.round(6))
 ```
 
-This page had it wrong for a while. It took the file's principal point for one counted from pixel centres, and shifted it a second time in the same direction. The error was half a pixel of the full image, an eighth of a small one, the same in all images. Step 5 shows what that did.
+It is easy to overlook that the file already counts from the corner, and to add the half pixel once more. That puts the principal point half a pixel of the full image off, an eighth of a small one. Step 5 shows the effect.
 
 ## Step 3. The file, and a scene with a known depth {#ch34-step-sweep}
 
-`recon3d/stereo.py` now holds, in this order: `zncc`, `plane_depths`, `plane_homography`, `warp`, `sweep` and `pick` from Section 34.1, `points_of`, `project`, `round_trip` and `fuse` from Section 34.2, and the readers above. `points_of` and `project` are the two directions of the pinhole camera. A test needs a scene whose every depth is known. Paint a pattern on a tilted wall and photograph it from four places. The pattern is a formula, so no interpolation blurs the pictures, and a tilted wall lies on no plane of the sweep.
+`recon3d/stereo.py` now holds `zncc`, `plane_depths`, `plane_homography`, `warp`, `sweep` and `pick` from Section 34.1, `points_of`, `project`, `round_trip` and `fuse` from Section 34.2, and the readers above. `points_of` and `project` are the two directions of the pinhole camera.
+
+The test scene is a pattern on a tilted wall, seen from four places. The pattern is a formula, so no interpolation blurs the images, and a tilted wall does not coincide with any plane of the sweep.
 
 ```{python}
 from recon3d.register import exp
@@ -195,11 +192,9 @@ print(f"the same, 5 % too far: {fuse(bad, others)[1][0][middle].mean():.1%}")
 ```
 1. The ray $\mathbf c+\lambda\,\mathbf d$ meets the wall where $\mathbf n^\top(\mathbf c+\lambda\,\mathbf d) = z_0$
 
-These are the lab's checks V1 and V3 in small. `tests/test_stereo.py` keeps them.
-
 ## Step 4. Twelve photographs {#ch34-step-map}
 
-Take a stretch of the walk: image 300 and the eleven images of the front camera nearest to it. Each gets a depth map from its four nearest neighbours in view, and then they vote.
+The map uses image 300 and the eleven images of the front camera nearest to it. Each gets a depth map from its four nearest neighbours with a similar view, and the depth maps then vote.
 
 ```{python}
 import time
@@ -238,9 +233,9 @@ print(
 )
 ```
 1. Only the images of the group have depth maps, so only they can vote
-2. The looser tolerance of Section 34.2, for small images
+2. The larger tolerance of Section 34.2, for small images
 
-The survey now decides, for the images and for the LiDAR alike. The LiDAR's cloud is made of the twelve sweeps nearest in time to the images. Both are thinned to one point per 5 cm, so that a surface seen often does not count more than one seen once.
+The points of the images are scored against the survey, and so are those of the twelve LiDAR sweeps nearest in time. Both clouds are thinned to one point per 5 cm, so that a surface seen often does not count more than one seen once.
 
 ```{python}
 from scipy.spatial import cKDTree
@@ -280,12 +275,12 @@ for name, P in (
         f" {np.mean(e < 0.1):13.0%}"
     )
 ```
-1. Only what the cameras saw, or the comparison would be about the field of view
+1. Only what the cameras saw, because otherwise the comparison would measure the field of view
 
 ```{python}
 #| label: fig-ch34-small-map
-#| fig-cap: "The same stretch from above, between 1.5 and 6 m over the path. Left the points of the twelve photographs, right those of the LiDAR. The crosses are the cameras."
-#| fig-alt: "Two plan views. On the right the LiDAR draws the walls as thin lines near the cameras and leaves gaps further away. On the left the photographs draw the far wall as one thick band that reaches further, and only a part of the near wall."
+#| fig-cap: "The same stretch from above, between 1.5 and 6 m over the path: the points of the twelve photographs and those of the LiDAR. The crosses are the cameras."
+#| fig-alt: "Two plan views. The LiDAR draws the walls as thin lines near the cameras and leaves gaps further away. The photographs draw the far wall as one thick band that reaches further, and only a part of the near wall."
 beside = np.linalg.norm(L[:, None, :2] - centres[group][None, :, :2], axis=2).min(1) < 3
 ground = np.percentile(L[beside][:, 2], 10)
 fig, ax = plt.subplots(1, 2, figsize=(9, 4), sharex=True, sharey=True)
@@ -299,15 +294,13 @@ ax[0].set_ylabel("y (m)")
 plt.show()
 ```
 
-A recognisable piece of the quad came out of twelve photographs, and it is not a good map. Three in ten of its points lie within 5 cm of the survey, against nine in ten for the LiDAR. The vote improved that only from 25 to 30 %. At a quarter of the resolution one pixel is 15 cm on a wall 10 m away, so 5 cm is a third of a pixel, and what the vote removes are gross mistakes and not this blur. The lab's full-size images bring the share within 5 cm to 57 %, with the same method.
+Three in ten of the image points lie within 5 cm of the survey, against nine in ten for the LiDAR. The vote improved the share only from 25 to 30 %. At a quarter of the resolution one pixel is 15 cm on a wall 10 m away, so 5 cm is a third of a pixel. The vote removes gross mistakes and not this blur. The lab, with full-size images, 192 planes, a tolerance of 1 % and a cloud thinned to 1 cm, reaches 57 %. The images cover the far wall further out than the sweeps do, and without gaps.
 
-The images also have something to offer. They cover the far wall further out than the sweeps do, and without gaps. And everything up to here was made with a camera and its poses.
-
-## Step 5. What wrong versions look like {#ch34-step-lidar}
+## Step 5. Deliberate mistakes {#ch34-step-lidar}
 
 []{#ch34-step-zncc} []{#ch34-predict}
 
-The program never fails. Whatever it is given, it returns the best of 128 depths for every pixel. So which numbers would have told us that something was wrong, and could they be had without a LiDAR?
+The program returns the best of 128 depths for every pixel, whatever it is given. We feed it wrong inputs and look for the numbers that reveal them, first without the LiDAR (filled and confirmed pixels) and then with it.
 
 ```{python}
 def flip_back(T):
@@ -356,17 +349,17 @@ report(
 report("camera axes not flipped", use=np.array([flip_back(T) for T in poses]))
 ```
 1. The axes of the file: $y$ up, looking along $-z$
-2. The LiDAR's points go through the correct pose in every row, or a wrong pose would hide itself
+2. The LiDAR's points go through the correct pose in every row, because a wrong pose would otherwise move them too
 
-The first two rows are the reason for this section. An eighth of a pixel, the mistake that this page once made, leaves no trace in any column. All images were shifted alike, so the shift is nearly a small common turn of all cameras, and the depths hardly notice. The dimmer the trace of a mistake, the longer it lives.
+An eighth of a pixel changes no column by more than a few tenths of a percent. All images were shifted alike, which is nearly a small common turn of all cameras.
 
-Two pixels leave a trace in the second column, long before anyone brings a LiDAR. The share of confirmed pixels falls by half, while the share of filled pixels hardly moves. For the two gross mistakes it falls to nothing, and yet half of the image is still "filled", with depths that look like depths. The number to watch is the agreement between images. It needs no reference, it reacts early, and it would have been useless to watch the score, which is the best of 128 and always finds something.
+With two pixels, the share of confirmed pixels falls by half, while the share of filled pixels hardly changes. For the two gross mistakes almost no pixel is confirmed, and yet half of the image is still filled. The share of confirmed pixels is the number to watch, and it needs no reference. The score itself is less useful, because the best of 128 is always fairly high.
 
-## Step 6. Your turn: another way to compare {#ch34-step-yours}
+## Step 6. Your turn: the absolute difference {#ch34-step-yours}
 
 `sweep` takes the comparison as an argument. Write the one that ZNCC was meant to replace, the mean absolute difference of the two windows, turned into a score that is 1 for equal windows and falls to 0 at a difference of 0.1. Run it on image 300. Then make every neighbour 20 % darker, as another exposure would, and run both again.
 
-Predict first: which of the four depth maps will be the worst, and will ZNCC notice the darkening at all?
+Predict first which of the four depth maps will be the worst, and whether ZNCC changes with the darker neighbours.
 
 ```python
 def difference_score(a, b, window=7):
@@ -374,7 +367,7 @@ def difference_score(a, b, window=7):
 ```
 
 ::: {.callout-note collapse="true"}
-## Solution and its output
+## Solution
 
 ```{python}
 from scipy.ndimage import uniform_filter
@@ -400,14 +393,14 @@ for light in (1.0, 0.8):
         )
 ```
 
-The absolute difference is the worst with darkened neighbours and already bad without them. Whether that is because neighbouring images differ in exposure from the start, or because the measure is weaker for other reasons, this test does not separate. ZNCC gives the same depths at both lights, digit for digit. That it is blind to a factor was its construction. What was not certain beforehand is how much it matters on this data, and it is the difference between 20 % and 53 % of gross errors.
+The absolute difference is worst with darkened neighbours and already bad without them, with 53 % of gross errors against 20 % for ZNCC. ZNCC gives the same values at both brightnesses, because it divides the factor out.
 
 :::
 
-## Run the lab {#ch34-step-run}
+## The whole walk {#ch34-step-run}
 
 ```bash
 python -W error -m labs.ch34.mvs runs/ch34/mvs --smoke      # GPU environment: 12 reference images
 python -W error -m labs.ch34.mvs runs/ch34/mvs              # all 1,007 images, fusion, scores
-python -W error -m labs.ch34.figures 300 docs/assets/ch34/sweep_300.png
+python -W error -m labs.ch34.figures 300 docs/assets/ch34/sweep_300
 ```

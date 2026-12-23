@@ -85,3 +85,12 @@ def test_numpy_p2l_matches_open3d():
         assert np.linalg.norm(D[:3, 3]) < 1e-3 and np.degrees(np.linalg.norm(Rotation.from_matrix(D[:3, :3]).as_rotvec())) < 0.01
     D = np.linalg.inv(To) @ T
     assert np.linalg.norm(D[:3, 3]) < 1e-4
+
+
+def test_exercise_takes_the_kabsch_of_section_27_1():
+    """The function a reader has after Section 27.1 returns one 4 x 4 matrix; one that turns the wrong way must not agree."""
+    from labs.ch27.exercise import hand_example
+    from recon3d.exercise import compare
+    from recon3d.register import kabsch
+    assert compare(hand_example(kabsch))
+    assert not compare(hand_example(lambda P, Q: np.linalg.inv(kabsch(P, Q))))

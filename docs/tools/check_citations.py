@@ -18,6 +18,8 @@ chapter = collections.defaultdict(lambda: (set(), set()))
 for p in pages:
     name = p.relative_to(DOCS); text = CODE.sub(lambda m: "\n" * m.group(0).count("\n"), p.read_text())
     keys = {k for k in KEY.findall(text) if not CROSS.match(k)}
+    if name.name == "references.qmd":                                         # it names its works in the page head
+        keys |= set(KEY.findall("".join(re.findall(r"(?m)^nocite: \|\n((?:  .*\n)+)", p.read_text()))))
     for k in sorted(keys):
         used[k] += 1
         if k not in bib: bad.append(f"C1 {name}: @{k} is not in references.bib")

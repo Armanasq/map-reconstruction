@@ -8,20 +8,18 @@ subtitle: "Chapter 18 · Truncated signed distance fusion"
 exec(open("../_setup.py").read())
 ```
 
-TSDF fusion [@curless1996volumetric] turns many noisy returns into one surface by averaging, in each voxel, the signed distance to the surface along every ray that passes near it. On this page you write the whole chain yourself: the updates one ray makes, the per-voxel mean, and the mesh extraction around the marching cubes [@lorensen1987marching] of scikit-image [@vanderwalt2014scikit]. Each function is first run on an input small enough to check by hand, then on a synthetic plane whose height is known, then on a patch of the real walk, where it is compared with the lab's version. Every output was printed by the cell above it on the course machine. How the same functions were turned into a program that fuses 202.7 million returns is the subject of [Building the fusion engine](01-building-the-engine.qmd); this page does not repeat it.
+TSDF fusion [@curless1996volumetric] turns many noisy returns into one surface by averaging, in each voxel, the signed distance to the surface along every ray that passes near it. You write the updates of one ray, the mean per voxel, and the mesh extraction around the marching cubes [@lorensen1987marching] of scikit-image [@vanderwalt2014scikit]. The functions run on an input small enough to check by hand, on a plane of known height, and on a 10 m square of the walk. [Building the fusion engine](01-building-the-engine.qmd) scales them up to 202.7 million returns.
 
 ```{mermaid}
 flowchart LR
-  R["return o → p"] --> S["segment from 15 cm before p<br/>to 15 cm beyond"]
-  S --> K["voxels it crosses<br/>(Chapter 17 traversal)"]
-  K --> D{"distance at the<br/>voxel centre c"}
-  D -- "proj" --> D1["|p − o| − (c − o)·u"]
-  D -- "euclid" --> D2["±|p − c|"]
-  D1 & D2 --> A["running mean<br/>per voxel"]
-  A --> M["marching cubes<br/>at d = 0"]
+  R["return o → p"] --> S["segment<br/>from 15 cm before p to 15 cm beyond it"]
+  S --> K["voxels it crosses<br/>found with the traversal of Chapter 17"]
+  K --> D["signed distance at each voxel centre c<br/>projective, or straight-line"]
+  D --> A["running mean<br/>one per voxel"]
+  A --> M["marching cubes<br/>surface at d = 0"]
 ```
 
-Start Python in the repository root, in the environment from [Setup](../setup/index.qmd), with these three lines. Every cell below assumes them.
+Run from the repository root, in the [course environment](../setup/index.qmd):
 
 ```python
 import numpy as np
@@ -31,36 +29,35 @@ from pathlib import Path
 
 ## Step 1. One ray, by hand and in code {#ch18-step-ray}
 
-A sensor at $\mathbf o = (0.01, 0.02, 1.0)$ looks straight down and gets a return at $\mathbf p = (0.01, 0.02, 0.0)$. With 5 cm voxels and a 15 cm truncation, the segment from $z = 0.15$ to $z = -0.15$ crosses the voxels with $k_z = 2, 1, 0, -1, -2, -3$, whose centres sit at $z = 0.125, 0.075, 0.025, -0.025, -0.075, -0.125$. The projective distance along the ray is the centre's height above $p$: $0.125, 0.075, \dots, -0.125$. Since the voxel centres here lie on the ray's line in $z$ but are offset in $x$ and $y$ by $(0.015, 0.005)$, the Euclidean distance is slightly larger in magnitude: $\sqrt{0.125^2 + 0.015^2 + 0.005^2} = 0.1260$ for the top voxel.
+A sensor at $\mathbf o = (0.01, 0.02, 1.0)$ looks straight down and gets a return at $\mathbf p = (0.01, 0.02, 0.0)$. With 5 cm voxels and a 15 cm truncation, the segment from $z = 0.15$ to $z = -0.15$ crosses the voxels with $k_z = 2, 1, 0, -1, -2, -3$, whose centres sit at $z = 0.125, 0.075, 0.025, -0.025, -0.075, -0.125$. The projective distance along the ray is the centre's height above $p$: $0.125, 0.075, \dots, -0.125$. The voxel centres are not on the ray. They lie beside it by $0.015$ in $x$ and $0.005$ in $y$, so the straight-line distance, `euclid` in the code, is slightly larger in magnitude: $\sqrt{0.125^2 + 0.015^2 + 0.005^2} = 0.1260$ for the top voxel.
 
-Now write the updates of any number of rays. The contract: `o` and `p` are $(n, 3)$ arrays in metres, sensor positions and end points; the output is one row per update, the voxel's integer key $(k_x, k_y, k_z)$, its signed distance $d$ in metres, and the index of the ray that made it. Each return defines a segment from $\mathbf a = \mathbf p - 0.15\,\mathbf u$ to $\mathbf b = \mathbf p + 0.15\,\mathbf u$, with $\mathbf u$ the unit ray direction. The voxels it touches are those the ray walk you wrote in [Chapter 17](../17-occupancy-and-free-space/00-hands-on.qmd#ch17-step-rays) crosses from $\mathbf a$ towards $\mathbf b$, plus the voxel holding $\mathbf b$. The vectorised form of that walk, `ray_keys`, is the one you checked there against your own loop on 2,000 real rays, so it is used here as plumbing. For a voxel with centre $\mathbf c = (\mathbf k + \tfrac12)\,v$ the two rules (Section [18.2](18-02-projective-and-non-projective-distance-along-a-r.qmd)) give
+The function takes $(n, 3)$ arrays `o` and `p` in metres, the sensor positions and end points. It returns one row per update with the voxel's integer key $(k_x, k_y, k_z)$, its signed distance $d$ in metres, and the index of the ray that made it. Each return defines a segment from $\mathbf a = \mathbf p - 0.15\,\mathbf u$ to $\mathbf b = \mathbf p + 0.15\,\mathbf u$, with $\mathbf u$ the unit ray direction. The voxels it touches are those the ray walk you wrote in [Chapter 17](../17-occupancy-and-free-space/00-hands-on.qmd#ch17-step-rays) crosses from $\mathbf a$ towards $\mathbf b$, plus the voxel holding $\mathbf b$. The code uses its vectorised form `ray_keys`, checked there against the loop on 2,000 real rays, and `pack` from [Section 15.3](../15-accumulating-a-point-cloud-map/15-03-voxels-and-outliers.qmd), which puts the three indices of a voxel into one integer. For a voxel with centre $\mathbf c = (\mathbf k + \tfrac12)\,v$ the two rules ([Section 18.2](18-02-projective-and-non-projective-distance-along-a-r.qmd)) give
 
-$$d_\text{proj} = \lVert \mathbf p - \mathbf o\rVert - (\mathbf c - \mathbf o)\cdot\mathbf u, \qquad d_\text{euclid} = \pm\lVert \mathbf p - \mathbf c\rVert,$$
+$$\begin{aligned} d_\text{proj} &= \lVert \mathbf p - \mathbf o\rVert - (\mathbf c - \mathbf o)\cdot\mathbf u, \\ d_\text{euclid} &= \pm\lVert \mathbf p - \mathbf c\rVert, \end{aligned}$$
 
-the sign of the second positive when $\mathbf c$ lies in front of $\mathbf p$. Updates with $d \le -0.15$ are dropped and $d$ is capped at $+0.15$ (Section [18.3](18-03-truncation-and-weighting.qmd)). In the code `rho` is $\lVert \mathbf p - \mathbf o\rVert$, `u` is $\mathbf u$, `c` is $\mathbf c$ and `r` maps each update back to its ray, so `o[r]` is the $\mathbf o$ of that update.
+the sign of the second positive when $\mathbf c$ lies in front of $\mathbf p$. Updates with $d \le -0.15$ are dropped and $d$ is capped at $+0.15$ ([Section 18.3](18-03-truncation-and-weighting.qmd)). In the code `rho` is $\lVert \mathbf p - \mathbf o\rVert$, `u` is $\mathbf u$, `c` is $\mathbf c$ and `r` maps each update back to its ray, so `o[r]` is the $\mathbf o$ of that update.
 
 ```{python}
-# Chapter 17's ray walk, vectorised over rays
-from labs.ch17.carve import ray_keys
+# recon3d/tsdf.py
+import numpy as np
+from recon3d.voxels import pack, unpack, ray_keys
 
-VOX, TRUNC = 0.05, 0.15
-
-def tsdf_updates(o, p, kind):
+def updates(o, p, size=0.05, trunc=0.15, kind="proj"):
     rho = np.linalg.norm(p - o, axis=1)
     u = (p - o) / rho[:, None]
-    a, b = p - TRUNC * u, p + TRUNC * u
-    k, r = ray_keys(a, b, VOX)  # <1>
-    k = np.r_[k, np.floor(b / VOX).astype(np.int64)]
+    a, b = p - trunc * u, p + trunc * u
+    k, r = ray_keys(a, b, size)  # <1>
+    k = np.r_[k, np.floor(b / size).astype(np.int64)]
     r = np.r_[r, np.arange(len(p))]  # <2>
-    c = (k + 0.5) * VOX
+    c = (k + 0.5) * size
     if kind == "proj":
         d = rho[r] - np.einsum("ij,ij->i", c - o[r], u[r])  # <3>
     else:
         d = np.linalg.norm(p[r] - c, axis=1) * np.sign(
             np.einsum("ij,ij->i", c - o[r], p[r] - c)
         )  # <4>
-    keep = d > -TRUNC
-    return k[keep], np.minimum(d[keep], TRUNC), r[keep]
+    keep = d > -trunc
+    return k[keep], np.minimum(d[keep], trunc), r[keep]
 ```
 1. Chapter 17's walk, from $\mathbf a$ to $\mathbf b$: every voxel entered before $\mathbf b$'s, $\mathbf a$'s included. `r` says which ray each voxel belongs to
 2. The walk leaves out the end voxel (it was the hit in Chapter 17); here it gets an update like the others
@@ -73,72 +70,61 @@ The ray of the hand example, through your function:
 o = np.array([[0.01, 0.02, 1.0]])
 p = np.array([[0.01, 0.02, 0.0]])
 for kind in ("proj", "euclid"):
-    k, d, r = tsdf_updates(o, p, kind)
+    k, d, r = updates(o, p, kind=kind)
     o_ = np.argsort(-k[:, 2])
     print(kind, "voxels z:", k[o_, 2].tolist(), " d:", np.round(d[o_], 4).tolist())
 ```
 
-The output is the hand calculation. The voxel at $d = -0.125$ is kept (only $d \le -0.15$ is dropped), and distances above $+0.15$ would be clipped.
+This agrees with the calculation by hand. The voxel at $d = -0.125$ is kept, since only $d \le -0.15$ is dropped.
 
 ## Step 2. One number per voxel {#ch18-step-fuse}
 
-Fusion is the mean of all updates a voxel receives: with $W$ updates $d_1, \dots, d_W$, the voxel stores $D = \frac1W \sum_i d_i$ and $W$ (the running average of Section [18.4](18-04-the-weighted-running-average-as-a-least-squares.qmd) with unit weights). The surface is where $D$ crosses zero.
+Fusion is the mean of all updates a voxel receives: with $W$ updates $d_1, \dots, d_W$, the voxel stores $D = \frac1W \sum_i d_i$ and $W$ (the running average of [Section 18.4](18-04-the-weighted-running-average-as-a-least-squares.qmd) with unit weights). The surface is where $D$ crosses zero.
 
-To average per voxel, the three integers of a key have to become something `np.unique` can group. Chapter 17's hands-on page wrote `pack` for that; here it is again, because the fusion depends on its order. Each coordinate gets 21 bits after an offset of $2^{20}$, so keys from $-2^{20}$ to $2^{20}-1$ voxels (about ±52 km at 5 cm) fit in one 64-bit integer, and the order of the packed keys is the order of $(k_x, k_y, k_z)$ sorted lexicographically:
-
-```{python}
-def pack(k):
-    k = k + (1 << 20)  # <1>
-    return (k[:, 0] << 42) | (k[:, 1] << 21) | k[:, 2]
-
-def unpack(key):
-    return np.stack(
-        [(key >> 42) & 0x1FFFFF, (key >> 21) & 0x1FFFFF, key & 0x1FFFFF], 1
-    ) - (
-        1 << 20
-    )  # <2>
-
-import labs.ch15.accumulate as A
-
-kt = np.array([[0, 0, 0], [-1, 2, -3], [5000, -7000, 120]])
-print("packed:", pack(kt).tolist())
-print(
-    "unpacked again:",
-    unpack(pack(kt)).tolist(),
-    "| same as the lab's pack:",
-    np.array_equal(pack(kt), A.pack(kt)),
-)
-```
-1. The offset makes every coordinate non-negative, so the shifted fields do not overlap and the sign bit stays zero
-2. `0x1FFFFF` is 21 ones: it cuts one coordinate out of the key before the offset is removed
-
-Then the mean. The simplest correct version is a dictionary, one entry per voxel:
+The simplest version of the mean is a dictionary with one entry per voxel. `fuse` does the same with arrays and has the two options of the sections before: a weight for every ray ([Section 18.4](18-04-the-weighted-running-average-as-a-least-squares.qmd#what-a-return-should-count)) and a shelf behind the surface ([Section 18.3](18-03-truncation-and-weighting.qmd#fading)). Without them every update counts 1:
 
 ```{python}
-def tsdf_fuse_loop(o, p, kind):
-    k, d, _ = tsdf_updates(o, p, kind)
+def fuse_loop(o, p):
+    k, d, _ = updates(o, p)
     acc = {}
     for kk, dd in zip(map(tuple, k), d):
         s, n = acc.get(kk, (0.0, 0))
         acc[kk] = (s + dd, n + 1)
     return {kk: (s / n, n) for kk, (s, n) in acc.items()}
-
-def tsdf_fuse(o, p, kind):
-    k, d, _ = tsdf_updates(o, p, kind)
-    u, inv = np.unique(pack(k), return_inverse=True)  # <1>
-    W = np.bincount(inv, minlength=len(u))
-    return u, np.bincount(inv, d, len(u)) / W, W  # <2>
 ```
-1. One 64-bit key per voxel, so the voxels come out sorted, as the lab's block meshing expects. `inv[i]` is the position of update `i`'s voxel in `u`
+
+```{python}
+# recon3d/tsdf.py
+from recon3d.tsdf import fade  # from Section 18.3, in this same file
+
+def fuse(o, p, size=0.05, trunc=0.15, kind="proj", weight=None, shelf=None):
+    """Sorted voxel keys, their mean distance D and their total weight W."""
+    k, d, r = updates(o, p, size, trunc, kind)
+    if weight is None and shelf is None:
+        u, inv = np.unique(pack(k), return_inverse=True)  # <1>
+        W = np.bincount(inv, minlength=len(u))
+        return u, np.bincount(inv, d, len(u)) / W, W  # <2>
+    w = np.ones(len(d)) if weight is None else np.asarray(weight, float)[r]
+    if not np.isfinite(w).all() or (w < 0).any():
+        raise ValueError("weights must be finite and not negative")
+    if shelf is not None:
+        w = w * fade(d, trunc, shelf)
+    k, d, w = k[w > 0], d[w > 0], w[w > 0]  # <3>
+    u, inv = np.unique(pack(k), return_inverse=True)
+    W = np.bincount(inv, w, len(u))
+    return u, np.bincount(inv, w * d, len(u)) / W, W
+```
+1. One 64-bit key per voxel, so the voxels come out sorted, as the meshing in Step 3 expects. `inv[i]` is the position of update `i`'s voxel in `u`
 2. Sum of the updates per voxel divided by their count. `bincount` with weights adds all updates of a voxel in one pass over the array, where the dictionary needs a Python step per update
+3. A voxel whose updates all have weight 0 stays unseen. Keeping it would divide 0 by 0
 
 Two crossing rays, one vertical and one at 45°, share some voxels, so the means differ from single updates. Both versions must give the same voxels, counts and means:
 
 ```{python}
 o2 = np.array([[0.01, 0.02, 1.0], [-0.99, 0.02, 1.0]])
 p2 = np.array([[0.01, 0.02, 0.0], [0.01, 0.02, 0.0]])
-loop = tsdf_fuse_loop(o2, p2, "proj")
-key2, D2, W2 = tsdf_fuse(o2, p2, "proj")
+loop = fuse_loop(o2, p2)
+key2, D2, W2 = fuse(o2, p2)
 same = all(
     np.isclose(loop[tuple(kk)][0], dd, atol=1e-15) and loop[tuple(kk)][1] == ww
     for kk, dd, ww in zip(unpack(key2).tolist(), D2, W2)
@@ -152,11 +138,11 @@ print(f"voxels seen by both rays: {(W2 == 2).sum()}")
 
 ## Step 3. Write the mesh extraction {#ch18-step-mesh}
 
-The fused field is a set of voxels with a mean $D$ and a count $W$. The surface is its zero level set. Marching cubes (Section [18.6](18-06-extracting-a-mesh-marching-cubes-its-ambiguities.qmd)) finds it cube by cube: each cube of eight neighbouring voxel centres whose corners change sign gets triangles, and each triangle vertex sits on a cube edge, where linear interpolation between the two corner values is zero. Between centres $z_0$ and $z_1 = z_0 + v$ with values $D_0 < 0 < D_1$:
+The fused field is a set of voxels with a mean $D$ and a count $W$. The surface is its zero level set. Marching cubes ([Section 18.6](18-06-extracting-a-mesh-marching-cubes-its-ambiguities.qmd)) finds it cube by cube: each cube of eight neighbouring voxel centres whose corners change sign gets triangles, and each triangle vertex sits on a cube edge, where linear interpolation between the two corner values is zero. Between centres $z_0$ and $z_1 = z_0 + v$ with values $D_0 < 0 < D_1$:
 
 $$z^* = z_0 + v\,\frac{-D_0}{D_1 - D_0}.$$
 
-The course does not reimplement marching cubes' case table; it calls scikit-image's, which follows @lewiner2003efficient. What you write is the wrapper around it, and the wrapper is where the mistakes are. Start with one column known by hand: centres at $z = -0.025$ and $z = +0.025$ with $D_0 = -0.013$, $D_1 = 0.012$ give $z^* = -0.025 + 0.05 \times 0.013 / 0.025 = 0.001$ m.
+The case table is scikit-image's, which follows @lewiner2003efficient. You write the wrapper around it. For one column known by hand, centres at $z = -0.025$ and $z = +0.025$ with $D_0 = -0.013$, $D_1 = 0.012$ give $z^* = -0.025 + 0.05 \times 0.013 / 0.025 = 0.001$ m.
 
 ```{python}
 from skimage.measure import marching_cubes
@@ -164,6 +150,7 @@ from skimage.measure import marching_cubes
 Dt = np.empty((2, 2, 2))
 Dt[:, :, 0] = -0.013
 Dt[:, :, 1] = 0.012  # <1>
+VOX = 0.05
 vt, ft, _, _ = marching_cubes(Dt, level=0.0, spacing=(VOX, VOX, VOX))  # <2>
 print(
     f"{len(ft)} triangles, vertex heights {np.round(vt[:, 2] - VOX / 2, 4).tolist()} m"
@@ -172,10 +159,16 @@ print(
 1. A dense array indexed `[x, y, z]`: index 0 in $z$ is the centre at $-0.025$, index 1 the centre at $+0.025$
 2. `level=0.0` asks for the zero crossing; `spacing` turns array indices into metres. The vertices come out relative to the centre of element `[0, 0, 0]`, so the voxel at index 0 has its centre at 0 and the height above is shifted by half a voxel to compare with the hand value
 
-One cube, two triangles, every vertex at 0.001 m. Now the real wrapper. Its contract: sorted packed keys with their $D$ and $W$ from `tsdf_fuse`, and a square $[k_\text{lo}, k_\text{hi}]$ in $x, y$ voxel keys; it returns vertices $(m, 3)$ in metres and triangles $(f, 3)$ as vertex indices. Three decisions sit inside it.
+The wrapper takes sorted packed keys with their $D$ and $W$ from `fuse` and a square $[k_\text{lo}, k_\text{hi}]$ in $x, y$ voxel keys. It returns vertices $(m, 3)$ in metres and triangles $(f, 3)$ as vertex indices.
 
 ```{python}
-def mesh_field(key, D, W, lo_k, hi_k, v=VOX, trunc=TRUNC):
+# recon3d/tsdf.py
+from skimage.measure import marching_cubes
+
+def mesh(
+    key, D, W, lo_k, hi_k, size=0.05, trunc=0.15, allow_degenerate=True, least=0
+):
+    """Vertices (m, 3) in metres and triangles (f, 3) of the surface D = 0."""
     k = unpack(key)
     sel = np.all((k[:, :2] >= lo_k) & (k[:, :2] <= hi_k), 1)  # <1>
     k, D, W = k[sel], D[sel], W[sel]
@@ -186,9 +179,10 @@ def mesh_field(key, D, W, lo_k, hi_k, v=VOX, trunc=TRUNC):
     ix = tuple((k - lo).T)
     Dd[ix] = D
     Wd[ix] = W
-    vs, fs, _, _ = marching_cubes(Dd, level=0.0, spacing=(v, v, v))
-    seen = Wd > 0
-    g = vs / v
+    vs, fs, _, _ = marching_cubes(Dd, level=0.0, allow_degenerate=allow_degenerate)
+    vs = vs.astype(np.float64) * size
+    seen = (Wd > 0) & (Wd >= least)
+    g = vs / size
     top = shape - 1
     a = np.clip(np.floor(g + 1e-6).astype(int), 0, top)  # <3>
     b = np.clip(np.ceil(g - 1e-6).astype(int), 0, top)
@@ -197,37 +191,31 @@ def mesh_field(key, D, W, lo_k, hi_k, v=VOX, trunc=TRUNC):
     used = np.unique(fs)
     remap = np.full(len(vs), -1)
     remap[used] = np.arange(len(used))
-    return vs[used] + lo * v + v / 2, remap[fs]  # <5>
+    return vs[used] + lo * size + size / 2, remap[fs]  # <5>
 ```
-1. The square includes its upper edge $k_\text{hi}$, so the cubes whose lowest corner lies in $[k_\text{lo}, k_\text{hi})$ all have their eight corners. Neighbouring squares meshed this way share no cube, which is how the lab's 25 m tiles fit together
+1. The square includes its upper edge $k_\text{hi}$, so the cubes whose lowest corner lies in $[k_\text{lo}, k_\text{hi})$ all have their eight corners. Neighbouring squares meshed this way share no cube, so a large map can be meshed in tiles
 2. A voxel no ray reached gets $+$`trunc`, "far in front of any surface", and weight 0. The array is dense only over this square, a few hundred voxels high: the whole walk would not fit (the engineering page counts that)
 3. A vertex lies on an edge between two voxel centres, at fractional index `g`. Its floor and ceiling are those two centres. The `1e-6` keeps a vertex that sits exactly on a centre from naming a neighbour that is not on its edge
 4. A triangle stays only if every vertex lies on an edge between two voxels that were updated. Step 4 shows what this removes
-5. Back from array indices to metres: the array's element `[0, 0, 0]` is voxel `lo`, whose centre is `lo * v + v / 2`
+5. Back from array indices to metres: the array's element `[0, 0, 0]` is voxel `lo`, whose centre is `lo * size + size / 2`
 
-Check it on the hand-built column, written as eight voxels with keys, and against the lab's `F.mesh`, which does the same in blocks of 20 voxels to bound its memory:
+Two options are for later use. `least` keeps only triangles between voxels with at least that much weight. A voxel with $D$ exactly 0 gives triangles without area, which do no harm to the surface but break code that divides by an area, and `allow_degenerate=False` leaves them out.
+
+The same column, written as eight voxels with keys, has to give the same height:
 
 ```{python}
-from labs.ch18 import fusion as F
-
 kc = np.array([[x, y, z] for x in (0, 1) for y in (0, 1) for z in (-1, 0)])
 Dc = np.where(kc[:, 2] == -1, -0.013, 0.012)
 order = np.argsort(pack(kc))
-Vc, Fc = mesh_field(
+Vc, Fc = mesh(
     pack(kc)[order], Dc[order], np.ones(8)[order], np.array([0, 0]), np.array([1, 1])
 )
-Vl, Fl = F.mesh(
-    pack(kc)[order], Dc[order], np.ones(8)[order], np.array([0, 0]), np.array([1, 1])
-)
-print(
-    f"yours: {len(Fc)} triangles, heights {np.round(Vc[:, 2], 4).tolist()}; the lab's:"
-    f" {len(Fl)} triangles, heights {np.round(Vl[:, 2], 4).tolist()}"
-)
+print(f"{len(Fc)} triangles, vertex heights {np.round(Vc[:, 2], 4).tolist()} m")
 ```
 
 ## Step 4. A plane at a known height {#ch18-step-plane}
 
-Put a plane at $z_0 = 0.013$ m, between voxel centres on purpose, and view it from 3 m above with Gaussian range noise of $\sigma = 1$ cm. Sensor positions are spread over the plane's 4 × 4 m so that rays arrive at many angles, as they do on the walk. 640,000 returns over 4 m × 4 m are about 100 per 5 cm column; the mean of 100 samples has a standard error of $\sigma/\sqrt{100} = 1$ mm, so each rule should recover the height to about that:
+Put a plane at $z_0 = 0.013$ m, between voxel centres, and view it from 3 m above with Gaussian range noise of $\sigma = 1$ cm. Sensor positions are spread over the plane's 4 × 4 m so that rays arrive at many angles, as they do on the walk. 640,000 returns over 4 m × 4 m are about 100 per 5 cm column. The mean of 100 samples has a standard error of $\sigma/\sqrt{100} = 1$ mm, so each rule should recover the height to about that:
 
 ```{python}
 def plane_rays(rng, n=640_000, z0=0.013, sigma=0.01, side=4.0):
@@ -238,76 +226,43 @@ def plane_rays(rng, n=640_000, z0=0.013, sigma=0.01, side=4.0):
     return o, p + u * rng.normal(0, sigma, (n, 1))  # <1>
 
 o, p = plane_rays(np.random.default_rng(1))
-o_l, p_l = F.plane(np.random.default_rng(1))
-print(
-    f"{len(p):,} returns; identical to the lab's plane with the same seed:"
-    f" {np.array_equal(o, o_l) and np.array_equal(p, p_l)}"
-)
+print(f"{len(p):,} returns, {len(p) / 80**2:.0f} per 5 cm column")
 ```
 1. Range noise moves each end point along its own ray, which is what a lidar's range error does, not vertically
 
-Fuse with each rule, mesh with your wrapper, and check the mesh against the lab's on the same voxels. The meshes are compared by triangle centroids: both list the same triangles, but in a different order and with vertices shared differently at the lab's block edges.
+Fuse the returns with each rule and mesh the result with your wrapper:
 
 ```{python}
 #| label: fig-ch18-hands-plane
-#| fig-cap: "Height of the mesh vertices of the fused plane (true height 13 mm, dashed), for the two distance rules. The projective rule centres on the true height; the Euclidean rule sits below it."
-from scipy.spatial import cKDTree
-
-def same_mesh(V1, F1, V2, F2):
-    c1, c2 = V1[F1].mean(1), V2[F2].astype(np.float64).mean(1)
-    return len(F1) == len(F2), cKDTree(c2).query(c1)[0].max()  # <1>
-
+#| fig-cap: "Height of the mesh vertices of the fused plane (true height 13 mm, dashed), for the two distance rules. The median lies 0.4 mm too low with the projective rule and 2.1 mm too low with the straight-line rule."
+#| fig-alt: "Two overlapping histograms of vertex height. The one of the projective rule peaks just below the dashed line at 13 mm, the one of the straight-line rule about 2 mm below the line."
 lo, hi = np.array([-40, -40]), np.array([40, 40])
-for kind in ("proj", "euclid"):
-    key, D, W = tsdf_fuse(o, p, kind)
-    Vt, Ft = mesh_field(key, D, W, lo, hi)
-    n_ok, gap = same_mesh(Vt, Ft, *F.mesh(key, D, W, lo, hi))
+for kind, name in (("proj", "projective"), ("euclid", "straight-line")):
+    key, D, W = fuse(o, p, kind=kind)
+    Vt, Ft = mesh(key, D, W, lo, hi)
     v = Vt[np.unique(Ft)]
-    z = v[np.all(np.abs(v[:, :2]) < 1.5, 1), 2]  # <2>
+    z = v[np.all(np.abs(v[:, :2]) < 1.5, 1), 2]  # <1>
     print(
-        f"{kind:6s} {len(Ft):6,} triangles (same count as the lab's: {n_ok}, farthest"
-        f" centroid apart {gap:.1e} m), median |z - 13 mm| ="
+        f"{kind:6s} {len(Ft):6,} triangles, median |z - 13 mm| ="
         f" {np.median(np.abs(z - 0.013)) * 1000:.2f} mm, median z ="
         f" {np.median(z) * 1000:.2f} mm"
     )
-    plt.hist(z * 1000, bins=80, range=(0, 26), alpha=0.6, label=kind)
+    plt.hist(z * 1000, bins=80, range=(0, 26), alpha=0.6, ec="none", label=name)
 plt.axvline(13, ls="--", c="k")
 plt.xlabel("vertex height (mm)")
 plt.ylabel("vertices")
 plt.legend()
 plt.show()
 ```
-1. For each of your triangles, the distance to the nearest of the lab's centroids. The lab stores vertices in 32-bit floats, so agreement is to about a micrometre, not to the last bit
-2. Only vertices more than 0.5 m from the plane's edge, where fewer rays arrive from outside
+1. Only vertices more than 0.5 m from the plane's edge are used, because the voxels at the edge get fewer rays
 
-The projective rule recovers the height to 0.68 mm, inside the 1 mm the noise allows. The Euclidean rule misses by 2.10 mm and its median vertex sits at 10.90 mm, below the plane. The lab's check T2 asked for 2 mm on the same plane:
+The projective rule is inside the 1 mm that the noise allows, although its median is 0.4 mm too low, and that part stays when the noise is switched off ([the lab](the-lab.qmd#known-surfaces)). The mesh of the straight-line rule lies 2 mm too low, and 2.7 mm if the noise is switched off. The error comes from the distance itself, which draws the zero towards the middle between two voxel centres ([Section 18.2](18-02-projective-and-non-projective-distance-along-a-r.qmd#what-each-gets-wrong)). Here that middle is at $z = 0$, below the plane. VDBFusion uses the straight-line rule [@vdbfusion-code].
 
-```{python}
-import json
-
-lab_rec = json.loads(Path("results/ch18/fusion/full/fusion.json").read_text())
-print(
-    "lab T2 pass:",
-    lab_rec["T2"]["PASS"],
-    "| median |z - 13 mm|:",
-    {k: round(v["median_abs_mm"], 2) for k, v in lab_rec["plane"].items()},
-    "mm",
-)
-```
-
-It failed for the Euclidean rule at 2.11 mm (this page's 2.10 mm differs because the lab's block mesh repeats each vertex that lies on a block face, which weights the median slightly differently; de-duplicating the lab's vertices gives this page's value, a test run outside this page). The lab's cause test removed the noise and the offset stayed, 2.7 mm, so it does not come from the noise. It is the pull that [Section 18.2](18-02-projective-and-non-projective-distance-along-a-r.qmd#what-each-gets-wrong) finds in the distance itself: beside the ray, the straight line to the end point is never shorter than the way across, and the zero is drawn towards the middle between two voxel centres. Here that middle is at $z = 0$, below the plane. A plane at $z = -13$ mm, fused by the same code without noise, comes out 2.1 mm too high instead (a test run outside this page). VDBFusion uses the Euclidean rule [@vdbfusion-code].
-
-::: {.callout-tip appearance="simple"}
-## Predict before you change it
-
-Set `sigma=0.0` in `plane_rays` and run the two cells again. Which rule's error changes, and which stays?
-:::
-
-Now the third decision of the wrapper, the filter of note 4. Drop it and mesh the projective plane again:
+Without the filter of note 4 in the wrapper, the projective plane looks like this:
 
 ```{python}
-# mesh_field without the filter
-def mesh_unfiltered(key, D, W, lo_k, hi_k, v=VOX, trunc=TRUNC):
+# mesh without the filter
+def mesh_unfiltered(key, D, W, lo_k, hi_k, v=0.05, trunc=0.15):
     k = unpack(key)
     sel = np.all((k[:, :2] >= lo_k) & (k[:, :2] <= hi_k), 1)
     k, D = k[sel], D[sel]
@@ -318,21 +273,21 @@ def mesh_unfiltered(key, D, W, lo_k, hi_k, v=VOX, trunc=TRUNC):
     vs, fs, _, _ = marching_cubes(Dd, level=0.0, spacing=(v, v, v))
     return vs + lo * v + v / 2, fs
 
-key, D, W = tsdf_fuse(o, p, "proj")
+key, D, W = fuse(o, p)
 Vn, Fn = mesh_unfiltered(key, D, W, lo, hi)
 zn = Vn[np.unique(Fn), 2]
 print(
     f"without the filter: {len(Fn):,} triangles against"
-    f" {len(mesh_field(key, D, W, lo, hi)[1]):,}; {(zn < -0.1).sum():,} vertices below"
+    f" {len(mesh(key, D, W, lo, hi)[1]):,}; {(zn < -0.1).sum():,} vertices below"
     f" -0.1 m, median height of those {np.median(zn[zn < -0.1]):.3f} m"
 )
 ```
 
-Without it the mesh has twice the triangles: a second plane 15 cm below the real one. Behind the surface the band of updates ends at $d > -0.15$; the next voxel down was never reached, holds the fill value $+0.15$, and the sign change between the two is a zero crossing marching cubes cannot tell from a real one. The weight is what tells them apart.
+There is a second plane 16 cm below the real one. The band of updates ends there, and the next voxel down still holds the fill value $+0.15$, so marching cubes finds a change of sign. Only the weight of 0 shows that this voxel was never updated.
 
 ## Step 5. Fuse a patch of the walk {#ch18-step-real}
 
-Fuse 100 sweeps in a 10 m square around the middle of their path, with the projective rule, and mesh it. Placing the returns is plumbing you wrote in [Chapter 14](../14-motion-distortion-and-de-skewing/00-hands-on.qmd#ch14-step-interp) (each return with the pose at its own time) and used again in Chapter 17; the lab's `returns` and `world` are those functions. The returns that end within 0.4 m of the square are kept, so that voxels at its edge receive every update they would in a larger run. Your updates, fusion and mesh are then checked against the lab's on the same returns:
+The next cell fuses 100 sweeps in a 10 m square around the middle of their path, with the projective rule. Each return is placed with the pose at its own time, as in [Chapter 14](../14-motion-distortion-and-de-skewing/00-hands-on.qmd#ch14-step-interp). Returns that end within 0.4 m of the square are kept, so that voxels at its edge receive every update they would in a larger run.
 
 ```{python}
 from recon3d import spires as SP
@@ -356,73 +311,33 @@ lo_k = np.floor((c[:2] - 5) / VOX).astype(np.int64)
 hi_k = lo_k + 200
 m = np.all((Pw[:, :2] >= lo_k * VOX - 0.4) & (Pw[:, :2] < hi_k * VOX + 0.4), 1)
 
-k_me, d_me, r_me = tsdf_updates(Ow[m], Pw[m], "proj")
-k_lab, d_lab, r_lab = F.updates(Ow[m], Pw[m], "proj")
-print(
-    f"updates: yours {len(d_me):,}, the lab's {len(d_lab):,}; same voxels and rays"
-    f" {np.array_equal(k_me, k_lab) and np.array_equal(r_me, r_lab)}, largest"
-    f" difference in d {np.abs(d_me - d_lab).max():.1e} m"
-)
-
-key, D, W = tsdf_fuse(Ow[m], Pw[m], "proj")
+key, D, W = fuse(Ow[m], Pw[m])
 kk = unpack(key)
 inside = np.all((kk[:, :2] >= lo_k - 1) & (kk[:, :2] < hi_k + 1), 1)  # <1>
 key, D, W = key[inside], D[inside], W[inside]
-key_l, D_l, W_l, _ = F.fuse(Ow[m], Pw[m], "proj", lo_k - 1, hi_k + 1)
-print(
-    f"fusion: same voxels {np.array_equal(key, key_l)}, counts equal on"
-    f" {(W == W_l).sum():,} of {len(W):,}, largest difference in D"
-    f" {np.abs(D - D_l).max():.1e} m"
-)
-Vt, Ft = mesh_field(key, D, W, lo_k, hi_k)
-V_lab, F_lab = F.mesh(key, D, W, lo_k, hi_k)
-print(f"mesh of the square: yours {len(Ft):,} triangles, the lab's {len(F_lab):,}")
+Vt, Ft = mesh(key, D, W, lo_k, hi_k)
 print(
     f"{m.sum():,} returns near the square, {len(key):,} voxels updated (median"
-    f" {np.median(W):.0f} updates each)"
+    f" {np.median(W):.0f} updates each), {len(Ft):,} triangles"
 )
 ```
-1. The square plus a one-voxel margin, as the lab keeps it: the margin's voxels are corners of the square's edge cubes
-
-The updates agree exactly and the fused means to the last bits (the lab sums in chunks of 500,000 returns, a different order of additions; the engineering page measures that drift). The meshes do not agree, and the plane gave no warning. The difference is in which cubes each function meshes. `F.mesh` works in blocks of 20 voxels aligned to multiples of 20 in the global key, and meshes the blocks whose lowest corner lies in $[k_\text{lo}, k_\text{hi})$. The plane's square started at $-40$, a multiple of 20, so the two agreed there. This square does not:
-
-```{python}
-print(
-    "lowest key of the square:",
-    lo_k.tolist(),
-    "| remainder after dividing by 20:",
-    (lo_k % 20).tolist(),
-)
-lo_b, hi_b = -(-lo_k // 20) * 20, -(-hi_k // 20) * 20  # <1>
-c_lab = V_lab[F_lab].astype(np.float64).mean(1) / VOX
-print(
-    f"the lab's triangles span keys x {c_lab[:, 0].min():.0f}..{c_lab[:, 0].max():.0f},"
-    f" y {c_lab[:, 1].min():.0f}..{c_lab[:, 1].max():.0f}; the square is x"
-    f" {lo_k[0]}..{hi_k[0]}, y {lo_k[1]}..{hi_k[1]}"
-)
-n_ok, gap = same_mesh(*mesh_field(key, D, W, lo_b, hi_b), V_lab, F_lab)
-print(
-    f"your wrapper over the lab's block-aligned square: same triangle count {n_ok},"
-    f" farthest centroid apart {gap:.1e} m"
-)
-```
-1. The first multiple of 20 at or above each bound: the blocks the lab owns start there
-
-The test supports the explanation: over the block-aligned square your wrapper and `F.mesh` give the same triangles. Its blocks start 11 voxels after your square's edge in $x$ and 2 in $y$, and it ends where yours does, at $k_\text{hi}$, because no voxel beyond was fused. So the lab's mesh of this 10 m square leaves strips 0.55 m and 0.10 m wide along two edges unmeshed. The full lab is not affected: its 25 m tiles are 500 voxels wide and start at multiples of 500, which are multiples of 20. The rest of this page uses your mesh of the exact square.
+1. The square plus a margin of one voxel, whose voxels are corners of the cubes at the square's edge
 
 ```{python}
 #| label: fig-ch18-hands-mesh
-#| fig-cap: "The fused mesh of the 10 m square, coloured by height. This square is mostly the path and the lawn; towards one edge the surface breaks into patches with gaps between them."
+#| fig-cap: "The fused mesh of the 10 m square, coloured by height. Coordinates are measured from the platform in the middle of the 100 sweeps. Most of the square is nearly level ground. Towards x = 5 m it falls away by about a metre, and the surface has gaps there."
+#| fig-alt: "The mesh seen obliquely from above. A closed, nearly level surface fills most of the square at about 1.7 m below the platform. At the side of large x it drops to 2.9 m below and is full of small holes. At the opposite corner a few ragged pieces rise to 1 m below."
 from mpl_toolkits.mplot3d.art3d import Poly3DCollection
 
 fig = plt.figure(figsize=(7, 5.5))
 ax = fig.add_subplot(projection="3d")
 tri = Vt[Ft] - c
-z = tri[:, :, 2].mean(1)
 pc = Poly3DCollection(tri, linewidths=0)
-pc.set_facecolor(plt.cm.viridis((z - z.min()) / (np.ptp(z) + 1e-9)))
+pc.set_array(tri[:, :, 2].mean(1))
 ax.add_collection3d(pc)
 ax.set(xlim=(-5, 5), ylim=(-5, 5), zlim=(tri[:, :, 2].min(), tri[:, :, 2].max()))
+ax.set(xlabel="x (m)", ylabel="y (m)", zlabel="height (m)", zticks=(-2.5, -1.5))
+fig.colorbar(pc, ax=ax, orientation="horizontal", shrink=0.6, label="height (m)")
 ax.view_init(elev=35, azim=-60)
 ax.set_box_aspect((1, 1, 0.3))
 plt.show()
@@ -431,15 +346,22 @@ print(f"height range of the mesh: {np.ptp(tri[:, :, 2]):.2f} m")
 
 ## Step 6. Score the mesh against its own points {#ch18-step-score}
 
-As in Chapter 16, sample the mesh and compare it with the 5 cm voxel means of the same returns. The sampler is the `sample_mesh` you wrote in [Chapter 16](../16-surfaces-from-points/00-hands-on.qmd#ch16-step-score) (the lab's `sample` is the same function and gave identical points there). The survey is used only here, to score:
+The mesh is sampled with `sample_mesh` of [Chapter 16](../16-surfaces-from-points/00-hands-on.qmd#ch16-step-score) and compared with the 5 cm voxel means of the same returns, `ctrl` in the code. Precision is the share of a map within 5 cm of the survey `G`, and recall is the share of the survey points inside the square, `Gs`, that the map reaches to 5 cm. Survey points more than 15 m above the sensor are left out. The survey is used only for this score:
 
 ```{python}
+from scipy.spatial import cKDTree
 from recon3d.pcd import read_pcd, xyz
 
 # Chapter 16's sampler, which you wrote as sample_mesh
 from labs.ch16.surfaces import sample
 
-G = xyz(read_pcd(SP.tls_path("kb04")))
+survey = read_pcd(SP.tls_path("kb04"))
+near = np.ones(len(survey), bool)
+for axis, j in (("x", 0), ("y", 1)):  # <1>
+    near &= survey[axis] > lo_k[j] * VOX - 1
+    near &= survey[axis] < hi_k[j] * VOX + 1
+G = xyz(survey[near])
+del survey, near
 in_sq = lambda X: np.all((X[:, :2] >= lo_k * VOX) & (X[:, :2] < hi_k * VOX), 1)
 Gs = G[in_sq(G) & (G[:, 2] < c[2] + 15)]
 tg = cKDTree(G)
@@ -449,33 +371,29 @@ inv = inv.ravel()
 ctrl = np.stack([np.bincount(inv, Pw[m][:, j]) for j in range(3)], 1) / n5[:, None]
 ctrl = ctrl[in_sq(ctrl)]
 mesh_s = sample(Vt, Ft, np.random.default_rng(18), spacing=0.02)
-lab_s = sample(V_lab, F_lab, np.random.default_rng(18), spacing=0.02)
-for name, X in (
-    ("5 cm points (control)", ctrl),
-    ("TSDF mesh, proj", mesh_s),
-    ("lab's block-aligned mesh", lab_s),
-):
+for name, X in (("5 cm voxel means", ctrl), ("fused mesh", mesh_s)):
     prec = np.mean(tg.query(X, workers=-1)[0] < 0.05)
     rec = np.mean(cKDTree(X).query(Gs, workers=-1)[0] < 0.05)
     print(f"{name:24s} {len(X):9,} points  precision {prec:.3f}  recall {rec:.3f}")
 ```
+1. Only the survey within 1 m of the square is needed, and it takes far less memory than the whole
 
-On this square the fused mesh is more precise than the points it came from, 0.976 against 0.935, and covers about as much of the survey, recall 0.946 against 0.950. Which surfaces of the square the gain comes from is not tested here. The third row is the lab's mesh of the same field, with its unmeshed strips: precision 0.979, recall 0.899. An earlier version of this page scored that mesh and read the lower recall as a property of fusion; it was the strips. [The lab](the-lab.qmd) gives the same comparison over the whole walk, in tiles the strips do not affect, with paired standard errors.
+The fused mesh is more precise than the points it came from, by 0.04, and covers about as much of the survey. On the whole walk it gains as much precision but loses recall ([the lab](the-lab.qmd)).
 
 ## Step 7. Your turn: fuse sweep by sweep {#ch18-step-stream}
 
-A real system cannot wait for the whole walk: it fuses each sweep as it arrives and keeps only $D$ and $W$ per voxel. Merging a new batch with its own mean $D_b$ and count $W_b$ into a voxel gives
+A robot that maps while it moves fuses each sweep as it arrives and keeps only $D$ and $W$ per voxel. Merging a new batch with its own mean $D_b$ and count $W_b$ into a voxel gives
 
 $$D \leftarrow \frac{W D + W_b D_b}{W + W_b}, \qquad W \leftarrow W + W_b,$$
 
-the running average of @curless1996volumetric, Section 18.4. Fuse the square's returns one sweep at a time with this rule and compare with Step 5's batch result. Predict first: will the two agree exactly, to rounding, or only roughly?
+the running average of @curless1996volumetric, derived in [Section 18.4](18-04-the-weighted-running-average-as-a-least-squares.qmd). Fuse the square's returns one sweep at a time with this rule and compare with the result of Step 5.
 
 ```python
 keys, Ds, Ws = np.zeros(0, np.int64), np.zeros(0), np.zeros(0, np.int64)
 for i in np.unique(Sid[m]):
     s_ = Sid[m] == i
     # this sweep's mean and count per voxel
-    kb_, Db, Wb = tsdf_fuse(Ow[m][s_], Pw[m][s_], "proj")
+    kb_, Db, Wb = fuse(Ow[m][s_], Pw[m][s_])
     allk = np.union1d(keys, kb_)
     W_new = np.zeros(len(allk), np.int64)
     S_new = np.zeros(len(allk))
@@ -489,13 +407,13 @@ for i in np.unique(Sid[m]):
 ```
 
 ::: {.callout-note collapse="true"}
-## Solution and its output
+## Solution
 
 ```{python}
 keys, Ds, Ws = np.zeros(0, np.int64), np.zeros(0), np.zeros(0, np.int64)
 for i in np.unique(Sid[m]):
     s_ = Sid[m] == i
-    kb_, Db, Wb = tsdf_fuse(Ow[m][s_], Pw[m][s_], "proj")
+    kb_, Db, Wb = fuse(Ow[m][s_], Pw[m][s_])
     allk = np.union1d(keys, kb_)
     W_new = np.zeros(len(allk), np.int64)
     S_new = np.zeros(len(allk))
@@ -520,35 +438,33 @@ print(
 )
 ```
 
-Sweep by sweep gives the same voxels and the same counts as the batch, and $D$ differs on 78,585 of 210,259 voxels by at most 2.5e-16 m, the rounding of a different order of additions. No voxel's sign changed, so the zero crossing, and with it the mesh, does not depend on the order of the sweeps. That is why fusion can run as the data arrives.
+The voxels and counts are the same as in the batch. $D$ differs by rounding only, at most 2.5e-16 m, and no voxel changes its sign. Up to rounding, the mesh is the same whether the sweeps come one at a time or all at once.
 
 :::
 
-## Keep what you built
+## The whole walk {#ch18-step-full}
 
-Put `tsdf_updates`, `tsdf_fuse` and `mesh_field` into `recon3d/tsdf.py`, below the three functions of Section 18.1, as `updates`, `fuse` and `mesh`. `pack` and the ray walk of Chapter 17 go into `recon3d/voxels.py`, because occupancy maps need them too. The repository has both files for comparison, and `tests/test_tsdf.py` runs them against the lab's engine and against a wall worked out by hand. The capstone of Chapter 40 builds its map with them.
-
-## Predict before you run
-
-- The full lab fuses every covered sweep in 25 m tiles with a 0.4 m halo. Will a tile's voxels differ from fusing in one piece?
-- Over the whole walk, will the fused mesh still be more precise than its 5 cm points?
-
-## Run the full lab {#ch18-step-full}
+The lab fuses all 202.7 million returns in 25 m tiles, each with the returns that end within 0.4 m of it, so that a tile gets the same voxels as fusion in one piece.
 
 ```bash
 python -m labs.ch18.fusion runs/ch18/fusion --smoke
-python -m labs.ch18.fusion runs/ch18/fusion           # every covered sweep, 25 m tiles with a 0.4 m halo
-python -m labs.ch18.diag_t2 runs/ch18/diag_t2
+python -m labs.ch18.fusion runs/ch18/fusion           # every covered sweep
 ```
+
+## Save it
+
+`recon3d/tsdf.py` now holds `updates`, `fuse` and `mesh`, below the functions of [Section 18.1](18-01-signed-distance-functions-and-their-zero-level-s.qmd), [Section 18.3](18-03-truncation-and-weighting.qmd) and [Section 18.4](18-04-the-weighted-running-average-as-a-least-squares.qmd). The voxel functions they call are in `recon3d/voxels.py`, because the map of points and the occupancy map need them too. The next cell runs the course's own copy on the square of Step 5 and compares:
 
 ```{python}
+from recon3d import tsdf
+
+k_r, D_r, W_r = tsdf.fuse(Ow[m], Pw[m])
+at = np.searchsorted(k_r, key)
 print(
-    f"returns read {lab_rec['A1']['returns_read']:,}, updated at least one voxel (proj)"
-    f" {lab_rec['A1']['touched_proj']:,}; A1 {lab_rec['A1']['PASS']}, T3"
-    f" {lab_rec['T3']['PASS']}"
+    f"same voxels: {np.array_equal(k_r[at], key)}, same counts:"
+    f" {np.array_equal(W_r[at], W)}, largest difference in D"
+    f" {np.abs(D_r[at] - D).max():.1e} m"
 )
+V_r, F_r = tsdf.mesh(key, D, W, lo_k, hi_k)
+print(f"triangles: {len(Ft):,} here, {len(F_r):,} in the course's copy")
 ```
-
-The full lab fuses all 202.7 million returns. Its check A1 confirms that every return read updated at least one voxel, and T3 that tiles with a 0.4 m halo give the same voxels as fusing in one piece. Results: `results/ch18/fusion/full/fusion.json`.
-
-

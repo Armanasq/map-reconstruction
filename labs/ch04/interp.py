@@ -21,6 +21,11 @@ s (1 - s) a dt^2 / 2, so a pooled median grows more slowly than dt^2 (as log2(3)
 pose were at s = 1/4 or 3/4). Measured at midpoints only, the slopes are 2.19 for position and 1.80 for rotation. The
 criterion was wrong for the quantity it named. I1 is kept as written and reported failed; the midpoint errors and slopes
 are now reported as `mid`.
+Correction: that explanation was not enough, and dt = k * 50 ms was wrong. About four spacings in ten are shorter than 45 ms, so
+"every second pose" makes gaps of 50 to 100 ms (median 80) and the hidden pose lies anywhere between 0.13 and 0.88 of its gap. The errors
+of `mid` therefore belong to shorter gaps than they are labelled with, about half the true value at 100 ms. labs/ch04/gaps.py chooses gaps
+by the clock. At true midpoints the rotation slope between 100 and 200 ms is 1.40, so I1 fails for the rotation there too: a walking person's
+turning changes within 200 ms, and the gyroscope shows the same slope. This program and its record are kept as they were run.
 Reported: the pose spacing of the file, errors per k (median, 95th percentile, maximum), and the error at the native
 spacing extrapolated from k = 2 by dt^2, which is a prediction and is labelled as one.
 """

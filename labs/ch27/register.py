@@ -52,7 +52,9 @@ non-convergence, the correspondence distance, the voxel size and the de-skewing 
 triangle inconsistency, which stays at 0.19-0.30 deg and equals the disagreement with the reference over 40 pairs
 (0.27-0.29 deg). Correction (19 Dec): the triangle does not equal the disagreement; with independent errors it puts
 one registration's error near 0.12 deg (0.08 deg per axis), so about 0.17 deg per axis of the 0.285 deg belongs to the
-reference's relative pose, which does not grow with separation. The 4-pair smoke median was a high draw.
+reference's relative pose, which does not grow with separation. Second correction (22 and 23 Dec): the triangle hides errors
+that belong to one sweep. With the 20 nearest neighbours for the normals p2l lies 0.117 deg from the reference, so most of
+the 0.285 deg came from the normals within 1 m (diag_whose.py, diag_basin.py). The 4-pair smoke median was a high draw.
 K2 stays failed for the smoke run; the full run is decided by the same criterion.
 History: the first full run passed K1, K2 (0.285 deg over 60 pairs) and K3 (115,200 trials). Its fpfh K1 error
 (7.6 mm) differed from the smoke run's (18.8 mm): Open3D 0.20's RANSAC gave different answers for the same input and

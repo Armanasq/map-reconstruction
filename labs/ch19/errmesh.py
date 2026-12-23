@@ -1,6 +1,6 @@
-"""Chapter 19, lab: the error-coloured mesh and the catalogue of failures (19.5).
+"""Chapter 19, lab: the catalogue of failures (19.5). labs.ch19.cells draws its pictures.
 
-    python -W error -m labs.ch19.errmesh RUNS_DIR ASSETS_DIR [--smoke]
+    python -W error -m labs.ch19.errmesh RUNS_DIR [--smoke]
 
 Reads the mesh of VDBFusion at 5 cm with duplicates removed (runs/ch19/vdb/{smoke,full}/meshes/vdb5_dedup.npz) and
 redraws its samples exactly as labs.ch19.vdb did (Chapter 16's sample() with the generator seeded 1900, the meshes
@@ -8,10 +8,9 @@ sampled in the same order), so that the failures catalogued here are the ones th
 5 cm voxel means, is rebuilt as labs.ch19.vdb built it. A sample is a precision failure if no survey point lies
 within 5 cm of it. A survey point within 15 m of the path is lost by the fusion if a control sample lies within 5 cm
 of it and no mesh sample does. Both are counted in 5 m cells, and the cells with the most failures of each kind, at
-least 20 m apart, are the catalogue. For each, the precision and recall of the mesh and of the control in the cell
-and the class of the lost survey points (Chapter 5's labels on Chapter 1's 4 cm survey) are reported, and an image
-is drawn from the nearest point of the path. The cells with the most survey points the mesh misses, whether or not
-the control recalls them, are listed too, without images (recall_fail_raw).
+least 20 m apart, are the catalogue. For each, the precision and recall of the mesh and of the control in the cell,
+the class of the lost survey points (Chapter 5's labels on Chapter 1's 4 cm survey) and the nearest point of the path are reported. The cells with the most survey points the mesh misses, whether or not
+the control recalls them, are listed too (recall_fail_raw).
 History: the first full run ranked recall failures by every missed survey point. Its cells were roofs and a tree
 canopy that the control misses as well, places the sensor did not see, so the ranking was changed to points lost by
 the fusion. The first ranking is kept as recall_fail_raw.
@@ -25,23 +24,19 @@ Checks, written before the first run:
 - E2, a second method: for 50 random samples the distance to the nearest survey point by brute force (numpy over
   every survey point) equals the k-d tree's to 1e-9 m
 
-Writes RUNS_DIR/ch19/errmesh/{smoke,full}/errmesh.json and ASSETS_DIR/errmesh{,-dark}.webp, ASSETS_DIR/fail-N.webp.
+Writes RUNS_DIR/ch19/errmesh/{smoke,full}/errmesh.json.
 """
 import json, sys
 from pathlib import Path
 import numpy as np
 from scipy.spatial import cKDTree
-from PIL import Image
 from recon3d import spires as S
 from recon3d.pcd import read_pcd, xyz
 from recon3d.runrec import RunRecord
 import labs.ch15.accumulate as A
 import labs.ch16.surfaces as M
 import labs.ch18.fusion as F18
-import labs.ch19.render as R
 from labs.ch19.vdb import SETTINGS
-from labs.ch01.chart import THEMES, themed
-from matplotlib.colors import to_rgb
 
 CELL, SEP, TOP = 5.0, 20.0, 4
 CLASSES = {0: "unlabelled", 1: "planar", 2: "edge", 3: "thin", 4: "vegetated"}
@@ -76,12 +71,11 @@ def pick(counts, keys):
     return out
 
 
-def main(runs, assets, smoke):
+def main(runs, smoke):
     tag = "smoke" if smoke else "full"; out = Path(runs) / "ch19/errmesh" / tag; out.mkdir(parents=True, exist_ok=True)
-    assets = Path(assets); assets.mkdir(parents=True, exist_ok=True)
     src = Path(runs) / "ch19/vdb" / tag; vall = json.loads((src / "vdb.json").read_text())["scores"]; vj, vc = vall["vdb5_dedup"], vall["points"]
     A.init(); TS, TT = A.TS, A.TT
-    with RunRecord(out, dict(smoke=smoke, cell_m=CELL, sep_m=SEP, top=TOP, cap_m=R.CAP),
+    with RunRecord(out, dict(smoke=smoke, cell_m=CELL, sep_m=SEP, top=TOP),
                    [S.tls_path("kb04"), src / "meshes/vdb5_dedup.npz", Path(runs) / "ch01/tls.npz", Path(runs) / "ch05/classify/full/labels.npz"]) as rec:
         V, T, X = redraw(src / "meshes", "vdb5_dedup"); log("samples", len(X))
         G = xyz(read_pcd(S.tls_path("kb04"))).astype(np.float64); gmin, gmax = G.min(0), G.max(0); tg = cKDTree(G)
@@ -115,8 +109,7 @@ def main(runs, assets, smoke):
         t = np.load(Path(runs) / "ch01/tls.npz"); G4 = t["xyz"].astype(np.float64) + t["offset"]
         Lb = np.load(Path(runs) / "ch05/classify/full/labels.npz"); Lb = Lb[Lb.files[0]]
         miss4 = (ts.query(G4, distance_upper_bound=M.TAU, workers=-1)[0] >= M.TAU) & (tc.query(G4, distance_upper_bound=M.TAU, workers=-1)[0] < M.TAU)
-        dV = tg.query(V, workers=-1)[0]; dV[~np.all((V >= gmin) & (V <= gmax), 1)] = np.nan; del tg
-        Nv = vertex_normals(V, T); start = path[0]
+        start = path[0]
         def inside(P, c):
             return np.all(np.abs(P[:, :2] - c) <= CELL / 2, 1)
         for kind in ("precision_fail", "recall_fail", "recall_fail_raw"):
@@ -132,50 +125,11 @@ def main(runs, assets, smoke):
                 q = path[np.argmin(np.hypot(*(path[:, :2] - c).T))]
                 p["view_from_m"] = [round(float(v), 1) for v in q[:2] - start[:2]]
                 p.pop("xy")
-        figs = images(V, Nv, dV, G4, miss4, path, res, org, assets, smoke); res["images"] = figs
         res["PASS"] = bool(res["E1"]["PASS"] and res["E2"]["PASS"] and res["E3"]["PASS"]); rec.extra["PASS"] = res["PASS"]
         (out / "errmesh.json").write_text(json.dumps(res, indent=1))
     print(json.dumps(res, indent=1))
 
 
-def vertex_normals(V, T):
-    n = np.cross(V[T[:, 1]] - V[T[:, 0]], V[T[:, 2]] - V[T[:, 0]])
-    N = np.stack([np.bincount(T.ravel(), np.repeat(n[:, k], 3), len(V)) for k in range(3)], 1)
-    return N / np.maximum(np.linalg.norm(N, axis=1, keepdims=True), 1e-12)
-
-
-def images(V, N, dV, G4, miss4, path, res, org, assets, smoke):
-    """The whole mesh from the south-west, light and dark, and one close view per catalogued cell."""
-    import matplotlib; matplotlib.use("Agg"); import matplotlib.pyplot as plt
-    from matplotlib.cm import ScalarMappable; from matplotlib.colors import Normalize
-    names = []; Rw = R.frame(45, 35); C = R.colours(dV, N, Rw); box = R.bounds(V, Rw)
-    px = (box[1] - box[0]) / 1800
-    for T_, dst, rc in themed(assets / "errmesh.webp"):
-        bg = tuple(int(T_["bg"].lstrip("#")[i:i + 2], 16) for i in (0, 2, 4))
-        img = R.raster(V, C, Rw, box, px, bg)
-        with plt.rc_context(rc):
-            fig = plt.figure(figsize=(12, 12 * img.shape[0] / img.shape[1] + 0.6), dpi=150)
-            ax = fig.add_axes([0, 0.06, 1, 0.94]); ax.imshow(img, interpolation="nearest"); ax.axis("off")
-            cax = fig.add_axes([0.3, 0.03, 0.4, 0.015])
-            cb = fig.colorbar(ScalarMappable(Normalize(0, R.CAP * 100), R.CMAP), cax=cax, orientation="horizontal")
-            cb.set_label("distance to the survey (cm); grey: outside the survey's box"); cb.ax.axvline(5, color=T_["ink2"], lw=1)
-            fig.savefig(dst, format="webp", pil_kwargs=dict(quality=82)); plt.close(fig)
-        names.append(dst.name)
-    i = 0
-    for kind in ("precision_fail", "recall_fail"):
-        for p in res[kind]:
-            i += 1; s = np.asarray(path[0][:2]); c = s + p["xy_from_start_m"]; q = s + p["view_from_m"]
-            az = float(np.degrees(np.arctan2(*(c - q)[::-1]))) if np.hypot(*(c - q)) > 1 else 45.0
-            Rk = R.frame(az, 30); near = np.all(np.abs(V[:, :2] - c) <= 8, 1)
-            mk = np.all(np.abs(G4[:, :2] - c) <= 8, 1) & miss4 & (kind == "recall_fail")
-            P = np.r_[V[near], G4[mk]]; Ck = np.r_[R.colours(dV[near], N[near], Rk), np.tile([to_rgb(THEMES["light"]["s2"])], (mk.sum(), 1))]
-            if len(P) == 0:
-                continue
-            img = R.raster(P, Ck, Rk, R.bounds(P, Rk, 0.5), 0.02, (250, 250, 250))
-            f = assets / f"fail-{i}.webp"; Image.fromarray(img).save(f, quality=82); p["image"] = f.name; names.append(f.name)
-    return names
-
-
 if __name__ == "__main__":
     a = [x for x in sys.argv[1:] if not x.startswith("--")]
-    main(a[0], a[1], "--smoke" in sys.argv)
+    main(a[0], "--smoke" in sys.argv)

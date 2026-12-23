@@ -3,7 +3,12 @@ title: "2.5 Run records"
 subtitle: "Chapter 2 · Tools and the working environment"
 ---
 
-Every lab script of this chapter and the later ones writes a `run.json` next to its outputs. This is the record of the full sphere run of the lab, as published in `results/ch02/sphere/full/`:
+```{python}
+#| include: false
+exec(open("../_setup.py").read())
+```
+
+From this chapter on, every lab script writes a `run.json` next to its outputs, so that a number can still be explained months later. This is the record of the full sphere run of the lab, published in `results/ch02/sphere/full/`:
 
 ```json
 {
@@ -23,26 +28,176 @@ Every lab script of this chapter and the later ones writes a `run.json` next to 
 }
 ```
 
-Each field answers a question that comes up when a number has to be explained months later:
-
-- `code`: the commit says which version of every script ran. `dirty` says whether the working tree differed from that commit, in which case the commit alone does not reproduce the run
+- `code`: `commit` is the version of every script that ran. `dirty` records whether the working tree differed from that commit, in which case the commit alone does not reproduce the run
 - `config`: the values, and a SHA-256 [@nationalinstituteofstandardsandtechnologyus2015secure] of their canonical JSON form (keys sorted, no spaces). Two runs with the same hash used the same settings, whatever order the keys were written in
-- `inputs`: size and SHA-256 of each input file. Hashing the 4.6 GB LiDAR archive took 2.9 s on the course machine with the file already in memory, a small price for knowing that two runs read the same bytes. Paths are stored relative to the dataset or the repository, never as absolute paths
+- `inputs`: size and SHA-256 of each input file. Hashing the 4.6 GB LiDAR archive takes about 3 s once the file is in memory. Paths are stored relative to the dataset or the repository, never as absolute paths
 - `machine`: enough to explain a difference in speed or in the last digits: CPU, memory, GPUs and the versions of the packages that do the arithmetic. The host name is left out, because run records are published
 - `time` and `memory`: peak memory comes from the operating system's count for the process (`getrusage`), so it includes memory that NumPy allocates in C. On Linux that count is in kilobytes. On macOS it is in bytes, and the code would need a change there
-- `status`: `"ok"`, or the exception that ended the run. A failed run still leaves its record
+- `status`: `"ok"`, or the exception that ended the run. A failed run still leaves its record. This run finished, so its status is `"ok"`, while `"PASS": false` under `extra` says that a check failed
 
-The record is a context manager in `recon3d/runrec.py`, about 100 lines with no dependencies outside the standard library:
+## Write it {#ch02-write-record}
+
+Everything needed is in Python's standard library. Start with the fingerprints. A file is read in pieces, because the archives of the dataset are larger than the memory they should take. A configuration is a dictionary, so its keys are sorted first:
+
+```{python}
+# recon3d/runrec.py
+import hashlib
+import json
+
+def sha256_file(path, chunk=1 << 23):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while b := f.read(chunk):
+            h.update(b)
+    return h.hexdigest()
+
+def config_hash(config):
+    text = json.dumps(config, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(text.encode()).hexdigest()
+
+a, b = {"voxel": 0.05, "tau": 0.15}, {"tau": 0.15, "voxel": 0.05}
+print("the order of the keys does not matter:", config_hash(a) == config_hash(b))
+```
+
+Then what git and the machine can say. If git gives no answer, for example in a downloaded archive, the record must not claim that the working tree was clean, so the function `ask` returns `None` and not an empty text:
+
+```{python}
+# recon3d/runrec.py
+import os
+import platform
+import subprocess
+import sys
+from importlib import metadata
+from pathlib import Path
+
+PACKAGES = ("numpy", "scipy", "scikit-image", "open3d")
+REPO = Path.cwd()  # programs are started from the root of the repository
+
+def ask(*command):
+    """What a program prints, or None if it could not answer."""
+    try:
+        r = subprocess.run(command, cwd=REPO, capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return r.stdout.strip() if r.returncode == 0 else None
+
+def public_path(p):
+    """The path relative to the data or the repository, never an absolute one."""
+    given, full = Path(p), Path(p).resolve()
+    data = Path(os.environ.get("SPIRES_ROOT", REPO / "data/spires"))
+    for root, name in ((data.expanduser().resolve(), "data"), (REPO.resolve(), "")):
+        if full.is_relative_to(root):
+            return str(Path(name) / full.relative_to(root))
+    inside = not given.is_absolute() and ".." not in given.parts
+    return str(given) if inside else full.name
+
+def machine():
+    """What can change the speed or the last digits. The host name is left out."""
+    found = {}
+    for p in PACKAGES:
+        try:
+            found[p] = metadata.version(p)
+        except metadata.PackageNotFoundError:
+            pass
+    gpus = ask("nvidia-smi", "--query-gpu=name", "--format=csv,noheader") or ""
+    return dict(
+        os=platform.platform(),
+        python=sys.version.split()[0],
+        cpu=platform.processor(),
+        cpu_count=os.cpu_count(),
+        gpus=gpus.splitlines(),
+        packages=found,
+    )
+
+print(public_path("/mnt/secret-project/points.npz"))
+```
+
+On Linux `platform.processor()` may return only `x86_64`. The course's copy therefore reads the name of the CPU from `/proc/cpuinfo`, and it also records the size of the memory, which is why the record above has both.
+
+The record has to be written whether the run ends well or not. A context manager does that, because Python calls its `__exit__` in both cases:
+
+```{python}
+# recon3d/runrec.py
+import resource
+import time
+from datetime import datetime, timezone
+
+class RunRecord:
+    """with RunRecord(folder, config, inputs) as rec: ... writes folder/run.json."""
+
+    def __init__(self, run_dir, config=None, inputs=()):
+        self.dir, self.config, self.extra = Path(run_dir), config or {}, {}
+        self.inputs = [Path(p) for p in inputs]
+
+    def __enter__(self):
+        self.t0 = time.time()
+        self.dir.mkdir(parents=True, exist_ok=True)
+        changes = ask("git", "status", "--porcelain")
+        self.rec = dict(
+            code=dict(
+                commit=ask("git", "rev-parse", "HEAD") or "",
+                dirty=None if changes is None else bool(changes),
+            ),
+            config=dict(values=self.config, sha256=config_hash(self.config)),
+            inputs=[
+                dict(path=public_path(p), bytes=p.stat().st_size, sha256=sha256_file(p))
+                for p in self.inputs
+            ],
+            machine=machine(),
+        )
+        return self
+
+    def __exit__(self, kind, value, traceback):
+        t1 = time.time()
+        utc = lambda t: datetime.fromtimestamp(t, timezone.utc).isoformat(
+            timespec="seconds"
+        )
+        peak = lambda who: resource.getrusage(who).ru_maxrss * 1024  # <1>
+        self.rec.update(
+            time=dict(
+                start=utc(self.t0), end=utc(t1), elapsed_s=round(t1 - self.t0, 3)
+            ),
+            memory=dict(
+                peak_self_bytes=peak(resource.RUSAGE_SELF),
+                peak_largest_child_bytes=peak(resource.RUSAGE_CHILDREN),
+            ),
+            status="ok" if kind is None else f"{kind.__name__}: {value}",
+            extra=self.extra,
+        )
+        (self.dir / "run.json").write_text(json.dumps(self.rec, indent=1))
+        return False  # <2>
+```
+1. Linux counts in kilobytes
+2. `True` would swallow the exception, and a failed run would look like a good one to the program that started it
+
+A run that fails on purpose:
+
+```{python}
+import tempfile
+
+folder = tempfile.mkdtemp()
+try:
+    with RunRecord(folder, {"voxel": 0.05}):
+        raise ValueError("deliberate")
+except ValueError:
+    pass
+r = json.loads(Path(folder, "run.json").read_text())
+print("status:", r["status"], "| numpy", r["machine"]["packages"]["numpy"])
+```
+
+The labs of the course use it like this:
 
 ```python
 from recon3d.runrec import RunRecord
 
 with RunRecord("runs/ch02/sphere/full", config, inputs=[]) as rec:
-    rows = [run(v, config["rays_per_origin"]) for v in config["voxels"]]
-    rec.extra["PASS"] = all(r["S1"] and r["S2"] and r["S3"] for r in rows)
+    rows = []  # the work of the lab adds one row per voxel size
+    rec.extra["PASS"] = bool(rows) and all(r["S1"] and r["S2"] and r["S3"] for r in rows)
 ```
 
-Its tests in `tests/test_ch02.py` check it against answers that do not come from its own code:
+`all` of an empty list is true, so without `bool(rows)` a run that computed nothing would pass.
+
+The tests in `tests/test_ch02.py` check the course's copy against answers that do not come from its own code:
 
 - the SHA-256 test vector of the string `abc` that NIST publishes [with @nationalinstituteofstandardsandtechnologyus2015secure]
 - the commit reported by `git` itself

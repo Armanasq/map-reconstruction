@@ -5,7 +5,7 @@
 CH01_RUN holds tls.npz (the survey around the sequence, 4 cm voxels, with colour) and fig/ (the façade frame of
 Figure 1.2). The labels (recon3d.geom.label) come from the eigenvalues of the 32 nearest neighbours within 25 cm. Three
 thresholds are chosen on one synthetic scene and tested on another; the real survey has no reference labels, so two
-independent signals stand in for them.
+other signals stand in for them (only the colour of R2 is independent).
 
 Synthetic scenes sample surfaces at 2,500 points per m^2 with 2 mm noise and keep the first point in each 4 cm voxel,
 as tls.npz was made. Labelled: planar (farther than 0.3 m from any border or edge), edge (within 4 cm of a dihedral
@@ -15,7 +15,7 @@ Test scene: 100 and 135 degrees, radius 2.5 and 3 cm, balls of 0.5 and 0.8 m, an
 
 Checks, written before running:
  T1 on the test scene every class has a recall of at least 0.85 with the thresholds chosen on the training scene.
- R1 (real, independent of the labels' tuning) survey points inside the flat façade cells of Chapter 3 (0.5 m cells,
+ R1 (real; agreement only, since the cells are chosen as flat from the same points the labels use) survey points inside the flat façade cells of Chapter 3 (0.5 m cells,
     survey plane RMS < 4 mm, normal within 10 degrees of the façade normal), more than 10 cm from the cell border, are
     at least 90 % planar.
  R2 (real, colour is not used by the labels) the excess-green index ExG = 2g - r - b of normalised colour has a median

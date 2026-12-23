@@ -2,7 +2,7 @@
 
     python labs/ch12/chart.py RUNS_CH12
 
-RUNS_CH12 holds evaluate/full/evaluate.json. Figure 12.1: precision at 5 and 10 cm against a shift of the map along x,
+RUNS_CH12 holds evaluate/full/evaluate.json. Figure 12.3: precision at 5 and 10 cm against a shift of the map along x,
 measured (solid, slots 1 and 2) and predicted from the unshifted geometry (dashed, same colours), labelled at the ends.
 """
 import json, sys

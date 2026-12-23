@@ -8,23 +8,31 @@ subtitle: "Chapter 18 · Truncated signed distance fusion"
 exec(open("../_setup.py").read())
 ```
 
-The band $\tau$ is the one number of this method you have to choose. The bench showed what happens when it is too wide: a wall seen from both sides got thicker. This section works out how much, and what happens at the other end.
+A board 2 cm thick, seen from both sides and fused with a band of 15 cm, comes out 27 cm thick. By the width of the band we mean its half-width $\tau$, so a band of 15 cm reaches 15 cm in front of the end point and 15 cm behind it. It can be too wide, as here, or too narrow, and both limits follow from the average of Section 18.1.
 
 ## Too wide: walls grow {#too-wide-walls-grow}
 
-Take a wall with its front at $a$ and its back at $b$, thickness $T = b - a$. A sensor in front gives a voxel at depth $x$ the value $a - x$. A sensor behind gives it $x - b$. A voxel that hears both stores the mean,
+Take a wall with its front at $a$ and its back at $b$, thickness $T = b - a$ (@fig-ch18-walls). A sensor in front gives a voxel at depth $x$ the value $a - x$. A sensor behind gives it $x - b$. A voxel updated from both sides stores the mean,
 
-$$\tfrac12\big[(a - x) + (x - b)\big] = -\tfrac{T}{2} .$$
+$$\tfrac12\big[(a - x) + (x - b)\big] = -\tfrac{T}{2} ,$$
 
-The depth $x$ has dropped out. Wherever both sides speak, the field is flat, and it is negative. So it is not the readings that decide where the surface is but the reach of the bands. The sensor behind still speaks at $x = b - \tau$, and no further. If that point lies in front of the true front, which happens when $\tau > T$, the front is found there. The same happens at the back, and the wall comes out with the thickness
+which does not depend on $x$. Wherever both bands reach, the field is flat and negative, so the sign changes only where one of them ends. The band of the sensor behind ends at $x = b - \tau$. If $\tau > T$, this point lies in front of the true front, and the front is found there. The same happens at the back, and the wall comes out with the thickness
 
 $$T' = \max(T,\; 2\tau - T) .$$
 
-Test it, with the functions from the bench:
+::: {#fig-ch18-walls}
+```{=html}
+<a class="cn-full" href="../assets/ch18/walls.webp" title="Open at full size"><picture class="light-content"><source media="(max-width: 44em)" srcset="../assets/ch18/walls-narrow.webp" width="354" height="251"><img class="light-content" src="../assets/ch18/walls.webp" width="787" height="438" style="background: none" loading="lazy" alt="Signed distance against depth for a wall 5 cm thick with a band of 15 cm. The reading from the front falls from +15 to -15 cm and ends 15 cm behind the front. The reading from behind is its mirror image and begins 15 cm before the back. Between these two ends the mean is flat at -2.5 cm. It jumps from +10 to -2.5 cm at -10 cm and back at +15 cm, so the wall found between the two jumps is 25 cm thick."></picture></a>
+<a class="cn-full" href="../assets/ch18/walls-dark.webp" title="Open at full size"><picture class="dark-content"><source media="(max-width: 44em)" srcset="../assets/ch18/walls-narrow-dark.webp" width="354" height="251"><img class="dark-content" src="../assets/ch18/walls-dark.webp" width="787" height="438" style="background: none" loading="lazy" alt="Signed distance against depth for a wall 5 cm thick with a band of 15 cm. The reading from the front falls from +15 to -15 cm and ends 15 cm behind the front. The reading from behind is its mirror image and begins 15 cm before the back. Between these two ends the mean is flat at -2.5 cm. It jumps from +10 to -2.5 cm at -10 cm and back at +15 cm, so the wall found between the two jumps is 25 cm thick."></picture></a>
+```
+
+A wall 5 cm thick (grey), read once from the front (solid green) and once from behind (dashed green), with a band of $\tau = 15$ cm. The mean (blue) is negative between the orange lines and positive outside them, so the wall found is 25 cm thick.
+:::
+
+With the functions of Section 18.1:
 
 ```{python}
 import numpy as np
-import matplotlib.pyplot as plt
 from recon3d.tsdf import ramp, add, crossing
 
 # voxels of 1 cm, so that the grid does not blur the result
@@ -51,13 +59,101 @@ for T in (0.02, 0.05, 0.10, 0.15, 0.20, 0.30):
     )
 ```
 
-Paper and program agree to about a voxel. Read the last column from the bottom up. A wall of 30 cm keeps its thickness. A partition of 10 cm doubles. A board of 2 cm becomes 27 cm thick, nearly as thick as the wall. Below 15 cm, the thinner it is the thicker it gets. Seen from one side only, none of this happens, so the same railing can be right in a map of the first walk past it and wrong after the second. More data made it worse.
+The formula holds to about a voxel. Below 15 cm, the thinner a wall is, the thicker it gets. This needs views from both sides, so a railing can be right in a map of the first walk past it and wrong after the second. The voxels here are 1 cm wide, and smaller ones would not help. @curless1996volumetric [sec. 7] name the thickening of thin surfaces among the limits of their method.
 
-@curless1996volumetric [sec. 7] name the thickening of thin surfaces among the limits of their method. It is a property of the average and not of the voxel size. The voxels here are 1 cm wide.
+## Letting a reading fade behind the surface {#fading}
+
+The error comes from the far end of the band. There a reading claims, with full weight, that a point 14 cm behind the surface is 14 cm inside the wall, although the beam never got there. The weight can fall with depth instead. It stays at 1 down to a depth $\varepsilon$ behind the surface, called the shelf, and then falls in a straight line to 0 at the end of the band:
+
+$$
+w(d) = \begin{cases} 1 & d \ge -\varepsilon \\[2pt] \dfrac{\tau + d}{\tau - \varepsilon} & -\tau < d < -\varepsilon . \end{cases}
+$$
+
+@curless1996volumetric [sec. 3] already let the weight taper off behind the surface, and @oleynikova2017voxblox [sec. IV-A] use this straight line, for the sake of thin surfaces seen from several sides.
+
+For the thickness, take a voxel at a distance $s$ in front of the true front. The sensor on this side gives it $+s$ with weight 1. The sensor behind gives it $-(T+s)$ with the weight $w = (\tau - T - s)/(\tau - \varepsilon)$. The front is found where the two cancel, $s = w\,(T+s)$. With $y = T + s$ that is
+
+$$
+\begin{aligned}
+(y - T)(\tau - \varepsilon) &= y\,(\tau - y) , \\
+y &= \tfrac12\Big(\varepsilon + \sqrt{\varepsilon^2 + 4T(\tau - \varepsilon)}\Big) , \\
+T' &= 2y - T ,
+\end{aligned}
+$$
+
+for $T < \tau$, and $T' = T$ for thicker walls. `add` has one weight for a whole reading, so this needs a version with one weight per voxel:
+
+```{python}
+# recon3d/tsdf.py
+import numpy as np
+
+def fade(d, trunc=0.15, shelf=0.05):
+    """What an update of signed distance d counts, from 1 down to 0."""
+    if not 0 <= shelf < trunc:
+        raise ValueError("the shelf has to end inside the band")
+    return np.clip((np.asarray(d) + trunc) / (trunc - shelf), 0, 1)
+```
+
+```{python}
+def add_fading(D, W, d, trunc, shelf):
+    seen = ~np.isnan(d)
+    seen[seen] = d[seen] > -trunc
+    w = fade(d[seen], trunc, shelf)
+    D[seen] = (W[seen] * D[seen] + w * d[seen]) / (W[seen] + w)
+    W[seen] += w
+
+def fading_thickness(T, trunc, shelf, a=0.8):
+    D, W = np.zeros(200), np.zeros(200)
+    add_fading(D, W, ramp(depth, a, trunc), trunc, shelf)
+    add_fading(D, W, ramp(far - depth, far - a - T, trunc), trunc, shelf)
+    front = crossing(depth, D, W)
+    back = far - crossing(depth, D[::-1].copy(), W[::-1].copy())
+    return back[0] - front[0]
+
+def on_paper(T, trunc, shelf):
+    y = (shelf + np.sqrt(shelf**2 + 4 * T * (trunc - shelf))) / 2
+    return max(T, 2 * y - T) if T < trunc else T
+
+print("band 15 cm    full weight    fading from 5 cm (on paper)    from 0 (on paper)")
+for T in (0.02, 0.05, 0.10, 0.20):
+    print(
+        f"wall {100 * T:3.0f} cm {100 * fused_thickness(T, 0.15):12.1f}"
+        + "".join(
+            f" {100 * fading_thickness(T, 0.15, e):18.1f}"
+            f" ({100 * on_paper(T, 0.15, e):4.1f})"
+            for e in (0.05, 0.0)
+        )
+    )
+```
+
+Fading halves the thickness of the board but does not make it right. A thin object seen from both sides needs a narrower band, or separate storage for the two sides. On the walk, a shelf of 5 cm raises the precision and the recall of the mesh by 0.024 each ([the lab](the-lab.qmd#what-weights-and-band-change)).
+
+The last column has no shelf and thickens walls least. Its cost appears with noise. At the wall, a reading that is too short has the voxel behind itself and counts less than a reading that is too long, so the mean moves away from the sensor:
+
+```{python}
+truth = 0.8
+print("noise (cm)    full weight    shelf 5 cm    shelf 3 cm    no shelf")
+for sigma in (0.012, 0.02, 0.03):
+    readings = np.random.default_rng(3).normal(0, sigma, 2000)
+    # take out what the mean of the readings itself is off by
+    readings += truth - readings.mean()
+    line = f"{100 * sigma:10.1f}"
+    for shelf in (None, 0.05, 0.03, 0.0):
+        D, W = np.zeros(200), np.zeros(200)
+        for r in readings:
+            if shelf is None:
+                add(D, W, ramp(depth, r, 0.15))
+            else:
+                add_fading(D, W, ramp(depth, r, 0.15), 0.15, shelf)
+        line += f" {1000 * (crossing(depth, D, W)[0] - truth):12.2f}"
+    print(line + "   mm behind the wall")
+```
+
+With a shelf of two to three standard deviations of the noise, nearly all readings count in full at the wall and the shift almost vanishes.
 
 ## Too narrow: readings fall out {#too-narrow-readings-fall-out}
 
-The band also has to hold the noise. A voxel just behind the wall is dropped by every reading that falls short of it by more than $\tau$. The readings that remain are the long ones, and their mean is too far away. Send readings with an error of 2 cm through bands of different width:
+A voxel just behind the wall is not updated by a reading that falls short of it by more than $\tau$. The readings that remain are the long ones, and their mean is too far away. For readings with an error of 2 cm:
 
 ```{python}
 truth, sigma = 0.8, 0.02
@@ -78,10 +174,58 @@ for trunc in (0.01, 0.02, 0.03, 0.04, 0.06, 0.10, 0.15):
 print(f"the mean of the readings is off by {1000 * (readings.mean() - truth):.2f} mm")
 ```
 
-At three standard deviations, 6 cm, the band costs a tenth of a millimetre. At two it costs 1.2 mm, at one 9 mm, and a band of half a standard deviation puts the wall 24 mm too far away. The last column shows the cause. When a tenth of the readings no longer reach the voxel behind the wall, it is the short tenth that is missing.
+With a band of three standard deviations, 6 cm, the surface is a tenth of a millimetre further off than the mean of the readings. With a band of one standard deviation, 2 cm, it is 9 mm further off. The last column gives the share of readings that still reach the voxel behind the wall. The missing ones are the short ones.
 
-So the band is squeezed from both sides: wider than about three standard deviations of the noise, thinner than the thinnest wall you want to keep. For this sensor the noise is about 1.2 cm (Chapter 6), errors of the pose add to it, and the course uses 15 cm, three voxels. That is safe for the noise and pays with every thin object seen from both sides. @curless1996volumetric [sec. 3] describe the same squeeze for the weight behind the surface: it "should persist far enough behind the surface to ensure that all distance ramps will contribute in the vicinity of the final zero crossing", but "should also be as narrow as possible to avoid influencing surfaces on the other side".
+### Too short at a grazing angle {#grazing-band}
+
+The band is laid along the beam, so at a slant $\theta$ it reaches only $\tau\cos\theta$ in front of the wall and behind it. A surface is drawn only between two voxels that were both updated. If the wall runs through the middle of a cell, the beam has to reach the next cell, half a voxel $v$ away. If it runs close to a face between two cells, almost nothing is needed. Every position of the wall works as long as $\tau\cos\theta \ge v/2$, up to the slant
+
+$$
+\theta^* = \arccos\frac{v}{2\tau} = \arccos\frac{5}{30} = 80.4° ,
+$$
+
+and beyond it only walls within $\tau\cos\theta$ of a face, which is a share $2\tau\cos\theta/v$ of them. The three-dimensional program of the [hands-on page](00-hands-on.qmd) gives, on a floor without any error:
+
+```{python}
+from recon3d.tsdf import fuse, mesh
+
+def share_of_floor(theta, n=6000, side=1.6):
+    """Share of a floor that gets a surface, over ten heights of the floor in a voxel."""
+    g, a, out = np.random.default_rng(1), np.radians(theta), []
+    for h in (np.arange(10) + 0.5) / 10 * 0.05:
+        turn = g.uniform(0, 2 * np.pi, n)
+        p = np.c_[g.uniform(-side / 2, side / 2, (n, 2)), np.full(n, h)]
+        u = np.c_[np.sin(a) * np.cos(turn), np.sin(a) * np.sin(turn)]
+        u = np.c_[u, np.full(n, -np.cos(a))]
+        key, D, W = fuse(p - 5 * u, p)
+        try:
+            v, f = mesh(key, D, W, np.array([-10, -10]), np.array([10, 10]))
+        except ValueError:  # <1>
+            out.append(0.0)
+            continue
+        edge = v[f[:, 1:]] - v[f[:, :1]]
+        out.append(np.linalg.norm(np.cross(edge[:, 0], edge[:, 1]), axis=1).sum() / 2)
+    return np.mean(out)  # <2>
+
+print("slant   share with a surface   on paper   distance for a sensor 1.7 m up")
+for theta in (60, 75, 80, 83, 86, 88):
+    c = np.cos(np.radians(theta))
+    print(
+        f"{theta:4d} {share_of_floor(theta):16.2f} {min(1, 6 * c):15.2f}"
+        f" {1.7 * np.tan(np.radians(theta)):16.1f} m"
+    )
+```
+1. If only one layer of voxels was updated, no surface can lie between two layers, and marching cubes raises an error
+2. The square from voxel −10 to 10 is 1 m² large, so the area is the share
+
+Beyond 80° the floor gets holes as calculated. For a sensor carried 1.7 m above a lawn this starts 10 m away, and more sweeps at the same slant do not close the holes. A beam could be followed until it is a band away from the surface and not from the end point, $\tau/\cos\theta$ along the beam. This needs the normal of the surface and many more voxels per beam, and on the walk it makes the mesh much worse, with a precision 0.21 lower ([the lab](the-lab.qmd#what-weights-and-band-change)).
+
+Taking the three parts of this page together, the band has to be wider than about three standard deviations of the noise and narrower than the thinnest wall to be kept. For this sensor the noise is about 1.2 cm (Chapter 6) and errors of the pose add to it. The course uses 15 cm, three voxels, which is safe for the noise and thickens every thin object seen from both sides. @curless1996volumetric [sec. 3] describe the same two limits for the weight behind the surface: it "should persist far enough behind the surface to ensure that all distance ramps will contribute in the vicinity of the final zero crossing", but "should also be as narrow as possible to avoid influencing surfaces on the other side".
 
 ## Weights {#weights}
 
-`add` takes a weight, and so far it was always 1. If some readings are better than others, they should count more, and Section 18.4 finds how much more. For their triangulation scanner, @curless1996volumetric weight by the cosine of the angle between the beam and the surface normal, because readings at grazing angles are less certain (sec. 3). Chapter 2 tried that on a sphere: it passed its test with 10 cm voxels and not with 20. VDBFusion lets the user supply a function [@vizzo2022vdbfusion, sec. 4.4]. The lab of this chapter uses 1, so each voxel holds a plain mean.
+The weight in `add` has been 1 so far. If some readings are better than others, they should count more. Equal weights are not neutral, because a reading at a slant $\theta$ then counts $1/\cos\theta$ times in the position of the surface ([Section 18.2](18-02-projective-and-non-projective-distance-along-a-r.qmd#mixed-slants)).
+
+Published weights count grazing or distant readings less. For their triangulation scanner, @curless1996volumetric weight by the cosine between the beam and the surface normal, because readings at grazing angles are less certain (sec. 3). @newcombe2011kinectfusion name $\cos\theta/R$ with the range $R$ (sec. 3.3), and add that weight 1 gave good results in practice. @oleynikova2017voxblox [sec. IV-A] use $1/z^2$ of the depth $z$ for a depth camera, together with the fading above, and find that it matters more the larger the voxels are. VDBFusion lets the user supply a function [@vizzo2022vdbfusion, sec. 4.4].
+
+These weights were chosen for other sensors. [Section 18.4](18-04-the-weighted-running-average-as-a-least-squares.qmd#what-a-return-should-count) derives the weight from the errors of the readings and tries it on the walk. The lab of this chapter uses the weight 1, so each of its voxels holds the plain mean of the distances it was given, which is not the plain mean of the returns.

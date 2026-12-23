@@ -8,7 +8,9 @@ subtitle: "Chapter 31 · Refining the trajectory against the map"
 exec(open("../_setup.py").read())
 ```
 
-This page puts a known pose error into the reference trajectory and looks at what it does: to the points of one sweep, to the thickness of a map, and to a refinement that is supposed to remove it. You write the error injection, the thickness measure and one refinement step (point-to-plane ICP against the map), and check each against the lab. The last two steps read the records of the chapter's smoke runs, which take minutes to hours. Every output was printed by the cell above it on the course machine.
+Random pose errors of 3 cm and 0.3° in the median, drawn anew for each sweep, thicken the surfaces of a map from 37 to 47 mm. This page adds such errors to the reference trajectory, measures what they do to one sweep and to a map, and then tries to remove them by registering each sweep to the map.
+
+The refinement written here makes the rotation of most sweeps better and their position worse. It contains two common mistakes, which [Section 31.2](31-02-refining-poses-against-a-signed-distance-field.qmd#ch31-faults) finds and repairs.
 
 ```{mermaid}
 flowchart LR
@@ -19,7 +21,7 @@ flowchart LR
   F --> C["compare with<br/>the reference"]
 ```
 
-Start Python in the repository root, in the environment from [Setup](../setup/index.qmd), with these three lines. Every cell below assumes them.
+Run from the repository root, in the [course environment](../setup/index.qmd).
 
 ```python
 import numpy as np
@@ -27,9 +29,9 @@ import matplotlib.pyplot as plt
 from pathlib import Path
 ```
 
-## Step 1. How far a pose error moves the points {#ch31-step-disp}
+## Step 1. Displacement of the points {#ch31-step-disp}
 
-Section 31.3 predicts the mean squared displacement of a point at distance $r$ from the sensor: $3s^2 + 2\sigma_r^2 r^2$. Draw 2,000 pose errors with $s$ = 2 cm and $\sigma_r$ = 0.2° and apply them to one real sweep:
+Let every pose be off by a shift with standard deviation $s$ per axis and a turn with standard deviation $\sigma_r$ per axis. [Section 31.3](31-03-how-trajectory-error-appears-in-a-map.qmd#ch31-move) then predicts a mean squared displacement of $3s^2 + 2\sigma_r^2 r^2$ for a point at distance $r$ from the sensor. The next cell draws 2,000 pose errors with $s$ = 2 cm and $\sigma_r$ = 0.2° and applies them to one real sweep.
 
 ```{python}
 from scipy.spatial.transform import Rotation
@@ -49,7 +51,7 @@ for _ in range(2000):
 pred = 3 * s**2 + 2 * sr**2 * np.mean(np.sum(p**2, axis=1))
 print(f"{len(p):,} points, median range {np.median(np.linalg.norm(p, axis=1)):.1f} m")
 print(
-    f"mean squared displacement: observed {np.mean(d2) * 1e4:.2f} cm^2, predicted"
+    f"mean squared displacement: observed {np.mean(d2) * 1e4:.2f} cm^2, formula"
     f" {pred * 1e4:.2f} cm^2, ratio {np.mean(d2) / pred:.3f}"
 )
 print(
@@ -59,11 +61,11 @@ print(
 )
 ```
 
-Averaged over 2,000 draws the formula holds to 2 %. One draw at a time it does not: the ratio of a single draw runs from 0.02 to 4.90, because a single small rotation moves the points of one sweep together. Check J1 of the lab compares the formula with a single set of draws, one per sweep, over 60 sweeps, and its ratio is a statement about that one set (Section 31.4).
+Averaged over all draws the formula holds to 2 %, but the ratio of a single draw runs from 0.02 to 4.90, because one rotation moves all points of a sweep together. A test of this formula therefore needs many draws ([Section 31.4](31-04-a-controlled-study.qmd#ch31-check)).
 
 ## Step 2. Write the error and the thickness {#ch31-step-thick}
 
-Plumbing first: take 60 s of the walk with the reference poses `Xs` of the LiDAR, one per sweep. Nothing in this cell is the method.
+The next cell takes 60 s of the walk, starting 100 s after the first sweep that the reference covers completely (`ok`). Each sweep gets one pose at its middle, 0.05 s after its start (`tb`). The reference describes the rig's base, and `T_BASE_LIDAR` turns its poses into poses of the LiDAR (`Xs`). `sid` holds the number of each sweep in the recording. The three lab modules are needed only to compare with the lab in Step 6.
 
 ```{python}
 from labs.ch31 import refine as RF
@@ -83,7 +85,7 @@ sid = np.searchsorted(sw.t, tb, "right") - 1
 print(f"{len(tb)} sweeps over {tb[-1] - tb[0]:.1f} s")
 ```
 
-A white pose error is a small rigid motion drawn independently for every sweep and applied in the sweep's own frame, $X \leftarrow X E$: a rotation vector with 0.2° per axis and a translation with 2 cm per axis.
+A white pose error is a small rigid motion drawn independently for every sweep and applied in the sweep's own frame, $X \leftarrow X E$. It has a rotation vector with 0.2° per axis and a translation with 2 cm per axis.
 
 ```{python}
 def inject_white(Xs, s=0.02, sr_deg=0.2, seed=3110):
@@ -97,15 +99,14 @@ def inject_white(Xs, s=0.02, sr_deg=0.2, seed=3110):
     return Xs @ E  # <2>
 
 Xw = inject_white(Xs)
-print(
-    "your white poses and the lab's: max difference"
-    f" {np.abs(Xw - RF.inject(Xs)).max():.1e}"
-)
+D = np.linalg.inv(Xs) @ Xw
+turn = np.degrees(Rotation.from_matrix(D[:, :3, :3]).as_rotvec())
+print(f"standard deviation per axis: {100 * D[:, :3, 3].std():.2f} cm, {turn.std():.3f} deg")
 ```
-1. Rotations first, then translations, from the same generator: the order of the draws decides which numbers each gets, so it must match the lab's to give the same poses
+1. Rotations first, then translations, from the same generator. The order decides which numbers each gets, so it has to stay the same for the poses to be repeatable
 2. `@` on stacks of 4 by 4 matrices multiplies them pose by pose
 
-The thickness is Chapter 29's: cut the map into 0.5 m voxels, keep the voxels with at least 30 points from at least 5 sweeps, and in each take the spread of the points across the local surface, the square root of the smallest eigenvalue of their covariance. The map's thickness is the median over voxels.
+The thickness is Chapter 29's. The map is cut into 0.5 m voxels, and those with at least 30 points from at least 5 sweeps are kept. In each, the spread of the points across the local surface is the square root of the smallest eigenvalue of their covariance. The map's thickness is the median over voxels.
 
 ```{python}
 def map_thickness(kept, vox=0.5, min_pts=30, min_sweeps=5):
@@ -131,7 +132,7 @@ def map_thickness(kept, vox=0.5, min_pts=30, min_sweeps=5):
 2. Sorting the points by voxel puts each voxel's points in one run; `start` is where each run begins
 3. `eigvalsh` returns eigenvalues in ascending order, so `[0]` is the smallest: the variance along the surface normal. The `max` guards against a rounding error making it slightly negative
 
-Every 10th sweep goes into the map, de-skewed with the trajectory's own twist (Chapter 28's constant-velocity de-skewing, here with the twist of the step that ends at the sweep) and thinned to 5 cm voxels. `sweep_points`, `deskew` and `voxel_down` are the ones of [Chapter 28's hands-on page](../28-lidar-odometry/00-hands-on.qmd#ch28-step-run). The sweep comes back in its own frame at its median time; the pose places it.
+Every 10th sweep goes into the map, de-skewed with the trajectory's own twist and thinned to 5 cm voxels. `sweep_points`, `deskew` and `voxel_down` do the work of `read_sweep`, `deskew` and `first_per_cell` in [Chapter 28](../28-lidar-odometry/00-hands-on.qmd#ch28-step-run). The function returns the sweep in its own frame at its median time.
 
 ```{python}
 from labs.ch28.odom import sweep_points, deskew, voxel_down
@@ -147,17 +148,12 @@ def sweep_local(i, X):
         p_, tau_, float(np.median(tau_)), twist(X[j - 1], X[j], tb[j] - tb[j - 1])
     )
 
-# the lab's state, for the cross-check only
-RF._init(tb, Xs, sid)
-print(
-    f"sweep 300: {len(sweep_local(300, Xs)):,} points; yours vs the lab's sweep_world:"
-    f" {np.abs(sweep_local(300, Xs) - RF.sweep_world(300, tb, Xs, sid)).max():.1e} m"
-)
+print(f"sweep 300: {len(sweep_local(300, Xs)):,} points")
 ```
 1. Chapter 28's split twist per second: rotation vector and translation of the relative pose, divided by the time step
 2. The first sweep has no step before it and borrows the twist of the second
 
-The pose error of a trajectory against the reference is summarised by two medians over sweeps: of the distance between positions, and of the angle of the relative rotation.
+The error of a trajectory against the reference is given by two medians over sweeps, of the distance between positions and of the angle of the relative rotation.
 
 ```{python}
 def pose_errors(A_, B_):
@@ -175,15 +171,11 @@ print(
     np.round(pose_errors(Xs[:1], Xs[:1] @ Eh), 6),
     "(by hand: 0.03, 1.0)",
 )
-print(
-    "white poses, yours vs the lab's pose_errors:",
-    np.round(pose_errors(Xs, Xw), 6),
-    np.round(RF.pose_errors(Xs, Xw), 6),
-)
+print("white poses against the reference:  ", np.round(pose_errors(Xs, Xw), 4))
 ```
 1. The relative pose of each pair, all at once; its translation's length is the position error in $A$'s frame, which has the same length as in the world
 
-The slow error uses the same kind of standard normal draws per sweep, but each is replaced by the mean of the 100 draws around it (10 s at 10 Hz) and the result is rescaled to unit standard deviation per axis. Neighbouring sweeps then share most of their error, and over the whole trajectory the size is the same as the white error's. The window wraps around the ends, so that the first and last sweeps are averaged over 100 draws like every other.
+The slow error uses the same kind of draws per sweep, but each is replaced by the mean of the 100 draws around it (10 s at 10 Hz), and the result is rescaled to unit standard deviation per axis. Neighbouring sweeps then share most of their error, while its size stays that of the white error. The window wraps around the ends, so that the first and last sweeps are also averaged over 100 draws.
 
 ```{python}
 def slow(z, win=100):
@@ -207,13 +199,13 @@ y = np.stack(
 print(
     "a spike at sweep 0, window 4, before rescaling:",
     y.ravel(),
-    "(by hand: 0.25 at sweeps 0, 1, 6, 7)",
+    "(by hand: 0.25 at sweeps 0, 1, 2, 7)",
 )
 ```
 1. `np.pad(..., mode="wrap")` puts the last draws before the first and the first after the last; `"valid"` then returns exactly one mean per sweep. The padding is split 50 before and 49 after so that the output lines up with the input
 2. Averaging 100 independent draws divides their standard deviation by 10; the rescaling undoes that, so slow and white errors have the same size and differ only in how they are spread over time
 
-Now the three maps: reference poses, white errors, and slow errors from the lab's draws (`IJ.slow` is the lab's version of your `slow`, used only to check it).
+Three maps are compared, with the reference poses, with white errors and with slow errors.
 
 ```{python}
 def kept_for(X):
@@ -221,10 +213,6 @@ def kept_for(X):
 
 rng = np.random.default_rng(3110)
 zt, zr = rng.standard_normal((len(Xs), 3)), rng.standard_normal((len(Xs), 3))
-print(
-    "your slow vs the lab's:"
-    f" {max(np.abs(slow(zt) - IJ.slow(zt)).max(), np.abs(slow(zr) - IJ.slow(zr)).max()):.1e}"
-)
 zt, zr = slow(zt), slow(zr)
 E = np.repeat(np.eye(4)[None], len(Xs), 0)
 E[:, :3, :3] = Rotation.from_rotvec(np.radians(0.2 * zr)).as_matrix()
@@ -233,25 +221,23 @@ Xl = Xs @ E
 for name, X in (("reference", Xs), ("white", Xw), ("slow", Xl)):
     kept = kept_for(X)
     th, nv = map_thickness(kept)
-    lab = L.sharpness(kept)
     e = pose_errors(Xs, X)
     print(
         f"{name:10s} pose error median {e[0] * 100:4.2f} cm {e[1]:.2f} deg   thickness"
-        f" yours {th:5.1f} mm over {nv:,} voxels, lab {lab['median_mm']:5.1f} mm over"
-        f" {lab['voxels']:,}"
+        f" {th:5.1f} mm over {nv:,} voxels"
     )
 ```
 
-Both errors thicken the map, from 36.9 mm to 47.3 mm (white) and 43.9 mm (slow), for nearly the same median pose error. Over 60 s the slow errors take only about six independent values, one per 10 s window, so neighbouring sweeps agree and the surfaces they share stay thinner.
+Slow errors thicken the map less than white ones for nearly the same pose error. Over 60 s they take only about six independent values, one per 10 s window, so neighbouring sweeps agree and the surfaces they share stay thinner.
 
 ## Step 3. Write one refinement step {#ch31-step-icp}
 
-Section 31.2's refinement registers every sweep to a map made of the other 10 s blocks, by point-to-plane ICP from its current pose. A sweep is never registered to a map that contains itself or its neighbours in time: they share its error and would pull it towards where it already is. So the sweeps are split by the parity of their 10 s block, and each parity gets its own map.
+A sweep registered to a map that contains itself or its neighbours in time is pulled to where it already is. The sweeps are therefore split into 10 s blocks, with one map from the even blocks and one from the odd ones, and each sweep is registered to the map that does not contain it.
 
-The map is a point cloud of Open3D [@zhou2018open3d] because the lab's registration needs Open3D's normals. Each sweep is thinned to 0.1 m in its own frame, placed with its pose, the whole map thinned again to 0.1 m, and normals estimated:
+The map is a point cloud of Open3D [@zhou2018open3d]. Each sweep is thinned to 0.1 m in its own frame and placed with its pose, and the whole map is thinned again to 0.1 m. Open3D then estimates the normals:
 
-- `KDTreeSearchParamHybrid(radius=0.5, max_nn=20)`: the normal of a point is the direction of least spread of its neighbours, at most 20 of them within 0.5 m. Fewer neighbours make the normal noisy; a larger radius bends it round corners
-- Open3D orients the normals arbitrarily; point-to-plane ICP does not care, because the residual $\mathbf n^\top(\mathbf p - \mathbf q)$ only changes sign
+- `KDTreeSearchParamHybrid(radius=0.5, max_nn=20)` takes at most 20 neighbours within 0.5 m, and the normal is the direction of their least spread. Fewer neighbours make the normal noisy, and a larger radius bends it round corners
+- Open3D orients the normals arbitrarily, which does not matter here, because the residual $\mathbf n^\top(\mathbf p - \mathbf q)$ only changes sign
 
 ```{python}
 import open3d as o3d
@@ -280,80 +266,52 @@ def build_maps(X):
     return maps
 
 maps = build_maps(Xw)
-# the lab's version reads the sweeps in 4 worker processes
-RF.W = 4
-maps_lab = RF.build_maps(tb, Xw, sid, par)
-for q_ in (0, 1):
-    P1, P2 = np.asarray(maps[q_].points), np.asarray(maps_lab[q_].points)
-    dots = np.abs(
-        np.sum(np.asarray(maps[q_].normals) * np.asarray(maps_lab[q_].normals), 1)
-    )
-    print(
-        f"{'even' if q_ == 0 else 'odd '} map: {len(P1):,} points (lab {len(P2):,}),"
-        f" largest difference {np.abs(P1 - P2).max():.1e} m; normals |cos| smallest"
-        f" {dots.min():.6f}"
-    )
+for name, m in zip(("even", "odd"), maps):
+    print(f"map of the {name} blocks: {len(m.points):,} points")
 ```
 
-One ICP iteration finds, for every point $\mathbf p$ of the sweep placed with the current pose, the nearest map point $\mathbf q$ with normal $\mathbf n$ within 0.3 m, and asks for a small motion $(\delta\boldsymbol\theta, \delta\mathbf t)$ that brings $\mathbf p$ onto the plane of $\mathbf q$. To first order the point moves to $\mathbf p + \delta\boldsymbol\theta \times \mathbf p + \delta\mathbf t$, and its distance from the plane becomes
+One ICP iteration finds, for every point $\mathbf p$ of the placed sweep, the nearest map point $\mathbf q$ with normal $\mathbf n$ within 0.3 m, and looks for a small motion $(\delta\boldsymbol\theta, \delta\mathbf t)$ that brings $\mathbf p$ onto the plane of $\mathbf q$. To first order the point moves to $\mathbf p + \delta\boldsymbol\theta \times \mathbf p + \delta\mathbf t$, and its distance from the plane becomes
 
 $$\mathbf n^\top(\mathbf p - \mathbf q) + (\mathbf p \times \mathbf n)^\top \delta\boldsymbol\theta + \mathbf n^\top\delta\mathbf t,$$
 
-which is linear in the six unknowns. Least squares over all pairs gives them; the motion is applied, and the pairs are found again.
+which is linear in the six unknowns. Least squares over all pairs gives them, the motion is applied, and the pairs are found again.
 
 ```{python}
 from scipy.spatial import cKDTree
 
 def icp_point_to_plane(src, q, nq, T, maxc=0.3, its=30, tree=None):
     tree = cKDTree(q) if tree is None else tree
-    step = np.inf  # <4>
+    step = np.inf  # <1>
     for _ in range(its):
         p = src @ T[:3, :3].T + T[:3, 3]
         d, j = tree.query(p, distance_upper_bound=maxc)
-        m = np.isfinite(d)  # <1>
+        m = np.isfinite(d)  # <2>
         pm, n = p[m], nq[j[m]]
         r = np.sum(n * (pm - q[j[m]]), axis=1)
-        A = np.hstack([np.cross(pm, n), n])  # <2>
+        A = np.hstack([np.cross(pm, n), n])  # <3>
         x = np.linalg.solve(A.T @ A, -A.T @ r)
         D = np.eye(4)
         D[:3, :3] = Rotation.from_rotvec(x[:3]).as_matrix()
         D[:3, 3] = x[3:]
         T = D @ T
-        step = np.abs(x).max()  # <3>
+        step = np.abs(x).max()  # <4>
     return T, float(m.mean()), step
 ```
-1. Points with no map point within 0.3 m get an infinite distance and are left out
-2. Row $k$ is $\big((\mathbf p_k \times \mathbf n_k)^\top,\ \mathbf n_k^\top\big)$, from the expression above
-3. The small motion is in the world frame, so it multiplies the pose from the left. `step` is the largest component of the last motion, which says whether the iteration has settled
-4. Building the tree of a map with a million points costs more than registering one sweep to it; a caller that registers many sweeps to the same map builds it once and passes it in (Step 5)
+1. Building the tree of a map with a million points costs more than registering one sweep to it; a caller that registers many sweeps to the same map builds it once and passes it in (Step 5)
+2. Points with no map point within 0.3 m get an infinite distance and are left out
+3. Row $k$ is $\big((\mathbf p_k \times \mathbf n_k)^\top,\ \mathbf n_k^\top\big)$, from the expression above
+4. The small motion is in the world frame, so it multiplies the pose from the left. `step` is the largest component of the last motion, which says whether the iteration has settled
 
-Run it on five sweeps from their white poses, and compare with the lab's `_register`, which does the same with Open3D's `registration_icp`, 30 iterations at most:
+The next cell registers five sweeps from their white poses and compares with Open3D's `registration_icp`. Open3D normally stops when the fitness and the residual change by less than $10^{-6}$ [@open3d-docs], so its tolerances are set to zero, and both get 200 iterations.
 
 ```{python}
-# the state the lab's workers see
-RF._G.update(sw=sw, ts=tb, Xs=Xw, sid=sid, maps=maps, par=par)
 test = [100, 200, 300, 400, 500]
-# sources thinned to 0.25 m, as in the lab
+# sources thinned to 0.25 m
 src = {i: voxel_down(sweep_local(i, Xw), 0.25) for i in test}
 tgt = lambda i: (
     np.asarray(maps[1 - par[i]].points),
     np.asarray(maps[1 - par[i]].normals),
 )
-for i in test:
-    T_me, fit, step = icp_point_to_plane(src[i], *tgt(i), Xw[i].copy())
-    _, T_lab, fit_lab = RF._register(i)
-    dp, dr = RG.err(T_me, T_lab)
-    print(
-        f"sweep {i}: fitness yours {fit:.4f}, lab {fit_lab:.4f}; poses differ by"
-        f" {dp * 1000:.3f} mm, {dr:.4f} deg; your last step {step:.1e}"
-    )
-```
-
-The fitness agrees, the poses do not quite. Open3D stops early when the fitness and the residual change by less than $10^{-6}$ [@open3d-docs], and yours always runs 30 iterations, so either may stop before the iteration has settled. The test: run both with Open3D's tolerances at zero and 200 iterations, and compare again.
-
-```{python}
-import open3d as o3d
-
 crit = RG.reg.ICPConvergenceCriteria(
     relative_fitness=0.0, relative_rmse=0.0, max_iteration=200
 )
@@ -369,51 +327,14 @@ for i in test:
     )
     dp, dr = RG.err(T_me, r.transformation)
     print(
-        f"sweep {i}, 200 iterations: poses differ by {dp * 1000:.1e} mm, {dr:.1e} deg;"
-        f" your last step {step:.1e}"
+        f"sweep {i}: {fit:.1%} of the points paired; Open3D's pose differs by"
+        f" {dp * 1000:.1e} mm"
     )
 ```
 
-With the tolerances at zero, four of the five sweeps agree to about $10^{-11}$ mm: the same iteration, written twice. Sweep 500 does not. Your iteration has settled there (its last step is $3\times10^{-15}$), and yet its pose is 0.024 mm from Open3D's. Either one of the two solvers is wrong, or the iteration has more than one resting point. The test: start each solver at the other's answer. If both answers are resting points of the same iteration, neither moves.
+Four of the five poses agree to rounding. On sweep 500 the two iterations stop 0.02 mm apart, because a few points are paired differently, which is far below the centimetres that matter here.
 
-```{python}
-i = 500
-q5, n5 = tgt(i)
-T_me, _, _ = icp_point_to_plane(src[i], q5, n5, Xw[i].copy(), its=200)
-pc5 = o3d.geometry.PointCloud(o3d.utility.Vector3dVector(src[i]))
-T_o3d = RG.reg.registration_icp(
-    pc5,
-    maps[1 - par[i]],
-    0.3,
-    Xw[i],
-    RG.reg.TransformationEstimationPointToPlane(),
-    crit,
-).transformation
-T_a, _, _ = icp_point_to_plane(src[i], q5, n5, T_o3d.copy(), its=200)
-T_b = RG.reg.registration_icp(
-    pc5,
-    maps[1 - par[i]],
-    0.3,
-    T_me,
-    RG.reg.TransformationEstimationPointToPlane(),
-    crit,
-).transformation
-print(
-    "yours, started at Open3D's answer, moves by %.1e m, %.1e deg" % RG.err(T_a, T_o3d)
-)
-print("Open3D, started at your answer, moves by %.1e m, %.1e deg" % RG.err(T_b, T_me))
-tree = cKDTree(q5)
-pairs = [
-    tree.query(src[i] @ T[:3, :3].T + T[:3, 3], distance_upper_bound=0.3)[1]
-    for T in (T_me, T_o3d)
-]
-print(
-    "points paired with a different map point at the two answers:"
-    f" {(pairs[0] != pairs[1]).sum()} of {len(src[i]):,}"
-)
-```
-
-Neither moves. Both answers are resting points of the same iteration, 0.024 mm apart, and 9 of 12,210 points pair with a different map point at one than at the other. Which of the two a solver reaches depends on the path it takes from the start; why the two paths differ was not tested. A difference of 0.024 mm is far below the centimetres this chapter measures.
+The registered poses can now be compared with the reference.
 
 ```{python}
 for i in test:
@@ -425,13 +346,17 @@ for i in test:
     )
 ```
 
-One round of ICP brings the rotation error down for four of the five sweeps, sweep 300 from 0.630° to 0.220° for example. The position error goes down for two and up for three: sweep 500 starts 0.97 cm from the reference and ends 4.39 cm from it. The map each sweep is registered to was built from poses with the same kind of error, so a sweep can end where that map is rather than where the truth is. Step 5 shows what three rounds over all 602 sweeps do.
+The rotation error falls for four of the five sweeps, but the position error grows for three. Sweep 500 starts 1 cm from the reference and ends 4 cm from it. The errors of the map cannot explain this alone, because the independent errors of its many sweeps nearly average out ([Section 31.2](31-02-refining-poses-against-a-signed-distance-field.qmd#ch31-lowpass)). Step 5 shows the same on all 602 sweeps and names the cause.
 
-## Step 4. Your turn: which half of the error thickens the map? {#ch31-step-yours}
+## Step 4. Your turn: translation or rotation {#ch31-step-yours}
 
 Step 1's formula splits the displacement into a translation term, $3s^2$, and a rotation term, $2\sigma_r^2 r^2$, averaged over the points. Inject only the translation part of the white error, then only the rotation part, and measure the thickness of each map with your `map_thickness`.
 
-Predict first: from the two terms of Step 1's formula, which map will be thicker?
+::: {.callout-tip appearance="simple"}
+## Predict
+
+Which of the two maps will be thicker, judging by the two terms?
+:::
 
 ```python
 rng = np.random.default_rng(3110)
@@ -448,7 +373,7 @@ for name, X in (("translation only", Xs @ Et), ("rotation only", Xs @ Er)):
 ```
 
 ::: {.callout-note collapse="true"}
-## Solution and its output
+## Solution
 
 ```{python}
 rng = np.random.default_rng(3110)
@@ -469,13 +394,13 @@ for name, X in (("translation only", Xs @ Et), ("rotation only", Xs @ Er)):
     print(f"{name:17s} thickness {th:5.1f} mm over {nv:,} voxels")
 ```
 
-Step 1's formula gives the rotation term, 29.39 cm², more than twice the translation term, 12.00 cm², at this sweep's ranges. The maps follow: the rotation part alone thickens the map from 36.9 mm (reference, Step 2) to 44.6 mm, the translation part alone to 39.9 mm, and both together, which is exactly `inject_white` (the check line prints 0), to 47.3 mm. A 0.2° error matters more than a 2 cm one here because most points lie several metres away: at the median range of 5.7 m, 0.2° is 2.0 cm in each of the two directions across the ray.
+The rotation thickens the map more, as its larger term suggests. At the median range of 5.7 m, 0.2° is already 2.0 cm in each of the two directions across the ray, and most of the squared displacement comes from points further away.
 
 :::
 
 ## Step 5. Refining the white case against its own map {#ch31-step-refine}
 
-One round of the refinement is now three lines: build the two maps from the current poses, register every sweep to the map of the other parity from its current pose, and take the registered poses as the new trajectory. The step of each sweep (how far its pose moved) and the fitness (the share of its points with a map point within 0.3 m) say how the round went.
+One round of the refinement builds the two maps from the current poses, registers every sweep to the map that does not contain it, and takes the registered poses as the new trajectory.
 
 ```{python}
 def refine_round(X):
@@ -512,9 +437,9 @@ print(
 )
 ```
 
-Your one round moves the median sweep by 4.9 cm and 0.323°, with 98.2 % of each sweep's points finding a map point. It halves the rotation error, from 0.302° to 0.159°, and thins the map from 47.3 mm to 35.5 mm, already below the 36.9 mm the true poses give in Step 2. The position error grows, from 3.02 cm to 3.89 cm.
+One round halves the rotation error, and the map is already thinner than with the reference poses in Step 2. The position error grows.
 
-The lab ran three such rounds on exactly these white poses, with Open3D's ICP in place of yours (`python -W error -m labs.ch31.refine runs/ch31/refine --smoke --inject`). Its record, whose first round is the comparison for yours:
+The lab ran three such rounds on the same poses, with Open3D's registration in place of `icp_point_to_plane`, so its first round differs a little from yours.
 
 ```{python}
 import json
@@ -529,9 +454,9 @@ for rd in r["rounds"]:
     )
 f = r["F1"]
 print(
-    f"F1: position {f['injected_median_m'] * 100:.2f} ->"
+    f"after three rounds: position {f['injected_median_m'] * 100:.2f} ->"
     f" {f['refined_median_m'] * 100:.2f} cm, rotation {f['injected_median_deg']:.3f} ->"
-    f" {f['refined_median_deg']:.3f} deg, PASS {f['PASS']}"
+    f" {f['refined_median_deg']:.3f} deg"
 )
 print(
     f"thickness {r['before']['thickness_mm']:.1f} -> {r['after']['thickness_mm']:.1f}"
@@ -541,68 +466,46 @@ print(
 
 ```{python}
 #| label: fig-ch31-hands-f1
-#| fig-cap: "Position error of each of the 602 poses against the reference, before and after refinement."
+#| fig-cap: "Position error of each of the 602 poses against the reference, before and after the refinement. Most poses end farther away than they began."
+#| fig-alt: "The error after refinement is larger than the injected one at most times, with single peaks up to 27 cm, while the injected error stays below about 8 cm."
 z = np.load(R31 / "refine/smoke/poses.npz")
 for name, X in (("injected", z["start"]), ("refined", z["refined"])):
     e = np.linalg.norm(X[:, :3, 3] - z["truth"][:, :3, 3], axis=1) * 100
     plt.plot(z["t"] - z["t"][0], e, lw=1, label=f"{name}, median {np.median(e):.2f} cm")
-plt.xlabel("s")
+plt.xlabel("time (s)")
 plt.ylabel("position error (cm)")
-plt.legend(fontsize=8)
+plt.legend(fontsize=9)
 plt.show()
 ```
 
-The lab's first round moved the median sweep by 4.8 cm and 0.314°, against your 4.9 cm and 0.323°, at the same fitness of 0.982. Step 3 showed that the two ICPs stop after different numbers of iterations; whether that explains the whole gap was not tested. After three rounds the refinement halves the rotation error (0.302° to 0.150°) and thins the map to 33.2 mm, thinner than the 36.9 mm the true poses give in Step 2. The position error grows from 3.02 to 4.65 cm, and check F1 fails. A map that is thinner than the truth's shows that the refinement does more than undo the injected error, and the steps of 1.6 cm in the last round show that it had not stopped moving. Section 31.5 tests why, by starting the same refinement at the true poses: it moves away from them, so the minimum of its cost is not at the truth. The same section then traces that to two faults of the program, wrong matches with full weight and a sweep de-skewed at a constant rate, and corrects them.
+After three rounds the position error has grown to 4.65 cm, and the map is thinner still. In [Section 31.5](31-05-the-labs.qmd#what-was-wrong) the same refinement starts at the reference poses and moves away from them. The cause is the two mistakes in the code above: wrong pairs keep their full weight, and each sweep is de-skewed as if its motion were uniform.
 
-## Step 6. What each fusion method loses {#ch31-step-inject}
+## Step 6. Compare with the lab {#ch31-step-compare}
 
-Section 31.4's smoke run fused Chapter 20's simulated returns under every error setting:
+On the same poses and draws the lab's functions should return the same numbers as yours.
 
 ```{python}
-#| label: fig-ch31-hands-inject
-#| fig-cap: "Precision at 5 cm against the size of the injected pose error, 60 sweeps of Chapter 20's region (smoke run)."
-tab = json.loads((R31 / "inject/smoke/inject.json").read_text())["table"]
-fig, ax = plt.subplots(1, 2, sharey=True, figsize=(7.5, 3.4))
-for j, kind in enumerate(("white", "slow")):
-    for m, lab in (("mean", "TSDF"), ("huber", "Huber TSDF"), ("points", "points")):
-        xs = [0, 0.5, 1, 2, 4]
-        ys = (
-            [tab[f"none|0.0|{m}"]["precision"]]
-            + [tab[f"{kind}|{v / 100}|{m}"]["precision"] for v in xs[1:]]
-        )
-        ax[j].plot(xs, ys, marker="o", ms=4, lw=1.5, label=lab)
-    ax[j].set_title(kind)
-    ax[j].set_xlabel("s (cm)")
-ax[0].set_ylabel("precision at 5 cm")
-ax[0].legend(fontsize=8)
-plt.show()
-for key in (
-    "white|0.02|mean",
-    "slow|0.02|mean",
-    "white|0.02|points",
-    "slow|0.02|points",
-):
-    v = tab[key]
-    print(
-        f"{key:20s} precision {v['precision']:.3f} ({v['d_precision']:+.3f} +-"
-        f" {v['d_precision_se']:.3f})"
-    )
+# the lab's functions on the same poses
+RF._init(tb, Xs, sid)
+draws = np.random.default_rng(0).standard_normal((500, 3))
+kept = kept_for(Xw)
+print(f"white errors: {np.abs(Xw - RF.inject(Xs)).max():.0e} apart")
+print(f"slow errors:  {np.abs(slow(draws) - IJ.slow(draws)).max():.0e} apart")
+one = sweep_local(300, Xs) - RF.sweep_world(300, tb, Xs, sid)
+print(f"one sweep:    {np.abs(one).max():.0e} m apart")
+lab = L.sharpness(kept)["median_mm"]
+print(f"thickness:    {map_thickness(kept)[0]:.1f} mm, lab {lab:.1f} mm")
 ```
 
-Under white errors of 2 cm the TSDF loses 0.058 of precision and the bare points 0.093. Under slow errors the TSDF loses more, 0.132, and the points about as much as before, 0.087. Section 31.3 expects fusion to average independent errors and to move a surface as a whole under shared ones; these smoke numbers agree with that, but no run of this chapter tests it separately.
-
-## Predict before you run
-
-- With $s$ = 1 cm and $\sigma_r$ = 0.1°, at what range do the translation and rotation terms of Step 1 become equal?
-- In Step 2, would you expect the slow errors to thicken the map more or less than the white ones? Write it down, then compare with the output
-- If refinement moved every pose by the same rigid motion, what would happen to the thickness, and to the ATE?
-
-## Run the full lab {#ch31-step-full}
+## The whole walk {#ch31-step-full}
 
 ```bash
 python -W error -m labs.ch31.inject runs/ch31 --smoke
 python -W error -m labs.ch31.refine runs/ch31/refine --smoke --inject
-python -W error -m labs.ch31.diag_f1 runs/ch31/refine/smoke/inject/poses.npz runs/ch31/diag_f1.json
 ```
 
-Both smoke runs end with a failed check, J1 and F1. The cause of J1 is in [Section 31.4](31-04-a-controlled-study.qmd) and that of F1 in [Section 31.5](31-05-the-labs.qmd#what-was-wrong). The full run of `inject.py` has not been made. `refine.py` has been run over the whole walk on Chapter 29's `lio_cv` trajectory, with the settings of this page; Section 31.5 reports it.
+Both commands work on short stretches. The first measures on 60 sweeps what such errors cost each fusion method ([Section 31.4](31-04-a-controlled-study.qmd)). The second is Step 5 with three rounds. The same refinement of a whole walk, 6,827 sweeps, took 5 h 27 min. It thinned the map and did not improve the trajectory ([Section 31.5](31-05-the-labs.qmd#full-walk)).
+
+## Save it {#ch31-step-save}
+
+Keep `map_thickness` and `pose_errors`. The first works on any site, the second needs a reference.

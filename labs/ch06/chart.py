@@ -2,10 +2,10 @@
 
     python labs/ch06/chart.py RUNS_CH06
 
-RUNS_CH06 holds firing/full/firing.json and noise/full/noise.json. Series colours are the validated categorical slots
+RUNS_CH06 holds firing/full/firing.json, noise/full/noise.json and noise_copies/full/noise_copies.json. Series colours are the validated categorical slots
 1-3; each series is labelled at its end and the values are in tables.
 """
-import json, sys
+import json, math, sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -52,42 +52,45 @@ def rings(f):
     return "\n".join(o), table
 
 
-def noise(nz):
-    """Range noise against incidence, one line per range band."""
+def noise(nc):
+    """Spread along the normal against incidence, 5 degree bins as dots, constant beam noise plus constant roughness as lines."""
     W, L, R, T, B = 640, 52, 110, 18, 44
     H = 300
     x = lambda a: L + (W - L - R) * a / 90
-    y = lambda s: T + (H - T - B) * (4 - s) / 4
-    bands = [([2, 4], "s1", "2–4 m"), ([4, 6], "s2", "4–6 m"), ([6, 10], "s3", "6–10 m")]
+    y = lambda s: T + (H - T - B) * (1.6 - s) / 1.6
+    p = nc["models"]["data"]["rough"]["params"]; bands = [([2, 4], "s1", "2–4 m", 0), ([4, 6], "s2", "4–6 m", 1), ([6, 10], "s3", "6–10 m", 2)]
     o = [f'<svg class="chart" viewBox="0 0 {W} {H}" role="img" aria-labelledby="f62t f62d">',
-         '<title id="f62t">Range noise of the QT64 on surveyed planar patches against the angle of incidence</title>',
-         '<desc id="f62d">Robust standard deviation along the beam, in centimetres, for three range bands. Up to 60 degrees of incidence all values lie '
-         'between 1.1 and 1.4 cm, below the manual\'s 2 cm, drawn as a dashed line. Beyond 60 degrees they rise, to between 1.6 and 2.7 cm at 75 to 90 degrees. Values in the table below.</desc>']
-    for s in (0, 1, 2, 3, 4):
-        o.append(f'<line class="grid" x1="{L}" x2="{W - R}" y1="{y(s):.1f}" y2="{y(s):.1f}"/><text class="tick" x="{L - 6}" y="{y(s) + 4:.1f}" text-anchor="end">{s}</text>')
-    o.append(f'<text class="tick" x="{L - 6}" y="{T - 6}" text-anchor="end">cm</text>')
+         '<title id="f62t">Spread of the returns along the surface normal against the angle of incidence</title>',
+         f'<desc id="f62d">Dots for three range bands fall from about 1.2 cm at square incidence to about {abs(p[4]):.1f} cm at 85 degrees. Lines of a model with constant '
+         'noise along the beam and constant roughness follow them. A dashed line without roughness goes on falling to zero at 90 degrees.</desc>']
+    for s in (0, 0.4, 0.8, 1.2, 1.6):
+        o.append(f'<line class="grid" x1="{L}" x2="{W - R}" y1="{y(s):.1f}" y2="{y(s):.1f}"/><text class="tick" x="{L - 6}" y="{y(s) + 4:.1f}" text-anchor="end">{s:g}</text>')
+    o.append(f'<text class="tick" x="{L}" y="{T - 6}" text-anchor="start">cm</text>')
     for a in (0, 15, 30, 45, 60, 75, 90):
         o.append(f'<text class="tick" x="{x(a):.1f}" y="{H - B + 16}" text-anchor="middle">{a}°</text>')
     o.append(f'<text class="tick" x="{(L + W - R) / 2:.1f}" y="{H - 6}" text-anchor="middle">angle between the beam and the surface normal</text>')
-    o.append(f'<line class="ref" x1="{L}" x2="{W - R}" y1="{y(2):.1f}" y2="{y(2):.1f}"/>')
-    ends = [(y(2), "manual, 2 cm", "ref")]
-    for rb, cls, name in bands:
-        pts = [((t["inc"][0] + t["inc"][1]) / 2, t["sd_range_cm"], t["n"]) for t in nz["table"] if t["r"] == rb]
-        if not pts:
-            continue
-        o.append(f'<polyline class="line {cls}" points="{" ".join(f"{x(a):.1f},{y(min(s, 4)):.1f}" for a, s, _ in pts)}"/>')
-        for a, s, n in pts:
-            o.append(f'<circle class="dot {cls}" cx="{x(a):.1f}" cy="{y(min(s, 4)):.1f}" r="4"><title>{name}, {a - 7.5:.0f}–{a + 7.5:.0f}°: {s:.2f} cm ({n:,} returns)</title></circle>')
-        ends.append((y(min(pts[-1][1], 4)), name, cls))
-    ends.sort(); last = -1e9
+    c = lambda a: math.cos(math.radians(a)); line = lambda f: " ".join(f"{x(a):.1f},{y(f(a)):.1f}" for a in range(0, 91, 3))
+    o.append(f'<polyline class="ref" points="{line(lambda a: p[1] * c(a))}"/>'); ends = [(y(0), "no roughness", "ref")]
+    for rb, cls, name, k in bands:
+        o.append(f'<polyline class="line {cls}" points="{line(lambda a: math.hypot(p[k] * c(a), p[4]))}"/>'); q = [t for t in nc["models"]["bins"] if t["r"] == rb]
+        for t in q:
+            o.append(f'<circle class="dot {cls}" cx="{x(sum(t["inc"]) / 2):.1f}" cy="{y(t["normal_cm"]):.1f}" r="3.5"><title>{name}, {t["inc"][0]}–{t["inc"][1]}°: {t["normal_cm"]:.2f} cm ({t["n"]:,} returns)</title></circle>')
+        ends.append((y(abs(p[4])) - 28 + 14 * k, name, cls))
     for yy, name, cls in ends:
-        yy = max(yy, last + 14); last = yy
         mark = f'<line class="{cls if cls == "ref" else "line " + cls}" x1="{W - R + 8}" x2="{W - R + 22}" y1="{yy:.1f}" y2="{yy:.1f}"/>'
         o.append(f'{mark}<text class="lab" x="{W - R + 28}" y="{yy + 4:.1f}">{name}</text>')
     o.append("</svg>")
-    rows = "\n".join(f"| {t['r'][0]}–{t['r'][1]} m | {t['inc'][0]}–{t['inc'][1]}° | {t['n']:,} | {t['sd_normal_cm']:.2f} | {t['sd_range_cm']:.2f} | {t['intensity_p50']:.0f} |" for t in nz["table"])
-    table = ("| Range | incidence | returns | spread along the normal (cm) | along the beam (cm) | median intensity |\n|---|---|---:|---:|---:|---:|\n" + rows)
+    rows = "\n".join(f"| {t['r'][0]}–{t['r'][1]} m | {t['inc'][0]}–{t['inc'][1]}° | {t['n']:,} | {t['normal_corrected_cm']:.2f} | {t['corrected_cm']:.2f} | {t['intensity_p50']:.0f} | {t['share_255'] * 100:.0f} % |" for t in nc["table"])
+    table = ("| Range | incidence | returns | spread along the normal (cm) | divided by cos θ (cm) | median intensity | at 255 |\n|---|---|---:|---:|---:|---:|---:|\n" + rows)
     return "\n".join(o), table
+
+
+def copies(nc):
+    """Below 15 degrees, by range: the copies left in, every firing once in patches of ten, and pairs from all patches."""
+    at = lambda tab: {t["r"][0]: t for t in tab if t["inc"] == [0, 15]}
+    a, b = at(nc["table_with_copies"]), at(nc["table"]); few = lambda t: f"{t['corrected_cm']:.2f} ({t['n']:,})" if t else "–"
+    return ("| Range | copies left in (cm) | each firing once (cm) | by pairs (cm) |\n|---|---:|---:|---:|\n"
+            + "\n".join(f"| {q['r'][0]}–{q['r'][1]} m | {few(a.get(q['r'][0]))} | {few(b.get(q['r'][0]))} | {q['noise_cm']:.2f} ({q['pairs']:,}) |" for q in nc["pairs_all_patches"]))
 
 
 def pairs(nz):
@@ -102,6 +105,7 @@ if __name__ == "__main__":
     run = Path(sys.argv[1]); doc = DOC.read_text()
     f = json.loads((run / "firing/full/firing.json").read_text()); nz = json.loads((run / "noise/full/noise.json").read_text())
     svg, tab = rings(f); doc = put(doc, "fig6-1-chart", svg); doc = put(doc, "fig6-1-table", tab)
-    svg, tab = noise(nz); doc = put(doc, "fig6-2-chart", svg); doc = put(doc, "fig6-2-table", tab)
+    nc = json.loads((run / "noise_copies/full/noise_copies.json").read_text())
+    svg, tab = noise(nc); doc = put(doc, "fig6-2-chart", svg); doc = put(doc, "fig6-2-table", tab); doc = put(doc, "copies-table", copies(nc))
     doc = put(doc, "pairs-table", pairs(nz))
     DOC.write_text(doc); print("updated", DOC)

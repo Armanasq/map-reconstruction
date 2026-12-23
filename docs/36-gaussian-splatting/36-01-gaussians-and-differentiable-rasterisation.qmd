@@ -3,14 +3,449 @@ title: "36.1 Gaussians as a scene representation, and differentiable rasterisati
 subtitle: "Chapter 36 · Gaussian splatting"
 ---
 
-3D Gaussian splatting [@kerbl20233d, secs. 4 and 6] keeps the volume rendering of Section 35.1 and replaces the field by an explicit set of primitives. Each Gaussian has a mean $\boldsymbol\mu$, a covariance $\Sigma = R S S^\top R^\top$ built from a rotation (a unit quaternion) and three scales, an opacity $o$, and a colour given by spherical harmonics of the viewing direction. To render an image, every Gaussian is projected into the camera. Its 2D covariance is $\Sigma' = J W \Sigma W^\top J^\top$, with $W$ the camera rotation and $J$ the Jacobian of the projection at the mean, and gsplat adds 0.3 px² to it so that no projection is smaller than a pixel [@ye2025gsplat, appendix A.4]. The Gaussians covering a pixel are sorted by depth and composited front to back [@kerbl20233d, eq. 3],
+```{python}
+#| include: false
+exec(open("../_setup.py").read())
+```
+
+The grid of Chapter 35 over a wall 12 m wide has 400,000 corners, and a ray reads the density at 64 places, of which two or three lie on a surface. The LiDAR returns show how much of the box is empty:
+
+```{python}
+import numpy as np
+import matplotlib.pyplot as plt
+from recon3d import render as R
+
+wall = R.Facade()
+points = np.concatenate([wall.returns(i)[1] for i in R.TRAIN])
+cells = np.unique(np.floor((points - R.LO) / 0.1).astype(int), axis=0)
+box = int(np.prod(np.round((R.HI - R.LO) / 0.1)))
+print(
+    f"{len(points):,} returns lie in {len(cells):,} of {box:,} cells of 10 cm:"
+    f" {len(cells) / box:.1%}"
+)
+```
+
+Gaussian splatting [@kerbl20233d] stores the scene as a list of small coloured clouds, placed only where something is. To draw a picture, it takes each cloud, finds the pixels it covers, and paints it there. In computer graphics this is called rasterisation, and a cloud painted on an image a splat.
+
+## One cloud {#one}
+
+A cloud has a density with the shape of a normal distribution in three dimensions. Its mean $\boldsymbol\mu$ says where it is, and its covariance $\Sigma$ how far it reaches in each direction. [Section 3.3](../03-mathematical-toolkit/03-03-probability-for-measurement.qmd) used the same pair for an uncertain point.
+
+$\Sigma$ must be symmetric and must not have a negative variance in any direction. An optimiser that changed its nine entries freely would soon break this, so a matrix $A$ of 3 by 3 free numbers is stored instead, and
 
 $$
-C = \sum_i \mathbf c_i\,\alpha_i \prod_{j<i}(1 - \alpha_j), \qquad \alpha_i = o_i \exp\!\big(-\tfrac12 \boldsymbol\Delta_i^\top \Sigma_i'^{-1} \boldsymbol\Delta_i\big),
+\Sigma = A A^\top .
+$$
+
+This is symmetric by construction, and $\mathbf v^\top\Sigma\mathbf v=\lVert A^\top\mathbf v\rVert^2\ge0$ for every $\mathbf v$. $A$ is the matrix that turns a round cloud of radius 1 into this one. @kerbl20233d [sec. 4] store a rotation and three lengths, $A = R\,\mathrm{diag}(\mathbf s)$, which describes the same clouds with 7 numbers instead of 9.
+
+A cloud also has an opacity $o$ between 0 and 1 and a colour.
+
+## The projection of a cloud {#project}
+
+The mean projects like any point. In the axes of the camera, $\mathbf p=(x,y,z)^\top=W\boldsymbol\mu+\mathbf t$ and
+
+$$
+u=f_x\,x/z+c_x,\qquad v=f_y\,y/z+c_y .
+$$
+
+A point at a small offset $\mathbf e$ from the mean lands at an offset of $J\mathbf e$ from its image, where the rows of $J$ hold the derivatives of $u$ and $v$:
+
+$$
+J=\frac1z\begin{pmatrix} f_x & 0 & -f_x\,x/z\\ 0 & f_y & -f_y\,y/z\end{pmatrix}.
+$$
+
+The offsets of a cloud are $\mathbf e=WA\mathbf n$, with $\mathbf n$ from the round cloud of radius 1. In the image they become $M\mathbf n$ with the 2 by 3 matrix $M=JWA$, so the image of the cloud is again a Gaussian, with covariance $MM^\top$:
+
+$$
+\Sigma' = M M^\top + 0.3\,I = J\,W\,\Sigma\,W^\top J^\top + 0.3\,I .
+$$ {#eq-project}
+
+The $0.3\,I$, in square pixels, does not come from the derivation. The program published with @kerbl20233d adds it [@inria-rasterizer, `forward.cu`], and so does the gsplat library [@ye2025gsplat, appendix A.4]. Without it a cloud smaller than a pixel could fall between the pixel centres and be drawn nowhere.
+
+```{python}
+# recon3d/render.py: DILATION, CUT, project
+DILATION, CUT = 0.3, 1 / 255  # px^2 added to every projection; smallest alpha drawn
+
+def project(mean, shape, T, K):
+    """Gaussians with means (n, 3) and covariances shape shape^T, shape (n, 3, 3), in a
+    pinhole image: centres (n, 2), covariances (n, 2, 2) in px^2, depths, and a memo."""
+    f = np.array([K[0, 0], K[1, 1]])
+    p = mean @ T[:3, :3].T + T[:3, 3]
+    B = T[:3, :3] @ shape  # (n, 3, 3), in the axes of the camera
+    z = p[:, 2]
+    q = p[:, :2] / z[:, None]
+    M = (f / z[:, None])[:, :, None] * (B[:, :2] - q[:, :, None] * B[:, 2:])  # J B
+    S = M @ M.transpose(0, 2, 1) + DILATION * np.eye(2)
+    return f * q + K[:2, 2], S, z, (f, q, B, M, T[:3, :3])
+```
+
+`B` is $WA$ and `M` is $JWA$, written without building $J$: the row for $u$ is $f_x/z$ times the first row of $B$ minus $x/z$ times the third.
+
+A round cloud of 10 cm, 5 m ahead, under a focal length of 500 px should have a radius of $500\times0.1/5=10$ px and so a variance of $100.3$. That tests the formula. $J$ itself is only right for small offsets. To see how small, the cell draws a million points from a long, tilted cloud off to the side, projects each one exactly, and measures the covariance of the pixels, once for the cloud as it is and once for a cloud ten times smaller.
+
+```{python}
+K500 = np.array([[500.0, 0, 0], [0, 500, 0], [0, 0, 1]])
+_, S, *_ = project(np.array([[0, 0, 5.0]]), 0.1 * np.eye(3)[None], np.eye(4), K500)
+print("round cloud:", S[0].round(4).tolist())
+
+rng = np.random.default_rng(36)
+at = np.array([1.5, -0.8, 6.0])
+turn, _ = np.linalg.qr(rng.normal(size=(3, 3)))
+long = turn * [0.30, 0.05, 0.12]  # half-axes of 30, 5 and 12 cm
+for scale in (1.0, 0.1):
+    uv, S, *_ = project(at[None], scale * long[None], np.eye(4), K500)
+    p = at + rng.standard_normal((1_000_000, 3)) @ (scale * long).T
+    pixel = 500 * p[:, :2] / p[:, 2:]
+    true = np.cov(pixel.T) + DILATION * np.eye(2)
+    print(
+        f"scale {scale}: covariance off by"
+        f" {np.abs(S[0] - true).max() / true.max():.2%}, mean by"
+        f" {np.abs(uv[0] - pixel.mean(0)).max():.3f} px"
+    )
+print(f"noise of a variance from a million draws: {np.sqrt(2 / 1e6):.2%}")
+```
+
+The hand calculation agrees. For the large cloud, about 1 m long, the approximation is off by 0.5 % in the covariance and by 0.4 px in the mean. For the small one the error is below the noise of a million draws.
+
+## Compositing the clouds {#pixel}
+
+At the offset $\boldsymbol\Delta$ from its centre, a cloud covers a pixel with the opacity
+
+$$
+\alpha = o\,\exp\!\big(-\tfrac12\,\boldsymbol\Delta^\top\Sigma'^{-1}\boldsymbol\Delta\big),
+$$ {#eq-alpha}
+
+and the clouds over a pixel are combined like the bins of a ray in [Section 35.1](../35-neural-radiance-fields/35-01-the-volume-rendering-equation.qmd#sum). In order of depth, each takes its share of the light that the ones in front have left [@kerbl20233d, eq. 3]:
+
+$$
+\mathbf C = \sum_i T_i\,\alpha_i\,\mathbf c_i + T_{n+1}\,\mathbf c_\text{bg},\qquad T_i=\prod_{j<i}(1-\alpha_j).
 $$ {#eq-splat}
 
-with $\boldsymbol\Delta_i$ the pixel's offset from the projected mean. It is the alpha compositing of Section 35.1 with the samples replaced by Gaussians, and no ray is marched, which makes it fast: the lab's model renders a 1000 × 534 image in a median of 2.8 ms (out-of-sequence views, full run).
+This differs from volume rendering. A ray through a real cloud would lose light all the way through it, and two overlapping clouds would mix. Splatting treats every cloud as a flat sheet at the depth of its mean, which makes it fast. The order of two overlapping clouds can therefore flip suddenly when the camera moves.
 
-A single Gaussian can be checked by hand. One of standard deviation 0.1 m and opacity 0.8, 5 m in front of a camera with a focal length of 500 px, projects to a 2D Gaussian of variance $(500 \times 0.1 / 5)^2 + 0.3 = 100.3$ px², so a white Gaussian on black renders as $0.8\exp(-r^2/200.6)$. Check G1 of the lab compared gsplat's render with this formula and found a largest difference of 0.0039, above its criterion of 0.001. The cause, found by test, is that the rasteriser skips a Gaussian wherever its $\alpha$ is below 1/255 = 0.0039. The source code of gsplat has that constant [@gsplat-code, `ALPHA_THRESHOLD` in `Common.h`], and so does the original implementation [@inria-rasterizer, `forward.cu`]. Where $\alpha \ge 1/255$ the render agrees with the formula to $7.3 \times 10^{-8}$ (Section 36.6).
+A Gaussian has no edge. The program of @kerbl20233d and gsplat both skip a cloud at every pixel where $\alpha<1/255$, one step of an 8-bit image [@inria-rasterizer, `forward.cu`; @gsplat-code, `Common.h`]. So $\boldsymbol\Delta^\top\Sigma'^{-1}\boldsymbol\Delta$ is at most $q=2\ln(255\,o)$. The largest $|\Delta u|$ on this ellipse is $\sqrt{q\,\Sigma'_{uu}}$, which gives a rectangle that contains every pixel of the cloud.
 
-Training starts from the sparse points of structure from motion, one Gaussian per point, and optimises all parameters by gradient descent on $0.8\,L_1 + 0.2\,(1 - \text{SSIM})$ between rendered and real images [@kerbl20233d, eq. 7]. Because the number of Gaussians is not known in advance, the optimiser also changes it: Gaussians with large positional gradients are cloned if small and split if large, nearly transparent ones are removed, and all opacities are reset from time to time so that unneeded Gaussians can fade and be pruned [@kerbl20233d, sec. 5.2]. The lab uses gsplat's `DefaultStrategy` for this [@ye2025gsplat, appendix A.1]; its model grew from 152,324 initial Gaussians to 555,756 in 5,000 steps.
+```{python}
+# recon3d/render.py: footprints
+def footprints(uv, S, opacity, size):
+    """Every pair (Gaussian, pixel) whose alpha may reach the cut: index of the
+    Gaussian, column and row of the pixel."""
+    h, w = size
+    reach = np.sqrt(2 * np.log(np.maximum(opacity / CUT, 1)))[:, None]
+    reach = reach * np.sqrt(np.stack([S[:, 0, 0], S[:, 1, 1]], -1))
+    first = np.ceil(np.clip(uv - reach, 0, [w, h])).astype(np.int64)
+    last = np.floor(np.clip(uv + reach, -1, [w - 1, h - 1])).astype(np.int64)
+    wide, high = np.maximum(last - first + 1, 0).T
+    who = np.repeat(np.arange(len(uv)), wide * high)
+    place = np.arange(len(who)) - np.repeat(
+        np.cumsum(wide * high) - wide * high, wide * high
+    )
+    return who, first[who, 0] + place % wide[who], first[who, 1] + place // wide[who]
+
+uv, S, *_ = project(np.array([[0, 0, 5.0]]), 0.1 * np.eye(3)[None], np.eye(4), K500)
+print(f"reach {np.sqrt(2 * np.log(0.8 * 255) * 100.3):.2f} px,"
+      " pixels in the quarter image",
+      len(footprints(uv, S, np.array([0.8]), (60, 60))[0]))
+```
+
+The result is a list with one entry, called a fragment, for every cloud and pixel that meet. `np.repeat` writes the number of each cloud as often as it has pixels. `place` counts within each cloud, and its remainder and quotient by the width of the rectangle give column and row. For the round cloud at the corner of the image, the reach of 32.66 px gives the pixels 0 to 32 in both directions, 33² = 1,089.
+
+Sorting the fragments by pixel, and by depth within a pixel, turns the light in front of each into a running product that starts anew at every pixel. As in Section 35.1 it is computed as a sum of logarithms, one running sum over the whole list minus its value where the pixel begins.
+
+```{python}
+# recon3d/render.py: splat
+def splat(mean, shape, opacity, colour, T, K, size, behind=0.0, near=0.2):
+    """Image (h w, channels) of Gaussians with the given opacities (n,) and colours
+    (n, channels) on a background, the light left in each pixel, and a memo."""
+    front = np.flatnonzero(mean @ T[2, :3] + T[2, 3] > near)
+    uv, S, z, inner = project(mean[front], shape[front], T, K)
+    order = np.argsort(z)
+    rank = np.empty_like(order)
+    rank[order] = np.arange(len(order))
+    who, u, v = footprints(uv, S, opacity[front], size)
+    P = np.linalg.inv(S)
+    e = np.stack([u, v], -1) - uv[who]
+    Pe = np.einsum("nij,nj->ni", P[who], e)
+    alpha = opacity[front][who] * np.exp(-0.5 * (e * Pe).sum(1))
+    pixel = v * size[1] + u
+    drawn = np.flatnonzero(alpha >= CUT)
+    drawn = drawn[np.lexsort((rank[who[drawn]], pixel[drawn]))]  # by pixel, then depth
+    who, pixel, alpha, Pe = who[drawn], pixel[drawn], alpha[drawn], Pe[drawn]
+    alpha = np.minimum(alpha, 1 - 1e-6)
+    n = size[0] * size[1]
+    blocked = np.log1p(-alpha)
+    before = np.cumsum(blocked) - blocked  # of all fragments so far
+    start = np.searchsorted(pixel, pixel)
+    light = np.exp(before - before[start]) if len(pixel) else before
+    c = colour[front]
+    w = light * alpha
+    left = np.exp(np.bincount(pixel, blocked, n))
+    C = np.stack([np.bincount(pixel, w * c[who, k], n) for k in range(c.shape[1])], -1)
+    C = C + left[:, None] * behind
+    memo = front, inner, z, who, pixel, alpha, Pe, light, w, start
+    return C, left, memo
+```
+
+```{python}
+K = np.array([[300.0, 0, 80], [0, 300, 60], [0, 0, 1]])
+mean = np.array([[0, 0, 4.0], [0.1, 0.05, 6.0], [-0.6, -0.1, 5.0]])
+shape = np.array(
+    [np.diag(s) for s in ([0.2, 0.1, 0.1], [0.3, 0.3, 0.1], [0.15, 0.25, 0.1])]
+)
+opacity, colour = np.array([0.8, 0.9, 0.7]), np.array(
+    [[1.0, 0, 0], [0, 0, 1], [0, 1, 0]]
+)
+C, left, memo = splat(mean, shape, opacity, colour, np.eye(4), K, (120, 160))
+```
+
+The check paints the same picture in a slow, independent way, without fragments, sorting by pixel or logarithms. Every cloud is laid on every pixel, from the farthest to the nearest, with the *over* rule of @porter1984compositing, $\mathbf C\leftarrow\alpha\,\mathbf c+(1-\alpha)\,\mathbf C$.
+
+```{python}
+uv, S, z, _ = project(mean, shape, np.eye(4), K)
+v, u = np.mgrid[:120, :160]
+slow = np.zeros((120, 160, 3))
+for k in np.argsort(-z):
+    e = np.stack([u, v], -1) - uv[k]
+    a = opacity[k] * np.exp(-0.5 * np.einsum("...i,ij,...j", e, np.linalg.inv(S[k]), e))
+    a = np.where(a >= CUT, a, 0)[..., None]
+    slow = a * colour[k] + (1 - a) * slow
+print(f"largest difference {np.abs(C.reshape(slow.shape) - slow).max():.1e}")
+```
+
+```{python}
+#| label: fig-ch36-three
+#| fig-cap: "Three clouds: red at 4 m, green at 5 m, blue at 6 m. The red one lets a fifth of the blue one through."
+#| fig-alt: "On black, a flat red ellipse in front of a larger round blue spot, purple where they overlap, and an upright green ellipse to the left. All of them fade softly at the edge."
+fig, ax = plt.subplots(figsize=(4.6, 3.4))
+ax.imshow(C.reshape(120, 160, 3).clip(0, 1))
+ax.set(xlabel="column (px)", ylabel="row (px)")
+plt.show()
+```
+
+The gsplat library, which the lab uses, was compared with the same formula for the round cloud above, at an opacity of 0.8. It agrees to $7.3\times10^{-8}$ where $\alpha\ge1/255$ and draws exactly nothing elsewhere ([Section 36.6](36-06-when-your-numbers-disagree.qmd#closed-form)).
+
+## The derivatives of a cloud {#gradient}
+
+A fit needs the derivative of the loss with respect to every number of every cloud. It is computed backwards through the four steps of the drawing.
+
+From the pixel to $\alpha$: a little more $\alpha_k$ adds the colour of $k$ at the brightness $T_k$, and dims everything behind it, which carries the factor $1-\alpha_k$:
+
+$$
+\frac{\partial\mathbf C}{\partial\alpha_k}=T_k\,\mathbf c_k-\frac{1}{1-\alpha_k}\Big(\sum_{i>k}T_i\alpha_i\mathbf c_i+T_{n+1}\mathbf c_\text{bg}\Big).
+$$
+
+As in Section 35.1, this is the cloud's own colour minus what is behind it.
+
+From $\alpha$ to the ellipse: with $\mathbf q=\Sigma'^{-1}\boldsymbol\Delta$, @eq-alpha gives
+
+$$
+\frac{\partial\alpha}{\partial\mathbf u}=\alpha\,\mathbf q,\qquad
+\frac{\partial\alpha}{\partial\Sigma'}=\tfrac12\,\alpha\,\mathbf q\mathbf q^\top,\qquad
+\frac{\partial\alpha}{\partial o}=\frac{\alpha}{o}.
+$$
+
+A pixel that needs more of the cloud pulls the centre $\mathbf u$ towards itself and stretches the ellipse in its own direction. The second derivative follows from $d(\Sigma^{-1})=-\Sigma^{-1}\,d\Sigma\,\Sigma^{-1}$. The contributions of all fragments of a cloud are added.
+
+From the ellipse to $M$: if $G$ is the symmetric derivative with respect to $\Sigma'=MM^\top+0.3I$, the one with respect to $M$ is $2GM$.
+
+From $M$ and the centre to the cloud: both are products with $1/z$, $x/z$ and $y/z$ in them, and `project_back` applies the product rule line by line. Turning back into the world's axes multiplies by $W^\top$.
+
+```{python}
+# recon3d/render.py: project_back, splat_back
+def project_back(g_uv, g_S, z, memo):
+    """From dL/d(centre) (n, 2) and dL/d(covariance) (n, 2, 2) to dL/dmean,
+    dL/dshape."""
+    f, q, B, M, R = memo
+    g_M = 2 * g_S @ M  # (n, 2, 3)
+    fz = f / z[:, None]
+    g_xy = fz * g_uv - fz / z[:, None] * np.einsum("nij,nj->ni", g_M, B[:, 2])
+    g_z = -(fz * q * g_uv).sum(1) - (g_M * M).sum((1, 2)) / z
+    g_z += (fz / z[:, None] * q * np.einsum("nij,nj->ni", g_M, B[:, 2])).sum(1)
+    g_B = np.concatenate([fz[:, :, None] * g_M, np.zeros((len(z), 1, 3))], axis=1)
+    g_B[:, 2] = -np.einsum("ni,nij->nj", fz * q, g_M)
+    return np.column_stack([g_xy, g_z]) @ R, R.T @ g_B
+
+def splat_back(g, opacity, colour, left, memo, behind=0.0):
+    """From dL/d(pixel) g (h w, channels) to the derivatives in mean, shape, opacity and
+    colour of every Gaussian."""
+    front, inner, z, who, pixel, alpha, Pe, light, w, start = memo
+    c, m = colour[front][who], len(front)
+    total = lambda x: np.bincount(who, x, m)
+    g_alpha = np.zeros(len(who))
+    g_colour = np.zeros((m, c.shape[1]))
+    for k in range(c.shape[1]):
+        part = w * c[:, k]
+        upto = np.cumsum(part)
+        whole = np.bincount(pixel, part, len(g))[pixel]
+        farther = whole - (upto - (upto - part)[start]) + left[pixel] * behind
+        g_alpha += g[pixel, k] * (light * c[:, k] - farther / (1 - alpha))
+        g_colour[:, k] = total(g[pixel, k] * w)
+    ga = g_alpha * alpha
+    g_uv = np.stack([total(ga * Pe[:, i]) for i in (0, 1)], -1)
+    g_S = np.stack(
+        [total(0.5 * ga * Pe[:, i] * Pe[:, j]) for i in (0, 1) for j in (0, 1)], -1
+    )
+    g_mean, g_shape = project_back(g_uv, g_S.reshape(-1, 2, 2), z, inner)
+    out = [np.zeros((len(opacity), *x.shape[1:])) for x in (g_mean, g_shape, g_colour)]
+    for full, x in zip(out, (g_mean, g_shape, g_colour)):
+        full[front] = x
+    g_opacity = np.zeros(len(opacity))
+    g_opacity[front] = total(ga) / opacity[front]
+    return out[0], out[1], g_opacity, out[2]
+```
+
+The finite differences of Section 35.1 test all of it, on a dozen random clouds that overlap and a random image to compare with.
+
+```{python}
+rng = np.random.default_rng(4)
+n = 12
+K = np.array([[40.0, 0, 12], [0, 40, 10], [0, 0, 1]])
+T = np.eye(4)
+T[:3, :3], _ = np.linalg.qr(np.eye(3) + 0.1 * rng.normal(size=(3, 3)))
+T[:3, :3] *= np.sign(np.diag(T[:3, :3]))[:, None]
+T[:3, 3] = 0.1, -0.2, 0.3
+wanted = rng.random((20 * 24, 3))
+cloud = {
+    "mean": np.column_stack([rng.uniform(-1, 1, (n, 2)), rng.uniform(3, 5, n)]),
+    "shape": rng.normal(0, 0.25, (n, 3, 3)),
+    "opacity": rng.uniform(0.2, 0.9, n),
+    "colour": rng.random((n, 3)),
+}
+
+def loss(**change):
+    c = {**cloud, **change}
+    return ((splat(*c.values(), T, K, (20, 24), 0.2)[0] - wanted) ** 2).sum()
+
+C, left, memo = splat(*cloud.values(), T, K, (20, 24), 0.2)
+mine = splat_back(2 * (C - wanted), cloud["opacity"], cloud["colour"], left, memo, 0.2)
+for name, g in zip(cloud, mine):
+    there = R.by_differences(lambda x: loss(**{name: x}), cloud[name], h=1e-6)
+    print(
+        f"{name:8s} largest {np.abs(there).max():6.2f},"
+        f" largest disagreement {np.abs(g - there).max():.1e}"
+    )
+```
+
+All four derivatives agree with the differences, although the picture jumps by up to 1/255 wherever a fragment crosses the cut. The steps of the test are too small to cross it often.
+
+## A picture from 200 clouds {#paint}
+
+The first fit is flat. The patch of the facade from [Section 35.2](../35-neural-radiance-fields/35-02-positional-encodings-and-hash-grids.qmd) hangs on a board one metre ahead, and Adam moves 200 round grey clouds until they reproduce it. Opacity and colour are stored through `squash`, as before.
+
+```{python}
+picture, _ = wall.photo(820)
+patch = picture[8:72, 62:126].reshape(-1, 3)
+flat = np.array([[64.0, 0, 31.5], [0, 64, 31.5], [0, 0, 1]])
+rates = (0.002, 0.002, 0.05, 0.05)
+
+def throw(n, seed=0):
+    """n round clouds of 2 px at random places: means, shapes, raw opacity, raw
+    colour."""
+    rng = np.random.default_rng(seed)
+    place = np.column_stack(
+        [rng.uniform(-0.5, 0.5, (n, 2)), rng.uniform(0.99, 1.01, n)]
+    )
+    return [place, 0.03 * np.tile(np.eye(3), (n, 1, 1)), np.zeros(n), np.zeros((n, 3))]
+
+def paint(P, steps):
+    """Fit the clouds P to the patch; the picture, and how hard each centre was
+    pulled."""
+    movers = [R.Adam(p, rate) for p, rate in zip(P, rates)]
+    pull = np.zeros(len(P[0]))
+    for _ in range(steps):
+        o, c = R.squash(P[2]), R.squash(P[3])
+        C, left, memo = splat(P[0], P[1], o, c, np.eye(4), flat, (64, 64))
+        g = splat_back(2 * (C - patch) / C.size, o, c, left, memo)
+        pull += np.linalg.norm(g[0][:, :2], axis=1)
+        for mover, g_ in zip(
+            movers, (g[0], g[1], g[2] * o * (1 - o), g[3] * c * (1 - c))
+        ):
+            mover.step(g_)
+    return C, pull
+
+few = throw(200)
+at_first, _ = paint(few, 1)
+C_few, pull = paint(few, 600)
+print(
+    f"200 clouds, {200 * 16:,} numbers: {R.psnr(at_first, patch):.1f} dB at the start,"
+    f" {R.psnr(C_few, patch):.1f} dB after 600 steps"
+)
+```
+
+## Adding clouds {#density-control}
+
+If a window needs ten clouds and got one, the derivatives can move and stretch that one, but they cannot add nine. The number of clouds has to be changed by a rule outside the derivative.
+
+@kerbl20233d [sec. 5.2] watch how strongly the loss pulls at the centre of each cloud. A cloud that is pulled harder than a threshold probably covers what several should. If it is large, two smaller ones replace it, at places drawn at random from the cloud itself. If it is small, it is doubled. Clouds that have become almost transparent are removed, and the fit goes on. The function below is shorter: it splits the third of the clouds that is pulled hardest, whatever the strength, puts the two halves side by side along the longest axis, and doubles none.
+
+```{python}
+def split(P, pull, share=1 / 3):
+    """Replace the most strongly pulled share of the clouds by two smaller ones each,
+    and drop the clouds that have become transparent."""
+    top = np.argsort(-pull)[: int(share * len(pull))]
+    axes, length, _ = np.linalg.svd(P[1][top])  # <1>
+    half = axes[:, :, 0] * length[:, :1] / 2
+    twin = [p[top].copy() for p in P]
+    twin[0] += half
+    P[0][top] -= half
+    twin[1] /= 1.6
+    P[1][top] /= 1.6  # <2>
+    seen = R.squash(P[2]) > 0.02
+    return [np.concatenate([p[seen], q]) for p, q in zip(P, twin)]
+
+grown = throw(50)
+C_grown, pull = paint(grown, 100)
+for _ in range(5):
+    grown = split(grown, pull)
+    C_grown, pull = paint(grown, 100)
+print(f"50 clouds grown to {len(grown[0])}: {R.psnr(C_grown, patch):.1f} dB")
+C_same, _ = paint(same := throw(len(grown[0])), 600)
+print(f"{len(same[0])} clouds from the start: {R.psnr(C_same, patch):.1f} dB")
+```
+1. $A=U\,\mathrm{diag}(\mathbf s)\,V^\top$: the columns of $U$ are the directions of the half-axes, the first is the longest
+2. 1.6 is the number of @kerbl20233d
+
+```{python}
+#| label: fig-ch36-paint
+#| fig-cap: "The patch of photograph 820 painted by clouds. Last: the ellipses of the grown clouds, drawn at one standard deviation."
+#| fig-alt: "Four square pictures. The photograph shows windows and stone bands in brick. Two hundred clouds give a soft version of it. The grown clouds give a sharper one, with the window bars visible. The last panel shows many ellipses, long and thin along the edges of the stone bands and small in the windows, few and large in the plain brick."
+from matplotlib.patches import Ellipse
+
+fig, ax = plt.subplots(1, 4, figsize=(10, 2.8))
+for a, C, name in zip(
+    ax,
+    (patch, C_few, C_grown),
+    ("photograph", "200 clouds", f"{len(grown[0])} grown clouds"),
+):
+    a.imshow(C.reshape(64, 64, 3).clip(0, 1), interpolation="nearest")
+    a.set_title(name)
+    a.axis("off")
+uv, S, *_ = project(grown[0], grown[1], np.eye(4), flat)
+values, vectors = np.linalg.eigh(S)
+for centre, s, V, c in zip(uv, np.sqrt(values), vectors, R.squash(grown[3])):
+    angle = np.degrees(np.arctan2(V[1, 1], V[0, 1]))
+    ax[3].add_patch(
+        Ellipse(centre, 2 * s[1], 2 * s[0], angle=angle, fc=c, ec="k", lw=0.3)
+    )
+ax[3].set(xlim=(-0.5, 63.5), ylim=(63.5, -0.5), title="its clouds", aspect="equal")
+ax[3].axis("off")
+plt.show()
+```
+
+The 200 clouds reach 24.1 dB. Starting with 50 and splitting five times gives 208 clouds and the same score, no better than 208 clouds from the start. On a flat patch that is covered evenly, the rule has no advantage. It is useful where the needed number is not known beforehand, as in a scene of which some parts are plain and others full of detail. The last panel shows what the clouds became: long thin ones along the stone bands and large ones on plain brick.
+
+The lab's model grows in this way from 152,324 to 555,756 clouds in its 5,000 steps, by the rules of gsplat's default strategy [@ye2025gsplat, appendix A.1]. That strategy also sets all opacities back to almost nothing from time to time. The clouds that are needed recover, and the others are removed.
+
+The lab's model differs from this one in two more ways. The colour of its clouds depends on the direction from which they are seen, with 48 numbers in place of 3: the 16 spherical harmonics of [Section 35.2](../35-neural-radiance-fields/35-02-positional-encodings-and-hash-grids.qmd#lab-settings) for each of red, green and blue. Its loss is $0.8\,L_1+0.2\,(1-\text{SSIM})$ [@kerbl20233d, eq. 7]. The mean absolute error $L_1$ is less disturbed by a few very wrong pixels than a squared error, and SSIM adds the comparison of windows from [Section 35.5](../35-neural-radiance-fields/35-05-evaluating-geometry-and-appearance-separately.qmd#ssim).
+
+```{python}
+same_code = [
+    np.array_equal(a, b)
+    for a, b in zip(
+        splat(*cloud.values(), T, K, (20, 24), 0.2)[:2],
+        R.splat(*cloud.values(), T, K, (20, 24), 0.2)[:2],
+    )
+]
+print("page and recon3d/render.py agree:", all(same_code))
+```

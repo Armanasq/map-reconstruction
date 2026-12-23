@@ -76,7 +76,7 @@
     }
     function end() { if (worker) worker.terminate(); worker = null; state = "off"; job = null; clearTimeout(timer); busy(false); }
     function start() {
-      state = "loading"; say("Starting Python in this page. The first time downloads about " + size + " MB.");
+      state = "loading"; say("Starting Python (" + size + " MB the first time)");
       worker = new Worker(BASE + "worker.js");
       worker.onerror = function () { end(); say("Python could not start here. You can still write the step in your own Python and open the expected result.", "bad"); };
       worker.onmessage = function (e) {
@@ -92,7 +92,7 @@
     }
     var runBtn;
     function busy(on) { runBtn.textContent = on ? "Stop" : "Run"; runBtn.dataset.busy = on ? "1" : ""; }
-    function wait() { clearTimeout(timer); say("Running…"); timer = setTimeout(function () { say("Still running. If this is an endless loop, press Stop."); }, 15000); }
+    function wait() { clearTimeout(timer); say("Running…"); timer = setTimeout(function () { say("Still running. Endless loop? Press Stop."); }, 15000); }
     function send() { worker.postMessage({ type: "run", id: job.id, step: job.step, code: job.code }); }
     function run() {
       if (job) { end(); return say("Stopped. Run starts Python again."); }
@@ -113,8 +113,8 @@
     }
     function ask(s, i) {
       if (!s.ask) return null; var q = s.ask, out = h("p", { class: "b-why", role: "status" });
-      var f = h("fieldset", { class: "b-ask" }, [h("legend", {}, "Predict first: " + q[0])].concat(q[1].map(function (o, j) { return h("button", { type: "button", "aria-pressed": "false", onclick: function (e) { me.asked[i] = j; save(); tell(); } }, o); }), out));
-      function tell() { if (me.asked[i] == null) return; f.querySelectorAll("button").forEach(function (b, j) { b.setAttribute("aria-pressed", j === me.asked[i]); b.className = j !== me.asked[i] ? "" : j === q[2] ? "right" : "wrong"; }); out.textContent = (me.asked[i] === q[2] ? "Yes. " : "Not this time. ") + q[3]; }
+      var f = h("fieldset", { class: "b-ask" }, [h("legend", {}, q[0])].concat(q[1].map(function (o, j) { return h("button", { type: "button", "aria-pressed": "false", onclick: function (e) { me.asked[i] = j; save(); tell(); } }, o); }), out));
+      function tell() { if (me.asked[i] == null) return; f.querySelectorAll("button").forEach(function (b, j) { b.setAttribute("aria-pressed", j === me.asked[i]); b.className = j !== me.asked[i] ? "" : j === q[2] ? "right" : "wrong"; }); out.textContent = (me.asked[i] === q[2] ? "Yes. " : "No. ") + q[3]; }
       tell(); return f;
     }
     function show(focus) {
@@ -134,8 +134,8 @@
       left.replaceChildren.apply(left, [title, h("div", { class: "say", html: s.say }), ask(s, i), ed,
         h("div", { class: "b-bar" }, [runBtn, h("button", { type: "button", class: "b-link", onclick: function () { put(s.start, 0, ed.value.length); delete me.code[i]; save(); ed.setSelectionRange(0, 0); ed.scrollLeft = 0; if (!job) say(""); } }, "Reset"), h("small", { class: "b-keys" }, "Ctrl+Enter runs")]), live].filter(Boolean));
       // below the result, on a phone too: what the code returned comes before the way on and the way out
-      after.replaceChildren(h("div", { class: "b-bar" }, [i ? h("button", { type: "button", class: "b-link", onclick: function () { me.at--; save(); show(true); } }, "← Back") : null, i < S.length - 1 ? h("button", { type: "button", class: "b-next", onclick: function () { me.at++; save(); show(true); } }, "Next: " + S[i + 1].title + " →") : h("span", { class: "b-next" }, "That was the last step.")]), sol);
-      right.replaceChildren(h("div", { class: "b-slot" }), h("details", { class: "b-exp" }, [h("summary", {}, "Expected result, for comparing with your own Python"), results(s.expect, "Recorded on the course machine")]));
+      after.replaceChildren(h("div", { class: "b-bar" }, [i ? h("button", { type: "button", class: "b-link", onclick: function () { me.at--; save(); show(true); } }, "← Back") : null, i < S.length - 1 ? h("button", { type: "button", class: "b-next", onclick: function () { me.at++; save(); show(true); } }, "Next: " + S[i + 1].title + " →") : h("span", { class: "b-next" }, "Last step")]), sol);
+      right.replaceChildren(h("div", { class: "b-slot" }), h("details", { class: "b-exp" }, [h("summary", {}, "Expected result"), results(s.expect, "Our output")]));
       if (!me.done[i]) say(""); else say("Done earlier. " + (s.done || ""), "good"); fit(); drawRail(); next(); file(); reach(); maths(left); maths(after); if (focus) { title.focus({ preventScroll: true }); var t = box.getBoundingClientRect(); if (t.top < 0 || t.top > innerHeight / 2) window.scrollTo(0, t.top + scrollY - 60); }
     }
     show(false);

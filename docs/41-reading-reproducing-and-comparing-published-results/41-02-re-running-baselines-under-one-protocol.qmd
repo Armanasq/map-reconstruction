@@ -8,9 +8,9 @@ subtitle: "Chapter 41 · Reading, reproducing and comparing published results"
 exec(open("../_setup.py").read())
 ```
 
-Copying a baseline's number out of its paper compares two protocols as much as two methods. Running both on the same data under one protocol removes that difference. It does not yet make the comparison mean what its reader will take it to mean. This section compares this course's own trajectory with the dataset's VILENS-SLAM, gets a clear result, and then finds out what the result is worth.
+The loop-closed trajectory of Chapter 30 has an error of 0.127 m on Keble College 04, the dataset's VILENS-SLAM 0.155 m. Both numbers are computed here, on the same data and under one protocol, so the difference is not one of protocols. Whether it says anything about the two systems is a further question, and a second walk gives the opposite order. (The system built in [Chapter 40](../40-capstone-a-full-map-from-raw-data/index.qmd) is a later one, with 0.057 m on this walk. It is not compared here.)
 
-Start Python in the repository root, in the environment from [Setup](../setup/index.qmd), with these three lines. Every cell below assumes them.
+Run from the repository root, in the [course environment](../setup/index.qmd):
 
 ```python
 import numpy as np
@@ -20,38 +20,40 @@ from pathlib import Path
 
 ## One walk, one protocol {#ch41-one-walk}
 
-Chapter 30's loop closure left the LiDAR-inertial trajectory 0.125 m from the reference on Keble College 04. VILENS-SLAM has 0.155 m there. The course's trajectory has ten poses a second and VILENS-SLAM about one, so the two numbers are averages over different moments. Give both the same moments, and fit each to the reference on its own.
+Chapter 30's loop closure left the LiDAR-inertial trajectory 0.125 m from the reference on Keble College 04. That trajectory has ten poses a second and VILENS-SLAM about one, so their errors are averages over different moments. For a fair comparison both are evaluated at the same moments, and each is fitted to the reference on its own. The errors are those of the rig's base, the point that the reference describes, as in Chapter 28.
 
 ```{python}
 from recon3d import spires as SP
 from recon3d.metrics import (
-    ate, detectable, fitted, interpolated, nearest, paired_boot, rms
+    ate, fitted, interpolated, nearest, paired_boot, rms
 )  # Sections 13.3 and 41.1
 
 def load(key, name):
     return SP.tum(SP.seq_dir(key) / f"processed/trajectory/{name}-tum.txt")
 
 def side_by_side(reference, ours, theirs):
-    """Position errors of two trajectories at the times of the second one."""
+    """Times of the second trajectory; there the poses of reference, first, second."""
     t, G, B = interpolated(reference, theirs)
     A = SP.interp(*ours, t, max_gap=1.0)
     both = np.isfinite(A[:, 0, 0])
-    t, G, A, B = t[both], G[both], A[both], B[both]
-    error = lambda T: np.linalg.norm(fitted(G, T) - G[:, :3, 3], axis=1)
-    return t, error(A), error(B)
+    return t[both], G[both], A[both], B[both]
+
+def errors(G, T):
+    return np.linalg.norm(fitted(G, T) - G[:, :3, 3], axis=1)
 
 walks = {
     "kb04": "results/ch30/full/lio/gnc-tum.txt",
     "oq01": "results/ch40/oq01/loops/gnc-tum.txt",
 }
-errors = {k: side_by_side(load(k, "gt"), SP.tum(f), load(k, "vilens-slam"))
-          for k, f in walks.items()}
-t, ours, theirs = errors["kb04"]
+poses = {k: side_by_side(load(k, "gt"), SP.tum(f), load(k, "vilens-slam"))
+         for k, f in walks.items()}
+t, G, A, B = poses["kb04"]
+ours, theirs = errors(G, A), errors(G, B)
 print(f"Keble College 04, {len(t)} common times:"
       f" this course {rms(ours):.3f} m, VILENS-SLAM {rms(theirs):.3f} m")
 ```
 
-A difference of about 3 cm needs an error bar. The errors of neighbouring poses are nearly the same number, so 724 poses are not 724 pieces of evidence. Look at how long the likeness lasts, then draw blocks of time that are longer.
+A difference of about 3 cm needs an error bar. The errors of neighbouring poses are nearly equal, so 724 poses are far fewer than 724 independent observations. The next cell measures how long this correlation lasts and then resamples blocks of time, first as in Chapter 13: the squared errors are computed once and drawn again.
 
 ```{python}
 def likeness(x, lag):
@@ -59,48 +61,83 @@ def likeness(x, lag):
     x = x - x.mean()
     return (x[lag:] * x[:-lag]).mean() / (x**2).mean()
 
-def compare(t, ours, theirs, block):
-    """Difference of the two RMS errors and its standard error, paired in time."""
+def fixed_fit(t, G, A, B, block):
+    """Standard error of rms(A) - rms(B) over blocks of time. One fit for all draws."""
     key = np.floor((t - t[0]) / block).astype(int)
+    ours, theirs = errors(G, A), errors(G, B)
     a, b = paired_boot([key, key], [ours**2, theirs**2])
-    return rms(ours) - rms(theirs), (np.sqrt(a) - np.sqrt(b)).std()
+    return (np.sqrt(a) - np.sqrt(b)).std()
 
 step = np.median(np.diff(t))
 for lag in (1, 11, 22, 44):
     print(f"likeness after {lag * step:3.0f} s: {likeness(ours - theirs, lag):+.2f}")
+d = rms(ours) - rms(theirs)
+print(f"difference {d:+.3f} m")
 for block in (1, 10, 30, 60):
-    d, se = compare(t, ours, theirs, block)
-    print(f"blocks of {block:2d} s: difference {d:+.3f} m, standard error {se:.3f}")
+    se = fixed_fit(t, G, A, B, block)
+    print(f"blocks of {block:2d} s: standard error {se:.4f} m, ratio {abs(d) / se:.1f}")
 ```
 
-The likeness of the paired difference fades over about 20 s. Blocks of one second pretend to hundreds of independent observations and make the error bar three times too small. From 30 s on it no longer grows, and the difference stands at 2.8 standard errors. On this walk the course's trajectory is the better one, by more than its scatter along the walk. The prediction written before this page's first run was the opposite, that blocks of 60 s would leave the difference undecided. It failed.
+The correlation of the difference fades over about 20 s. Blocks of one second treat the errors as hundreds of independent observations, which makes the error bar more than three times too small. From 30 s on it hardly grows, and the difference is 2.8 standard errors, beyond the usual limit of 1.96.
 
-## The next walk {#ch41-next-walk}
+## The fit belongs to the number {#ch41-refit}
 
-The interval answers a narrow question: what would the difference be over other minutes of this walk? A reader of a paper asks something else. Which system should I run on my recording? That is a question about walks, and one walk is one piece of evidence for it, however many poses it has.
+The error bar still leaves something out. On other minutes of walking, each trajectory would have been aligned on those minutes. The bootstrap above draws new poses and keeps the alignment that was computed from the old ones. To imitate a repetition, everything that is computed from the poses has to be computed again in each draw:
 
-The course's pipeline was also run at Observatory Quarter 01, with the same settings:
+```{python}
+from scipy.stats import t as student
+
+def refitted(t, G, A, B, block, draws=2000, seed=0):
+    """As fixed_fit, with both trajectories aligned again on the poses of each draw.
+    Returns the standard error and the number of blocks."""
+    g = np.random.default_rng(seed)
+    key = np.floor((t - t[0]) / block).astype(int)
+    rows = [np.flatnonzero(key == k) for k in np.unique(key)]
+    out = []
+    for _ in range(draws):
+        i = np.concatenate([rows[k] for k in g.integers(0, len(rows), len(rows))])
+        out.append(rms(errors(G[i], A[i])) - rms(errors(G[i], B[i])))
+    return np.std(out), len(rows)
+
+print("          standard error (m)      ratio               5 % limit")
+print("blocks    one fit   refitted   one fit  refitted   normal  Student")
+for block in (30, 60, 90):
+    one, (se, n) = fixed_fit(t, G, A, B, block), refitted(t, G, A, B, block)
+    print(f"{n:2d} x {block} s   {one:.4f}     {se:.4f} {abs(d) / one:9.1f}"
+          f" {abs(d) / se:9.1f} {1.96:9.2f} {student.ppf(0.975, n - 1):8.2f}")
+```
+
+With blocks of 60 s the ratio falls from 2.8 to 2.2. The limit moves as well. A standard error estimated from 12 blocks is itself uncertain, and Student's distribution with 11 degrees of freedom puts the 5 % limit at 2.20 instead of 1.96. The difference now lies on the limit, and the length of the blocks decides on which side.
+
+Even the second error bar is probably too small. We made up errors with a correlation of 20 s on the same path, 400 times, so that the true scatter was known. With 12 blocks the bootstrap found 79 % of it with one fit and 80 % with refitting (`labs/ch41/compare.py`). If the same holds here, the ratio is not 2.2 but about 1.8, below the limit. In that test the few blocks were the larger fault, and no way of resampling adds blocks to a walk of eleven minutes. The walk does not decide between the two systems.
+
+## A second walk {#ch41-next-walk}
+
+The error bar says how the difference would vary over other minutes of this walk. A reader who wants to know which system to run on another recording needs to know how it varies between walks, and for that one walk is one observation, however many poses it has.
+
+The same pipeline, the odometry of Chapter 29 with the loop closure of Chapter 30, was also run at Observatory Quarter 01 with the same settings:
 
 ```{python}
 differences = []
-for key, (t, ours, theirs) in errors.items():
-    d, se = compare(t, ours, theirs, 60)
-    differences.append(d)
-    print(f"{key}: this course {rms(ours):.3f} m, VILENS-SLAM {rms(theirs):.3f} m,"
-          f" difference {d:+.3f} m, {abs(d) / se:.1f} standard errors")
+for key, (t, G, A, B) in poses.items():
+    ours, theirs = rms(errors(G, A)), rms(errors(G, B))
+    se, n = refitted(t, G, A, B, 60)
+    differences.append(ours - theirs)
+    print(f"{key}: this course {ours:.3f} m, VILENS-SLAM {theirs:.3f} m,"
+          f" difference {ours - theirs:+.3f} m\n"
+          f"      {abs(ours - theirs) / se:.1f} standard errors,"
+          f" {n} blocks (limit {student.ppf(0.975, n - 1):.1f})")
 ```
 
-There the order is reversed, and with a larger margin: 5.3 standard errors in favour of VILENS-SLAM. Two results, both far outside their intervals, contradict each other. Neither interval is wrong. Each describes its own walk, and what differs between the walks is in neither of them. (Chapter 29 also ran its odometry on Keble College 03, but without the loop closure that belongs to this comparison, so that walk is left out.)
+There the order is reversed. The difference is beyond the limit, but with five blocks its standard error is even less certain than at Keble College. Each interval describes only its own walk, and the variation between walks is in neither of them. (Chapter 29 also ran its odometry on Keble College 03, but without loop closure, so that walk is left out.)
 
-With the walk as the unit, the calculation of Chapter 13 has two observations. The multiplier 2.8 holds for a known standard error. With $n$ walks the standard error is itself estimated from $n - 1$ degrees of freedom, and the multiplier becomes the sum of two values of Student's distribution [@bloom2006core, pp. 4-5]:
+With the walk as the unit, there are two observations. The calculation of Chapter 13 used the multiplier 2.8, which holds for a known standard error. With $n$ walks the standard error is itself estimated from $n - 1$ degrees of freedom, and the multiplier becomes the sum of two values of Student's distribution [@bloom2006core, pp. 4-5]:
 
 $$\text{MDE}(n) = \bigl(t_{0.975,\,n-1} + t_{0.80,\,n-1}\bigr)\,\frac{s}{\sqrt n},$$
 
 with $s$ the standard deviation of the difference from walk to walk.
 
 ```{python}
-from scipy.stats import t as student
-
 def detectable_over_walks(s, n):
     return (student.ppf(0.975, n - 1) + student.ppf(0.80, n - 1)) * s / np.sqrt(n)
 
@@ -111,13 +148,13 @@ for n in (2, 3, 5, 10, 20, 50, 100):
     print(f"{n:4d} walks: detectable {detectable_over_walks(s, n):.3f} m")
 ```
 
-With two walks the interval for the mean is 0.78 m to either side. It contains every ranking anybody could propose. To find a mean difference of 6 cm would take about twenty walks, one of 3 cm more than fifty. These counts inherit an uncertainty of their own, because $s$ comes from two values here, so read them as orders of magnitude. They are far from two in any case, and the whole dataset has 14 walks that the paper evaluates. A ranking of these two systems to a few centimetres is out of reach for anybody who uses this dataset alone and accepts that walks vary like these two.
+With two walks the interval for the mean is 0.78 m to either side, which allows any ranking. About twenty walks would be needed to find a mean difference of 6 cm, and more than fifty for 3 cm. These counts are only orders of magnitude, because $s$ is estimated from two values. The paper evaluates 14 walks. If walks vary as much as these two, that is enough to find a mean difference of 7 cm, but not one of 3 cm.
 
-## A published comparison, read the same way {#ch41-published}
+## A published comparison: walks or sites? {#ch41-published}
 
-Table 3 of the dataset paper offers a comparison with more walks. HBA starts from the trajectory of VILENS-SLAM and refines it, and the paper calls HBA the second most accurate method after COLMAP [@tao2025oxford, section "Localisation benchmark"]. Eleven walks can be recomputed here, with the authors' pairing.
+Table 3 of the dataset paper has a comparison with more walks. HBA starts from the trajectory of VILENS-SLAM and refines it, and the paper calls HBA the second most accurate method after COLMAP [@tao2025oxford, section "Localisation benchmark"]. Eleven walks can be recomputed here, with the authors' pairing.
 
-@demsar2006statistical [secs. 3.1.3 and 3.1.4] discusses this situation for classifiers compared over data sets. An average can be carried by one data set, and a t-test on it too. He recommends the signed-rank test of Wilcoxon, which uses the sign of each difference and its rank in size but not the size itself, and describes the plain count of wins as the weaker alternative that assumes least.
+@demsar2006statistical [secs. 3.1.3 and 3.1.4] discusses the same situation for classifiers compared over data sets. A single data set can dominate an average, and with it a t-test. He recommends the signed-rank test of Wilcoxon, which uses the sign of each difference and its rank in size but not the size itself. Counting wins is the weaker alternative that assumes least.
 
 ```{python}
 from scipy.stats import binomtest, wilcoxon
@@ -143,35 +180,61 @@ print(f"mean gain {gain.mean():.3f} m; without the largest, {rest.mean():.3f} m;
 ```
 1. VILENS-SLAM minus HBA: positive where HBA is nearer to the reference
 
-HBA is better on nine walks of eleven. The mean gain of 12 cm is mostly one walk, Blenheim Palace 05, where VILENS-SLAM is almost a metre off. Without it the mean is 4.4 cm, close to the median. The two tests fall on different sides of 0.05. That is no licence to pick one. It shows how thin the evidence is, and it is the reason to name the test before computing it. Demšar's advice, followed as given, is the signed-rank test, and it supports the paper's sentence, for walks like these, at 11 observations.
+Most of the mean gain of 12 cm comes from one walk, Blenheim Palace 05, where VILENS-SLAM is almost a metre off. Without it the mean is 4.4 cm, and the median of all eleven is 3.2 cm. The two tests fall on different sides of 0.05, and the choice of the test must not depend on the result. With Demšar's recommendation one would report $p = 0.042$ and a better system.
 
-COLMAP needs one more look before anybody ranks it. For one walk of the eleven the paper prints no value, because COLMAP could not reconstruct it. Averaging over the walks that worked compares COLMAP's easier walks with everybody's full set. A failure is a result, and a fair table says how it was counted.
+But both tests assume independent observations, and the eleven walks were made at four sites. The three largest gains are the three walks at Blenheim Palace, so walks at one place may well repeat each other. Take the mean of each site as one observation:
+
+```{python}
+site = np.array([walk[11:-3] for walk in names])
+means = np.array([gain[site == s].mean() for s in np.unique(site)])
+for s, m in zip(np.unique(site), means):
+    print(f"  {s:20s} {(site == s).sum()} walks, mean gain {m:+.3f} m")
+print("            wins   sign test   signed-rank   smallest p possible")
+for unit, x in (("walks", gain), ("sites", means)):
+    won = int((x > 0).sum())
+    print(f"{len(x):3d} {unit}  {won:3d}   {binomtest(won, len(x)).pvalue:9.3f}"
+          f" {wilcoxon(x).pvalue:12.3f} {2 / 2 ** len(x):16.3f}")
+```
+
+Counted by site, HBA wins three of four, and nothing is left of the evidence. Four wins of four would not have been enough either, because the smallest possible p-value with four observations is 0.125. The paper's sentence describes the walks it measured. Whether HBA is the better choice at a fifth site cannot be decided with four. [Section 42.2](../42-open-problems-and-how-to-extend-this-work/42-02-generalisation-across-sensors-sites-and-seasons.qmd#ch42-sites) asks how alike the walks of one site are.
+
+For one walk of the eleven the paper prints no value for COLMAP, because COLMAP could not reconstruct it. An average over the walks that worked would compare COLMAP's easier walks with the full set of the others. A table has to say how it counted such failures.
 
 ## Maps under one protocol {#ch41-maps}
 
-Chapters 16 to 19 did for maps what this section does for trajectories. There is one scoring function, precision against the whole survey and recall against the survey within 15 m of the path, both at 5 cm. Every chapter computes the same control again, the raw points, and gets 0.5531 and 0.9045. That equality is what allows the rows to stand in one table.
+In Chapters 16 to 19 all maps were scored by one function, precision against the whole survey and recall against the survey within 15 m of the path, both at 5 cm. Every chapter also scored the raw points as a control and got 0.5531 and 0.9045. So the survey, the region and the scoring code are the same. Two other things are not. Point maps and meshes are counted in different units, so each kind gets its own table. Some of the meshes also leave out voxels with little weight, and that needs a column.
 
-| Method | Chapter | Precision at 5 cm | Recall at 5 cm |
-|---|---|---|---|
+| Point map | Ch. | Precision | Recall |
+|:---|---:|---:|---:|
 | raw points (control) | 16 | 0.553 | 0.905 |
-| screened Poisson [@kazhdan2013screened] | 16 | 0.296 | 0.870 |
-| screened Poisson, trimmed | 16 | 0.537 | 0.868 |
-| ball pivoting [@bernardini1999ball] | 16 | 0.336 | 0.543 |
-| visibility (Delaunay) [@labatut2009robust] | 16 | 0.331 | 0.866 |
 | count filter | 17 | 0.751 | 0.842 |
 | free-space carving | 17 | 0.655 | 0.767 |
-| TSDF [@curless1996volumetric], Euclidean distance | 18 | 0.593 | 0.842 |
-| TSDF, projective distance | 18 | 0.593 | 0.840 |
-| VDBFusion [@vizzo2022vdbfusion] 5 cm, duplicate returns removed | 19 | 0.838 | 0.770 |
-| VDBFusion 5 cm, first returns | 19 | 0.853 | 0.758 |
-| VDBFusion 10 cm, duplicate returns removed | 19 | 0.706 | 0.784 |
 
-A control that comes out differently stops the comparison. Chapter 17's check R1 failed at the fifth decimal, a recall of 0.9045213 against an expected 0.90450. The expected value had been copied wrongly, and the control equalled Chapter 16's record in every digit. R1 stays failed, and R1b, added afterwards, compares with the record.
+| Mesh | Ch. | Min. weight | Precision | Recall |
+|:---|---:|---:|---:|---:|
+| screened Poisson [@kazhdan2013screened] | 16 | none | 0.296 | 0.870 |
+| screened Poisson, trimmed | 16 | none | 0.537 | 0.868 |
+| ball pivoting [@bernardini1999ball] | 16 | none | 0.336 | 0.543 |
+| visibility (Delaunay) [@labatut2009robust] | 16 | none | 0.331 | 0.866 |
+| TSDF [@curless1996volumetric], Euclidean distance | 18 | none | 0.593 | 0.842 |
+| TSDF, projective distance | 18 | none | 0.593 | 0.840 |
+| VDBFusion [@vizzo2022vdbfusion] 5 cm, duplicate returns removed | 19 | none | 0.613 | 0.840 |
+| the same | 19 | 10 | 0.838 | 0.770 |
+| VDBFusion 5 cm, first returns | 19 | 10 | 0.853 | 0.758 |
+| VDBFusion 10 cm, duplicate returns removed | 19 | 10 | 0.706 | 0.783 |
 
-VDBFusion ran with its published defaults. Tuning it needs a score, and the only score here is the survey, on which the course does not tune. If the method you propose was tuned and the baseline was not, say so in the table. Like the trajectories above, these maps are all of one walk.
+The weight of a voxel is the number of beams that have updated it, so a minimum of 10 leaves out what fewer than ten beams have seen ([Section 19.1](../19-vdbfusion-on-spires/19-01-configuration-by-a-stated-rule.qmd#what-a-weight-of-10-means)).
 
-## The comparison, written out {#ch41-written}
+Without the row "none" for VDBFusion, the table would seem to show that this library fuses far better than Chapter 18's code, 0.838 against 0.593. With the same minimum weight the two differ by 0.02. Nearly all of the gap is the filter that removes voxels with a weight below 10, and it costs 0.07 of recall. Chapter 18's code was not scored with it.
 
-> On Keble College 04 the course's loop-closed trajectory has an ATE of 0.127 m and VILENS-SLAM 0.155 m, at the 724 times of the latter, each aligned with one rigid motion. The difference of 2.9 cm is 2.8 standard errors, over blocks of 60 s. The pipeline was developed on this walk. On Observatory Quarter 01, with unchanged settings, the order is reversed, 0.151 against 0.058 m. Two walks do not allow a ranking.
+A point map counts one vote for each occupied voxel, so a wall three voxels thick votes three times and a stray voxel once. A mesh is sampled evenly over its area. Rows of one table can be compared, and a difference between a point map and a mesh is partly one of counting.
 
-It is less than "outperforms the state of the art on Keble College 04", which would have been true of the first two sentences. It costs four lines, and nobody who runs both systems on a third walk will be misled by it.
+If the control differs, no rows can be compared until the reason is known.
+
+VDBFusion ran with its published defaults. Tuning it would need a score, and the only one here is the survey, on which the course does not tune. If a proposed method was tuned and its baseline was not, the table has to say so. All these maps are of one walk, so the limits found above for trajectories hold for them too.
+
+## Reporting the comparison {#ch41-written}
+
+> On Keble College 04 the loop-closed trajectory of Chapter 30 has an ATE of 0.127 m and VILENS-SLAM 0.155 m, at the 724 times of the latter, each aligned with one rigid motion. The difference of 2.9 cm is 2.2 standard errors, from 12 blocks of 60 s with the alignment repeated in each draw, where 2.2 is the 5 % limit. The pipeline was developed on this walk. On Observatory Quarter 01, with unchanged settings, the order is reversed, 0.151 against 0.058 m. Two walks do not allow a ranking.
+
+The first sentence alone would have allowed the claim "outperforms the state of the art on Keble College 04". The others tell a reader who wants to run one of the systems on a third walk that the order may change.

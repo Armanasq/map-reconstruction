@@ -8,23 +8,24 @@ subtitle: "Chapter 14 · Motion distortion and de-skewing"
 exec(open("../_setup.py").read())
 ```
 
-If one pose is wrong for every return but one, give every return its own. With $\mathbf p_i$ the return in the LiDAR's axes, $t_i$ its time, $\mathbf T_{BL}$ the mounting of the LiDAR on the base and $\mathbf T_{WB}(t)$ the pose of the base,
+With one pose per sweep, only the returns taken at the moment of that pose are placed correctly. De-skewing gives every return the pose at its own time. With $\mathbf p_i$ the return in the LiDAR's axes, $t_i$ its time, $\mathbf T_{BL}$ the mounting of the LiDAR on the base and $\mathbf T_{WB}(t)$ the pose of the base,
 
 $$
 \mathbf w_i = \mathbf T_{WB}(t_i)\,\mathbf T_{BL}\,\mathbf p_i .
 $$ {#eq-ch14-place}
 
-This is called de-skewing. Nothing in it is approximate, so the result is as good as the function $\mathbf T_{WB}(t)$. The first half of this section writes the equation down as code. The second half asks where a pose at an arbitrary time comes from, and finds that the obvious answer is off by centimetres.
+The equation is exact, so the error of the result is the error of $\mathbf T_{WB}(t)$. A trajectory stores poses only at certain times, and interpolating between them turns out to be off by centimetres on this walk.
 
-## Three lines {#ch14-place}
+## Place each return {#ch14-place}
 
-Try it on a wall that you know before you try it on a college. The bench runs in this page and needs nothing installed.
+The bench below does it for a simulated wall whose true position is known. It runs in this page and needs nothing installed.
 
 {{< include _walk-place.html >}}
 
-The version for the course's file does the first step of the bench as well. It takes poses as $4 \times 4$ matrices, multiplies each by the mounting, and with `...` in place of `n` it also accepts a single pose for all points:
+The function `place` below does the same for real sweeps. It takes poses as $4 \times 4$ matrices, one per point, multiplies each by the mounting of the LiDAR and applies the product to the point. The `...` inside the `einsum` strings stands for "any number of leading axes", so the function also accepts a single pose for all points:
 
 ```{python}
+# recon3d/deskew.py
 import numpy as np
 import matplotlib.pyplot as plt
 from recon3d import spires as SP
@@ -37,7 +38,7 @@ def place(p, poses, mount=SP.T_BASE_LIDAR):
     return np.einsum("...ij,...j->...i", G[..., :3, :3], p) + G[..., :3, 3]
 ```
 
-The poses come from the reference trajectory, by the interpolation you wrote in [Section 4.5](../04-rotations-and-frames/04-05-interpolating-poses.qmd): slerp [@shoemake1985animating] for the rotation and a straight line for the position, between the two stored poses on either side. `SP.interp` is that function. Here is the gateway again, before and after.
+The poses come from the reference trajectory, by the interpolation of [Section 4.5](../04-rotations-and-frames/04-05-interpolating-poses.qmd): slerp [@shoemake1985animating] for the rotation and a straight line for the position, between the two stored poses on either side. `SP.interp` is that function.
 
 ```{python}
 #| label: fig-ch14-healed
@@ -60,17 +61,19 @@ plt.tight_layout()
 plt.show()
 ```
 
-Two things follow from each return having its own pose. Each has its own sensor position too,
+Each return now also has its own sensor position,
 
 $$
 \mathbf o_i = \mathbf T_{WB}(t_i)\,\mathbf T_{BL}\,(0, 0, 0, 1)^\top ,
 $$
 
-and the segment from $\mathbf o_i$ to $\mathbf w_i$ is the beam. Methods that carve free space along beams (Chapter 17) need that point, not the sweep's average one. And the times have to be right. The two echoes of one firing are stamped 166.65 µs apart, a habit of the driver rather than of the sensor (Chapter 6). At walking speed that puts their origins 0.2 mm apart, which no map will notice.
+and the segment from $\mathbf o_i$ to $\mathbf w_i$ is the beam. Methods that carve free space along beams (Chapter 17) need that point, not the sweep's average one.
 
-## What is the pose between two poses? {#ch14-between}
+The result depends on the times being right. The two echoes of one firing are stamped 166.65 µs apart, an offset that comes from the driver and not from the sensor (Chapter 6). At walking speed that puts their origins only 0.2 mm apart.
 
-The trajectory stores a pose every 50 ms. A sweep lasts 100. So nearly every return falls between two stored poses, and its pose is a guess about how the rig got from one to the other. Slerp guesses that it turned at a constant rate. The rig carries a gyroscope that measured the turning 400 times a second, so the guess can be looked at. For half a second of the walk, the measured rate about the vertical axis, and the rate that slerp assumes:
+## The pose between two stored poses {#ch14-between}
+
+The trajectory stores a pose every 50 ms and a sweep lasts 100, so nearly every return falls between two stored poses. Slerp assumes that the rig turned at a constant rate from one to the next. The rig carries a gyroscope that measured the turning 400 times a second, so the assumption can be checked. The next cell draws, for half a second of the walk, the measured rate about the vertical axis and the rate that slerp assumes.
 
 ```{python}
 #| label: fig-ch14-rates
@@ -100,17 +103,18 @@ plt.show()
 ```
 1. The file also holds one extra pose at the start of most sweeps. Left out here, so that the steps are 50 ms wide
 
-The two agree on every average and on little in between. A walking person swings the rig from side to side, and within this one sweep the rate falls from about −30 to −57 degrees per second and rises again. The staircase takes two or three steps for all of that.
+Over each interval the two have the same average, but a walking person swings the rig from side to side in less time than that. Within this one sweep the rate falls from about −30 to −57 degrees per second and rises again, and slerp has two or three constant steps for it.
 
-What does a gap between the curve and the staircase cost? The angle is the integral of the rate, so the area between them, counted from the last stored pose, is the angle by which slerp is wrong at that moment. It is zero at both ends of an interval, because the two integrals agree there, and largest near its middle.
+The angle is the integral of the rate, so the area between curve and staircase, counted from the last stored pose, is the angle by which slerp is wrong at that moment. It is zero at both ends of an interval, because the two integrals agree there, and largest near its middle.
 
-## Let the gyroscope draw the curve {#ch14-gyro}
+## Poses shaped by the gyroscope {#ch14-gyro}
 
-The trajectory knows where the rig pointed every 50 ms. The gyroscope knows how it moved between, though not where it started, and its error adds up over time ([Section 8.3](../08-inertial-sensing/08-03-integrating-and-why-it-drifts.qmd)). Each has what the other lacks. So take the shape from the gyroscope and nail it to the trajectory at both ends of every interval.
+The trajectory gives the orientation every 50 ms and nothing in between. The gyroscope gives the motion in between, but no starting orientation, and its error adds up over time ([Section 8.3](../08-inertial-sensing/08-03-integrating-and-why-it-drifts.qmd)). The two are combined by taking the shape of the motion from the gyroscope and fixing it to the trajectory at both ends of every interval.
 
-First the shape. Integrate the rates into an orientation, starting from the identity, exactly as in Chapter 8: at each step multiply on the right by the small rotation of that step.
+For the shape, integrate the rates into an orientation, starting from the identity, as in Chapter 8: at each step multiply on the right by the small rotation of that step.
 
 ```{python}
+# recon3d/deskew.py
 from scipy.spatial.transform import Slerp
 
 def integrate(tg, rate):
@@ -135,7 +139,7 @@ print(f"{len(tg):,} samples, one every {1000 * np.median(np.diff(tg)):.2f} ms")
 1. The mean rate of two neighbouring samples, times the time between them
 2. $q \leftarrow q \otimes \Delta q$, the Hamilton product of [Section 4.1](../04-rotations-and-frames/04-01-rotation-matrices-axisangle-and-unit-quaternions.qmd), written out for plain numbers. A loop over 272,000 SciPy objects would take minutes, this one takes a second or two
 
-Now the nails. In the interval from pose $i$ to pose $j$, let $\Delta(t)$ be the rotation the gyroscope went through since $t_i$. It is measured in the IMU's axes, and the calibration's rotation $\mathbf R_{BI}$ brings it to the base's: $\Delta_B = \mathbf R_{BI}\,\Delta\,\mathbf R_{BI}^\top$. Starting from the stored pose, the orientation is $\mathbf R_i\,\Delta_B(t)$. At $t_j$ it should arrive at $\mathbf R_j$, and it will miss by a little, because of the bias and the noise. Call the miss $\mathbf m$ and pay it back in proportion to the time that has passed:
+The next step fixes it to the stored poses. In the interval from pose $i$ to pose $j$, let $\Delta(t)$ be the rotation the gyroscope went through since $t_i$. It is measured in the IMU's axes, and the calibration's rotation $\mathbf R_{BI}$ brings it to the base's: $\Delta_B = \mathbf R_{BI}\,\Delta\,\mathbf R_{BI}^\top$. Starting from the stored pose, the orientation is $\mathbf R_i\,\Delta_B(t)$. At $t_j$ it should arrive at $\mathbf R_j$, and because of the gyroscope's bias and noise it misses by a small rotation $\mathbf m$. That rotation is added in proportion to the time that has passed:
 
 $$
 \mathbf R(t) = \mathbf R_i\,\Delta_B(t)\,\exp\!\Big(\tfrac{t - t_i}{t_j - t_i}\,\mathbf m^\wedge\Big),
@@ -143,9 +147,10 @@ $$
 \mathbf m = \log\!\big(\Delta_B(t_j)^\top\,\mathbf R_i^\top\mathbf R_j\big) .
 $$ {#eq-ch14-gyro}
 
-A constant bias turns the gyroscope's answer away at a constant rate, so for a bias the repayment in proportion is the right one, to first order. Put $\Delta = \mathbf I$, a gyroscope that reports nothing, and what is left is $\mathbf R_i \exp(\text{share}\cdot\log(\mathbf R_i^\top\mathbf R_j))$. That is slerp. The formula you knew is this one without a sensor.
+A constant bias turns the gyroscope's answer away at a constant rate, so a correction in proportion to time removes it, to first order. If the gyroscope reported nothing, $\Delta = \mathbf I$, the formula would reduce to $\mathbf R_i \exp(\text{share}\cdot\log(\mathbf R_i^\top\mathbf R_j))$, which is slerp.
 
 ```{python}
+# recon3d/deskew.py
 def gyro_poses(ts, T, turned, t, max_gap=0.15, imu=SP.T_BASE_IMU):
     """Poses at the times t that pass through the trajectory's poses and turn between
     them as the gyroscope did. Positions, and times without a pose, as in SP.interp."""
@@ -170,9 +175,9 @@ def gyro_poses(ts, T, turned, t, max_gap=0.15, imu=SP.T_BASE_IMU):
 1. $\Delta_B(t)$, and in the next line $\Delta_B(t_j)$
 2. What the gyroscope leaves undone at the next stored pose
 
-## Does it know better than slerp? {#ch14-leave-out}
+## Test against hidden poses {#ch14-leave-out}
 
-A known answer first. A rig that nods at 7 Hz, a gyroscope that sees it with a bias of half a degree per second, and stored poses every 50 ms:
+First a case with a known answer. A rig nods at 7 Hz, its gyroscope measures that with a bias of half a degree per second, and poses are stored every 50 ms:
 
 ```{python}
 fine = np.arange(0, 2, 0.0025)
@@ -196,7 +201,7 @@ for name, G in (("slerp", SP.interp(stored, T_s, ask)),
     print(f"{name:10s} largest error {off_by(G, truth).max():.4f} deg")
 ```
 
-On the real walk there is no truth between the stored poses, but there is a way to make some. Hide every second pose, 100 ms are left between the others, and let both methods predict the hidden one:
+On the real walk the true pose between two stored ones is unknown, but a stored pose can be hidden. Remove every second pose, so that 100 ms lie between the others, and let both methods predict the hidden ones:
 
 ```{python}
 at_sweep = np.isin(np.round(ts, 5), np.round(sweeps.t, 5))
@@ -214,9 +219,9 @@ for name, G in (("slerp", SP.interp(tk[::2], Tk[::2], tk[hidden])),
 ```
 1. Only where nothing is missing
 
-The gyroscope finds the hidden poses 26 times better. That is a strong result, and it needs a caution. The dataset's reference was made with the same IMU in the loop: its sweeps were motion-corrected with it before they were registered to the survey [@tao2025oxford, secs. 3.1 and 5.1.7]. If the trajectory inherited its short-term shape from the gyroscope, then this test compares the gyroscope with itself. What does not depend on the trajectory is @fig-ch14-rates: a sensor bolted to the rig saw it swing, and the staircase cannot.
+The gyroscope finds the hidden poses 26 times better, but the test is not independent. The dataset's reference was made with the same IMU: its sweeps were motion-corrected with it before they were registered to the survey [@tao2025oxford, secs. 3.1 and 5.1.7]. If the trajectory took its short-term shape from the gyroscope, this test compares the gyroscope with itself. The swings in @fig-ch14-rates do not depend on the trajectory, and they show that the rate was not constant between stored poses.
 
-What is it worth in the map? Put the returns of every hundredth sweep down with both poses and see how far apart they land:
+For the map, what counts is how far apart the two methods put a return. Place every hundredth sweep with both:
 
 ```{python}
 start, end = SP.interp(ts, T, sweeps.t), SP.interp(ts, T, sweeps.t + 0.11)
@@ -236,9 +241,41 @@ for lo, hi in bands:
           f"95 % below {np.nanpercentile(a, 95):4.0f} mm")
 ```
 
-Close to the sensor the difference is lost in the ranging noise. At 20 to 40 m a typical return moves by 2 cm and one in twenty by more than 9. On the survey, the shaped poses score better, and more so with range: 0.001 in precision at 1 to 5 m, 0.036 at 40 to 60 m ([engineering page](01-a-pose-for-every-return.qmd#ch14-eng-system)).
+Close to the sensor the difference is smaller than the ranging noise. At 20 to 40 m a typical return moves by 2 cm and one in twenty by more than 9. Against the survey, the poses shaped by the gyroscope score better, and more so with range: precision rises by 0.001 at 1 to 5 m and by 0.036 at 40 to 60 m ([engineering page](01-a-pose-for-every-return.qmd#ch14-eng-system)).
 
-So per-return de-skewing is exact in the formula and not in the pose. With this trajectory and slerp it carries 2 cm of its own at 30 m, about as much as the reference trajectory's own error by the dataset paper's estimate, 1 to 2 cm [@tao2025oxford, sec. 5.1.7]. The course's lab runs used slerp, and their results stand as they were measured. If your rig has a gyroscope and its clock can be trusted, use it.
+With this trajectory and slerp, a de-skewed return at 30 m therefore carries an error of about 2 cm, as much as the reference trajectory's own error by the dataset paper's estimate, 1 to 2 cm [@tao2025oxford, sec. 5.1.7]. The later chapters of the course use slerp, because the gyroscope's poses were written after the choice of [Section 14.4](14-04-choosing-the-setting-without-the-survey.qmd#ch14-decision) had been made and scored. If your rig has a gyroscope and its clock can be trusted, use it.
+
+## A sweep as one rigid cloud {#ch14-rigid-sweep}
+
+A map wants the returns in the world. A registration wants the sweep in the sensor's own frame, as if it had been taken in one instant, together with the pose of that instant. That is one more change of frame. The points of `deskew` from [Chapter 1](../01-what-3d-map-reconstruction-is/00-hands-on.qmd#ch01-step-deskew) are in the world, and $\mathbf p_L = R^\top(\mathbf p_W - \mathbf t)$ takes them back, for all of them with the same pose, the one at the sweep's median time:
+
+```{python}
+# recon3d/spires.py: sweep_in_lidar_frame
+import numpy as np
+from recon3d.spires import T_BASE_LIDAR, deskew, dual_duplicate_mask, interp
+
+def sweep_in_lidar_frame(sweeps, i, ts, T):
+    """Sweep i without its motion, (n, 3) in the LiDAR frame at the sweep's median
+    time, and that pose (world from LiDAR). (None, None) without a trajectory."""
+    a = sweeps[i]
+    d = deskew(a[~dual_duplicate_mask(a)], ts, T)
+    if len(d["p"]) == 0:
+        return None, None
+    G = interp(ts, T, [np.median(d["t"])])[0] @ T_BASE_LIDAR
+    if not np.isfinite(G).all():
+        return None, None
+    return (d["p"] - G[:3, 3]) @ G[:3, :3], G  # <1>
+
+i = int(covered[len(covered) // 2])
+P, G = sweep_in_lidar_frame(sweeps, i, ts, T)
+raw = np.linalg.norm(np.stack([sweeps[i][c] for c in "xyz"], 1).astype(float), axis=1)
+print(f"sweep {i}: {len(P):,} points")
+print(f"nearest {np.linalg.norm(P, axis=1).min():.2f} m from the sensor now,", end=" ")
+print(f"{raw[raw >= 1].min():.2f} m as measured")
+```
+1. With one point per row, multiplying by $R$ from the right is $R^\top\mathbf p$
+
+The nearest point is about as far from the sensor as it was measured, so the points are back in the sensor's frame and not in the world. A registration should get this cloud and not the raw sweep. In a raw sweep the motion is part of the shape, and the same wall has a different shape in every sweep.
 
 ```{=html}
 <link rel="stylesheet" href="../assets/bench/bench.css"><script src="../assets/bench/bench.js" defer></script>

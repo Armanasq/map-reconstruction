@@ -18,16 +18,23 @@ DOC = ChapterDoc("08-inertial-sensing")
 H_ = [1, 2, 5, 10]
 
 
+def white(t):
+    """Median distance (m) that white noise alone gives, comparable with the medians of the runs. imu.json holds the error of one axis."""
+    from labs.ch08.diag_axes import noise_median
+    return noise_median(t)
+
+
 def drift(d):
-    m = d["D1"]["median_m"]; p = d["white_noise_prediction_m"]
-    W, L, R, T, B, H = 640, 60, 170, 18, 44, 320
+    m = d["D1"]["median_m"]; p = {str(t): white(t) for t in H_}
+    W, L, R, T, B, H = 640, 60, 192, 34, 44, 336
     x = lambda t: L + (W - L - R) * (math.log10(t) - math.log10(0.8)) / (math.log10(12) - math.log10(0.8))
     y = lambda v: T + (H - T - B) * (2 - math.log10(v)) / 6                     # 100 m top, 1e-4 m bottom
     o = [f'<svg class="chart" viewBox="0 0 {W} {H}" role="img" aria-labelledby="f81t f81d">',
          '<title id="f81t">Median position error of pure inertial integration against time</title>',
          '<desc id="f81d">Both axes logarithmic. Without bias correction the error grows from 12 cm at 1 s to 16 m at 10 s. '
          'With the sequence-mean biases removed it is 7 cm at 1 s and 1.1 m at 10 s. With the initial-velocity error also removed it is 8 mm at 1 s and 0.87 m at 10 s. '
-         'White noise alone predicts 0.8 mm at 1 s and 16 cm at 10 s. Values in the table below.</desc>']
+         'White noise alone predicts 1.2 mm at 1 s and 19 cm at 10 s. Values in the table below.</desc>']
+    o.append('<text class="tick" x="0" y="12">median position error</text>')
     for e in range(-4, 3):
         v = 10 ** e; lab = {-4: "0.1 mm", -3: "1 mm", -2: "1 cm", -1: "10 cm", 0: "1 m", 1: "10 m", 2: "100 m"}[e]
         o.append(f'<line class="grid" x1="{L}" x2="{W - R}" y1="{y(v):.1f}" y2="{y(v):.1f}"/><text class="tick" x="{L - 6}" y="{y(v) + 4:.1f}" text-anchor="end">{lab}</text>')
@@ -37,7 +44,7 @@ def drift(d):
     ends = []
     pts = [(t, p[str(t)]) for t in H_]
     o.append(f'<polyline class="ref" points="{" ".join(f"{x(t):.1f},{y(v):.1f}" for t, v in pts)}"/>'); ends.append((y(pts[-1][1]), "white noise only", "ref"))
-    for key, cls, name in (("raw", "s2", "no bias correction"), ("corrected", "s1", "biases removed"), ("velocity_fitted", "s3", "bias and velocity removed")):
+    for key, cls, name in (("raw", "s1", "no bias correction"), ("corrected", "s2", "biases removed"), ("velocity_fitted", "s3", "bias and velocity removed")):
         pts = list(zip(H_, m[key]))
         o.append(f'<polyline class="line {cls}" points="{" ".join(f"{x(t):.1f},{y(v):.1f}" for t, v in pts)}"/>')
         for t, v in pts:
@@ -58,7 +65,7 @@ def drift(d):
 def noise(d):
     n = d["N1"]; yaml = [2.2632861789099884e-4] * 3 + [1.1002607647952406e-3] * 3; meas = n["gyro"] + n["acc"]
     rows = [f"| {s} {a} | {v:.3g} | {y:.3g} | {r:.2f} |" for (s, a), v, y, r in zip([("gyroscope", c) for c in "xyz"] + [("accelerometer", c) for c in "xyz"], meas, yaml, n["ratio_to_yaml"])]
-    return "| Axis | measured density | `imu.yaml` | ratio |\n|---|---:|---:|---:|\n" + "\n".join(rows)
+    return "| Axis | measured density | density in the file | ratio |\n|---|---:|---:|---:|\n" + "\n".join(rows)
 
 
 if __name__ == "__main__":

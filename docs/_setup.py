@@ -6,6 +6,8 @@ from pathlib import Path
 page = Path(os.environ.get("QUARTO_DOCUMENT_PATH", ".")).resolve() / os.environ.get("QUARTO_DOCUMENT_FILE", "page.qmd")
 root = Path.cwd()
 while not (root / "recon3d").is_dir():
+    if root == root.parent:                                       # without this line the search at / never ends
+        raise FileNotFoundError(f"no folder recon3d in {Path.cwd()} or above it: execute pages inside the repository")
     root = root.parent
 os.chdir(root); sys.path.insert(0, str(root))
 os.environ.setdefault("SPIRES_ROOT", "data/spires")

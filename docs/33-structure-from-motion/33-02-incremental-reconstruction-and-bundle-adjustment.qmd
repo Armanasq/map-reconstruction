@@ -8,7 +8,7 @@ subtitle: "Chapter 33 · Structure from motion"
 exec(open("../_setup.py").read())
 ```
 
-Two images gave a motion and points, and the points placed a third image. Nothing stops us from going on: the third image sees new points, and those place a fourth. This section builds that chain on six seconds of the walk, finds what it leaves on the table, and then does the calculation that all reconstruction from images rests on.
+Two images gave a motion and points, and the points placed a third image. The third image sees new points, and those place a fourth. This section continues the chain over six seconds of the walk and then improves the result by adjusting all poses and points together.
 
 ```{python}
 import numpy as np
@@ -52,7 +52,7 @@ print(
 
 ## From matches to tracks {#tracks}
 
-A window corner that was matched from image 0 to 1, from 1 to 2 and from 0 to 2 is one point, not three. Think of every feature of every image as a dot, and of every match as a line between two dots. The dots that hang together are one *track*, the pictures of one point. Finding the connected parts of such a graph is a solved problem, and SciPy has it. `join_tracks` numbers the features of all images through, writes each match as an entry of a sparse matrix, and asks for the parts.
+A window corner that was matched from image 0 to 1, from 1 to 2 and from 0 to 2 is one point, not three. If every feature of every image is a node and every match an edge, the connected nodes form one *track*, the images of one point. SciPy finds the connected parts of such a graph. `join_tracks` numbers the features of all images consecutively, writes each match as an entry of a sparse matrix, and asks for the parts.
 
 ```{python}
 from scipy.sparse import coo_matrix
@@ -95,17 +95,17 @@ print(
 )
 ```
 
-1. A label for every dot. Dots that hang together share one
+1. A label for every feature. Connected features share one
 2. Back from the running number to the image: how many images begin at or before it
 3. Image and track together should occur once. Where they occur twice, a track visits one image in two places
 
-In the small example feature 0 of image 0 runs through all three images. The other matches contradict each other. Features 1 and 4 of image 0 both end at feature 3 of image 2, and one point cannot be in two places of one image. We drop such a track whole, because nothing says which of its matches is the wrong one.
+In the small example feature 0 of image 0 runs through all three images. The other matches contradict each other. Features 1 and 4 of image 0 both end at feature 3 of image 2, and one point cannot be in two places of one image. We drop such a track whole, because nothing shows which of its matches is wrong.
 
-Most tracks are short. The few long ones hold the reconstruction together.
+Most tracks are short: 6,650 of the 14,921 are seen in only two images.
 
 ## The chain {#chain}
 
-The first two images fix the frame and the unit of length. Then, for every further image: find its pose from the points already known, and triangulate the tracks that it completes. `new_points` does the second part for all open tracks at once. It uses the first and the last posed image that see a track, which have the widest angle between them as a rule, and accepts the point if the rays meet at more than 1.5° and agree with it to the threshold.
+The first two images fix the frame and the unit of length. For every further image, the program finds its pose from the points already known and triangulates the tracks that it completes. `new_points` does the second part for all open tracks at once. It uses the first and the last posed image that see a track, which usually have the widest angle between them, and accepts the point if the rays meet at more than 1.5° and agree with it to the threshold.
 
 ```{python}
 def new_points(T, rows, b, X, threshold, least_angle=np.radians(1.5)):
@@ -168,24 +168,24 @@ report("the chain", T, X, use)
 1. Sorted by track, and within a track by image. The last key given counts first
 2. For each track with two images or more, its first and its last observation in this order. The lines after that are `triangulate` of Section 32.3 with a pose for each row
 3. NaN means "not known yet". Every test for a known point or pose is a test for a finite number
-4. The images know neither metres nor north. Section 33.4 derives this fit
+4. The images give neither metres nor north. Section 33.4 derives this fit
 
-Half of the rays miss their point by less than 0.26 px, which is about what a feature is worth. The root mean square is three times larger, so some miss it by much more, and there is a reason. The chain never looks back. Each point was fixed by two images, with the error of their poses in it, and each later pose inherited that error. All the other observations of a point were ignored.
+Half of the rays miss their point by less than 0.26 px, about the accuracy of a feature. The root mean square is three times larger, so some miss it by much more. Each point was fixed by two images, with the error of their poses in it, and each later pose inherited that error. All other observations of a point were ignored.
 
-## All rays, all poses, all points {#bundle-adjustment}
+## Bundle adjustment {#bundle-adjustment}
 
-*Bundle adjustment* [@triggs2000bundle, sec. 1] gives up the order. It moves everything together until all rays pass their points as closely as possible:
+*Bundle adjustment* [@triggs2000bundle, sec. 1] moves all poses and points together until all rays pass their points as closely as possible:
 
 $$
 \min_{\{T_i\},\,\{\mathbf X_j\}}\ \sum_{(i, j)} \rho\!\left(\bigl\lVert \mathbf r_{ij} \bigr\rVert\right), \qquad
 \mathbf r_{ij} = \frac{R_i \mathbf X_j + \mathbf t_i}{\lVert R_i \mathbf X_j + \mathbf t_i\rVert} - \mathbf b_{ij} .
 $$ {#eq-ba}
 
-The residual is the one of Section 32.4, summed over every pair of an image $i$ and a point $j$ that it sees. $\rho$ is the square, or a gentler function for large errors ([Section 3.5](../03-mathematical-toolkit/03-05-robust-estimation.qmd)). COLMAP measures the same misses in pixels. What is minimised here is an angle, which weights a pixel at the edge of a fisheye image slightly more than one in the middle.
+The residual is the one of Section 32.4, summed over every pair of an image $i$ and a point $j$ that it sees. $\rho$ is the square, or a function that grows more slowly for large errors ([Section 3.5](../03-mathematical-toolkit/03-05-robust-estimation.qmd)). COLMAP measures the misses in pixels, and here they are angles.
 
-It is a nonlinear least-squares problem like others in this course, and only its size is new. Twelve images have 72 numbers. Their points have three each, many thousands. The whole walk has a thousand images and half a million numbers. The normal equations would be a matrix with half a million rows.
+This nonlinear least-squares problem differs from the earlier ones of the course by its size. Twelve images have 72 numbers, and their points have three each, many thousands. The whole walk has a thousand images and half a million numbers, so the matrix of the normal equations would have half a million rows.
 
-Nobody writes that matrix down, and the reason is in @eq-ba. A residual involves one pose and one point. Take its two derivatives, $A_{ij}$ (3 by 6, by the pose) and $B_{ij}$ (3 by 3, by the point), and add up $J^\top J$ over all observations. A product of derivatives by two different points never occurs, and neither does one by two different poses. What remains has the form
+Most of that matrix is zero, because each residual in @eq-ba involves one pose and one point. Take its two derivatives, $A_{ij}$ (3 by 6, by the pose) and $B_{ij}$ (3 by 3, by the point), and add up $J^\top J$ over all observations. A product of derivatives by two different points never occurs, and neither does one by two different poses. What remains has the form
 
 $$
 \begin{bmatrix} U & W \\ W^\top & V \end{bmatrix}\begin{bmatrix}\boldsymbol\delta_T \\ \boldsymbol\delta_X\end{bmatrix} = -\begin{bmatrix}\mathbf g_T \\ \mathbf g_X\end{bmatrix},
@@ -193,7 +193,7 @@ $$
 U_i = \sum_j A_{ij}^\top A_{ij},\quad V_j = \sum_i B_{ij}^\top B_{ij},\quad W_{ij} = A_{ij}^\top B_{ij} .
 $$ {#eq-ba-blocks}
 
-$U$ has 6 by 6 blocks on its diagonal and nothing else. $V$ has 3 by 3 blocks and nothing else. $W_{ij}$ is zero wherever image $i$ does not see point $j$.
+$U$ has 6 by 6 blocks and $V$ 3 by 3 blocks on the diagonal, and both are zero elsewhere. $W_{ij}$ is zero wherever image $i$ does not see point $j$.
 
 ```{python}
 def ba_blocks(T, X, cam, pt, b, huber=np.inf):
@@ -221,13 +221,13 @@ cost, U, V, W, gc, gp = ba_blocks(T, X[pts], *problem)
 print(f"{len(use):,} observations of {len(pts):,} points in {len(T)} images")
 print(f"W: {np.mean(W.any((2, 3))):.0%} of its blocks are not zero")
 ```
-1. Huber's weight, 1 inside the limit and falling with the distance outside
+1. Huber's weight, 1 inside the limit $h$ and falling with the distance $e$ outside. The two lines after it are his cost, $e^2$ up to the limit and the straight line $h\,(2e-h)$ above it
 2. `U[cam] += ...` would keep only one observation per camera. `np.add.at` adds all of them
 3. Only the points in use, numbered from 0 without gaps
 
 ```{python}
 #| label: fig-ch33-arrow
-#| fig-cap: "The matrix of the normal equations for the twelve images and 60 of their points. A dot is a number that is not zero. The poses fill the small square at the top left, block by block, the points the long diagonal. The bands between them say which image sees which point."
+#| fig-cap: "The matrix of the normal equations for the twelve images and 60 of their points. A dot is a number that is not zero. The poses make the twelve small blocks at the top left, the points the long diagonal, and the bands show which image sees which point."
 #| fig-alt: "A square pattern of dots shaped like an arrow head: a block-diagonal top left corner, a thin diagonal running to the bottom right, and partly filled bands along the top and the left edge."
 def whole(U, V, W):
     c, p = len(U), len(V)
@@ -247,12 +247,14 @@ plt.spy(whole(U, V[few], W[:, few]), markersize=0.8, color="#257de0")
 plt.grid(False)
 plt.xticks([])
 plt.yticks([])
+plt.xlabel("72 numbers of the poses, then 180 of the points")
+plt.ylabel("the same 252 numbers")
 plt.show()
 ```
 
-## Points first {#points-first}
+## Eliminating the points first {#points-first}
 
-The pattern invites a trick that you know from school: solve one equation for one unknown and put it into the others. The second row of @eq-ba-blocks reads $W^\top\boldsymbol\delta_T+V\boldsymbol\delta_X = -\mathbf g_X$. Solving it for the points needs $V^{-1}$, and $V$ is nothing but 3 by 3 blocks, so its inverse is thousands of tiny inverses. Put $\boldsymbol\delta_X = -V^{-1}(\mathbf g_X+W^\top\boldsymbol\delta_T)$ into the first row:
+The second row of @eq-ba-blocks reads $W^\top\boldsymbol\delta_T+V\boldsymbol\delta_X = -\mathbf g_X$ and can be solved for the points. This needs $V^{-1}$, and $V$ has only 3 by 3 blocks, so its inverse is thousands of small inverses. Putting $\boldsymbol\delta_X = -V^{-1}(\mathbf g_X+W^\top\boldsymbol\delta_T)$ into the first row gives
 
 $$
 \underbrace{\left(U - W V^{-1} W^\top\right)}_{S}\boldsymbol\delta_T = -\mathbf g_T + W V^{-1}\mathbf g_X .
@@ -260,7 +262,7 @@ $$ {#eq-schur}
 
 $S$ is the *Schur complement*. It has one row per number in the poses, 72 here, however many points there are. After it is solved, each point follows from its own three equations.
 
-Why the points first and not the poses? Eliminating the poses would be as easy, since $U$ is made of blocks too. But the system that remains has the size of what was not eliminated, and there are far fewer images than points [@agarwal2010bundle, sec. 2.2]. $S$ also has a meaning. The block $S_{ik}$ is not zero when images $i$ and $k$ see a common point. The points have gone, and what they said about the poses is left between the poses.
+Eliminating the poses first would also be easy, since $U$ is made of blocks too. The system that remains has the size of what was not eliminated, and there are far fewer images than points [@agarwal2010bundle, sec. 2.2]. The block $S_{ik}$ is not zero when images $i$ and $k$ see a common point.
 
 ```{python}
 def solve_points_first(U, V, W, gc, gp):
@@ -292,14 +294,14 @@ for n in (100, 400, 1200):
         f" {1000 * (t2 - t1):7.1f} ms; same step to {apart:.0e}"
     )
 ```
-1. The indices run over images $c$ and $d$, their rows $i$ and $j$, the points $p$ and a point's coordinate $k$. $W$ is kept dense for clarity. With a thousand images one would store only its non-zero blocks, or never form $W$ at all
-2. A small number on the diagonal. Without it the matrix has no inverse, for the reason that Section 33.4 explains
+1. The indices run over images $c$ and $d$, their rows $i$ and $j$, the points $p$ and a point's coordinate $k$. $W$ is kept dense for clarity. With a thousand images only its non-zero blocks would be stored, or $W$ would never be formed
+2. A small number on the diagonal. Without it the matrix has no inverse, for the reason given in Section 33.4
 
-The same step each time. For a hundred points the detour does not pay. At 1,200 it is more than ten times faster, and the gap goes on widening, because the time for the whole matrix grows with the third power of its size. With all 11,388 points the whole matrix would take 9 GB of memory and some 800 times as long as with 1,200.
+Both ways give the same step. For a hundred points eliminating them does not save time. At 1,200 it is more than ten times faster, and the difference keeps growing, because the time for the whole matrix grows with the third power of its size. With all 11,388 points the whole matrix would take 9 GB of memory and some 800 times as long as with 1,200.
 
-## The adjustment {#adjust}
+## The loop {#adjust}
 
-Around the step stands the loop of Levenberg and Marquardt from [Section 3.4](../03-mathematical-toolkit/03-04-nonlinear-optimisation.qmd): enlarge the diagonal by a factor $1+\lambda$, take the step if it lowers the cost and trust the next one more, otherwise stay and trust it less. The first pose is held, so that the frame does not float away.
+The step is used in the loop of Levenberg and Marquardt from [Section 3.4](../03-mathematical-toolkit/03-04-nonlinear-optimisation.qmd). The diagonal is enlarged by a factor $1+\lambda$. If the step lowers the cost, it is taken and $\lambda$ is reduced, and otherwise $\lambda$ is increased. The first pose is held, so that the frame does not move.
 
 ```{python}
 def bundle_adjust(
@@ -342,12 +344,12 @@ report("adjusted", T1, X_all, use)
 ```
 1. `np.einsum("nii->ni", Ud)` is a view of the diagonals of all blocks, so adding to it changes `Ud`
 
-The cost falls to less than a third and the RMS miss to half. Nothing was measured anew. The rays had the information all along, and the chain had used a part of it.
+The cost falls to less than a third and the RMS miss to half, without any new measurement. The chain had used only two of each point's observations.
 
-The cameras were 2 mm RMS from the reference before, and to the tenth of a centimetre they still are. That is no failure of the adjustment. Six seconds are short, and 2 mm is well below what the reference itself is good for, one to two centimetres [@tao2025oxford, p. 847], so it cannot judge the improvement. It does say something remarkable all the same: over seven metres of walking, twelve photographs place the camera as well as anybody can check here.
+The cameras are 2 mm RMS from the reference before the adjustment and after it. That is well below the one to two centimetres to which the reference is accurate [@tao2025oxford, p. 847], so over six seconds it cannot show whether the poses improved.
 
-The numbers do not say that the result is right everywhere. The cost only knows whether the rays meet. A walk that bends slowly, with every ray meeting its neighbours', has a low cost too. [Section 33.6](33-06-when-your-numbers-disagree.qmd) meets that on the whole walk.
+The cost only measures whether the rays meet. A trajectory that bends slowly over a long walk has a low cost too, and the bend is seen only against a reference ([Section 33.6](33-06-when-your-numbers-disagree.qmd)).
 
-## What a program does around it {#incremental}
+## The order of steps in COLMAP {#incremental}
 
-The chain and the adjustment take turns in practice. COLMAP [@schonberger2016structure, sec. 2.2] starts from a pair with many matches and a wide baseline, adds the image that sees most known points, triangulates, and adjusts locally around each new image and globally from time to time (sec. 4.4). In between it throws out observations that miss by too much and points seen under too small an angle, and tries to triangulate what it had given up before. The order matters: an image that is placed badly corrupts the points it adds, and they place the next image. Adjusting early keeps the damage small. `reconstruct` in `recon3d/multiview.py` does the same in fifty lines, and the [build page](00-hands-on.qmd#ch33-step-own) runs it against COLMAP.
+In practice the chain and the adjustment alternate. COLMAP [@schonberger2016structure, sec. 2.2] starts from a pair with many matches and a wide baseline, adds the image that sees most known points, triangulates, and adjusts locally around each new image and globally from time to time (sec. 4.4). It also removes observations that miss by too much and points seen under too small an angle. Adjusting early matters because an image that is placed badly corrupts the points it adds, and they place the next image. `reconstruct` in `recon3d/multiview.py` alternates in the same way, with a global adjustment after every image. The [hands-on page](00-hands-on.qmd#ch33-step-own) writes it, about seventy lines, and compares it with COLMAP.

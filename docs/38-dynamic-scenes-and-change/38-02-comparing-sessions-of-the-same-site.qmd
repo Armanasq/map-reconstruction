@@ -3,9 +3,210 @@ title: "38.2 Comparing sessions of the same site"
 subtitle: "Chapter 38 · Dynamic scenes and change"
 ---
 
-Keble College 03 and 04 were recorded about six minutes apart (03 from 15:07 to 15:12 UTC, 04 from 15:17 to 15:29). Between two sessions the same test applies, with one session's sweeps testing the other session's map. Two things differ from the within-session case.
+```{python}
+#| include: false
+exec(open("../_setup.py").read())
+```
 
-1. The frames must agree. Here both sessions are placed with the dataset's reference trajectories, which share the survey's frame [@tao2025oxford, section "Ground truth – localisation"], so the comparison measures the scene and not the registration. Chapter 39 registers sessions from their own data; any error left there adds false changes along every surface [@carlone2026slam, sec. 15.3.2].
-2. The comparison is asymmetric. "In 03, gone in 04" and "in 04, gone in 03" are different questions with different coverage: 04 is longer and covers more of the region, so the 04 map holds points that 03's sweeps never test.
+Keble College 03 was recorded from 15:07 to 15:12 UTC, Keble College 04 from 15:17 to 15:29. The sweeps of the second session can be asked about a map of the first with the rule of [Section 38.1](38-01-transient-objects-within-a-session.qmd). Some points will be answered "through" even if nothing changed in between, so this section also measures that share.
 
-A share of flagged points means little alone: some flags come from the test's own blind spots (38.1), and those are present in any comparison. The control is the same comparison inside one session: the first half of Keble 04 against its second half, which share the sensor, the weather and almost the same scene. If sessions six minutes apart show more flags than two halves of one session, the excess is the change. The lab measures the difference with a bootstrap over 10 m blocks (Chapter 13) [@kunsch1989jackknife], and decides before running whether the data can detect a difference of 1 percentage point.
+## The maps and the sweeps {#setup}
+
+One square of 25 m is used. A map is made from 40 sweeps of a session, spread evenly over the time in which its sensor was within 25 m of the middle of the square, with one point kept per voxel of 10 cm. It is tested by 40 sweeps of the other session. Both sessions are placed by the dataset's reference trajectories, which share the frame of the survey [@tao2025oxford, section "Ground truth – localisation"], so we did not have to register one to the other.
+
+```{python}
+from functools import lru_cache
+
+import numpy as np
+import matplotlib.pyplot as plt
+from scipy.spatial import cKDTree
+from recon3d import spires as SP
+from recon3d.change import CONFIRMED, THROUGH, ask, range_image
+from recon3d.observations import survey_square
+
+LOW = np.array([-50.0, -25.0])  # corner of the square, 25 m on a side
+walk = {}
+for key in ("kb03", "kb04"):
+    ts, T = SP.tum(SP.seq_dir(key) / "processed/trajectory/gt-tum.txt")
+    sweeps = SP.Sweeps(key)
+    at = SP.interp(ts, T, sweeps.t + 0.05)[:, :2, 3]
+    near = np.flatnonzero(np.linalg.norm(at - LOW - 12.5, axis=1) < 25)
+    walk[key] = ts, T, sweeps, near
+    print(
+        f"{key}: {len(near)} sweeps near the square, seconds"
+        f" {sweeps.t[near[0]] - sweeps.t[0]:.0f} to"
+        f" {sweeps.t[near[-1]] - sweeps.t[0]:.0f}"
+    )
+
+def spread(numbers, n=40):
+    """n of these sweep numbers, evenly spread."""
+    return numbers[np.linspace(0, len(numbers) - 1, n).astype(int)]
+
+@lru_cache(maxsize=None)
+def read(key, i):
+    """Sweep i of a session, de-skewed: returns, rings, and the pose of the sensor."""
+    ts, T, sweeps, _ = walk[key]
+    raw = sweeps[int(i)]
+    x = SP.deskew(raw, ts, T, rmax=30.0)
+    keep = ~SP.dual_duplicate_mask(raw)[x["keep"]]
+    G = SP.interp(ts, T, [np.median(x["t"][keep])])[0] @ SP.T_BASE_LIDAR
+    return x["p"][keep], x["ring"][keep], G[:3, 3], G[:3, :3]
+
+def load(key, i, shift=0.0):
+    """The same sweep with an error of the pose: moved along x by shift metres."""
+    p, ring, o, R = read(key, int(i))
+    return p + [shift, 0, 0], ring, o + [shift, 0, 0], R
+
+def make_map(key, numbers):
+    """One point per 10 cm voxel of the square, from these sweeps."""
+    p = np.concatenate([load(key, i)[0] for i in numbers])
+    p = p[((p[:, :2] > LOW) & (p[:, :2] < LOW + 25)).all(1)]
+    _, first = np.unique(np.floor(p / 0.1).astype(int), axis=0, return_index=True)
+    return p[first]
+```
+
+A point counts as gone if at least two sweeps saw through it, and at least as many as confirm it. The lab counts in the same way. `count` adds up the two kinds of answers.
+
+```{python}
+# recon3d/change.py: count, gone
+def count(images, q, asking=ask, **how):
+    """How many sweeps say "through" and how many say "confirmed", for every point."""
+    through, confirmed = np.zeros(len(q), int), np.zeros(len(q), int)
+    for image in images:
+        a = asking(image, q, **how)
+        through += a == THROUGH
+        confirmed += a == CONFIRMED
+    return through, confirmed
+
+def gone(through, confirmed, least=2):
+    """The rule of the lab: seen through at least twice, and at least as often as
+    confirmed."""
+    return (through >= least) & (through >= confirmed)
+
+def compare(points, key, numbers, shift=0.0, **how):
+    """Of the map points that got any answer: the points, and which are called gone."""
+    images = [range_image(*load(key, i, shift)) for i in numbers]
+    through, confirmed = count(images, points, **how)
+    asked = through + confirmed > 0
+    return points[asked], gone(through, confirmed)[asked]
+
+m3 = make_map("kb03", spread(walk["kb03"][3]))
+q, flag = compare(m3, "kb04", spread(walk["kb04"][3]))
+print(
+    f"map of 03: {len(m3):,} points, {len(q):,} answered by 04, {flag.mean():.2%} gone"
+)
+```
+
+These answers ask the rings on both sides of a point. The lab in [Section 38.4](38-04-the-lab.qmd#sessions) asks only the nearest beam. The same map and sweeps with one beam:
+
+```{python}
+_, one = compare(m3, "kb04", spread(walk["kb04"][3]), both=False)
+print(f"one beam: {one.mean():.2%} gone")
+```
+
+One beam flags eleven times as many points. This is why the lab flags 7.5 to 10.8 % where this page stays below 1 %. The number of sweeps matters little: with the lab's, 8 times as many in the map and 11 times as many in the test, one beam flags 5.5 % on this square and both sides 0.8 %. The other three squares of the lab have 4.2 to 11.4 % with one beam.
+
+## A control without change {#control}
+
+Part of these flags would appear in any case, because the rule accuses twigs, edges and leaves wherever it is used. To measure that part, session 04 is split into its first and its second half, and each half tests a map of the other. Sensor and weather are the same, and hardly anything can have changed.
+
+```{python}
+near4 = walk["kb04"][3]
+first, second = near4[: len(near4) // 2], near4[len(near4) // 2 :]
+pairs = {
+    "03 asked by 04": ("kb03", walk["kb03"][3], "kb04", near4),
+    "04 asked by 03": ("kb04", near4, "kb03", walk["kb03"][3]),
+    "04, 1st half by 2nd": ("kb04", first, "kb04", second),
+    "04, 2nd half by 1st": ("kb04", second, "kb04", first),
+}
+survey = cKDTree(survey_square("kb04", LOW, 25.0))  # for judging only
+result = {}
+print("                       answered    gone   of these within 5 cm of the survey")
+for name, (a, na, b, nb) in pairs.items():
+    q, flag = compare(make_map(a, spread(na)), b, spread(nb))
+    d = survey.query(q[flag], distance_upper_bound=0.05)[0]
+    result[name] = q, flag
+    print(f"{name:20s} {len(q):10,} {flag.mean():7.2%} {np.isfinite(d).mean():12.0%}")
+```
+
+The control is flagged as often as the comparison of the two sessions: 0.6 and 0.8 % against 0.5 and 0.6 %. Fewer than one flagged point in five lies within 5 cm of the survey. We did not sort the others. They can be plants, loose objects or surfaces the survey did not see.
+
+## The error of the difference {#blocks}
+
+Flags occur in clumps, hundreds in one hedge and none on a lawn. The points are not independent, and the usual error of a share, $\sqrt{p(1-p)/n}$, would be far too small. As in [Chapter 13](../13-experiments-statistics-and-reproducibility/index.qmd), the square is cut into blocks and whole blocks are drawn with replacement [@kunsch1989jackknife].
+
+```{python}
+# recon3d/change.py: by_block, difference
+def by_block(xy, flag, size=5.0):
+    """Number of points and of flags in every square block of the plan, as {block: (n,
+    k)}."""
+    block, i = np.unique(np.floor(xy / size).astype(int), axis=0, return_inverse=True)
+    n, k = np.bincount(i.ravel()), np.bincount(i.ravel(), flag)
+    return {tuple(b): (n_, k_) for b, n_, k_ in zip(block.tolist(), n, k)}
+
+def difference(a, b, rounds=2000, seed=0):
+    """Difference of the flagged shares of two comparisons, over the blocks they have in
+    common, with its standard error from resampling blocks."""
+    both = sorted(set(a) & set(b))
+    A, B = (np.array([x[k] for k in both], float) for x in (a, b))
+    pick = np.random.default_rng(seed).integers(0, len(both), (rounds, len(both)))
+    share = lambda X: X[pick, 1].sum(1) / X[pick, 0].sum(1)
+    d = share(A) - share(B)
+    return (
+        A[:, 1].sum() / A[:, 0].sum() - B[:, 1].sum() / B[:, 0].sum(),
+        d.std(),
+        len(both),
+    )
+
+flat = np.sqrt(
+    sum(
+        f.mean() * (1 - f.mean()) / len(f)
+        for _, f in (result["03 asked by 04"], result["04, 1st half by 2nd"])
+    )
+)
+tables = {name: by_block(q[:, :2], flag) for name, (q, flag) in result.items()}
+for a in list(pairs)[:2]:
+    for b in list(pairs)[2:]:
+        d, se, n = difference(tables[a], tables[b])
+        print(f"{a} minus {b}: {100 * d:+.2f} +- {100 * se:.2f} points, {n} blocks")
+print(f"error if every point were independent: {100 * flat:.2f} points")
+```
+
+No difference is larger than twice its standard error, so this square shows no change between the sessions. The largest standard error is 0.14 points, three times what independent points would give. The error counts only which blocks there are, and not which 40 sweeps were drawn for a map. With such an error a real difference of 0.4 points (2.8 standard errors) would be found in four trials out of five. In a map of 78,000 points that is about 300 points of 10 cm, for example 3 m² of wall. A person who stood there is smaller and would be missed by this comparison of shares. The flags themselves would still show the person as a clump.
+
+## An error in the registration {#pose}
+
+The poses here came from a reference. In [Chapter 39](../39-mapping-a-whole-site/index.qmd) they come from registering one session to the other, with an error, and in a map shifted by a few centimetres every wall seems to have moved [@carlone2026slam, sec. 15.3.2]. The cell shifts all sweeps of session 04 along $x$ and tests the map of 03 again.
+
+```{python}
+moves = (0.0, 0.03, 0.06, 0.1, 0.15, 0.2, 0.3)
+shares = []
+for move in moves:
+    q, flag = compare(m3, "kb04", spread(near4), shift=move)
+    shares.append(flag.mean())
+    print(f"shift {100 * move:3.0f} cm: {flag.mean():6.2%} gone")
+```
+
+```{python}
+#| label: fig-ch38-shift
+#| fig-cap: "Share of the 03 map that session 04 calls gone when its sweeps are shifted by the given amount. The margin of the rule is 15 cm up to a range of 7.5 m and 2 % of the range beyond."
+#| fig-alt: "A curve of the share of points called gone against the shift. It rises slowly from 0.5 per cent up to a shift of about 6 centimetres, then steeply to 14.6 per cent at 30 centimetres."
+fig, ax = plt.subplots(figsize=(6, 2.8))
+ax.plot(100 * np.array(moves), 100 * np.array(shares), "o-")
+ax.set(
+    xlabel="error of the pose along x (cm)", ylabel="called gone (%)", ylim=(0, None)
+)
+plt.show()
+```
+
+A shift of 10 cm raises the share from 0.5 to 2.8 %, which is much more than anything found between the sessions. Even 3 cm adds half of what was there. Before a difference is called a change, the error of the registration has to be known, and the control has to contain an error of the same size.
+
+## The size of the margin {#margin}
+
+The margin $\tau=\max(0.15\text{ m},0.02\,r)$ was chosen by hand. For a surface that did not move, the two ranges differ by the noise of two readings and by the error of the relative pose. With $\sigma_r$ for one range, $\sigma_p$ for the position and $\sigma_\varphi$ for the angle,
+
+$$
+\sigma_d^2 \approx 2\sigma_r^2+\sigma_p^2+\Big(\frac{r\,\sigma_\varphi}{\tan\gamma}\Big)^2,
+$$ {#eq-sigma}
+
+where $\gamma$ is the angle between ray and surface, because a beam that is turned by $\sigma_\varphi$ slides along a slanted wall. With $\sigma_r=2$ cm, $\sigma_p=2$ cm, $\sigma_\varphi=0.1°$ and $\gamma=30°$ this is 4.6 cm at 10 m and 9.7 cm at 30 m. A margin of three standard deviations, 14 and 29 cm, would accuse about one static point in a thousand by chance. The lab's margin is 20 and 60 cm. The false answers that remain come from edges and leaves, which a normal distribution does not describe. In return, anyone who stood closer to a wall than $\tau$ is confirmed as wall.

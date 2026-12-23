@@ -3,35 +3,101 @@ title: "26.4 What no data can tell you"
 subtitle: "Chapter 26 · State estimation"
 ---
 
-The solver of Section 26.2 refused the first time you asked. That was not a numerical problem. Every measurement was a difference between two stops, so moving all stops together changed no reading. The data were silent about where the corridor is, and would remain silent after a million more steps.
+```{python}
+#| include: false
+exec(open("../_setup.py").read())
+```
 
-This can be read from the equations. A direction $\mathbf v$ in the space of unknowns is unobservable if no measurement changes along it [@barfoot2024state, sec. 3.1.4]:
+Without a door, the corridor of Section 26.2 had no single best solution. Every measurement was a difference between two stops, so moving all stops together changed no reading, and a million more steps would not have helped.
+
+A direction $\mathbf v$ in the space of unknowns is unobservable if no measurement changes along it [@barfoot2024state, sec. 3.1.4]:
 
 $$
 A\mathbf v = \mathbf 0 \quad\Longleftrightarrow\quad H\mathbf v = \mathbf 0 .
 $$ {#eq-ch26-null}
 
-From left to right this is clear. From right to left: $H\mathbf v = \mathbf 0$ gives $\mathbf v^\top H\mathbf v = \lVert A\mathbf v\rVert^2 = 0$, and a sum of squares is zero only if each term is. So the eigenvectors of $H$ with eigenvalue zero list everything the data cannot decide. $A$ needs no readings, only the plan of what is measured. You can do this analysis before buying the sensor.
+The step from left to right follows from $H = A^\top A$. In the other direction, $H\mathbf v = \mathbf 0$ gives $\mathbf v^\top H\mathbf v = \lVert A\mathbf v\rVert^2 = 0$, and a sum of squares is zero only if each term is. The eigenvectors of $H$ with eigenvalue zero are therefore everything the data cannot decide. Since $A$ contains only what is measured and no readings, this can be computed before the recording.
 
-## Three kinds of silence {#ch26-kinds}
+## Three kinds of free directions {#ch26-kinds}
 
-Nothing anywhere depends on it. Where the corridor is, which way is north, the coordinates of the first pose. Such a freedom is called a gauge. It is harmless as long as you settle it by decision, one factor for each free direction, and do not mistake your decision for knowledge. The door at 0 has a standard deviation of a tenth of a millimetre in the bench, and that says nothing about the building.
+Some directions are free because no measurement depends on them, such as the place of the corridor, the direction of north or the coordinates of the first pose. Such a freedom is called a gauge. It is fixed by a choice, with one factor for each free direction. The door at 0, with its standard deviation of a tenth of a millimetre, is such a choice and says nothing about where the building stands.
 
-This recording did not reveal it, another could. On flat ground two sweeps slide freely ([Section 27.3](../27-point-cloud-registration/27-03-basins-degeneracy-and-the-precision-of-one-regis.qmd)); walls would have held them. The remedy is a different measurement or a different motion, not a different solver.
+Other directions are free only in this recording. On flat ground two sweeps slide freely, while walls would hold them ([Section 27.3](../27-point-cloud-registration/27-03-basins-degeneracy-and-the-precision-of-one-regis.qmd)). Another place, motion or sensor can determine them, but another solver cannot.
 
-Two unknowns can pay for each other. With free poses, a sensor that reads every range 0.1 % long cannot be told from a perfect one in a world and on a trajectory that are both 0.1 % larger ([Section 24.4](../24-range-error-and-identifiability/24-04-fixed-poses-and-free-poses.qmd)). Each unknown looks measurable alone. Only the pair is not. This is the kind that is easy to miss, because every residual looks fine.
+In the third kind two unknowns compensate each other. With free poses, a sensor that reads every range 0.1 % long cannot be told from a perfect one in a world and on a trajectory that are both 0.1 % larger ([Section 24.4](../24-range-error-and-identifiability/24-04-fixed-poses-and-free-poses.qmd)). Each could be measured alone, but not both together. This kind is easy to miss because all residuals stay small.
 
-## Nearly silent {#ch26-weak}
+## Weakly determined directions {#ch26-weak}
 
-Real problems rarely give an exact zero. A direction with a tiny eigenvalue is observable on paper, and its estimate is dominated by noise. The inverse of the eigenvalue is the variance along that direction, so the question to ask is not whether it is zero but whether the resulting standard deviation is small enough to be of use. On the hands-on page a gyroscope bias comes out as $-0.3 \pm 0.5$ degrees per second about one axis and $0.037 \pm 0.023$ about another, from the same walk. The solver returns both numbers with equal politeness.
+Real problems rarely give an eigenvalue of exactly zero. If it is tiny, the estimate along that direction is dominated by noise. The variance along it is the inverse of the eigenvalue, so the resulting standard deviation shows whether the estimate is of any use. On the hands-on page a gyroscope bias comes out as $-0.3 \pm 0.5$ degrees per second about one axis and $0.037 \pm 0.023$ about another, from the same walk. The first is useless although the solver reports it like the second.
 
-## How to use this {#ch26-use}
+## Let the solver refuse {#ch26-refuse}
 
-For every estimator you build or read about, ask four questions, in this order:
+`least_squares` of [Section 26.2](26-02-all-measurements-at-once.qmd) inverts $H$ without looking at it. For the corridor without a door, $H$ has no inverse. Try it with the tape and without:
 
-1. Which directions are free by the nature of the measurements, and who decided them?
+```{python}
+import numpy as np
+
+A = np.array([[-1, 1, 0, 0], [0, -1, 1, 0], [0, 0, -1, 1], [-1, 0, 0, 1]]) / 0.1
+y = np.array([1.1, 1.0, 1.2, 3.0]) / 0.1
+for name, rows in (("with the tape", 4), ("without the tape", 3)):
+    H, h = A[:rows].T @ A[:rows], A[:rows].T @ y[:rows]
+    try:
+        C = np.linalg.inv(H)
+        print(f"{name}: positions {C @ h}, largest entry of C {np.abs(C).max():.0e}")
+    except np.linalg.LinAlgError as e:
+        print(f"{name}: {e}")
+```
+
+With the tape, NumPy raises no error and returns wrong positions: the first step, counted as 1.1 m, has the length 0. Rounding left a tiny number where an exact zero should be, and its inverse is huge. Which of the two happens depends on how the numbers round, so the function should look at the eigenvalues first. Metres and radians make them hard to compare, so each unknown is first scaled to have 1 on the diagonal of $H$. With that scaling, rounding errors are around $10^{-16}$ and the limit can be the same for every problem:
+
+```{python}
+# recon3d/estimate.py
+import numpy as np
+
+def least_squares(factors, n):
+    """The most probable x (n,), its covariance (n, n) and the normalised residuals.
+
+    A factor (index, coefficients, value, sigma) says
+    sum(coefficients * x[index]) = value + noise of standard deviation sigma.
+    """
+    H, h = np.zeros((n, n)), np.zeros(n)
+    for index, coef, value, sigma in factors:
+        c = np.asarray(coef, float) / sigma
+        H[np.ix_(index, index)] += np.outer(c, c)
+        h[index] += c * value / sigma
+    weight = np.sqrt(np.diag(H))
+    if (weight == 0).any():
+        raise ValueError("no measurement touches unknowns"
+                         f" {np.flatnonzero(weight == 0).tolist()}")
+    size, axis = np.linalg.eigh(H / np.outer(weight, weight))
+    if size[0] < 1e-12:
+        moved = np.flatnonzero(np.abs(axis[:, 0]) > 1e-3)
+        raise ValueError(f"these measurements leave a direction free; it moves"
+                         f" {len(moved)} of the {n} unknowns, among them"
+                         f" {moved[:5].tolist()}")
+    C = np.linalg.inv(H)
+    x = C @ h
+    r = np.array([(np.dot(coef, x[index]) - value) / sigma
+                  for index, coef, value, sigma in factors])
+    return x, C, r
+
+steps = [([0, 1], [-1, 1], 1.1, 0.1), ([1, 2], [-1, 1], 1.0, 0.1),
+         ([2, 3], [-1, 1], 1.2, 0.1), ([0, 3], [-1, 1], 3.0, 0.1)]
+door = ([0], [1], 0.0, 1e-4)
+print("with the door:   ", least_squares(steps + [door], 4)[0].round(3))
+try:
+    least_squares(steps, 4)
+except ValueError as e:
+    print("without the door:", e)
+```
+
+All four positions move together, which is the corridor sliding along itself.
+
+## Questions for an estimator {#ch26-use}
+
+1. Which directions are free by the nature of the measurements, and which factor fixes them?
 2. Which are nearly free for this motion and this place? Look at the smallest eigenvalues, with the unknowns scaled to comparable size
-3. Did somebody add a factor that hides a free direction? A prior with a small $\sigma$ makes any matrix invertible and any uncertainty small, whether or not it is true
+3. Does an added factor hide a free direction? A prior with a small $\sigma$ makes any matrix invertible and any uncertainty small, whether or not it is true
 4. Do the residuals agree with the claimed uncertainties?
 
-The third is easy to overlook. Chapter 29's own odometry has this fault: it ties every pose to the registration result with an absolute 2 cm, so its reported uncertainty can never grow, while its real error over the whole walk is 35 cm (RMS).
+Chapter 29's odometry fails on the third question. It ties every pose to the registration result with an absolute 2 cm, so its reported uncertainty can never grow, while its real error over the whole walk is 35 cm (RMS).

@@ -2,6 +2,7 @@
 import numpy as np
 import pytest
 
+import recon3d.odometry as odometry
 from recon3d.odometry import (LocalMap, Odometry, ate, block_bootstrap, cube_number, deskew, drift, first_per_cell,
                               register_to_map, twist_between)
 from recon3d.register import difference, exp
@@ -79,6 +80,32 @@ def test_too_little_to_register_is_an_error():
     m = LocalMap(); m.add(np.random.default_rng(0).uniform(-1, 1, (100, 3)), np.zeros(3))
     with pytest.raises(ValueError):
         register_to_map(np.full((60, 3), 50.0), m, np.eye(4))
+
+
+def round_room(n, rng):
+    """n points on the wall and the floor of a round room, radius 5 m: a turn about its axis changes nothing."""
+    a, wall = rng.uniform(0, 2 * np.pi, n), rng.random(n) < 0.6; r = np.where(wall, 5, 5 * np.sqrt(rng.random(n)))
+    return np.c_[r * np.cos(a), r * np.sin(a), np.where(wall, rng.uniform(-1, 3, n), -1.0)] + rng.normal(0, 0.01, (n, 3))
+
+
+def test_the_fit_reports_a_free_turn():
+    rng = np.random.default_rng(0); found = {}
+    for room in (round_room, hall):
+        world = LocalMap(); world.add(room(40000, rng), np.zeros(3))
+        found[room] = register_to_map(room(1500, rng), world, exp(np.r_[0, 0, np.radians(5), 0, 0, 0]))
+    free, held = found[round_room], found[hall]
+    assert free.converged and free.weakest > 0.2 and difference(np.eye(4), free.T)[1] > 4        # wrong, and only `least` says so
+    assert free.least < 0.01 < held.least and abs(free.motion[2]) > 0.99, (free.least, held.least, free.motion)
+    assert difference(np.eye(4), held.T)[1] < 0.3 and np.linalg.norm(free.centre) < 2 and 3 < free.arm < 6
+
+
+def test_the_evidence_does_not_touch_the_poses(monkeypatch):
+    flown = []
+    for blind in (False, True):
+        if blind:
+            monkeypatch.setattr(odometry, "observability", lambda S, N: (np.full(6, np.nan), np.full((6, 6), np.nan), np.full(3, np.nan), np.nan))
+        o = Odometry(); [o.step(P, t) for P, t in flight(TURN, 6)]; flown.append((np.array(o.poses), o.fits[-1].least))
+    assert np.array_equal(flown[0][0], flown[1][0]) and flown[0][1] > 0.01 and np.isnan(flown[1][1])
 
 
 def test_deskew_by_hand():

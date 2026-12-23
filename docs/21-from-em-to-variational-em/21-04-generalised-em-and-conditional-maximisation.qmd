@@ -3,20 +3,227 @@ title: "21.4 Generalised EM and conditional maximisation"
 subtitle: "Chapter 21 · Mathematical foundations: from EM to variational EM"
 ---
 
-Ascent does not need the M-step to reach the maximum. Any $\theta^{(t+1)}$ with $Q(\theta^{(t+1)} \mid \theta^{(t)}) \ge Q(\theta^{(t)} \mid \theta^{(t)})$ keeps the inequality chain of Section 21.3; this is generalised EM [@dempster1977maximum, eq. 3.5]. Expectation–conditional maximisation, ECM [@meng1993maximum], uses this freedom. It splits $\theta$ into blocks and maximises $Q$ over each block in turn with the others fixed, which helps when each block has a closed form and the joint maximum does not. ECME [@liu1994ecme] maximises some blocks over the observed log-likelihood itself instead of $Q$, which can converge faster and keeps the ascent.
+```{python}
+#| include: false
+exec(open("../_setup.py").read())
+```
 
-The lab's second model is a Student $t$ for the distances of each voxel, a robust alternative to the Gaussian that @lange1989robust fit by maximum likelihood. Its heavy tail takes the place of the uniform part:
-
-$$
-p(d_i \mid \theta) = t_\nu(d_i; \mu_{v(i)}, \sigma^2).
-$$
-
-Written as a Gaussian whose precision is scaled by a hidden $u_i \sim \mathrm{Gamma}(\nu/2, \nu/2)$, its E-step gives each distance a weight
+The mixture sorts readings into two kinds. In a second model all readings are of the wall and their noise differs: reading $i$ has precision $u_i/\sigma^2$, where $u_i$ is a hidden positive number with mean 1. A reading far from the wall then probably had a small $u_i$. With a Gamma distribution for $u_i$ the steps below have closed forms:
 
 $$
-w_i = \mathbb E[u_i \mid d_i] = \frac{\nu + 1}{\nu + (d_i - \mu_{v(i)})^2 / \sigma^2}.
+\begin{aligned}
+d_i \mid u_i &\sim \mathcal N\!\big(\mu,\ \sigma^2/u_i\big),\\
+u_i &\sim \operatorname{Gamma}\!\big(\tfrac\nu2,\tfrac\nu2\big) .
+\end{aligned}
+$$ {#eq-ch21-scale}
+
+A Gamma density with shape $a$ and rate $b$ is proportional to $u^{a-1}e^{-bu}$ and has mean $a/b$, here 1, and variance $a/b^2$, here $2/\nu$. For large $\nu$ all $u_i$ are close to 1 and the readings are normal. Integrating over $u_i$ gives Student's $t$ distribution with $\nu$ degrees of freedom. @lange1989robust use it to fit models to data with outliers by maximum likelihood.
+
+## The E-step gives weights {#the-e-step-gives-weights}
+
+With $q = (d-\mu)^2/\sigma^2$, the normal density times the Gamma density is, as a function of $u$,
+
+$$
+\begin{aligned}
+p(u\mid d) &\propto u^{1/2} e^{-uq/2}\cdot u^{\nu/2-1}e^{-u\nu/2}\\
+&= u^{\frac{\nu+1}2-1}\,e^{-u\frac{\nu+q}2} .
+\end{aligned}
 $$
 
-The first block is then a weighted mean, $\mu_v = \sum w_i d_i / \sum w_i$. The second, the degrees of freedom $\nu$, has no closed form. The lab takes one Newton step in $\log \nu$ on the observed log-likelihood, so the algorithm is ECME, with one checked step in place of the full maximisation over $\nu$. The chapter calls it that throughout.
+This is again a Gamma density, with shape $(\nu+1)/2$ and rate $(\nu+q)/2$, so its mean is
 
-A Newton step is not guaranteed to go uphill: far from the maximum the quadratic model can be wrong. Without a check, one step can lower the log-likelihood, and the inequality chain breaks. The step check evaluates the log-likelihood at the proposed value and halves the step until it does not fall. That restores the guarantee, at the cost of one more pass over the data per halving. The weights $w_i$ are also where a robust loss comes from: they are the weights of iteratively reweighted least squares for the $t$ loss, $\frac{\nu+1}{2}\log(1 + r^2/\nu\sigma^2)$. That correspondence holds for this model because it was derived here. The chapter claims no wider one.
+$$
+w = \mathbb E[u\mid d] = \frac{\nu+1}{\nu + (d-\mu)^2/\sigma^2} .
+$$ {#eq-ch21-weight}
+
+The terms with $\mu$ and $\sigma$ in the joint log-probability are linear in $u_i$, so the M-step needs only this mean: $\mu = \sum w_i d_i/\sum w_i$ and $\sigma^2 = \frac1n\sum w_i(d_i-\mu)^2$. The divisor is $n$, because $-\log\sigma$ appears once per reading regardless of its weight. Each round is thus a weighted mean whose weights come from the round before. The method is known as iteratively reweighted least squares, and here it lowers the sum of the losses $\frac{\nu+1}2\log(1+q/\nu)$.
+
+The weight can be checked by drawing $u$ and $d$ from the model and averaging $u$ over the draws near a given reading:
+
+```{python}
+import numpy as np
+import matplotlib.pyplot as plt
+from scipy.special import digamma, gammaln, polygamma
+
+g = np.random.default_rng(4)
+nu = 4
+u = g.gamma(nu / 2, 2 / nu, 4_000_000)  # NumPy takes 1/rate
+x = g.normal(0, 1, len(u)) / np.sqrt(u)
+for at in (0, 1, 2, 4):
+    close = np.abs(x - at) < 0.05
+    print(f"reading {at} sigma out: mean u of {close.sum():7,} draws", end=" ")
+    print(f"{u[close].mean():.3f}, formula {(nu + 1) / (nu + at**2):.3f}")
+```
+
+## A step without a formula {#a-step-that-has-no-formula}
+
+Setting the derivative with respect to $\nu$ to zero gives an equation with digamma functions that cannot be solved in closed form. The ascent argument of [Section 21.3](21-03-what-monotone-ascent-guarantees-and-what-it-does.qmd) only requires that a step does not lower the bound, so any uphill step will do. @dempster1977maximum [eq. 3.5] call this generalised EM. Climbing in one unknown at a time with the others fixed is expectation–conditional maximisation, ECM [@meng1993maximum]. ECME [@liu1994ecme] also allows a step that climbs $\ell$ itself instead of the bound. For the $t$ model
+
+$$
+\begin{aligned}
+\ell = n\Big[&\log\Gamma\big(\tfrac{\nu+1}2\big) - \log\Gamma\big(\tfrac\nu2\big)\\
+& - \tfrac12\log(\nu\pi\sigma^2)\Big]\\
+& - \tfrac{\nu+1}2\sum_i\log\Big(1+\frac{q_i}\nu\Big) ,
+\end{aligned}
+$$ {#eq-ch21-tll}
+
+where $\pi$ is the number 3.14. Newton's method uses $\nu \leftarrow \nu - \ell'/\ell''$. An error in one of the long derivatives would not be visible in the result, so they are compared with difference quotients.
+
+```{python}
+# recon3d/mixture.py: t_loglik, t_slopes
+from scipy.special import digamma, gammaln, polygamma
+
+def t_loglik(d, mu, sigma, nu):
+    q = ((d - mu) / sigma) ** 2
+    front = gammaln((nu + 1) / 2) - gammaln(nu / 2)
+    front = front - 0.5 * np.log(nu * np.pi * sigma**2)
+    return len(d) * front - (nu + 1) / 2 * np.log1p(q / nu).sum()
+
+def t_slopes(d, mu, sigma, nu):
+    """First and second derivative of t_loglik with respect to nu."""
+    n, q = len(d), ((d - mu) / sigma) ** 2
+    s = nu * (nu + q)
+    first = n / 2 * (digamma((nu + 1) / 2) - digamma(nu / 2) - 1 / nu)
+    first += np.sum((nu + 1) / 2 * q / s - 0.5 * np.log1p(q / nu))
+    second = n / 4 * (polygamma(1, (nu + 1) / 2) - polygamma(1, nu / 2) + 2 / nu**2)
+    second += np.sum(q / s - (nu + 1) / 2 * q * (2 * nu + q) / s**2)
+    return first, second
+
+n = 100_000
+t4 = 0.013 + 0.010 * np.random.default_rng(21).standard_t(4, n)  # nu = 4
+for nu in (2.0, 4.0, 30.0):
+    h = 1e-4 * nu
+    a, b = (t_loglik(t4, 0.013, 0.01, nu + e) for e in (-h, h))
+    a2, b2 = (t_slopes(t4, 0.013, 0.01, nu + e)[0] for e in (-h, h))
+    first, second = t_slopes(t4, 0.013, 0.01, nu)
+    print(f"nu {nu:4.0f}: first {first:11.3f} and {(b - a) / 2 / h:11.3f},", end=" ")
+    print(f"second {second:10.4f} and {(b2 - a2) / 2 / h:10.4f}")
+```
+
+At $\nu = 30$ the second derivative is positive, and Newton's step would go downhill. The code below replaces it there by a step of one in $\log\nu$ in the uphill direction. Working in $\log\nu$ also keeps $\nu$ positive. A second problem remains where the curvature has the right sign: the top of the fitted parabola can lie far from the top of the function, as in @fig-ch21-newton.
+
+```{python}
+#| label: fig-ch21-newton
+#| fig-cap: "Log-likelihood of 100,000 readings from a t with ν = 4, and the parabola that Newton's method fits at ν = 10. An unchecked step goes to the parabola's top at 1.45, past the maximum."
+#| fig-alt: "A curve over degrees of freedom from 0.05 to 300 on a logarithmic axis. It rises steeply, peaks at 4 and falls gently to a level. A dashed parabola touches it at 10 and has its top to the left, near 1.5, where the curve is about 7,000 below its own top."
+# recon3d/mixture.py: log_step
+def log_step(d, mu, sigma, nu):
+    """Newton's step for log nu, and the slopes in log nu."""
+    g1, g2 = t_slopes(d, mu, sigma, nu)
+    g1, g2 = g1 * nu, g2 * nu**2 + g1 * nu  # chain rule for x = log nu
+    return -g1 / g2 if g2 < 0 else np.sign(g1), g1, g2
+
+mu, sigma, at = 0.013, 0.01, 10.0
+nus = np.geomspace(0.05, 300, 200)
+curve = np.array([t_loglik(t4, mu, sigma, v) for v in nus])
+step, g1, g2 = log_step(t4, mu, sigma, at)
+x = np.log(nus / at)
+parabola = t_loglik(t4, mu, sigma, at) + g1 * x + 0.5 * g2 * x**2
+fig, ax = plt.subplots(figsize=(6.6, 3.4))
+ax.semilogx(nus, curve - curve.max(), c="#4a4741", label="log-likelihood")
+ax.semilogx(nus, parabola - curve.max(), "--", c="#f47230", label="parabola at 10")
+here = t_loglik(t4, mu, sigma, at) - curve.max()
+ax.plot(at, here, "o", c="#257de0")
+ax.set(ylim=(-12_000, 9_000), xlabel="ν", ylabel="log-likelihood minus its maximum")
+ax.legend(loc="upper right")
+plt.show()
+for v in (300.0, 30.0, 10.0, 6.0, 4.5):
+    step, _, g2 = log_step(t4, mu, sigma, v)
+    print(f"from {v:5.1f}: {'bends down' if g2 < 0 else 'bends up  '}", end="  ")
+    after = t_loglik(t4, mu, sigma, v * np.exp(step)) - t_loglik(t4, mu, sigma, v)
+    print(f"step to {v * np.exp(step):9.3g}, log-likelihood {after:+.0f}")
+```
+
+The step from 10 lands at 1.45, where the log-likelihood is 4,057 lower. To prevent this, `nu_step` computes $\ell$ at the proposed $\nu$ and halves the step until $\ell$ does not fall. Each halving costs one more pass over the data.
+
+```{python}
+# recon3d/mixture.py: nu_step, fit_t
+def nu_step(d, mu, sigma, nu, check=True):
+    """One Newton step for nu, halved until the log-likelihood does not fall."""
+    before = t_loglik(d, mu, sigma, nu)
+    step = log_step(d, mu, sigma, nu)[0]
+    for _ in range(31):
+        new = np.clip(nu * np.exp(step), 0.05, 1e4)
+        after = t_loglik(d, mu, sigma, new)
+        if after >= before or not check:
+            return new, after
+        step /= 2
+    return nu, before
+
+def fit_t(d, mu, sigma, nu, check=True, rounds=300, tol=1e-10):
+    trace = [t_loglik(d, mu, sigma, nu)]
+    for _ in range(rounds):
+        w = (nu + 1) / (nu + ((d - mu) / sigma) ** 2)
+        mu = np.sum(w * d) / w.sum()
+        sigma = np.sqrt(np.mean(w * (d - mu) ** 2))
+        trace.append(t_loglik(d, mu, sigma, nu))
+        nu, after = nu_step(d, mu, sigma, nu, check)
+        trace.append(after)
+        if trace[-1] - trace[-3] < tol * abs(trace[-1]):
+            break
+    return mu, sigma, nu, np.array(trace)
+
+from recon3d.mixture import never_falls
+
+for check in (False, True):
+    m, s, nu, trace = fit_t(t4, t4.mean(), 0.02, 200.0, check)
+    print(f"check {check!s:5}: mu {1000 * m:.2f} mm, sigma {1000 * s:.2f} mm,", end=" ")
+    print(f"nu {nu:.3f}, never falls: {never_falls(trace)}")
+```
+
+Without the check, one step goes from 27 to the limit of 0.05 and lowers the log-likelihood by 186,000. Printing `np.diff(trace).min()` inside the loop shows this fall. The stopping rule asks whether the last round gained less than the tolerance, which is true for a loss, so the fit ends as if it had converged.
+
+## The voxel beside the rib {#the-voxel-again}
+
+`scipy.stats.t.fit` passes the negative log-likelihood to a general minimiser and does not use EM.
+
+```{python}
+from scipy import stats
+
+d = np.array([
+    -28, -24, -23, -14, 2, 8, 16, 19, 23, 25, 30, 31, 35, 40, 44, 47,
+    47, 47, 49, 50, 52, 53, 54, 55, 57, 57, 59, 63, 64, 64, 65, 66,
+    66, 66, 67, 67, 67, 68, 68, 71, 71, 72, 73, 78, 78, 80, 84,
+]) / 1000
+m, s, nu, trace = fit_t(d, d.mean(), 0.02, 30.0)
+print(f"ECME : wall at {1000 * m:.2f} mm, scale {1000 * s:.2f} mm, nu {nu:.3f}")
+nu_, m_, s_ = stats.t.fit(d)
+print(f"SciPy: wall at {1000 * m_:.2f} mm, scale {1000 * s_:.2f} mm, nu {nu_:.3f}")
+w = (nu + 1) / (nu + ((d - m) / s) ** 2)
+print("weights of the smallest, the middle and the largest reading:", end=" ")
+print(w[[0, 23, 46]].round(2))
+```
+
+The $t$ places the wall at 54.9 mm and the mixture at 54.8 mm. In the mixture a reading loses all influence after a few centimetres, while the weight of the $t$ falls with the square of the distance and never reaches zero.
+
+## Many voxels at once {#ch21-t-map}
+
+For a map, the sums of the position are taken per voxel, as in [Section 21.3](21-03-what-monotone-ascent-guarantees-and-what-it-does.qmd#when-there-is-no-top), while $\nu$ is shared. The spread stays fixed unless asked for. This version replaces the first `fit_t` in `recon3d/mixture.py`.
+
+```{python}
+# recon3d/mixture.py: fit_t
+def fit_t(
+    cell, d, mu, sigma=0.02, nu=30.0, free_sigma=False, check=True, rounds=300, tol=1e-10
+):
+    """Student's t with one mu per voxel (cells,), by ECME. Returns mu, sigma, nu and
+    the log-likelihood after every half round."""
+    trace = [t_loglik(d, mu[cell], sigma, nu)]
+    for _ in range(rounds):
+        w = (nu + 1) / (nu + ((d - mu[cell]) / sigma) ** 2)
+        mu = np.bincount(cell, w * d, len(mu)) / np.bincount(cell, w, len(mu))
+        if free_sigma:
+            sigma = max(np.sqrt(np.mean(w * (d - mu[cell]) ** 2)), 1e-6)
+        trace.append(t_loglik(d, mu[cell], sigma, nu))
+        nu, after = nu_step(d, mu[cell], sigma, nu, check)
+        trace.append(after)
+        if trace[-1] - trace[-3] < tol * abs(trace[-1]):
+            break
+    return mu, sigma, nu, np.array(trace)
+
+one = np.zeros(len(d), int)
+m1, s1, nu1, _ = fit_t(one, d, np.array([d.mean()]), free_sigma=True)
+print(f"one voxel: {1000 * m1[0]:.2f} mm, scale {1000 * s1:.2f} mm, nu {nu1:.3f}")
+two = np.r_[one, one + 1]
+m2 = fit_t(two, np.r_[d, d - 0.05], np.array([0.0, 0.0]), free_sigma=True)[0]
+print("the same wall 50 mm lower in a second voxel:", (1000 * m2).round(2))
+```

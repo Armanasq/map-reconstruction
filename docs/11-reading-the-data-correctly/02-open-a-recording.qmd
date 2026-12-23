@@ -1,0 +1,268 @@
+---
+title: "Open a whole recording"
+subtitle: "Chapter 11 · Reading the data correctly"
+---
+
+```{python}
+#| include: false
+exec(open("../_setup.py").read())
+```
+
+Every later chapter starts with the same few lines: the sweeps of a walk, its trajectory, sometimes the IMU. This page writes the functions behind those lines, on top of the [reader of the hands-on page](00-hands-on.qmd#ch11-step-reader). Each part of a recording can be read wrongly without an error message, so each function gets a check.
+
+Run from the repository root, in the [course environment](../setup/index.qmd):
+
+```python
+import numpy as np
+import matplotlib.pyplot as plt
+from pathlib import Path
+```
+
+## Where the files are {#ch11-open-paths}
+
+The dataset has long folder names. Give each walk a short key, and keep the folder of the data in an environment variable, so that no program contains the path of one machine:
+
+```{python}
+# recon3d/spires.py
+import os
+from pathlib import Path
+
+ROOT = Path(os.environ.get("SPIRES_ROOT", "data/spires")).expanduser()
+SEQ = {
+    "kb02": "2024-03-12-keble-college-02",
+    "kb03": "2024-03-12-keble-college-03",
+    "kb04": "2024-03-12-keble-college-04",
+    "kb05": "2024-03-12-keble-college-05",
+    "oq01": "2024-03-13-observatory-quarter-01",
+    "bl02": "2024-03-14-blenheim-palace-02",
+    "cc02": "2024-03-18-christ-church-02",
+}
+SITE = {
+    "kb": "keble-college",
+    "oq": "observatory-quarter",
+    "bl": "blenheim-palace",
+    "cc": "christ-church",
+}
+
+def seq_dir(key):
+    return ROOT / "sequences" / SEQ[key]
+
+def tls_path(key):
+    """The survey of the site, for scoring only. One site has it under another name."""
+    folder = ROOT / "ground_truth_map" / SITE[key[:2]]
+    other = folder / "merged-clouds-1cm-no-colour.pcd"
+    return other if other.exists() else folder / "merged-cloud-1cm.pcd"
+```
+
+The survey is kept apart from the walks on purpose. No step that builds a map may read it, and a search for `tls_path` in your code shows every place that does.
+
+## The trajectory {#ch11-open-trajectory}
+
+A trajectory file has one pose per line: the time, the position, and a quaternion with the scalar last ([Section 4.2](../04-rotations-and-frames/04-02-quaternion-conventions.qmd)). The order of the lines matters too. `interp` of Chapter 1 finds the two poses around a time by bisection, which works only on a sorted list. On an unsorted one it returns some other pose, or none, and does not complain. The reader therefore refuses such a file.
+
+```{python}
+# recon3d/spires.py
+import numpy as np
+from scipy.spatial.transform import Rotation
+
+def tum(path):
+    """Times (n,) in s and poses (n, 4, 4) of a trajectory in the TUM format."""
+    x = np.loadtxt(path, ndmin=2)
+    if not (np.diff(x[:, 0]) > 0).all():
+        raise ValueError(f"{Path(path).name}: the times do not increase line by line")
+    T = np.tile(np.eye(4), (len(x), 1, 1))
+    T[:, :3, :3] = Rotation.from_quat(x[:, 4:8]).as_matrix()
+    T[:, :3, 3] = x[:, 1:4]
+    return x[:, 0], T
+```
+
+One pose by hand: at $(1, 2, 3)$, turned by 90° about $z$, the quaternion is $(0, 0, \sin 45°, \cos 45°)$, and the sensor's $x$ axis points along the world's $y$. Then the same two lines in the wrong order, and the walk itself.
+
+```{python}
+import tempfile
+
+lines = ["0.0 1 2 3 0 0 0.70710678 0.70710678\n", "0.1 1 2 3 0 0 0 1\n"]
+with tempfile.TemporaryDirectory() as tmp:
+    f = Path(tmp) / "two-poses.txt"
+    f.write_text("".join(lines))
+    print("x axis of the first pose:", tum(f)[1][0, :3, 0].round(6))
+    f.write_text("".join(reversed(lines)))
+    try:
+        tum(f)
+    except ValueError as e:
+        print("refused:", e)
+
+ts, T = tum(seq_dir("kb04") / "processed/trajectory/gt-tum.txt")
+print(f"{len(ts):,} poses, {ts[-1] - ts[0]:.0f} s")
+```
+
+A pose is asked for at almost any time, and sometimes at exactly the time of a stored pose. The `interp` of [Chapter 1](../01-what-3d-map-reconstruction-is/00-hands-on.qmd#ch01-step-trajectory) mishandles one such case. It refuses to interpolate across a gap of more than 0.15 s, and it looks up a stored time in the interval that ends there. A pose that follows a gap is therefore lost, although nothing has to be interpolated to use it. Chapter 39 lost 137 of 2,944 clouds this way. The second version has a switch for it:
+
+```{python}
+# recon3d/spires.py
+def interp(ts, T, tq, max_gap=0.15, keep_exact=False):
+    """The poses (n, 4, 4) at the times tq; NaN outside the trajectory and across
+    gaps longer than max_gap (s). keep_exact: a stored pose behind a gap counts."""
+    tq = np.atleast_1d(np.asarray(tq, float))
+    j = np.clip(np.searchsorted(ts, tq), 1, len(ts) - 1)
+    i = j - 1
+    stored = (tq == ts[i]) | (tq == ts[j])
+    ok = (ts[j] - ts[i] <= max_gap) | (keep_exact & stored)
+    ok &= (tq >= ts[0]) & (tq <= ts[-1])
+    w = np.clip((tq - ts[i]) / np.maximum(ts[j] - ts[i], 1e-12), 0, 1)
+    R0 = Rotation.from_matrix(T[i, :3, :3])
+    R1 = Rotation.from_matrix(T[j, :3, :3])
+    R = R0 * Rotation.from_rotvec((R0.inv() * R1).as_rotvec() * w[:, None])
+    G = np.tile(np.eye(4), (len(tq), 1, 1))
+    G[:, :3, :3] = R.as_matrix()
+    G[:, :3, 3] = (1 - w)[:, None] * T[i, :3, 3] + w[:, None] * T[j, :3, 3]
+    G[~ok] = np.nan
+    return G
+
+four = np.array([0.0, 0.1, 1.0, 1.1])  # poses, with a gap of 0.9 s in the middle
+ask = [0.1, 0.5, 1.0, 1.05]
+for keep in (False, True):
+    G = interp(four, np.tile(np.eye(4), (4, 1, 1)), ask, keep_exact=keep)
+    print(f"keep_exact={keep}: poses at", np.array(ask)[np.isfinite(G[:, 0, 0])])
+```
+
+The time 0.5 s lies inside the gap and stays without a pose either way. The switch is off by default, so that the function gives the same poses as the one of Chapter 1.
+
+## The sweeps {#ch11-open-sweeps}
+
+The zip file has one PCD per sweep, named by its start time. A class with a length and an index makes the whole recording look like a list, and a sweep is read when somebody asks for it. All sweeps at once would take 19 GB.
+
+```{python}
+# recon3d/spires.py
+import re
+import zipfile
+from recon3d.pcd import read_pcd
+
+class Sweeps:
+    """The raw sweeps of a walk, read from its zip file one at a time."""
+
+    def __init__(self, key):
+        self.z = zipfile.ZipFile(seq_dir(key) / "raw/lidar-clouds.zip")
+        self.names = sorted(n for n in self.z.namelist() if n.endswith(".pcd"))  # <1>
+        stamp = re.compile(r"(\d+\.\d+)\.pcd$")
+        self.t = np.array([float(stamp.search(n)[1]) for n in self.names])
+
+    def __len__(self):
+        return len(self.names)
+
+    def __getitem__(self, i):
+        return read_pcd(self.z.read(self.names[i]))
+
+sweeps = Sweeps("kb04")
+gaps = np.diff(sweeps.t)
+print(f"{len(sweeps):,} sweeps; the time between two is {1000 * gaps.min():.0f} to"
+      f" {1000 * gaps.max():.0f} ms")
+size = sum(sweeps[i].nbytes for i in range(0, len(sweeps), 100)) * 100
+print(f"all of them in memory: about {size / 1e9:.0f} GB")
+```
+1. A zip file lists its members in the order in which they were added, which need not be the order in time. Sorting the names sorts the times, because all have the same number of digits
+
+If the names were not sorted, some of the gaps would be negative. A gap of 200 ms would mean a lost sweep.
+
+## Echoes written twice {#ch11-open-duplicates}
+
+The sensor reports two echoes for every firing. When there is only one, it writes it down twice, with times 167 µs apart ([Section 6.4](../06-lidar-as-a-measuring-instrument/06-04-multiple-returns.qmd)). The second copy is not another measurement and should not be counted as one. To find it, sort the returns by ring and azimuth, so that the two echoes of a firing are neighbours, and compare their ranges:
+
+```{python}
+# recon3d/spires.py
+from recon3d.pcd import xyz
+
+def dual_duplicate_mask(a, az_tol_deg=0.05):
+    """True for the second copy of an echo that the sensor wrote twice."""
+    p, ring = xyz(a), a["ring"].astype(np.int64)
+    r = np.linalg.norm(p, axis=1)
+    az = np.degrees(np.arctan2(p[:, 1], p[:, 0])) % 360
+    o = np.lexsort((az, ring))
+    same = (np.diff(ring[o]) == 0) & (np.diff(az[o]) < az_tol_deg)
+    same &= np.abs(np.diff(r[o])) < 1e-4  # <1>
+    copy = np.zeros(len(a), bool)
+    copy[o[1:][same]] = True
+    return copy
+
+three = np.zeros(3, [("x", "f4"), ("y", "f4"), ("z", "f4"), ("ring", "u2")])
+three["x"], three["ring"] = [5, 5, 7], 3  # a wall at 5 m twice, and one behind it
+print("copies:", dual_duplicate_mask(three))
+a = sweeps[3000]
+print(f"sweep 3000: {len(a):,} returns, {dual_duplicate_mask(a).mean():.0%} are copies")
+```
+1. Two echoes at different ranges are two surfaces, and both stay
+
+## The IMU {#ch11-open-imu}
+
+The file has the seconds and the nanoseconds of the time in two columns, then the specific force and the angular rate. They are in the IMU's own axes. The calibration does not relate the IMU to the base directly. It gives the LiDAR and the IMU as seen from the front camera, so the way from the IMU to the base goes through that camera and the LiDAR:
+
+$$T_{BI} = T_{BL}\;T_{CL}^{-1}\;T_{CI} .$$
+
+```{python}
+# recon3d/spires.py
+from recon3d.spires import T_BASE_LIDAR  # from Chapter 1, in this same file
+
+def from_calibration(v):
+    """The pose of x, y, z and a quaternion x, y, z, w, as sensor.yaml has them."""
+    T = np.eye(4)
+    T[:3, :3], T[:3, 3] = Rotation.from_quat(v[3:]).as_matrix(), v[:3]
+    return T
+
+T_CAM0_LIDAR = from_calibration([
+    0.00035060884033447846, -0.079574053851818, -0.053826061545697405,
+    0.5034725628949727, 0.5003337192107279, -0.4947539264483171, 0.5013981452864594,
+])
+T_CAM0_IMU = from_calibration([
+    -0.0008544600980918986, 0.005115741648037186, -0.06898747851173177,
+    0.0042909719518877815, -0.7085293318962699, 0.705668106144218,
+    0.0005453193252705428,
+])
+T_BASE_IMU = T_BASE_LIDAR @ np.linalg.inv(T_CAM0_LIDAR) @ T_CAM0_IMU
+
+def imu(key):
+    """Times (n,) in s, specific force (n, 3) in m/s^2 and angular rate (n, 3) in
+    rad/s, in the IMU's axes."""
+    x = np.loadtxt(seq_dir(key) / "raw/imu.csv", delimiter=",", skiprows=1)
+    return x[:, 0] + 1e-9 * x[:, 1], x[:, 2:5], x[:, 5:8]
+```
+
+Two mistakes are easy here, dropping the nanoseconds and using a wrong link of the chain. Both show in simple facts. The samples should be 2.5 ms apart. And a walk of eleven minutes hardly has a mean acceleration, because that is the change of velocity divided by the time. The mean force along the world's vertical has to be close to gravity, 9.81 m/s², with almost nothing left along the horizontal:
+
+```{python}
+tg, force, rate = imu("kb04")
+print(f"{len(tg):,} samples, one every {1000 * np.median(np.diff(tg)):.2f} ms")
+
+G = interp(ts, T, tg)
+ok = np.isfinite(G[:, 0, 0])
+
+def mean_force(mount):
+    """The mean specific force along the world's axes."""
+    return np.einsum("nij,nj->i", G[ok, :3, :3] @ mount[:3, :3], force[ok]) / ok.sum()
+
+print("through the chain:          ", mean_force(T_BASE_IMU).round(2))
+wrong = T_BASE_LIDAR @ T_CAM0_LIDAR @ T_CAM0_IMU
+print("one inverse forgotten:      ", mean_force(wrong).round(2))
+```
+
+The 0.15 m/s² that are missing from gravity are the accelerometer's own error, a constant bias that [Chapter 8](../08-inertial-sensing/00-hands-on.qmd) measures.
+
+## One comparison with the course's copy {#ch11-open-compare}
+
+```{python}
+from recon3d import spires as SP
+
+theirs = SP.Sweeps("kb04")
+checks = {
+    "sweep names": sweeps.names == theirs.names,
+    "sweep 3000": np.array_equal(a, theirs[3000]),
+    "copies": np.array_equal(dual_duplicate_mask(a), SP.dual_duplicate_mask(a)),
+    "trajectory": np.array_equal(T, SP.tum(
+        SP.seq_dir("kb04") / "processed/trajectory/gt-tum.txt")[1]),
+    "poses": np.allclose(interp(ts, T, tg), SP.interp(ts, T, tg), equal_nan=True),
+    "IMU": all(np.array_equal(x, y) for x, y in zip((tg, force, rate), SP.imu("kb04"))),
+    "IMU mount": np.allclose(T_BASE_IMU, SP.T_BASE_IMU, atol=1e-12),
+}
+print(checks)
+```
+
+With these functions and `deskew` from Chapter 1, `recon3d/spires.py` can open any of the seven walks. The tests in `tests/test_ch01.py` need no data and run on your copy as they are.

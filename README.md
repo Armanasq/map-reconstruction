@@ -61,8 +61,8 @@ lab runs it on the whole recording. Exercises have worked solutions, and some ru
 
 ## Results
 
-All numbers are from the same walk, Keble College 04. Precision is the share of the map within 5 cm
-of the survey, recall the share of the survey within 5 cm of the map.
+The numbers are from one walk, Keble College 04, unless a row names another. Precision is the share of the map within
+5 cm of the survey, recall the share of the survey within 5 cm of the map.
 
 | Reference poses, 11 minutes | Precision | Recall |
 |---|---:|---:|
@@ -71,14 +71,34 @@ of the survey, recall the share of the survey within 5 cm of the map.
 | Signed distance fusion, written in the course | 0.593 | 0.840 |
 | VDBFusion, first return of each beam | 0.853 | 0.758 |
 
-| Trajectory estimated in the course, 782 m | Error (m) |
-|---|---:|
-| LiDAR odometry | 29.8 |
-| LiDAR-inertial odometry | 0.353 |
-| The same, with loops closed | 0.125 |
+VDBFusion runs with its published minimum weight, which removes thinly observed voxels, and the course's fusion
+has no such filter. Without it, and with duplicate returns removed, VDBFusion reaches 0.613 and 0.840.
 
-The error is the root mean square distance to the reference trajectory after one rigid alignment. The site has
-[every method, its scoring rules and all checks that failed](https://armanasq.github.io/map-reconstruction/toc/results.html).
+| Trajectory estimated in the course's labs, 782 m | RMS error (m) | Median error (m) |
+|---|---:|---:|
+| LiDAR odometry | 29.8 | 25.9 |
+| LiDAR-inertial odometry | 0.353 | 0.112 |
+| The same, with loops closed | 0.125 | 0.112 |
+
+The error is the distance to the reference trajectory after one rigid alignment. Closing the loops corrects the height,
+where the odometry had drifted, and leaves the typical pose as it was.
+
+The labs are separate programs. [Chapter 40](https://armanasq.github.io/map-reconstruction/40-capstone-a-full-map-from-raw-data/)
+joins the code that readers write into one system, which goes from raw LiDAR and inertial data to a map. It was run with
+the same settings at two sites:
+
+| System of Chapter 40, loops closed | RMS error (m) | Precision, 10 cm | Recall, 10 cm |
+|---|---:|---:|---:|
+| Keble College 04, 782 m | 0.057 | 0.762 | 0.817 |
+| Observatory Quarter 01, 397 m | 0.071 | 0.748 | 0.703 |
+
+These maps keep one point per 10 cm voxel and are scored at 10 cm, so the two columns do not compare with the first
+table. At 5 cm the precision is 0.484 and 0.487. One check of the system failed at both sites. Its map from the reference
+poses had to agree with that of the labs within 0.05, and its precision is 0.14 and 0.06 higher. At Keble the cause is the
+better de-skewing.
+
+The site has
+[every method, its scoring rules and the checks that failed](https://armanasq.github.io/map-reconstruction/toc/results.html).
 
 ## Start
 
@@ -141,11 +161,12 @@ after: 0.0011 m, 0.018 deg off
 |---|---|
 | Read the dataset | `pcd`, `spires` |
 | Poses, frames, local geometry | `se3`, `geom`, `cloud` |
-| Sensors | `lidar`, `camera`, `deskew`, `inertial` |
-| Maps and surfaces | `voxels`, `accumulate`, `occupancy`, `tsdf`, `observations` |
-| Registration and trajectory | `register`, `coarse`, `odometry`, `estimate` |
-| Images | `multiview`, `stereo` |
-| Scores and error bars | `metrics` |
+| Sensors | `lidar`, `firing`, `camera`, `imu` |
+| Registration and trajectory | `register`, `coarse`, `odometry`, `estimate`, `inertial`, `graph`, `deskew` |
+| Maps and surfaces | `voxels`, `accumulate`, `occupancy`, `tsdf`, `observations`, `mixture`, `change` |
+| Images | `multiview`, `stereo`, `render` |
+| Scores, error bars, run records | `metrics`, `runrec` |
+| All of it in one run | `pipeline` |
 
 The code is written to be read. For production use, the chapters compare with the established tools, among them Open3D,
 VDBFusion, GTSAM, COLMAP and KISS-ICP.
@@ -177,7 +198,7 @@ package versions and the input files.
 ## Limits
 
 - The survey is used only to score. No method reads it, except the simulations that need a true surface and say so
-- Settings were chosen on one site, Keble College. The capstone repeats the pipeline at a second one, Observatory Quarter, where the trajectory error is 0.157 m
+- Settings were chosen on one site, Keble College. The only other site tried with them, Observatory Quarter, is also a square between university buildings
 - Checks are fixed before a run, and a failed one stays in the text. In Chapter 23 the model does not recover the parameters of its own synthetic scene, so Chapter 25, which would apply it to the real walk, is not built
 - The code is tested on Linux only, and training in Chapters 35 and 36 was run on an NVIDIA card
 

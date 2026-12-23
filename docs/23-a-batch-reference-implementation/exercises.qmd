@@ -1,0 +1,377 @@
+---
+title: "Exercises"
+subtitle: "Chapter 23 · A batch reference implementation and synthetic validation"
+---
+
+These three exercises build parts of the fit on small cases that need neither the scene nor the dataset.
+
+### 1. Two layers of a hedge {#one-at-a-time}
+
+A firing crosses two layers of a hedge and reports one echo, which either layer can explain. With the patterns in the order $(0,0), (0,1), (1,0), (1,1)$, let the logarithm of its probability be $-9, -1, -1, -3$. This program computes the existence step of Section 23.2 for both layers and applies it:
+
+```python
+def update_existence(tables, eps, rounds):
+    for _ in range(rounds):
+        A = np.zeros(len(eps))
+        for js, logp in tables:
+            z = patterns(len(js))
+            q = np.where(z, eps[js], 1 - eps[js])
+            for k, j in enumerate(js):
+                others = np.prod(np.delete(q, k, axis=1), axis=1)
+                A[j] += others[z[:, k]] @ logp[z[:, k]]
+                A[j] -= others[~z[:, k]] @ logp[~z[:, k]]
+        eps = expit(A)
+    return eps
+```
+
+| Round | $\varepsilon$ of both | Bound |
+|---:|---:|---:|
+| 0 | 0.900 | −3.436 |
+| 1 | 0.269 | −5.642 |
+| 2 | 0.995 | −4.305 |
+| 3 | 0.125 | −7.798 |
+| 4 | 0.999 | −4.364 |
+| 5 | 0.120 | −7.869 |
+
+Each formula is right and the bound falls. Repair the step without halving it, so that no update ever lowers the bound. A pattern may also be impossible, with $\log p = -\infty$, and must not turn the result into NaN.
+
+```{.python .starter}
+from itertools import product
+import numpy as np
+from scipy.special import expit
+
+def patterns(m):
+    """All existence patterns of m elements, (2^m, m), in the order of the tables."""
+    return np.array(list(product((0, 1), repeat=m)), dtype=bool)
+
+def bound(tables, eps):
+    """The bound of Section 23.2, prior 1/2; -inf if q allows an impossible pattern."""
+    total = 0.0
+    for js, logp in tables:
+        q = np.prod(np.where(patterns(len(js)), eps[js], 1 - eps[js]), axis=1)
+        total += q[q > 0] @ logp[q > 0]
+    p = np.r_[eps, 1 - eps]
+    return total + len(eps) * np.log(0.5) - p[p > 0] @ np.log(p[p > 0])
+
+def update_existence(tables, eps, rounds):
+    """New eps (n,) after so many rounds of coordinate ascent.
+
+    tables: one (js, logp) per firing, js (m,) the elements it crosses, logp (2^m,) the
+    log-probability of its events for each pattern. eps: q(z_j = 1), strictly between
+    0 and 1 at the start.
+    """
+    ...
+```
+
+```{.python .test}
+hedge = [(np.array([0, 1]), np.array([-9.0, -1, -1, -3]))]
+start = np.array([0.9, 0.9])
+# by hand: one element, two firings, evidence log 3 in all: eps = 3 / 4
+single = [(np.array([0]), np.array([-2.0, -2 + s * np.log(3)])) for s in (2, -1)]
+assert np.isclose(update_existence(single, np.array([0.1]), 1)[0], 0.75)
+
+def climbs(tables, eps, rounds):
+    values = [bound(tables, eps)]
+    for _ in range(rounds):
+        eps = update_existence(tables, eps, 1)
+        values.append(bound(tables, eps))
+    print("bound", " ".join(f"{v:.3f}" for v in values[:6]))
+    assert all(b >= a - 1e-9 for a, b in zip(values, values[1:])), "the bound fell"
+    return eps, values
+
+eps, values = climbs(hedge, start, 60)
+print("hedge: eps", eps.round(3))
+# below the exact log-probability of the echo, and as good as brute force
+grid = np.linspace(0.001, 0.999, 100)
+best = max(bound(hedge, np.array([p, q])) for p in grid for q in grid)
+exact = np.log(np.mean(np.exp(hedge[0][1])))
+print(f"brute force {best:.3f}, exact log-probability {exact:.3f}")
+assert best - 1e-3 < values[-1] < exact
+
+# no clutter: with neither layer the echo is impossible
+hard = [(np.array([0, 1]), np.array([-np.inf, -1, -1, -3]))]
+eps, values = climbs(hard, start, 10)
+assert np.isfinite(eps).all() and np.isfinite(values[-1])
+
+rng = np.random.default_rng(1)
+tables = []
+for _ in range(400):  # 60 elements, up to four in one firing
+    js = rng.choice(60, rng.integers(1, 5), replace=False)
+    tables.append((js, -rng.gamma(1, 3, 2 ** len(js))))
+eps, values = climbs(tables, np.full(60, 0.9), 40)
+for j in range(60):  # no single element can improve it any more
+    for new in (0.5, 0.9 * eps[j], 1 - 0.9 * (1 - eps[j])):
+        other = eps.copy()
+        other[j] = new
+        assert bound(tables, other) <= values[-1] + 1e-6
+```
+
+<details><summary>Hint</summary>
+
+The formula gives the best $\varepsilon_j$ for the present values of all others. Look at which values the program uses for the second layer.
+
+</details>
+
+<details><summary>Solution</summary>
+
+```{.python .solution}
+from itertools import product
+import numpy as np
+from scipy.special import expit
+
+def patterns(m):
+    return np.array(list(product((0, 1), repeat=m)), dtype=bool)
+
+def bound(tables, eps):
+    total = 0.0
+    for js, logp in tables:
+        q = np.prod(np.where(patterns(len(js)), eps[js], 1 - eps[js]), axis=1)
+        total += q[q > 0] @ logp[q > 0]
+    p = np.r_[eps, 1 - eps]
+    return total + len(eps) * np.log(0.5) - p[p > 0] @ np.log(p[p > 0])
+
+def update_existence(tables, eps, rounds):
+    eps = eps.copy()
+    reaching = [[] for _ in eps]
+    for js, logp in tables:
+        for k, j in enumerate(js):
+            reaching[j].append((js, logp, k, patterns(len(js))))
+    for _ in range(rounds):
+        for j, firings in enumerate(reaching):
+            evidence = 0.0
+            for js, logp, k, z in firings:
+                q = np.where(z, eps[js], 1 - eps[js])
+                q[:, k] = 1
+                others = q.prod(axis=1)
+                with_j, without = z[:, k] & (others > 0), ~z[:, k] & (others > 0)
+                evidence += others[with_j] @ logp[with_j]
+                evidence -= others[without] @ logp[without]
+            if firings:
+                eps[j] = expit(evidence)
+    return eps
+```
+
+The faulty program computes both new values from the old ones. As long as each layer's probability is computed with the other one present, neither is needed, and both probabilities fall. In the next round both are computed with the other one absent, and both rise. The repair stores every new value before the next element is computed. The cost stays the same, one visit to every table for each element in it.
+
+The bound now climbs from −3.436 to −2.258 in two rounds, with $\varepsilon = (0.12, 0.999)$. The two layers are alike in the data, and by Bayes' rule each exists with probability 0.53. A product of two separate factors cannot express "one of the two", so the maximum puts nearly all probability on one of them. The maximum with the layers exchanged is exactly as high, and the start decides which one is reached. This is a small copy of what stops the search in Section 23.6.
+
+An impossible pattern contributes nothing as long as $q$ gives it no weight. In floating point $0 \times (-\infty)$ is NaN, so such patterns have to be left out of the sum.
+
+</details>
+
+### 2. Every element its own step {#own-step}
+
+One step length for all elements stalls the fit, because among 2,172 elements there is nearly always one whose step is too long (Section 23.4). The expensive operation is a pass over all firings, which returns every firing's part of the bound at once. A separate pass for each element is out of the question.
+
+Write both halves of the remedy. The first gives colours to the elements so that two elements of one colour never share a firing. The second goes through the colours. All elements of a colour try their full step in the same pass, those whose own firings lose by it try half, and so on.
+
+```{.python .starter}
+import numpy as np
+
+def colours(groups, n):
+    """A colour 0, 1, ... for each of n elements, (n,) int.
+
+    groups: one array of element numbers per firing. No two elements of a group may get
+    the same colour. An element that shares firings with k others gets at most colour k.
+    """
+    ...
+
+def accept(x, step, groups, parts, halvings):
+    """The parameters (n,) after each element has decided on its own step (n,).
+
+    parts(x): every firing's part of the bound, (len(groups),). Firing f depends only on
+    the elements groups[f]. An element moves by step / 2^h for the smallest h, from 0 to
+    halvings, at which the sum over its own firings does not fall, or not at all.
+    Calls parts at most (halvings + 2) times per colour, and once more.
+    """
+    ...
+```
+
+```{.python .test}
+import time
+
+ring = [np.array([i, (i + 1) % 9]) for i in range(9)]
+c = colours(ring, 9)
+assert all(c[a] != c[b] for a, b in ring) and c.max() <= 2 and c.min() == 0
+
+rng = np.random.default_rng(0)
+first = rng.integers(0, 40_000, 100_000)
+many = [f + np.arange(m) * 7 for f, m in zip(first, rng.integers(1, 6, 100_000))]
+start = time.perf_counter()
+c = colours(many, 40_100)
+seconds = time.perf_counter() - start
+assert all(len(set(c[g].tolist())) == len(g) for g in many)
+assert c.max() <= 8 and seconds < 10  # nobody has more than 8 neighbours
+
+# by hand: one element at 1, best at 0: a step of -3 overshoots, half of it does not
+alone = accept(np.array([1.0]), np.array([-3.0]), [np.array([0])], lambda x: -(x**2), 4)
+assert np.allclose(alone, -0.5)
+# two that share a firing: the first reaches the best sum, 0, so the second stays
+pair = [np.array([0, 1])]
+both = lambda x: -(x.sum(keepdims=True) ** 2)
+two = accept(np.array([4.0, 0]), np.array([-4.0, 3]), pair, both, 4)
+assert np.allclose(two, 0)
+
+# firing f measures the sum of the elements it crosses, and each element's own size
+n = 300
+groups = [rng.choice(n, rng.integers(1, 4), replace=False) for _ in range(900)]
+truth = rng.normal(0, 1, n)
+inside = np.zeros((len(groups), n))
+for f, g in enumerate(groups):
+    inside[f, g] = 1
+calls = 0
+
+def parts(x):
+    global calls
+    calls += 1
+    return -((inside @ (x - truth)) ** 2)
+
+x = truth + rng.normal(0, 1, n)
+gradient = -2 * inside.T @ (inside @ (x - truth))
+step = gradient / (2 * inside.sum(0).clip(1))  # right for an element on its own
+step[::10] *= 100  # and one in ten far too long
+total = lambda x: parts(x).sum()
+once = next((h for h in range(12) if total(x + step / 2**h) >= total(x)), 12)
+palette, calls = colours(groups, n).max() + 1, 0
+new = accept(x, step, groups, parts, 8)
+used = calls
+small = total(x + step / 2**once)
+print(f"one step for all: {once} halvings, bound {total(x):.0f} -> {small:.0f}")
+print(f"{palette} colours: bound {total(x):.0f} -> {total(new):.0f} in {used} passes")
+assert used <= 10 * palette + 1
+assert total(new) > 0.35 * total(x)
+ratio = np.divide(new - x, step, out=np.zeros(n), where=step != 0)
+assert np.isin(np.round(ratio[ratio > 1e-9], 9), np.round(0.5 ** np.arange(9), 9)).all()
+
+# the sum may not fall for any colour, whatever the steps are
+for seed in range(20):
+    wild = np.random.default_rng(seed).normal(0, 3, n)
+    assert total(accept(x, wild, groups, parts, 3)) >= total(x) - 1e-9
+```
+
+<details><summary>Hint</summary>
+
+Give each element the smallest colour that none of its neighbours has yet. `np.bincount` with weights adds the parts of an element's firings for all elements at once. Which parts does the second colour have to be compared with?
+
+</details>
+
+<details><summary>Solution</summary>
+
+```{.python .solution}
+import numpy as np
+
+def colours(groups, n):
+    near = [set() for _ in range(n)]
+    for g in groups:
+        g = g.tolist()
+        for j in g:
+            near[j].update(g)
+    colour = [-1] * n
+    for j in range(n):
+        taken = {colour[i] for i in near[j]}
+        c = 0
+        while c in taken:
+            c += 1
+        colour[j] = c
+    return np.array(colour)
+
+def accept(x, step, groups, parts, halvings):
+    n = len(x)
+    colour = colours(groups, n)
+    firing = np.repeat(np.arange(len(groups)), [len(g) for g in groups])
+    element = np.concatenate(groups)
+
+    def own(p):
+        return np.bincount(element, p[firing], n)
+
+    now = own(parts(x))
+    for c in range(colour.max() + 1):
+        undecided = colour == c
+        for h in range(halvings + 1):
+            trial = np.where(undecided, x + step / 2**h, x)
+            good = undecided & (own(parts(trial)) >= now)
+            x = np.where(good, trial, x)
+            undecided &= ~good
+            if not undecided.any():
+                break
+        now = own(parts(x))
+    return x
+```
+
+A single step length for all needs six halvings, and with steps 64 times shorter the bound only rises from −1,640 to −1,496. With seven colours it reaches −345. The price is 62 passes in place of 7, and it does not grow with the number of elements, only with the number of colours. That number depends on how many others an element shares firings with, not on the size of the scene.
+
+The parts have to be computed again after every colour, because the next one has neighbours that have just moved. Without this the second element of the pair in the test is compared with a state that no longer exists, and its step from 0 to 3 takes the bound from 0 to −9 unnoticed. Section 23.4 describes how the same mistake happened in our program. If a step can also change which firings reach an element, as an offset can, the groups must hold the firings before and after the step.
+
+</details>
+
+### 3. The noise that the offsets have used up {#lost-freedom}
+
+Started at the truth, the fit found a noise of 14.65 mm where 15 mm was right, which is 6.2 standard errors too low. Every surface element has an offset of its own, fitted to the same echoes from which the noise is then read. With two echoes on an element the fitted offset lies half way between them, and what is left is smaller than the noise by $\sqrt2$.
+
+Find the estimate that is right on average, for elements with any number of echoes, and its standard error. Derive both, then let the test check them.
+
+```{.python .starter}
+import numpy as np
+
+def noise_after_offsets(r, element):
+    """Noise sigma of the echoes, and the standard error of that estimate.
+
+    r (n,): measured minus predicted range, before any offset is fitted.
+    element (n,): the element that each echo belongs to, any integers. Each element
+    with an echo has one unknown offset. (nan, nan) if nothing is left to learn from.
+    """
+    ...
+```
+
+```{.python .test}
+# by hand: two pairs, 2 apart: squares 1 + 1 + 1 + 1 over 4 echoes less 2 offsets
+s, se = noise_after_offsets(np.array([5.0, 7, -1, -3]), np.array([3, 3, 8, 8]))
+assert np.isclose(s, 2**0.5) and np.isclose(se, 2**0.5 / 2)
+# an element with a single echo tells nothing about the noise
+s, _ = noise_after_offsets(np.array([5.0, 7, 100]), np.array([3, 3, 4_000_000_000]))
+assert np.isclose(s, 2**0.5)
+assert np.isnan(noise_after_offsets(np.array([1.0, 2]), np.array([0, 1]))).all()
+
+rng = np.random.default_rng(6)
+for echoes, elements in ((600, 300), (33_019, 1080)):
+    found = []
+    for _ in range(300):
+        element = rng.integers(0, elements, echoes)
+        offset = rng.normal(0, 0.02, elements)
+        r = offset[element] + rng.normal(0, 0.015, echoes)
+        found.append(noise_after_offsets(r, element))
+    s, se = np.array(found).T
+    z = (s - 0.015) / se
+    print(f"{echoes:6d} echoes, {elements:5d} elements: sigma {1000 * s.mean():.3f} mm,"
+          f" (sigma - truth) / se: mean {z.mean():+.2f}, spread {z.std():.2f}")
+    assert abs(z.mean()) < 0.25 and 0.87 < z.std() < 1.13
+```
+
+<details><summary>Hint</summary>
+
+For one element with $m$ echoes, compute the expected sum of squares about the mean of the $m$ echoes. For the standard error, use that the sum of $\nu$ squared unit normals has the variance $2\nu$.
+
+</details>
+
+<details><summary>Solution</summary>
+
+The sum of squares of $m$ values about their own mean has the expectation $(m-1)\sigma^2$, because the mean takes up one of the $m$ independent directions. Added over $J$ elements with $n$ echoes this is $(n - J)\,\sigma^2$, so $\hat\sigma^2$ divides by $\nu = n - J$. Its variance is $2\sigma^4/\nu$. Since $d\sigma = d(\sigma^2)/2\sigma$, the standard error of $\hat\sigma$ is $\sigma/\sqrt{2\nu}$.
+
+```{.python .solution}
+import numpy as np
+
+def noise_after_offsets(r, element):
+    _, j, count = np.unique(element, return_inverse=True, return_counts=True)
+    left = r - (np.bincount(j, r) / count)[j]
+    free = len(r) - len(count)
+    if free == 0:
+        return np.nan, np.nan
+    sigma = np.sqrt(left @ left / free)
+    return sigma, sigma / np.sqrt(2 * free)
+```
+
+With 33,019 echoes and 1,080 elements the plain root mean square is only 1.7 % too small, and still that is more than four of its standard errors. A bias stays the same size while the standard error shrinks, so the larger the data set, the more such a detail counts. In the fit of Section 23.6 it moved the noise from −6.2 to −1.8 standard errors.
+
+In the scene with two echoes per element, the plain estimate would be low by about 30 %, however many elements there are. Whenever the number of unknowns grows with the data, the estimate that maximises the likelihood can stay wrong for ever. The poses of a trajectory and the voxels of a map are such unknowns too.
+
+</details>

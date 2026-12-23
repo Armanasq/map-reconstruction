@@ -3,12 +3,179 @@ title: "35.5 Evaluating geometry and appearance separately"
 subtitle: "Chapter 35 · Neural radiance fields"
 ---
 
-A radiance field produces images, so it is first scored on images it was not trained on. The lab uses the dataset's novel-view benchmark [@tao2025oxford, section "Novel view synthesis"]: 695 images from the first 212 s of the walk, of which every tenth is held out as an in-sequence test view, and 312 images from 213 to 355 s, on the lawn, as out-of-sequence test views that the model never saw anything near. Three measures compare a rendered image with the photograph:
+```{python}
+#| include: false
+exec(open("../_setup.py").read())
+```
 
-- PSNR, $-10\log_{10}$ of the mean squared error on $[0, 1]$ RGB [@szeliski2022computer, eq. 2.120]: 20 dB is an RMS error of 0.1, 30 dB of 0.032
-- SSIM [@wang2004image, sec. III], the agreement of local mean, contrast and structure in 11 × 11 Gaussian windows, at most 1, and 1 only for identical images
-- LPIPS [@zhang2018unreasonable], the distance between deep features of the two images, lower is better, closer to human judgement than the other two, for blur among other distortions
+Methods that make pictures are scored with PSNR, SSIM and LPIPS, and the benchmark of the dataset paper has all three [@tao2025oxford, Table 5]. This section builds the first two and tests whether they react to a wall in the wrong place.
 
-The lab's SSIM is its own code and matches scikit-image [@vanderwalt2014scikit] to $10^{-9}$ (check N2).
+## PSNR counts squared errors {#psnr}
 
-Images say nothing direct about geometry. A field that renders the test views well can still have its density in the wrong place, and the dataset paper found that radiance fields, scored on geometry, fall behind multi-view stereo on the same images: nerfacto's points have a precision of 0.418 at 5 cm against the survey, OpenMVS's 0.766 [@tao2025oxford, Table 4]. So the lab scores geometry separately, with the depth maps of Section 35.3 moved into the survey frame. The move needs the similarity between the benchmark's COLMAP frame and the survey; the lab finds it from the camera centres and the reference trajectory, with an RMS of 1.7 cm over 1,004 cameras (check N3), and checks the whole chain by scoring the benchmark's own sparse points through it (check N5: a median of 3.9 cm from the survey).
+The mean squared error of two images is the average of the squared differences over all pixels and channels. For images between 0 and 1, the peak signal-to-noise ratio is this error on a logarithmic scale [@szeliski2022computer, eq. 2.120]:
+
+$$
+\text{PSNR} = -10\log_{10}\,\overline{(a-b)^2}\ \text{dB}.
+$$
+
+A typical error of 0.1 gives 20 dB and one of 0.05 gives 26 dB, so halving the error adds 6 dB. Because every pixel counts alone, the number does not show whether the errors form a pattern.
+
+## SSIM compares windows {#ssim}
+
+The structural similarity [@wang2004image, sec. III] looks at windows of 11 by 11 pixels with Gaussian weights. From the means $\mu_a,\mu_b$, the variances $\sigma_a^2,\sigma_b^2$ and the covariance $\sigma_{ab}$ of a window it computes
+
+$$
+\text{SSIM} = \frac{(2\mu_a\mu_b+c_1)\,(2\sigma_{ab}+c_2)}{(\mu_a^2+\mu_b^2+c_1)\,(\sigma_a^2+\sigma_b^2+c_2)} .
+$$
+
+Without the small constants, $2xy/(x^2+y^2)$ is 1 when $x=y$ and less otherwise, so the first factor measures equal brightness. The second is the correlation of [Section 34.1](../34-multi-view-stereo/34-01-plane-sweeping-and-patchmatch-stereo.qmd#zncc) times a term for equal contrast. A window that is right up to a change of contrast therefore loses points here and not with ZNCC. The constants $c_1=0.01^2$ and $c_2=0.03^2$ keep flat windows from dividing zero by zero.
+
+```{python}
+# recon3d/render.py: psnr, ssim
+import numpy as np
+import matplotlib.pyplot as plt
+from scipy.ndimage import gaussian_filter
+from skimage.metrics import structural_similarity
+from recon3d.render import Facade
+
+def psnr(a, b):
+    """Peak signal-to-noise ratio in dB of images between 0 and 1."""
+    return float(-10 * np.log10(np.mean((np.asarray(a, float) - b) ** 2)))
+
+def ssim(a, b, s=1.5):
+    """Structural similarity of two images (h, w, channels): means, spreads and
+    correlation in windows of 11 x 11 with Gaussian weights."""
+    mean = lambda x: gaussian_filter(x, (s, s, 0), truncate=3.5)
+    ma, mb, n = mean(a), mean(b), 121 / 120  # <1>
+    va, vb = n * (mean(a * a) - ma**2), n * (mean(b * b) - mb**2)
+    vab = n * (mean(a * b) - ma * mb)
+    c1, c2 = 0.01**2, 0.03**2
+    s = (2 * ma * mb + c1) * (2 * vab + c2) / ((ma**2 + mb**2 + c1) * (va + vb + c2))
+    return float(s[5:-5, 5:-5].mean())  # <2>
+
+wall = Facade()
+photo, K = wall.photo(820)
+noisy = photo + np.random.default_rng(0).normal(0, 0.05, photo.shape)
+theirs = structural_similarity(
+    photo,
+    noisy,
+    channel_axis=2,
+    data_range=1.0,
+    gaussian_weights=True,
+    sigma=1.5,
+    use_sample_covariance=True,
+)
+print(f"ours {ssim(photo, noisy):.12f}\nscikit-image {theirs:.12f}")
+```
+1. The factor that makes a variance of 121 numbers unbiased. scikit-image [@vanderwalt2014scikit] applies it, and we follow so that the numbers can be compared
+2. Windows that reach over the border are left out
+
+The next cells spoil a photograph in four ways, each tuned to the same mean squared error.
+
+```{python}
+rng = np.random.default_rng(0)
+grain = rng.normal(0, 1, photo.shape)
+ways = {
+    "brighter": lambda x: photo + x,
+    "noise": lambda x: photo + x * grain,
+    "blur": lambda x: gaussian_filter(photo, (30 * x, 30 * x, 0)),
+    "shift": lambda x: np.stack(
+        [
+            np.apply_along_axis(
+                lambda r: np.interp(np.arange(len(r)) - 20 * x, np.arange(len(r)), r),
+                1,
+                photo[..., k],
+            )
+            for k in range(3)
+        ],
+        -1,
+    ),
+}
+spoiled = {}
+for name, make in ways.items():
+    low, high = 1e-4, 0.5
+    for _ in range(25):  # <1>
+        x = (low + high) / 2
+        low, high = (x, high) if psnr(make(x), photo) > 24 else (low, x)
+    spoiled[name] = make(x)
+    size = {"blur": f"{30 * x:.2f} px", "shift": f"{20 * x:.2f} px"}.get(
+        name, f"{x:.3f}"
+    )
+    print(
+        f"{name:9s} by {size:8s} PSNR {psnr(spoiled[name], photo):.2f} dB,"
+        f" SSIM {ssim(spoiled[name], photo):.3f}"
+    )
+```
+1. Halving an interval 25 times finds the strength at which PSNR passes 24 dB
+
+```{python}
+#| label: fig-ch35-spoiled
+#| fig-cap: "A part of photograph 820 and four versions of it, all with a PSNR of 24 dB over the whole picture."
+#| fig-alt: "Five pictures of a stone window in a brick wall. The brighter one looks right apart from its tone. The noisy one is grainy. The blurred one has lost its brick courses and the frames of the window. The shifted one looks the same as the photograph."
+fig, ax = plt.subplots(1, 5, figsize=(10, 2.3))
+part = np.s_[20:75, 65:120]
+for a, (name, im) in zip(ax, {"photograph": photo, **spoiled}.items()):
+    a.imshow(im[part].clip(0, 1), interpolation="nearest")
+    a.set_title(name)
+    a.axis("off")
+plt.show()
+```
+
+All four have the same PSNR of 24 dB. SSIM separates them, with 0.99 for the brighter picture and 0.74 for the noisy one. It rates a shift of 0.7 pixels, which is hardly visible, at 0.85, near the blurred picture. Neither score shows whether an error comes from the colour, the sharpness or the position.
+
+LPIPS [@zhang2018unreasonable] passes both images through a network trained to recognise objects and compares the responses of its layers. Lower is better. It agreed with human judges more often than PSNR and SSIM, for blur among other distortions. It needs the trained network, so only the lab computes it.
+
+## A photograph pasted on a board {#board}
+
+Print photograph 820 on a board and set the board up in front of camera 820 at the right size. Every ray of that camera meets its own colour, whatever the distance of the board, so the picture is perfect and contains no information about depth. @zhang2020nerf [sec. 3] make the same construction with a sphere and call it the shape-radiance ambiguity. If a place has the same colour from every side, a second viewpoint tells the boards apart wherever the picture has texture. If its colour may change with the direction, no number of viewpoints does ([Exercise 6](exercises.qmd)). Camera 821 stands 1.1 m further on, and the cell compares the board seen from there with photograph 821, for boards at many distances.
+
+```{python}
+from recon3d.stereo import plane_homography, warp
+
+other, K2 = wall.photo(821)
+
+def board_seen(z):
+    """Photograph 820 on a board at depth z of camera 820, seen by camera 821; NaN
+    where the board ends."""
+    back = np.linalg.inv(plane_homography(K, K2, wall.poses[821], z))  # <1>
+    return np.stack([warp(photo[..., k], back, other.shape[:2]) for k in range(3)], -1)
+
+o, p = wall.returns(820)
+part = np.s_[10:60, 60:150]  # pixels of photograph 821 that show the wall
+uv = p @ wall.poses[821][:3, :3].T + wall.poses[821][:3, 3]
+uv = (uv @ K2.T)[:, :2] / uv[:, 2:]
+on = (uv[:, 0] > 60) & (uv[:, 0] < 150) & (uv[:, 1] > 10) & (uv[:, 1] < 60)
+print(
+    "depth of the wall there, by the LiDAR:"
+    f" {np.percentile(p[on, 2], [10, 50, 90]).round(2)} m"
+)
+
+zs = np.arange(2.5, 9.01, 0.05)
+score = [psnr(board_seen(z)[part], other[part]) for z in zs]
+best = zs[np.argmax(score)]
+print(f"best board at {best:.2f} m: {max(score):.2f} dB")
+for z in (best - 1, best - 0.3, best + 0.3, best + 1, 9.0):
+    print(f"board at {z:4.2f} m: {np.interp(z, zs, score):.2f} dB")
+```
+1. [Section 34.1](../34-multi-view-stereo/34-01-plane-sweeping-and-patchmatch-stereo.qmd)'s map from the pixels of 820 to those of 821 for a plane facing camera 820, turned round
+
+```{python}
+#| label: fig-ch35-board
+#| fig-cap: "PSNR against photograph 821 of a board at the given depth that carries photograph 820. The band holds the middle 80 % of the LiDAR's depths on this part of the wall. Seen by camera 820 itself, the board has no error at any depth."
+#| fig-alt: "A curve of PSNR against the depth of the board. It is low and flat for near and far boards, and has one peak, with its top inside the grey band of the LiDAR's depths."
+fig, ax = plt.subplots(figsize=(6, 2.8))
+ax.axvspan(*np.percentile(p[on, 2], [10, 90]), color="#8a8780", alpha=0.3, lw=0)
+ax.plot(zs, score)
+ax.set(xlabel="depth of the board (m)", ylabel="PSNR in photograph 821 (dB)")
+plt.show()
+```
+
+The PSNR is highest at 4.3 m, inside the band of the LiDAR's depths on this part of the wall. A board 30 cm nearer loses 1.4 dB and one a metre behind loses 3 dB, so the second view does react to the depth. The peak is only 19 dB high, though. The wall is not a plane facing the camera, and its depths here spread over 0.7 m, so no single board can fit it. An error of a few decimetres in the depth costs about as much as a slight change of brightness or sharpness, and a score of a picture cannot tell them apart.
+
+## Separate reference data {#two-scores}
+
+Pictures are therefore compared with photographs that took no part in the fit, and the shape with a survey, by the precision and recall of [Chapter 12](../12-evaluating-a-3d-reconstruction/index.qmd). The dataset paper did both. The points of nerfacto, a radiance field, have a precision of 0.418 at 5 cm where those of the stereo program OpenMVS have 0.766 [@tao2025oxford, Table 4].
+
+The lab uses the dataset's novel-view benchmark [@tao2025oxford, section "Novel view synthesis"]. It has 695 images from the first 212 s of the walk. Every tenth is held out as a test view *in sequence*, with a training view about a metre away on either side. Another 312 images, from 213 to 355 s, show the lawn from places where no training image was taken. These are the test views *out of sequence*, which a field cannot score well on by repeating a neighbouring photograph.
+
+For the geometry, the lab renders the mean depth of every eighth pixel of every training image and moves the points into the frame of the survey. The similarity between the two frames comes from the camera centres and the reference trajectory, with 1.7 cm RMS left over 1,004 cameras. The other three of the 1,007 images were taken 0.1 s before the reference trajectory begins. An error in this chain would make a good field look bad, so the benchmark's own sparse points are sent through it as a test. They arrive a median of 3.9 cm from the survey ([Section 35.6](35-06-the-lab.qmd#checks)).

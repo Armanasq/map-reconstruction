@@ -3,26 +3,348 @@ title: "30.3 Robust optimisation against false loop closures"
 subtitle: "Chapter 30 · Loop closure and pose-graph optimisation"
 ---
 
-One wrong loop in a least-squares pose graph is enough to bend the whole map: [the cost of Section 30.2](30-02-pose-graphs-and-factor-graphs.qmd#eq-ch30-pg) gives every edge a quadratic cost, so a loop that is 20 m wrong pulls with the force of a 20 m error. Verification (Section 30.1) catches most wrong loops. The optimiser has to survive the rest.
+```{python}
+#| include: false
+exec(open("../_setup.py").read())
+```
 
-## Robust costs and their switches
+The graph of the last section has 802 steps and 166 good loops. The first cell adds one false loop, which claims that two places more than 20 m apart are the same.
 
-Replace the quadratic cost of each loop edge by a function $\rho$ that grows more slowly for large residuals. @black1996unification showed that a wide class of such robust costs is the same as a quadratic cost with a weight $w_{ij} \in [0, 1]$ per edge and a penalty for switching the weight off. Several schemes for pose graphs weight their loops in a related way:
+Run from the repository root, in the [course environment](../setup/index.qmd).
 
-- switchable constraints give each loop a switch variable that the optimiser estimates with the poses [@sunderhauf2012switchable]
-- dynamic covariance scaling is the closed-form solution for that switch [@agarwal2013robust, sec. IV]
-- max-mixtures let each edge choose between a narrow inlier and a broad outlier component [@olson2013inference, secs. 3.1 and 4.1]
+```python
+import numpy as np
+import matplotlib.pyplot as plt
+from pathlib import Path
+```
 
-The truncated least squares cost is the extreme case: quadratic up to a threshold $\bar c$, constant beyond it. An edge either counts fully or not at all:
+```{python}
+from recon3d import spires as SP
+from recon3d.graph import Edge, exp, odometry_edges, solve
+from recon3d.register import kabsch, transform
+from recon3d.se3 import inv
+
+z = np.load("results/ch30/full/lio/loops.npz")
+X, t = z["Xk"], z["t"] - z["t"][0]
+sigma = np.r_[[0.05] * 3, np.radians([0.5] * 3)]
+steps = odometry_edges(X, sigma)
+loops = [Edge(int(b), int(a), T, sigma, True) for (a, b), T in zip(z["loops"], z["T"])]
+
+ref = SP.tum(SP.seq_dir("kb04") / "processed/trajectory/gt-tum.txt")
+truth = SP.interp(*ref, z["t"]) @ SP.T_BASE_LIDAR
+
+def error(X, truth=truth):
+    """RMS distance of the keyframes from the reference after one alignment (m)."""
+    P, Q = X[:, :3, 3], truth[:, :3, 3]
+    return np.sqrt(np.mean(np.sum((transform(kabsch(P, Q), P) - Q) ** 2, axis=1)))
+
+rng = np.random.default_rng(3003)
+false = []
+while len(false) < 20:
+    a, b = rng.integers(0, len(X), 2)
+    if np.linalg.norm(X[a, :3, 3] - X[b, :3, 3]) > 20:
+        false.append(Edge(int(b), int(a), np.eye(4), sigma, True))  # <1>
+
+good = solve(steps + loops, X)
+lied = solve(steps + loops + false[:1], X)
+bend = lambda Y: np.linalg.norm(Y[:, :3, 3] - good.X[:, :3, 3], axis=1).max()
+print(f"odometry {error(X):.3f} m, with the good loops {error(good.X):.3f} m")
+print(
+    f"with one false loop more {error(lied.X):.1f} m; one keyframe moved by"
+    f" {bend(lied.X):.0f} m"
+)
+```
+1. The identity as relative pose: "you were here before". Twenty of them are made, for later
+
+One wrong edge among 969 raises the error of the walk from 13 cm to 38 m, although all 166 right loops are still in the graph. The errors on this page are taken over the 803 keyframes. Over all sweeps, as in [Section 30.5](30-05-the-lab.qmd), the odometry has 0.353 m and the walk with its loops 0.125 m.
+
+## Why least squares fails {#ch30-pull}
+
+The reason shows in one dimension. Take five readings of the same length, three near 0 and two near 8 m, each claimed to be good to 5 cm. Under a sum of squares every reading pulls the estimate with the slope of its cost, $2(x - y_k)/\sigma^2$, which grows with the distance. The worst reading therefore has the largest influence.
+
+A false loop measures something else than it claims, so beyond some distance it should have no influence. This is the case for a cost that is a square up to a limit $c$ and constant from there on, the truncated square
 
 $$
-\rho(r) = \min(r^2, \bar c^2).
+\rho(r) = \min(r^2, c^2) .
 $$ {#eq-ch30-tls}
 
-It is not convex, and a local solver started from the odometry can be caught by the wrong set of inliers. Graduated non-convexity, GNC [@yang2020graduated, sec. III], starts from a convex surrogate of $\rho$ and makes it less convex step by step, re-estimating the weights at each step. It needs no initial guess of which edges are inliers. gtsam [@dellaert2012factor] implements it as `GncLMOptimizer` [@gtsam-docs, `GncOptimizer.h`].
+```{python}
+#| label: fig-ch30-two-valleys
+#| fig-cap: "Cost of an estimate x for five readings (dots), three near 0 and two near 8 m. Once with the sum of squares, once with the truncated squares."
+#| fig-alt: "Sum of squares: a single parabola with its lowest point near 3.2 m, where no reading lies. Truncated squares: a flat line with two narrow valleys, one at 0, one near 8, the one at 0 deeper."
+y = np.array([0.02, -0.04, 0.05, 8.0, 7.9])
+limit = 6.6  # <1>
+x = np.linspace(-1, 9, 20001)
+r2 = ((x[:, None] - y) / 0.05) ** 2
+square, cut = r2.sum(1), np.minimum(r2, limit).sum(1)
+low = np.flatnonzero((cut[1:-1] < cut[:-2]) & (cut[1:-1] <= cut[2:])) + 1
+print(f"square: lowest at {x[square.argmin()]:.2f} m")
+found = ", ".join(f"{x[k]:.2f} m (cost {cut[k]:.1f})" for k in low)
+print("truncated: valleys at", found)
+fig, axes = plt.subplots(1, 2, figsize=(7.5, 2.8))
+for ax, c, name in zip(axes, (square, cut), ("sum of squares", "truncated squares")):
+    ax.plot(x, c)
+    ax.plot(y, np.full(5, c.min()), "o", ms=4)
+    ax.set(xlabel="x (m)", ylabel="cost", title=name)
+plt.tight_layout()
+plt.show()
+```
+1. The square of 2.58, inside which 99 % of a normal distribution lies. For the six numbers of a pose it becomes 16.8, the 99 % point of a chi-squared variable with 6 degrees of freedom
 
-## What may be rejected
+The deepest valley is now at the right answer, but there is a second one near 8 m. A solver that walks downhill ends in the valley it starts in, and between the valleys the cost has no slope at all.
 
-GNC as implemented treats every factor as a possible outlier unless it is told otherwise. On the lab's graph that mattered. Twenty false loops were added between keyframes more than 20 m apart, each claiming the two were in the same place. GNC then switched off 16 of the 372 odometry factors and kept 12 of the false loops, and the ATE went from 0.62 m to 28.6 m. With the prior and the odometry declared known inliers (`setKnownInliers`), all 20 false loops were rejected and the ATE did not change at the fourth decimal (`labs/ch30/diag_c3.py`).
+## Graduated non-convexity {#ch30-gnc}
 
-Declaring the odometry inliers has a price on this input. Without false loops, GNC had switched off two odometry factors. Against the reference, they are 1.37 m and 1.19 m wrong, nine and eight times the median odometry edge. Cutting them let the loops pull the map together: ATE 0.62 m against the odometry's 0.88 m. With the odometry fixed as inliers, GNC rejects 7 of the 40 verified loops, and the ATE stays at 0.876 m. A robust optimiser only chooses which measurements to believe; it cannot correct an odometry edge it has been told to trust. The remedy is better odometry, or odometry weights that match its errors. Section 30.5 runs the lab on Chapter 29's LiDAR–inertial odometry as well.
+The truncated cost can be turned back into least squares. Give every reading a weight $w$ between 0 and 1, count its square as $w\,r^2$, and add a penalty $\Phi(w)$ for lowering the weight. @black1996unification showed that a wide class of robust costs has this form, with the weight chosen to make the total smallest. For the truncated square the penalty can be $c^2(1 - w)$, so that a reading costs either $r^2$ with full weight or $c^2$ with none, whichever is less. With the weights fixed the problem is a weighted pose graph, which the solver of Section 30.2 handles.
+
+To avoid the wrong valley, graduated non-convexity [@yang2020graduated, eq. 13] starts with a penalty that allows weights in between and hardens it step by step:
+
+$$
+\Phi_\mu(w) = c^2\,\frac{\mu\,(1 - w)}{\mu + w} .
+$$
+
+For large $\mu$ this is $c^2(1-w)$. The best weight for a residual $r$ is where the derivative of $w\,r^2 + \Phi_\mu(w)$ vanishes. Since $\Phi_\mu'(w) = -c^2\mu(\mu+1)/(\mu+w)^2$,
+
+$$
+r^2 = \frac{c^2\,\mu(\mu+1)}{(\mu+w)^2} \quad\Longrightarrow\quad
+w = \frac{c}{|r|}\sqrt{\mu(\mu+1)} - \mu ,
+$$ {#eq-ch30-weight}
+
+kept between 0 and 1. It reaches 1 at $r^2 = c^2\mu/(\mu+1)$ and 0 at $r^2 = c^2(\mu+1)/\mu$. As $\mu$ grows, both ends approach $c^2$ and the weight becomes a switch.
+
+For very small $\mu$ and a residual that is not among the largest, the weight is close to $\sqrt\mu\,c/|r|$, and a square divided by $|r|$ is $|r|$. The method therefore starts close to a sum of absolute values, which in one dimension is smallest at the median. As long as fewer than half of the readings are false, the first rounds already move towards the right ones.
+
+```{python}
+# recon3d/graph.py: gnc_weight
+def gnc_weight(r2, limit, mu):
+    w = np.sqrt(limit * mu * (mu + 1) / np.maximum(r2, 1e-300)) - mu
+    w = np.where(r2 >= limit * (mu + 1) / mu, 0, w)
+    return np.clip(np.where(r2 <= limit * mu / (mu + 1), 1, w), 0, 1)
+
+x = y.mean()
+r2 = ((y - x) / 0.05) ** 2
+mu = limit / (2 * r2.max() - limit)  # <1>
+print(f"start: x = {x:.3f}\nround      mu        x   weights relative to the largest")
+for k in range(50):
+    w = gnc_weight(r2, limit, mu)
+    x = np.sum(w * y) / w.sum()
+    r2 = ((y - x) / 0.05) ** 2
+    done = np.isin(w, (0, 1)).all()
+    if k < 4 or k % 6 == 0 or done:
+        print(f"{k:4d} {mu:9.5f} {x:8.3f}  ", (w / w.max()).round(2))
+    if done:
+        break
+    mu *= 1.4
+```
+1. The start and the factor 1.4 per round are those of @yang2020graduated [Remark 5]
+
+The iteration starts at 3.19 m, the mean of all five. In round 0 the two far readings still count about a third, and in round 1 they are out. The remaining rounds settle the weights of the three readings that agree, and 0.010 is their mean.
+
+## Robust loops in the graph {#ch30-robust-graph}
+
+On the walk each loop is a reading, $r^2$ is $\mathbf r^\top\mathbf r$ of its six whitened numbers, and the mean becomes a call of `solve` with weights. Only loops may lose weight. A step between neighbouring keyframes can be inaccurate, but the two poses really do follow each other. [Section 30.5](30-05-the-lab.qmd#ch30-loops-one-walk) shows what happens if steps can be switched off as well.
+
+```{python}
+# recon3d/graph.py: solve_robust
+from recon3d.graph import squared_residuals
+
+def solve_robust(edges, X, limit=16.8, growth=1.4):
+    may_go = np.array([e.loop for e in edges], bool)
+    w, history = np.ones(len(edges)), []
+    r2 = squared_residuals(edges, X)  # <1>
+    worst = r2[may_go].max(initial=0.0)
+    if 2 * worst <= limit:
+        return solve(edges, X), history
+    mu = limit / (2 * worst - limit)
+    for _ in range(100):
+        w[may_go] = gnc_weight(r2[may_go], limit, mu)
+        X = solve(edges, X, weights=w, iterations=10, tolerance=1e-4).X  # <2>
+        r2 = squared_residuals(edges, X)
+        history.append((w.copy(), X))
+        mu *= growth
+        believed = r2[may_go] <= limit
+        if np.array_equal(w[may_go], believed):  # <3>
+            break
+    w[may_go] = r2[may_go] <= limit
+    return solve(edges, X, weights=w), history
+
+safe, history = solve_robust(steps + loops + false, X)
+off = safe.weights == 0
+print(
+    f"{len(history)} rounds; switched off {off[-20:].sum()} of 20 false loops and"
+    f" {off[:-20].sum()} of {len(loops)} good ones"
+)
+print(
+    f"error {error(safe.X):.3f} m; largest distance from the solution without them"
+    f" {bend(safe.X):.0e} m"
+)
+```
+1. The first residuals are those of the odometry. Solving once with all weights at 1, as the paper does, would start from a walk that the false loops have already bent
+2. The poses need not be exact while the weights still move
+3. Every weight is 0 or 1, and each agrees with its residual
+
+```{python}
+#| echo: false
+#| output: asis
+import json
+from IPython.display import HTML, display
+
+both, m = loops + false, len(steps)
+stages = [(np.ones(m + len(both)), X)] + history
+pick = sorted({*range(0, min(8, len(stages))), *range(8, len(stages), 3), len(stages) - 1})
+say = []
+for k in pick:
+    w, Y = stages[k]
+    counted = f"{int((w[m:-20] > 0).sum())} of 166 good loops, {int((w[-20:] > 0).sum())} of 20 false ones"
+    say.append("Before the first round, the odometry and all claims." if k == 0 else f"Round {k}: error {error(Y):.2f} m; still counted: {counted}.")
+data = dict(
+    slider="Round", alt="Top view of the walk with its loops. Good loops are short green lines, false loops long orange lines across the map.", grey=None,
+    loops=[[e.i // 3, e.j // 3, int(k >= len(loops))] for k, e in enumerate(both)],
+    runs={"x": dict(xy=[stages[k][1][::3, :2, 3].round(1).tolist() for k in pick], w=[stages[k][0][m:].round(6).tolist() for k in pick], say=say)},
+)
+display(HTML('<div class="viz-graph"><script type="application/json">' + json.dumps(data, separators=(",", ":")) + "</script></div>"))
+print()
+```
+
+```{=html}
+<script src="../assets/viz/graph.js" defer></script>
+```
+
+The figure shows the walk after each round. Before the first round the long orange lines of the false loops cross the whole college. In the first rounds every loop still counts a little, and the walk is bent by some decimetres. The false loops then drop out, the worst first, and by round 11 all of them are gone while every good one still counts. Dotted lines are loops with weight 0.
+
+## The size of error that passes {#ch30-gate}
+
+A loop between places 20 m apart is easy to reject. A more dangerous one comes from a registration that slid along a corridor by half a metre. Whether the truncated cost rejects it can be computed. Keeping a loop costs what it adds to the total. If the rest of the graph knows the relative pose of its two ends with covariance $\Sigma_\text{rest}$, and the loop claims $\Sigma_\text{loop}$, a loop that is wrong by $\mathbf d$ adds, to first order,
+
+$$
+T = \mathbf d^\top\big(\Sigma_\text{loop} + \Sigma_\text{rest}\big)^{-1}\mathbf d .
+$$ {#eq-ch30-gate}
+
+Up to $T = c^2$, keeping the loop and bending the walk is cheaper than dropping it. The largest error accepted along a direction $\mathbf u$ is therefore $d^* = c / \sqrt{\mathbf u^\top(\Sigma_\text{loop} + \Sigma_\text{rest})^{-1}\mathbf u}$. The next cell computes it at two places, one in the stretch with the most loops and one between two keyframes less than 3 m apart in the stretch farthest from any loop. It then adds false loops of growing error at the second place.
+
+```{python}
+ends = np.array([(e.i, e.j) for e in loops])
+crowd = max(loops, key=lambda e: np.sum(np.abs(ends[:, 1] - e.j) <= 10))
+P = good.X[:, :3, 3]
+near = np.linalg.norm(P[:, None] - P[None], axis=2) < 3
+later, earlier = np.nonzero(near & (t[:, None] - t[None] >= 60))
+gap = lambda k: np.abs(ends - k).min()  # keyframes to the nearest loop
+room = [min(gap(i), gap(j)) for i, j in zip(earlier, later)]
+k = int(np.argmax(room))
+lonely = int(earlier[k]), int(later[k])
+forward = np.eye(6)[0]
+for name, (i, j) in (("many loops", (crowd.i, crowd.j)), ("no loops", lonely)):
+    rest = good.relative_covariance(i, j)  # <1>
+    whole = np.diag(sigma**2) + rest
+    d = np.sqrt(16.8 / (forward @ np.linalg.solve(whole, forward)))
+    print(
+        f"{name:10s} keyframes {i} and {j}: known to {np.sqrt(rest[0, 0]) * 100:.0f} cm"
+        f" without a new loop; errors up to {d:.2f} m should get in"
+    )
+print("\nfalse loop wrong by   kept?   walk bent by   error against the reference")
+for d in (0.2, 0.4, 0.5, 0.52, 0.54, 0.6, 1.0):
+    wrong = inv(good.X[i]) @ good.X[j] @ exp(d * forward)
+    s, _ = solve_robust(steps + loops + [Edge(i, j, wrong, sigma, True)], X)
+    kept = "yes" if s.weights[-1] else "no"
+    print(f"{d:16.2f} m {kept:>7s} {bend(s.X) * 100:12.1f} cm {error(s.X):15.4f} m")
+```
+1. The covariance of the pose of $j$ seen from $i$: both poses' 12 by 12 covariance, pushed through the derivatives of Section 30.2
+
+The solver switches just below the computed limit.
+
+A false loop of half a metre is accepted and bends the walk by a quarter of a metre, and the error against the reference still goes down slightly. That error averages 803 keyframes after one alignment, so it can improve while a part of the map is pulled out of place. A lower ATE does not prove that an added loop was right.
+
+## The first loop after a long walk {#ch30-aliasing}
+
+A false loop of 1 m is rejected even at the place farthest from the true loops, because the nearest of those are only a few keyframes away. Before the first loop of a walk this protection is missing. A cloister with four equal sides produces such a case, since each side can be registered to any other. The next cell adds false loops that agree with each other, all placing the second visit 3 m to one side, once to the graph with all true loops and once to the graph with none.
+
+```{python}
+aside = np.eye(4)
+aside[0, 3] = 3.0
+
+def false_loops(k):
+    pairs = [(i + a, j + a) for a in range(k)]
+    seen = [inv(good.X[a]) @ aside @ good.X[b] for a, b in pairs]
+    return [Edge(a, b, Z, sigma, True) for (a, b), Z in zip(pairs, seen)]
+
+print("graph           false loops   cost of keeping   of dropping   dropped")
+for name, base in (("with true loops", steps + loops), ("steps only", steps)):
+    without = solve(base, X)
+    for k in (1, 3):
+        keeping = solve(base + false_loops(k), X).cost - without.cost
+        s, _ = solve_robust(base + false_loops(k), X)
+        gone = int(np.sum(s.weights[-k:] == 0))
+        print(f"{name:16s} {k:10d} {keeping:17.1f} {16.8 * k:13.1f} {gone:7d} of {k}")
+```
+
+With the true loops in the graph, accepting one false loop would cost 490 and dropping it costs 16.8, so it is dropped. Without them, accepting three false loops costs 1.3. Over the 200 s between the two visits the odometry is so uncertain, by its own sigmas, that a shift of 3 m does not contradict it, and the robust solver keeps all three.
+
+A robust solver compares a loop with the rest of the graph. It cannot protect the first loop after a long walk, which is also the one that moves the poses most. For that loop the verification of Section 30.1 has to be reliable, and the sigmas of the odometry must not be larger than its errors. The [engineering page](01-building-the-solver.qmd#ch30-eng-weights) estimates the sigmas from the graph itself.
+
+Related methods weigh loops in other ways. Switchable constraints make the switch an unknown of the graph [@sunderhauf2012switchable], dynamic covariance scaling solves for that switch in closed form [@agarwal2013robust, sec. IV], and max-mixtures let each edge choose between a narrow and a wide Gaussian [@olson2013inference, secs. 3.1 and 4.1].
+
+## Loops on a poor odometry {#ch30-odometry-liar}
+
+Loop closure reduced the ATE of Chapter 29's walk to a third. On Chapter 28's LiDAR-only walk 66 verified loops reduce it from 30.4 m to 29.8 m, measured over the keyframes. Three explanations are possible: the loops themselves are inaccurate, the sigmas of the bad steps are too small, or there are too few loops. The next cell removes each in turn. An explanation counts as supported if the error falls below half.
+
+For the third, exact loops are put where Chapter 29's walk had its 166, and then at every keyframe that comes within 3 m of a place seen a minute or more before. The robust solver may switch exact loops off, so each graph is also solved by plain least squares, which keeps them all.
+
+```{python}
+z2 = np.load("results/ch30/full/cv/loops.npz")
+X2, pairs2 = z2["Xk"], z2["loops"]
+R2 = SP.interp(*ref, z2["t"]) @ SP.T_BASE_LIDAR
+steps2 = odometry_edges(X2, sigma)
+loops2 = [Edge(int(b), int(a), T, sigma, True) for (a, b), T in zip(pairs2, z2["T"])]
+exact = lambda i, j: Edge(i, j, inv(R2[i]) @ R2[j], sigma, True)
+
+left = np.array([inv(e.Z) @ inv(R2[e.i]) @ R2[e.j] for e in steps2])
+metres = np.linalg.norm(left[:, :3, 3], axis=1)
+half = (np.trace(left[:, :3, :3], axis1=1, axis2=2) - 1) / 2
+degrees = np.degrees(np.arccos(np.clip(half, -1, 1)))
+bad = (metres > 0.5) | (degrees > 5)  # ten sigmas
+early = z2["t"][1:] - z2["t"][0] < 240
+print(
+    f"one step is wrong by a median of {np.median(metres[early]):.2f} m in the first four"
+    f" minutes and {np.median(metres[~early]):.2f} m after;\n{bad.sum()} of"
+    f" {len(bad)} steps are off by more than ten sigmas"
+)
+wide = np.r_[[1.0] * 3, np.radians([10.0] * 3)]
+admit = [Edge(e.i, e.j, e.Z, wide if b else sigma) for e, b in zip(steps2, bad)]
+nearest = lambda q: int(np.abs(z2["t"] - q).argmin())
+many = [exact(nearest(z["t"][e.i]), nearest(z["t"][e.j])) for e in loops]
+
+P2, t2, dense = R2[:, :3, 3], z2["t"], []
+for k in range(len(P2)):
+    old = np.flatnonzero(t2[k] - t2 >= 60)
+    d = np.linalg.norm(P2[old] - P2[k], axis=1)
+    if len(old) and d.min() < 3:
+        dense.append(exact(int(old[d.argmin()]), k))
+
+def stretches(loops):
+    """Runs of loops whose earlier ends are at most 5 keyframes apart."""
+    return 1 + int(np.sum(np.diff(np.sort([e.i for e in loops])) > 5))
+
+alone = error(X2, R2)
+print(f"\nodometry alone {alone:.2f} m, half of it {alone / 2:.2f} m")
+print("                                   loops   in        robust   switched   least")
+print("                                           stretches            off       squares")
+for name, S, E in (
+    ("as measured", steps2, loops2),
+    ("the same places, exact", steps2, [exact(e.i, e.j) for e in loops2]),
+    ("bad steps admit 1 m and 10 degrees", admit, loops2),
+    ("exact, places of Chapter 29's loops", steps2, many),
+    ("exact, every keyframe that can", steps2, dense),
+):
+    s, _ = solve_robust(S + E, X2)
+    plain = error(solve(S + E, X2, iterations=300).X, R2)
+    print(
+        f"{name:36s}{len(E):4d} {stretches(E):6d} {error(s.X, R2):11.2f} m"
+        f" {np.sum(s.weights == 0):6d} {plain:10.2f} m"
+    )
+```
+
+Too few loops is supported by this rule, though only just. With an exact loop at every keyframe that comes back to an old place, least squares leaves 14.3 m, a little under half. The robust solver never gets there. Its steps claim to be good to 5 cm and are often wrong by more than ten times that, so the exact loops look like the outliers. It switches off 246 of the 313 and ends at 24.9 m, no better than with 166.
+
+A count of loops overstates what they know. The 313 loops lie in six stretches of the walk, because neighbouring keyframes return to the same place together.
+
+The first line of the output shows the condition of the odometry. After four minutes a step of one metre is wrong by 0.83 m in the median. A loop fixes two moments relative to each other and says nothing about the path between them. Where exactly the last 14 m come from is not known, so loop closure should not be counted on to rescue a failed odometry.

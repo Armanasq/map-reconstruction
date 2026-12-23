@@ -3,16 +3,222 @@ title: "Exercises"
 subtitle: "Chapter 31 · Refining the trajectory against the map"
 ---
 
-1. A sweep is placed with a rotation error of 0.1° about the vertical axis. How far does a wall point 30 m away move, and in which direction relative to the line of sight?
+1. A sweep is placed with a rotation error of 0.1° about the vertical axis. How far does a wall point 30 m away move, and in which direction relative to the line of sight? When does the map show it?
 
-   <details><summary>Answer</summary>$30 \times 0.001745 = 5.2$ cm, across the line of sight. If the wall faces the sensor, the move is along the wall and the map hardly changes; if it is seen at a grazing angle, most of the 5.2 cm is along its normal.</details>
+   <details><summary>Answer</summary>$30 \times 0.001745 = 5.2$ cm, across the line of sight. If the wall faces the sensor there, the move is along the wall and the map hardly changes. If the wall is seen at a grazing angle, most of the 5.2 cm is along its normal.</details>
 
-2. Show that, for small independent rotations of standard deviation $\sigma_r$ about each of three axes, $E\lvert\boldsymbol\omega \times \mathbf p\rvert^2 = 2\sigma_r^2\lvert\mathbf p\rvert^2$.
+2. A long straight tunnel is round in cross-section. How many of the six directions of one sweep does the thickness of its wall fix, how many are left for $m$ sweeps together, and what does that mean for a refined trajectory?
 
-   <details><summary>Answer</summary>$\lvert\boldsymbol\omega \times \mathbf p\rvert^2 = \lvert\boldsymbol\omega\rvert^2\lvert\mathbf p\rvert^2 - (\boldsymbol\omega\cdot\mathbf p)^2$. The expectation of the first term is $3\sigma_r^2\lvert\mathbf p\rvert^2$, of the second $\sigma_r^2\lvert\mathbf p\rvert^2$.</details>
+   <details><summary>Answer</summary>Sliding along the tunnel and turning about its axis move every point within the surface. Four directions per sweep are fixed, two shifts across and two tilts. If the tunnel's own position and direction are unknown, four are common to all, so $4m - 4$ are fixed and $2m + 4$ are free. A refinement can leave the distance along the tunnel anywhere and still produce a perfect map. The odometry, a door or a loop has to measure that distance.</details>
 
-3. In the refinement of Section 31.5, rotation improved while position got worse. Design a test that decides whether the position error that remains is correlated between neighbouring sweeps (a slow error the map cannot see) or independent. Write the rule before running it on `results/ch31/refine/smoke/poses.npz`.
+3. In Section 31.2 the map near a wall is the mean of the sweeps that saw it. Suppose the refinement registered every sweep to a map that includes itself, with share $a$ in what it sees. By which factor is each step shortened, and does the end result change?
 
-4. J1 failed at 0.808 of the prediction although 200 seeds average 1.012. Compute the ratio separately for the translation and the rotation term of the smoke seed, using the draws `inject.draws()` produces for the region's sweeps. Which term is short, and is it short because of a few sweeps with many returns?
+   <details><summary>Answer</summary>The update becomes $x_k \leftarrow a\,x_k + (1 - a)\sum_j w_{kj}x_j$. The step $\sum_j w_{kj}x_j - x_k$ is multiplied by $1 - a$. The states that no longer move are the same ones, so given enough rounds nothing changes in this linear model. In practice rounds are few, and the nearest neighbour of a point in a map that contains it is the point itself, which makes $a$ close to 1 and stops the refinement.</details>
 
-5. Implement the plane term of [the plane cost of Section 31.1](31-01-bundle-adjustment-for-lidar.qmd#eq-ch31-balm) for one wall: pick the returns of 20 sweeps inside a 1 m cube on a wall, and minimise $\lambda_{\min}$ over the 20 poses with scipy, the first pose fixed. Start from the white poses of the hands-on page. Does the thickness fall, and do the poses approach the reference?
+4. The first check of Section 31.4 allows 2 %, and the ratio it tests scatters by 0.087 over 60 sweeps. The full run has 6,828 sweeps. Would the check have been sensible there? How likely is it to pass right code?
+
+   <details><summary>Answer</summary>The scatter falls with the square root of the number of sweeps: $0.087\sqrt{60/6828} = 0.0082$. Two per cent is then 2.4 standard deviations, and right code passes in 98.5 % of runs, if the sweeps count equally. The limit suits the full run and not the short one. Slow errors would need a different calculation, because neighbouring sweeps then no longer count as separate.</details>
+
+5. In the refinement of the first version, rotation improved while position got worse. Decide whether the position error that remains is shared by neighbouring sweeps or independent. Write your rule before you look at `results/ch31/refine/smoke/poses.npz`.
+
+   <details><summary>Answer</summary>A possible rule: remove the common shift, then call the error shared if the correlation between sweeps 1 s apart is above 0.5, and independent if it is below 0.2. After refinement all poses share a shift of 2.0 cm. The rest has a correlation of $-0.11$ between neighbours and 0.10 between sweeps 1 s apart, so it is independent. That fits faults within a sweep and in its matches, the two that Section 31.2 finds, though the correlation alone does not prove them.</details>
+
+6. Add a prior to the plane adjustment of Section 31.1, so that each pose may leave its start only at the price of 2 cm and 0.2° per axis. What changes in `refine`, and what does the prior do to the six free directions?
+
+   <details><summary>Answer</summary>`refine` keeps the starting poses and adds the prior to `H` and `g` after `normal_equations` returns them. With $\Sigma = \operatorname{diag}(s^2, \sigma_r^2)$ per pose and $\sigma_p$ the scatter of points across a wall, every diagonal block of $H$ gets $\sigma_p^2\,\Sigma^{-1}$ and $\mathbf g$ gets $\sigma_p^2\,\Sigma^{-1}\boldsymbol\xi$, with $\boldsymbol\xi$ the logarithm of the pose seen from its start. The factor $\sigma_p^2$ is needed because the walls' part was never divided by its variance. The first pose no longer has to be held, so the step is solved for all $6m$ unknowns with `A = H`. The six common directions, which the walls leave free, then settle near the mean of the starting poses, because only the prior acts on them.</details>
+
+## Programming {#programming}
+
+Paste a test under your function in one file and run it. No dataset is needed, but `recon3d` has to be importable.
+
+### 7. A wall without its points {#ch31-wall-sums}
+
+[Section 31.1](31-01-bundle-adjustment-for-lidar.qmd#ch31-plane) goes through all points of a wall each time a pose changes. The mean and the covariance of a cloud are made of sums over its points, and sums move with a rigid motion. If $\mathbf h = (x, y, z, 1)$ is a point with a 1 appended, everything a sweep contributes to a wall is in the 4 by 4 matrix $M_i = \sum \mathbf h\mathbf h^\top$, and after a move by $X_i$ it is $X_iM_iX_i^\top$. A hundred thousand points become ten different numbers, because $M_i$ is symmetric.
+
+Write the cost of one wall from these sums, and its derivative for a right step of every pose. For the derivative you need one fact about eigenvalues. If $S$ changes by $dS$, its smallest eigenvalue changes by $\mathbf n^\top dS\,\mathbf n$, with $\mathbf n$ its unit eigenvector.
+
+```{.python .starter}
+import numpy as np
+
+def sums(P):
+    """M (4, 4) of the points P (n, 3) of one sweep, in the sweep's own frame."""
+    ...
+
+def wall_cost(M, X):
+    """M (m, 4, 4), the sums of the m sweeps that saw one wall; X (m, 4, 4), their
+    poses. Returns the mean squared thickness of the wall in m^2, a number, and its
+    derivative (m, 6) for right steps (rho, phi) of the poses."""
+    ...
+```
+
+```{.python .test}
+import time
+from recon3d.graph import exp
+
+# by hand: two sweeps see a floor, the second one 2 cm higher. All points are 1 cm
+# from the middle, so the cost is 1 cm^2, and lifting the second makes it worse
+floor = np.array([[x, y, 0.0] for x in range(3) for y in range(3)])
+X = np.array([np.eye(4), np.eye(4)])
+X[1, 2, 3] = 0.02
+M = np.array([sums(floor), sums(floor)])
+cost, slope = wall_cost(M, X)
+assert M.shape == (2, 4, 4) and np.shape(slope) == (2, 6)
+assert abs(cost - 1e-4) < 1e-12, cost
+assert np.allclose(slope[:, 2], [-0.01, 0.01], atol=1e-9), slope[:, 2]
+
+# a tilted wall 100 m from the origin, five sweeps of different size
+rng = np.random.default_rng(31)
+X = exp(rng.normal(0, 1, (5, 6)))
+X[:, :3, 3] += [60, -70, 40]
+wall = exp(np.array([62, -71, 41, 0.5, 0.3, 0.2]))
+clouds, W = [], []
+for k, n in enumerate((5000, 200, 40_000, 3000, 7)):
+    q = np.c_[rng.uniform(-1, 1, (n, 2)), rng.normal(0, 0.01, n)]
+    q = q @ wall[:3, :3].T + wall[:3, 3] + rng.normal(0, 0.02, 3)
+    W.append(q)
+    clouds.append((q - X[k, :3, 3]) @ X[k, :3, :3])
+M = np.array([sums(P) for P in clouds])
+cost, slope = wall_cost(M, X)
+slowly = np.linalg.eigvalsh(np.cov(np.vstack(W).T, bias=True))[0]
+assert abs(cost / slowly - 1) < 1e-6, (cost, slowly)
+
+# the same wall in the coordinates of a national map
+far = X.copy()
+far[:, :3, 3] += [450_000, 5_730_000, 60]
+assert abs(wall_cost(M, far)[0] / cost - 1) < 1e-3, "lost in rounding"
+
+h, number = 1e-5, np.zeros((5, 6))
+for k in range(5):
+    for a in range(6):
+        for sign in (1, -1):
+            Y = X.copy()
+            Y[k] = X[k] @ exp(sign * h * np.eye(6)[a])
+            number[k, a] += sign * wall_cost(M, Y)[0] / (2 * h)
+gap = np.abs(slope - number).max() / np.abs(number).max()
+assert gap < 1e-4, f"derivative off by {gap:.1e} of its largest entry"
+
+a = time.perf_counter()
+for _ in range(20):
+    moved = [P @ T[:3, :3].T + T[:3, 3] for P, T in zip(clouds, X)]
+    np.linalg.eigvalsh(np.cov(np.vstack(moved).T))
+b = time.perf_counter()
+for _ in range(20):
+    wall_cost(M, X)
+c = time.perf_counter()
+print(f"points {(b - a) / 20 * 1e3:.2f} ms, sums {(c - b) / 20 * 1e3:.2f} ms")
+assert c - b < (b - a) / 3
+```
+
+<details><summary>Hint</summary>The last column of the summed matrix holds the sum of the points and their number. For the derivative, move one sweep by $X_i(I + \Xi)$, where $\Xi$ is the 4 by 4 matrix with $[\boldsymbol\phi]_\times$ and $\boldsymbol\rho$ in its upper rows, and look at what happens to the misses $\mathbf n\cdot(\mathbf p - \bar{\mathbf p})$. The mean moves too, but the misses add up to zero, so that part drops out.</details>
+
+<details><summary>Solution</summary>
+
+```{.python .solution}
+import numpy as np
+
+def sums(P):
+    H = np.column_stack([P, np.ones(len(P))])
+    return H.T @ H
+
+def wall_cost(M, X):
+    near = np.eye(4)
+    near[:3, 3] = -(X[0] @ M[0])[:3, 3] / M[0, 3, 3]
+    Y = near @ X  # the first sweep's points now lie around the origin
+    moved = Y @ M @ np.swapaxes(Y, 1, 2)
+    total = moved.sum(axis=0)
+    n = total[3, 3]
+    mean = total[:3, 3] / n
+    size, V = np.linalg.eigh(total[:3, :3] / n - np.outer(mean, mean))
+    plane = np.r_[V[:, 0], -V[:, 0] @ mean]
+    seen = plane @ Y  # (m, 4), the plane in each sweep's frame
+    b = np.einsum("mi,mij->mj", seen, M)  # sum of miss times (x, y, z, 1)
+    slope = np.hstack([b[:, 3:] * seen[:, :3], np.cross(b[:, :3], seen[:, :3])])
+    return float(size[0]), 2 * slope / n
+```
+
+With the normal $\mathbf m$ in the sweep's frame, a point $\mathbf q$ with miss $r$ changes it by $\mathbf m\cdot\boldsymbol\rho + (\mathbf q\times\mathbf m)\cdot\boldsymbol\phi$, the row of [Section 31.1](31-01-bundle-adjustment-for-lidar.qmd#ch31-jac). The derivative of the mean of $r^2$ needs only $\sum r$ and $\sum r\,\mathbf q$ of each sweep, and both are in $M_i$ times the plane.
+
+The first three lines guard against rounding. The covariance is the difference of two large numbers. At 100 m from the origin the mean of $x^2$ is near $10^4$ m² and the squared thickness near $10^{-4}$ m², so eight of the sixteen digits of a double cancel. In the coordinates of a national map $x^2$ reaches $10^{13}$ m² and all of them do. Moving the origin next to the wall costs one matrix product.
+
+The time no longer depends on the number of points. This is why BALM [@liu2021balm] can keep a wall of a long walk as a few matrices. What remains fixed is which points belong to the wall, and that has to be decided again when the poses have moved far.
+</details>
+
+### 8. How wide must the tolerance be? {#ch31-width}
+
+[Section 31.4](31-04-a-controlled-study.qmd#ch31-check) estimated how far the ratio of measured to predicted displacement scatters when the code is right. It assumed sweeps of equal size, seen from the middle of their points. In a real region one sweep has thirty times the returns of another, and all of them may lie on one side.
+
+Sweep $i$ holds $n_i$ points $\mathbf q$ in its own frame, and every sweep gets one shift $\boldsymbol\rho_i \sim N(0, s^2I)$ and one turn $\boldsymbol\phi_i \sim N(0, \tau^2I)$, with $\tau$ for the $\sigma_r$ of Section 31.3. A point moves by $\boldsymbol\rho_i + \boldsymbol\phi_i\times\mathbf q$. Derive the mean and the standard deviation of the mean of the squared moves over all points, without simulating anything.
+
+You need two facts about $\mathbf z \sim N(0, I)$ and a symmetric matrix $A$: $\mathbf z^\top A\,\mathbf z$ has the mean $\operatorname{tr}A$ and the variance $2\operatorname{tr}A^2$.
+
+```{.python .starter}
+import numpy as np
+
+def expected_move(clouds, s, tau):
+    """clouds: list of (n_i, 3) arrays, the points of each sweep in its own frame (m);
+    s (m) and tau (rad), standard deviations of the shift and the turn per axis.
+    Returns the mean and the standard deviation (m^2), over the random draws, of the
+    mean of |rho_i + phi_i x q|^2 over all points."""
+    ...
+```
+
+```{.python .test}
+# one point at the sensor: only the shift counts, 3 s^2 with a scatter of sqrt(6) s^2
+mean, sd = expected_move([np.zeros((1, 3))], 0.02, 0.01)
+assert np.allclose([mean, sd], [3 * 0.02**2, np.sqrt(6) * 0.02**2]), (mean, sd)
+
+# one point at 10 m: a turn about the line to it does nothing. By hand, across that
+# line two sums of a shift and a turn, 2 (s^2 + (10 tau)^2), and along it s^2
+mean, sd = expected_move([np.array([[10.0, 0, 0]])], 0.02, 0.01)
+across = 0.02**2 + 0.1**2
+assert abs(mean - (2 * across + 0.02**2)) < 1e-12, mean
+assert abs(sd - np.sqrt(4 * across**2 + 2 * 0.02**4)) < 1e-12, sd
+
+# forty sweeps, a few with most of the points, all seeing one side of the street
+rng = np.random.default_rng(4)
+clouds = []
+for n in np.r_[[3000, 2000], rng.integers(20, 100, 38)]:
+    side = rng.normal(0, 1, 3) * [8, 8, 1]
+    clouds.append(side + rng.normal(0, [2, 2, 1], (n, 3)))
+s, tau = 0.03, 0.004
+mean, sd = expected_move(clouds, s, tau)
+draws = 6000
+total = np.zeros(draws)
+for q in clouds:
+    rho, phi = rng.normal(0, s, (draws, 3)), rng.normal(0, tau, (draws, 3))
+    Q, c = q.T @ q, q.sum(axis=0)
+    turned = np.trace(Q) * np.sum(phi**2, 1) - np.einsum("di,ij,dj->d", phi, Q, phi)
+    total += len(q) * np.sum(rho**2, 1) + turned + 2 * np.sum(rho * np.cross(phi, c), 1)
+total /= sum(map(len, clouds))
+print(f"simulated {total.mean():.2e} +- {total.std():.2e} m^2")
+print(f"formula   {mean:.2e} +- {sd:.2e} m^2")
+assert abs(total.mean() - mean) < 4 * sd / np.sqrt(draws)
+assert abs(total.std() / sd - 1) < 0.06, total.std() / sd
+```
+
+<details><summary>Hint</summary>Write one sweep's contribution as $\mathbf z^\top A\,\mathbf z$ with the six numbers $\mathbf z = (\boldsymbol\rho/s, \boldsymbol\phi/\tau)$. A point's move is linear in $\mathbf z$: a 3 by 6 matrix $B$ times $\mathbf z$. Then $A = \sum B^\top B$.</details>
+
+<details><summary>Solution</summary>
+
+```{.python .solution}
+import numpy as np
+from recon3d.graph import cross_matrix
+
+def expected_move(clouds, s, tau):
+    n, mean, variance = sum(map(len, clouds)), 0.0, 0.0
+    for q in clouds:
+        B = np.zeros((len(q), 3, 6))
+        B[:, :, :3] = s * np.eye(3)
+        B[:, :, 3:] = -tau * cross_matrix(q)  # phi x q = -q x phi
+        A = np.einsum("nki,nkj->ij", B, B) / n
+        mean += np.trace(A)
+        variance += 2 * np.trace(A @ A)
+    return float(mean), float(np.sqrt(variance))
+```
+
+The mean is the formula of Section 31.3. For the scatter, the variances are added over sweeps and not over points, because all points of a sweep share the same two random vectors. In the test the two large sweeps hold two thirds of the points, and the scatter is 37 % of the mean although there are forty sweeps and 7,000 points.
+
+The off-diagonal block of $A$ is $-s\tau\sum[\mathbf q]_\times$. It vanishes if the points surround the sensor evenly. If they lie to one side, a shift and a turn can add up or cancel, and leaving the block out makes the scatter too small.
+
+The result answers the question before the experiment is run. With a relative scatter $c$ per run, a comparison good to 2 % at two standard errors needs $(2c/0.02)^2$ runs.
+</details>

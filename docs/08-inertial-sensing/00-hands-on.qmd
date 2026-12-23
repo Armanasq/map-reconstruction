@@ -8,21 +8,21 @@ subtitle: "Chapter 8 · Inertial sensing"
 exec(open("../_setup.py").read())
 ```
 
-An IMU measures specific force and angular rate [@forster2017manifold, eqs. 27 and 28], here 400 times a second. On its own it gives position only by integrating twice, and this page shows how fast that goes wrong. On the way it checks the IMU's frame, noise and biases against the reference trajectory. You write the noise estimate, the angular velocity from the trajectory, the biases, the strapdown integration and the velocity alignment yourself, check each on a case you can work out by hand, and then reproduce the lab's 60-start drift experiment with your own functions. Every output was printed by the cell above it on the course machine.
+The IMU is mounted a quarter turn away from the rig's axes. A program that forgets this is 70 m off after ten seconds of integration, four times as far as one that forgets the sensor's biases. This page integrates the IMU of the whole walk from 60 starts in three ways: raw samples, biases removed, and mounting forgotten.
 
 ```{mermaid}
 flowchart LR
-  A["imu.csv<br/>400 Hz"] --> B["gravity and<br/>noise density"]
-  A --> C["gyro vs trajectory<br/>angular velocity"]
-  C --> D["bias"]
+  A["imu.csv<br/>400 Hz"] --> B["noise<br/>density"]
+  A --> C["readings against<br/>the trajectory"]
+  C --> D["biases"]
   A --> E["strapdown<br/>integration"]
   D --> E
   E --> F["position error<br/>over 10 s"]
 ```
 
-Start Python in the repository root, in the environment from [Setup](../setup/index.qmd), with these three lines. Every cell below assumes them.
+The functions imported from `recon3d/imu.py` are those of Sections 8.1 to 8.3.
 
-```python
+```{python}
 import numpy as np
 import matplotlib.pyplot as plt
 from pathlib import Path
@@ -30,7 +30,7 @@ from pathlib import Path
 
 ## Step 1. Read the file {#ch08-step-read}
 
-Plumbing first. `raw/imu.csv` has a header and one row per sample: seconds, nanoseconds, three accelerometer axes in m/s² and three gyroscope axes in rad/s.
+`raw/imu.csv` has one row per sample: seconds, nanoseconds, three accelerometer axes in m/s² and three gyroscope axes in rad/s.
 
 ```{python}
 from recon3d import spires as SP
@@ -38,411 +38,227 @@ from recon3d import spires as SP
 seq = SP.seq_dir("kb04")
 print((seq / "raw/imu.csv").read_text().splitlines()[0])
 d = np.loadtxt(seq / "raw/imu.csv", delimiter=",", skiprows=1)
-t = d[:, 0] + d[:, 1] * 1e-9  # keep the two parts apart until here
+t = d[:, 0] + d[:, 1] * 1e-9
 acc, gyr = d[:, 2:5], d[:, 5:8]
 dt = np.diff(t)
+fs = 1 / np.median(dt)
 print(
-    f"{len(t):,} samples over {t[-1] - t[0]:.1f} s, median rate {1 / np.median(dt):.1f}"
-    f" Hz, largest gap {dt.max() * 1000:.1f} ms"
+    f"{len(t):,} samples over {t[-1] - t[0]:.1f} s, median rate {fs:.1f} Hz,"
+    f" largest gap {dt.max() * 1000:.1f} ms"
 )
+size = np.linalg.norm(acc, axis=1)
+print(f"mean size of the specific force {size.mean():.3f} m/s²")
 ```
 
-## Step 2. Gravity and noise {#ch08-step-noise}
+The mean is 1.3 % below $g$ = 9.81 m/s². Motion cannot lower it, because for an acceleration that averages to zero the mean of $|\mathbf a - \mathbf g|$ is at least $g$. The accelerometer reads too low, because of a bias or because its scale is off by 1.5 % on the vertical axis. That axis reads close to $g$ all the time on this walk, so the data cannot tell the two apart. We treat the error as a bias.
 
-An accelerometer measures specific force, acceleration minus gravity, so a sensor carried at walking pace reads about $g = 9.81$ m/s² on average. That is a known answer to check first:
+## Step 2. Noise {#ch08-step-noise}
 
-```{python}
-na = np.linalg.norm(acc, axis=1)
-print(f"|a|: mean {na.mean():.3f} m/s^2, median {np.median(na):.3f} m/s^2 (g = 9.81)")
-```
-
-The mean is 1.3 % below $g$. Motion cannot cause that: for a motion acceleration that averages to zero, the mean of $|\mathbf a_{\text{motion}} - \mathbf g|$ is at least $g$ (Jensen's inequality). The shortfall is an error of the accelerometer. Step 4 loads the lab's bias estimate and repeats this check with the bias removed.
-
-White noise is hard to see under the motion. A second difference, $x_{k+1} - 2x_k + x_{k-1}$, removes any smooth signal and keeps the noise, with variance $6\sigma^2$. A robust estimate of $\sigma$ divided by $\sqrt{400\text{ Hz}}$ gives the noise density that the calibration file `imu.yaml` lists.
-
-The densities are in `calibration/imu.yaml`, a file in Kalibr's format [@kalibr-wiki]; read them (plumbing) and check them against the constants the lab typed in:
+The flat stretch of the spectrum between 50 and 90 Hz, compared with the noise densities of `imu.yaml` ([Section 8.2](08-02-error-models.qmd#noise-without-a-still-sensor)):
 
 ```{python}
 import yaml
-from labs.ch08 import imu as IMU
+from recon3d.imu import spectrum
 
 cal = yaml.safe_load((SP.ROOT / "calibration/imu.yaml").read_text())
-GYRO_ND, ACC_ND = cal["gyroscope_noise_density"], cal["accelerometer_noise_density"]
-print(
-    f"gyro {GYRO_ND:.4e} rad/s/sqrt(Hz), accel {ACC_ND:.4e} m/s^2/sqrt(Hz); equal to"
-    " the lab's constants:",
-    (GYRO_ND, ACC_ND) == (IMU.GYRO_ND, IMU.ACC_ND),
-)
-```
-
-```{python}
-def density(x):
-    d2 = np.diff(x, 2, axis=0)
-    sigma = 1.4826 * np.median(np.abs(d2 - np.median(d2, 0)), 0) / np.sqrt(6)
-    return sigma * np.sqrt(np.median(dt))  # per sqrt(Hz)
-
-for name, x, ref, unit in (
-    ("gyro ", gyr, GYRO_ND, "rad/s/sqrt(Hz)"),
-    ("accel", acc, ACC_ND, "m/s^2/sqrt(Hz)"),
+gyro_density = cal["gyroscope_noise_density"]
+acc_density = cal["accelerometer_noise_density"]
+print("50 to 90 Hz, as a share of imu.yaml")
+for name, x, ref in (
+    ("gyroscope", gyr, gyro_density),
+    ("accelerometer", acc, acc_density),
 ):
-    print(
-        f"{name} density "
-        + " ".join(f"{v:.2e}" for v in density(x))
-        + f" {unit}; imu.yaml {ref:.2e}"
-    )
+    f, S = spectrum(x, fs)
+    flat = np.sqrt(np.median(S[(f > 50) & (f < 90)], axis=0))
+    print(f"{name:14s}", (flat / ref).round(2))
 ```
 
-The measured densities are within a factor of two of the file's values. Kalibr's documentation advises increasing such values for low-cost sensors, so that a filter does not trust them too much [@kalibr-wiki]; whether that was done for this file is not stated.
+All agree to 20 % except the vertical accelerometer, so Step 4 can use the file's densities.
 
-## Step 3. Gyro against the trajectory {#ch08-step-gyro}
+## Step 3. The biases {#ch08-step-gyro}
 
-The reference trajectory gives the body's rotation $R_{WB}(t)$. The angular velocity in the body frame is $\boldsymbol\omega_B \approx \log(R_{WB}(t)^\top R_{WB}(t+h))/h$; rotated into the IMU frame with the calibration $R_{BI}$, it should match the gyro minus its bias. Compare them over 20 s, both smoothed to the same band:
+The biases are the mean difference between the IMU and `perfect_readings` on the reference trajectory, as in [Section 8.2](08-02-error-models.qmd#bias-against-the-reference). The cell also does this with the mounting left out, to see whether the mistake would be noticed.
 
 ```{python}
-#| label: fig-ch08-hands-gyro
-#| fig-cap: "Angular velocity about the IMU's three axes: gyroscope (solid) and the reference trajectory rotated into the IMU frame (dashed), 20 s of the walk. The two agree to within the bias and the smoothing."
 from scipy.ndimage import gaussian_filter1d
-from recon3d import se3
+from recon3d.imu import perfect_readings, smooth_at
 
 ts, T = SP.tum(seq / "processed/trajectory/gt-tum.txt")
-s0 = ts[0] + 300
-g20 = np.arange(s0, s0 + 20, 0.05)  # a 20 Hz grid
-R_WB = SP.interp(ts, T, g20)[:, :3, :3]
-w_B = (
-    np.array([se3.log_so3(R_WB[i].T @ R_WB[i + 1]) for i in range(len(g20) - 1)]) / 0.05
-)
-w_B = gaussian_filter1d(w_B, 2, axis=0)
-w_I_ref = w_B @ SP.T_BASE_IMU[:3, :3]  # rows: R_BI^T w_B
-tm = g20[:-1] + 0.025
-gl = gaussian_filter1d(gyr, 0.1 / np.median(dt), axis=0)
-w_I = np.stack([np.interp(tm, t, gl[:, j]) for j in range(3)], 1)
-for j, name in enumerate("xyz"):
-    plt.plot(tm - s0, w_I[:, j], c=f"C{j}", label=f"gyro {name}")
-    plt.plot(tm - s0, w_I_ref[:, j], "--", c=f"C{j}")
-plt.xlabel("time (s)")
-plt.ylabel("rad/s")
-plt.legend(ncol=3)
-plt.show()
-res = w_I - w_I_ref
-print("mean difference (gyro bias estimate, 20 s):", res.mean(0).round(5), "rad/s")
-print(f"RMS of the difference: {np.sqrt((res ** 2).mean()):.4f} rad/s")
+step = 0.05
+grid = np.arange(max(t[0], ts[0]) + 1, min(t[-1], ts[-1]) - 1, step)
+P = SP.interp(ts, T, grid)
+p_I = P[:, :3, 3] + P[:, :3, :3] @ SP.T_BASE_IMU[:3, 3]
+p_I = gaussian_filter1d(p_I, 2, axis=0)
+
+def left_over(R_BI):
+    """Measured minus ideal, for the rate and the force."""
+    R = P[:, :3, :3] @ R_BI
+    (tf, force), (tw, rate) = perfect_readings(grid, R, p_I, step)
+    rate = gaussian_filter1d(rate, 2, axis=0)
+    gyro = smooth_at(t, gyr, 0.1, tw) - rate
+    return gyro, (smooth_at(t, acc, 0.1, tf) - force)[10:-10]
+
+gyro_left, acc_left = left_over(SP.T_BASE_IMU[:3, :3])
+bg, ba = gyro_left.mean(0), acc_left.mean(0)
+print("bias: gyroscope", (1000 * bg).round(2), "mrad/s,"
+      " accelerometer", ba.round(3), "m/s²")
+wrong = left_over(np.eye(3))[0]
+print(f"rms left in the rate, worst axis: {gyro_left.std(0).max():.4f} rad/s,"
+      f" without the mounting {wrong.std(0).max():.4f}")
+print(f"mean size of the force without the bias: "
+      f"{np.linalg.norm(acc - ba, axis=1).mean():.3f} m/s²")
 ```
 
-The lab estimates the bias the same way over the whole walk, in 60 s windows, and fits the rotation between the two signals: it comes within 0.91° of the calibration, which passes its check X1 (under 1°).
+With the mounting forgotten, the rate differs from the ideal one nearly fifty times as much, so the mistake shows before anything is integrated. With the bias removed, the mean size of the force is just above $g$, as it has to be for a sensor that moves.
 
-## Step 4. Integrate {#ch08-step-integrate}
-
-Strapdown integration [@woodman2007introduction, sec. 6] turns the IMU into a trajectory, sample by sample:
-
-$$
-\begin{aligned}
-\mathbf a_W &= R\,(\mathbf f - \mathbf b_a) - g\,\mathbf z, \\
-\mathbf p &\mathrel{+}= \mathbf v h + \tfrac12 \mathbf a_W h^2,\quad \mathbf v \mathrel{+}= \mathbf a_W h, \\
-R &\leftarrow R\,\operatorname{Exp}((\boldsymbol\omega - \mathbf b_g) h).
-\end{aligned}
-$$ {#eq-ch08-hands-strapdown}
-
-Write it as a loop over the IMU samples between two indices. $\operatorname{Exp}$ is the exponential map you wrote as `exp_so3` on the [Chapter 4 page](../04-rotations-and-frames/00-hands-on.qmd#ch04-step-yaw); the library's `se3.exp_so3` is the same function. The loop cannot be vectorised over samples the way earlier chapters vectorised over points: each step needs the rotation the previous step produced.
+A sensor at rest would show its bias directly, without a trajectory. Is there a second in which the rig is still? The gyroscope should then read nothing but noise, 7.8 mrad/s over its three axes:
 
 ```{python}
-G = 9.81
-
-def integrate(t, acc, gyr, k0, k1, R, p, v, ca, cg):
-    for j in range(k0, k1):
-        h_ = t[j + 1] - t[j]  # <1>
-        a = R @ (acc[j] - ca) - [0, 0, G]  # <2>
-        p = p + v * h_ + 0.5 * a * h_ * h_
-        v = v + a * h_
-        R = R @ se3.exp_so3((gyr[j] - cg) * h_)  # <3>
-    return R, p, v
-```
-1. The interval between the two time stamps, not the nominal 2.5 ms: Step 1 measured 399.5 Hz, not 400
-2. The accelerometer measures specific force in the IMU frame; rotated into the world, adding gravity's $-g\mathbf z$ leaves the motion's acceleration
-3. Right-multiplication: the gyro's rate is in the IMU's own frame
-
-Three known answers, each worked out by hand, before any real sample. A sensor at rest and level reads $\mathbf f = (0, 0, g)$ and $\boldsymbol\omega = 0$, so it must stay exactly where it is. With $R = I$ and a specific force of $(0.5, 0, g)$, the motion is a constant acceleration of 0.5 m/s² along $x$, and after 2 s the position must be $\tfrac12 \cdot 0.5 \cdot 2^2 = 1$ m and the velocity 1 m/s; the update $\mathbf p \mathrel{+}= \mathbf v h + \tfrac12\mathbf a h^2$ is exact for constant acceleration, so the answer should hold to rounding. And a level sensor turning at 0.3 rad/s about the vertical feels no force but gravity, so it stays put while its heading turns by 0.6 rad in 2 s:
-
-```{python}
-tt = np.arange(801) * 0.0025  # 2 s at 400 Hz
-f_rest, w0 = np.tile([0, 0, G], (801, 1)), np.zeros((801, 3))
-R_, p_, v_ = integrate(
-    tt, f_rest, w0, 0, 800, np.eye(3), np.zeros(3), np.zeros(3), 0, 0
-)
-print(f"at rest: |p| {np.linalg.norm(p_):.1e} m, |v| {np.linalg.norm(v_):.1e} m/s")
-R_, p_, v_ = integrate(
-    tt, f_rest + [0.5, 0, 0], w0, 0, 800, np.eye(3), np.zeros(3), np.zeros(3), 0, 0
-)
-print(f"0.5 m/s^2 along x for 2 s: p = {p_.round(12)}, v = {v_.round(12)}")
-R_, p_, v_ = integrate(
-    tt,
-    f_rest,
-    np.tile([0, 0, 0.3], (801, 1)),
-    0,
-    800,
-    np.eye(3),
-    np.zeros(3),
-    np.zeros(3),
-    0,
-    0,
-)
-print(
-    f"turning at 0.3 rad/s: |p| {np.linalg.norm(p_):.1e} m, heading"
-    f" {np.arctan2(R_[1, 0], R_[0, 0]):.12f} rad"
-)
+walk = (t > grid[0]) & (t < grid[-1])
+total = np.cumsum(np.r_[0, np.sum((gyr[walk] - bg) ** 2, axis=1)])
+second = np.sqrt((total[400:] - total[:-400]) / 400)  # RMS over 400 samples
+print(f"quietest second {1000 * second.min():.0f} mrad/s, median second"
+      f" {1000 * np.median(second):.0f}, noise"
+      f" {1000 * gyro_density * np.sqrt(3 * fs):.1f}")
 ```
 
-Start from the reference pose at $s_0$. The starting velocity comes from the IMU itself. Integrate the IMU from rest at the origin over 1 s before $s_0$; that gives the position change $\Delta\mathbf p$ and velocity change $\Delta\mathbf v$ the motion alone would cause. With two reference positions 1 s apart, $\mathbf p_b = \mathbf p_a + \mathbf v_a T + \Delta\mathbf p$ fixes the velocity at the start of the window, and $\mathbf v_b = \mathbf v_a + \Delta\mathbf v$ the velocity at $s_0$. VINS-Mono aligns its start in a similar way, with positions from the images [@qin2018vins, sec. V.B].
+Even in the quietest second, the person who carries the rig turns it by five times as much as the noise.
+
+## Step 4. Integrate from 60 starts {#ch08-step-integrate}
+
+Each start takes its orientation and position from the reference and its velocity from the second before it, with `start_velocity` of [Section 8.3](08-03-integrating-and-why-it-drifts.qmd#ch08-velocity). The two clocks differ by about 1 ms ([Section 9.2](../09-calibration-and-time-synchronisation/09-02-time-offsets.qmd#ch09-imu-trajectory)). The windows hold slightly different numbers of samples, so `cut` fills the shorter ones with samples of zero duration.
 
 ```{python}
-def velocity_from_window(t, acc, gyr, ka, kb, R_a, p_a, p_b, ca, cg):
-    T_ = t[kb] - t[ka]
-    _, dP, dV = integrate(
-        t, acc, gyr, ka, kb, R_a, np.zeros(3), np.zeros(3), ca, cg
-    )  # <1>
-    return (p_b - p_a - dP) / T_ + dV  # <2>
-```
-1. From rest at the origin: what the measured forces alone do over the window
-2. Solve $\mathbf p_b = \mathbf p_a + \mathbf v_a T + \Delta\mathbf p$ for $\mathbf v_a$, then add $\Delta\mathbf v$ to get the velocity at the end
+from recon3d.imu import add_up, start_velocity
 
-The known answer is the lab's check V0: a track with constant acceleration, $\mathbf p(t) = \mathbf p_0 + \mathbf v_0 t + \tfrac12\mathbf a t^2$, sampled at 400 Hz with a level sensor. The velocity at the end of a 1 s window is $\mathbf v_0 + \mathbf a \cdot 1$ s, and the estimator should return it to $10^{-6}$ m/s:
+late = -0.001  # s, the IMU's clock against the trajectory's
+R_I = P[:, :3, :3] @ SP.T_BASE_IMU[:3, :3]
+j = np.searchsorted(grid, np.linspace(grid[0] + 5, grid[-1] - 15, 60))  # starts
 
-```{python}
-a_c, v_c, p_c = (
-    np.array([0.3, -0.2, 0.05]),
-    np.array([1.1, 0.4, 0.0]),
-    np.array([5.0, 2.0, 1.0]),
-)
-tt = np.arange(401) * 0.0025
-v_end = velocity_from_window(
-    tt,
-    np.tile(a_c + [0, 0, G], (401, 1)),
-    np.zeros((401, 3)),
-    0,
-    400,
-    np.eye(3),
-    p_c,
-    p_c + v_c + 0.5 * a_c,
-    0,
-    0,
-)
-print(
-    f"estimated {v_end.round(9)}, true {(v_c + a_c).round(9)}, error"
-    f" {np.abs(v_end - v_c - a_c).max():.1e} m/s"
-)
-```
+def cut(first, last):
+    """Samples first .. last - 1 of every start: force, rate and duration (n, m)."""
+    n = (last - first).max()
+    at = first + np.arange(n)[:, None]
+    return acc[at], gyr[at], np.where(at < last, dt[at], 0.0)
 
-The integration needs the biases. Step 3 measured the gyro's over 20 s. The accelerometer's is measured the same way: what an ideal accelerometer would read is the trajectory's own acceleration plus gravity, turned into the IMU frame,
+at_time = lambda i: np.searchsorted(t, grid[i] + late)
+before, start = at_time(j - 20), at_time(j)
+f, w, h = cut(before, start)
+v0 = start_velocity(R_I[j - 20], p_I[j - 20], p_I[j], f - ba, w - bg, h)
 
-$$\mathbf f_I = R_{WI}^\top(\mathbf a_W + g\,\mathbf z),$$
-
-with $\mathbf a_W$ the second derivative of the IMU's position. The reference positions are those of the base, so they are first moved by the calibrated base-to-IMU offset; they are smoothed over about 0.1 s before differentiating, because differentiating twice amplifies their noise. The bias is the mean of measured minus ideal, after both are smoothed to the same band.
-
-```{python}
-R_BI, t_BI = SP.T_BASE_IMU[:3, :3], SP.T_BASE_IMU[:3, 3]
-
-def imu_track(ts, T, grid):
-    P = SP.interp(ts, T, grid)
-    p_I = gaussian_filter1d(
-        P[:, :3, 3] + np.einsum("nij,j->ni", P[:, :3, :3], t_BI), 2, axis=0
-    )  # <1>
-    return p_I, P[:, :3, :3] @ R_BI
-
-def accel_bias(t, acc, ts, T, ta, tb):
-    grid = np.arange(ta, tb, 0.05)
-    p_I, R_WI_ = imu_track(ts, T, grid)
-    a_W = np.gradient(np.gradient(p_I, 0.05, axis=0), 0.05, axis=0)
-    f_I = np.einsum("nji,nj->ni", R_WI_, a_W + [0, 0, G])  # <2>
-    al = gaussian_filter1d(acc, 0.1 / np.median(np.diff(t)), axis=0)
-    meas = np.stack([np.interp(grid, t, al[:, j]) for j in range(3)], 1)
-    return (meas - f_I)[10:-10].mean(0)  # <3>
-```
-1. IMU position = base position + base rotation times the offset; then a Gaussian of 2 samples (0.1 s at 20 Hz)
-2. `"nji,nj->ni"` applies each $R_{WI}^\top$ to its own row
-3. The first and last 0.5 s are dropped, where the smoothing runs off the end of the window
-
-Run it on 120 s of the walk from $s_0$, and compare with the lab's whole-walk means in `results/ch08/imu/full/imu.json`. A known answer to check it against is Step 2's: once the bias is removed, the mean of $|\mathbf a|$ should move towards $g$.
-
-```{python}
-import json
-from pathlib import Path
-
-ba_mine = accel_bias(t, acc, ts, T, s0, s0 + 120)
-lab = json.loads(Path("results/ch08/imu/full/imu.json").read_text())
-bg, ba = np.array(lab["bias"]["gyro_mean"]), np.array(lab["bias"]["acc_mean"])
-print(
-    "accel bias, yours over 120 s:",
-    ba_mine.round(4),
-    " the lab's over the walk:",
-    ba.round(4),
-    "m/s^2",
-)
-print(
-    "gyro bias, yours over 20 s (Step 3):",
-    res.mean(0).round(5),
-    " the lab's:",
-    bg.round(5),
-    "rad/s",
-)
-print(
-    f"mean |a - bias|: {np.linalg.norm(acc - ba_mine, axis=1).mean():.3f} m/s^2 with"
-    f" yours, {np.linalg.norm(acc - ba, axis=1).mean():.3f} with the lab's,"
-    f" {na.mean():.3f} without (g = {G})"
-)
-```
-
-Your 120 s estimate of the accelerometer bias is within 0.004 m/s² of the lab's whole-walk mean on every axis, and your 20 s gyro bias within 0.0006 rad/s. Removing either estimate raises the mean $|\mathbf a|$ from 9.681 to about 9.83 m/s², now just above $g$, as Step 2's argument requires. The integrations below use the lab's whole-walk biases, the better-averaged estimate of the same quantity.
-
-```{python}
-from labs.ch08 import fix_velocity as FV
-
-g = np.arange(s0 - 2, s0 + 12, 0.05)
-p_I, R_WI = imu_track(ts, T, g)
-i0, ia = 40, 20  # s0, and 1 s before it
-ka, kb = np.searchsorted(t, g[ia]), np.searchsorted(t, g[i0])
-v0 = velocity_from_window(t, acc, gyr, ka, kb, R_WI[ia], p_I[ia], p_I[i0], ba, bg)
-print(
-    "starting velocity",
-    v0.round(3),
-    "m/s;  equal to the lab's:",
-    np.array_equal(
-        v0,
-        FV.velocity_from_window(
-            t, acc, gyr, ka, kb, R_WI[ia], p_I[ia], p_I[i0], ba, bg
-        ),
-    ),
-)
-
-def run(cg, ca, step=integrate):
-    R, p, v, k0, err = R_WI[i0].copy(), p_I[i0].copy(), v0.copy(), kb, []
-    for n in range(1, 201):  # 10 s in steps of 0.05 s
-        k1 = np.searchsorted(t, g[i0 + n])
-        R, p, v = step(t, acc, gyr, k0, k1, R, p, v, ca, cg)
-        k0 = k1
-        err.append(np.linalg.norm(p - p_I[i0 + n]))
-    return np.array(err)
-
-e_corr = run(bg, ba)
-print(
-    "your integration and the lab's give the same 200 errors:",
-    np.array_equal(e_corr, run(bg, ba, FV.integrate)),
-)
-e_raw = run(0 * bg, 0 * ba)
-h = np.arange(1, 201) * 0.05
-for s in (1, 2, 5, 10):
-    i = int(round(s / 0.05)) - 1
-    print(
-        f"after {s:2d} s: error {e_corr[i]:7.3f} m with biases removed, {e_raw[i]:7.3f}"
-        " m without"
+def drift(bg=bg, ba=ba, R0=R_I[j]):
+    """Median distance (m) from the reference, every 0.05 s for ten seconds."""
+    f, w, h = cut(start, at_time(j + 200))
+    path = add_up(R0, v0, p_I[j], f - ba, w - bg, h)[2]
+    after = j + np.arange(1, 201)[:, None]
+    k = at_time(after) - start - 1  # the last sample before each moment
+    return np.median(
+        np.linalg.norm(path[k, np.arange(60)] - p_I[after], axis=2), axis=1
     )
+
+def slope(e):
+    """Slope of log error against log time, from 2, 5 and 10 s."""
+    return np.polyfit(np.log([2, 5, 10]), np.log(e[[39, 99, 199]]), 1)[0]
+
+runs = {
+    "biases removed": drift(),
+    "raw samples": drift(0 * bg, 0 * ba),
+    "mounting forgotten": drift(R0=P[j, :3, :3]),
+}
+print("median error (m) after    1 s     2 s     5 s    10 s   slope")
+for name, e in runs.items():
+    print(f"{name:20s}", "".join(f"{e[i]:8.3f}" for i in (19, 39, 99, 199)),
+          f"{slope(e):7.2f}")
 ```
+
+On a level rig, a forgotten turn about the vertical would not change the direction of gravity. The next cell measures how far from level the IMU is on the walk, and how far from vertical the up direction comes out when the mounting is left out:
+
+```{python}
+lean = np.degrees(np.arccos(R_I[:, 2, 2]))  # the IMU's z axis against the world's
+up = np.einsum("nij,nj->ni", P[:, :3, :3], R_I[:, 2])  # world's z, mounting forgotten
+off = np.degrees(np.arccos(up[:, 2]))
+print(f"the IMU leans by {np.median(lean):.1f} deg in the median")
+print(f"without the mounting, up comes out {np.median(off):.1f} deg off")
+```
+
+The rig is carried leaning, and without the quarter turn it seems to lean in another direction. The up direction is then 7.8° off, and $9.81\sin 7.8° = 1.3$ m/s² of gravity lies along the floor. In ten seconds that makes 67 m, close to the 70 m of the table.
+
+The lab's record of the run with the biases removed was made with a separate integrator and should agree:
 
 ```{python}
 #| label: fig-ch08-hands-drift
-#| fig-cap: "Position error of pure inertial integration from one start, against time, with and without the biases removed. The dashed line is what white noise at the imu.yaml densities alone would cause."
-pred = np.hypot(ACC_ND * h**1.5 / np.sqrt(3), 9.81 * GYRO_ND * h**2.5 / np.sqrt(20))
-plt.loglog(h, e_corr, label="biases removed")
-plt.loglog(h, e_raw, label="raw")
-plt.loglog(h, pred, "--", c="k", label="white noise only")
-plt.xlabel("time since start (s)")
+#| fig-cap: "Median position error of inertial integration over 60 starts. Dashed: the effect of white noise of the densities in imu.yaml alone."
+#| fig-alt: "On logarithmic axes three rising curves. The raw samples reach 16 metres after ten seconds and the corrected ones 1 metre. The dashed line of the noise stays below both and ends at 0.19 metres."
+import json
+from recon3d.imu import noise_to_position
+
+record = json.loads(
+    Path("results/ch08/fix_velocity/full/fix_velocity.json").read_text()
+)
+mine = runs["biases removed"][[19, 39, 99, 199]]
+print("lab's medians", np.round(record["median_m"], 3), " slope",
+      round(record["slope_2_10s"], 2))
+print(f"largest difference {1000 * np.abs(mine - record['median_m']).max():.2f} mm")
+
+seconds = 0.05 * np.arange(1, 201)
+for name in ("raw samples", "biases removed"):
+    plt.loglog(seconds, runs[name], label=name)
+# median distance in the plane; the height adds 0.5 % to it after 10 s
+noise = np.sqrt(2 * np.log(2)) * noise_to_position(seconds, gyro_density, acc_density)
+plt.loglog(seconds, noise, "--", color="#8a8780", label="white noise only")
+print(f"noise alone after 10 s: {noise[-1]:.2f} m")
+plt.xlabel("time since the start (s)")
 plt.ylabel("position error (m)")
 plt.legend()
 plt.show()
 ```
 
-## Step 5. Your turn: how fast does each bias hurt? {#ch08-step-yourturn}
+Your medians agree with the lab's to 1.5 %. After ten seconds, the 1 m that is left with the biases removed is five times what the noise alone would do.
 
-An uncorrected gyro bias $b_g$ tilts the estimated gravity direction by $b_g t$, which leaks $g\,b_g t$ into the horizontal acceleration. An uncorrected accelerometer bias adds a constant acceleration. Run the integration twice: once with only the gyro bias left uncorrected, once with only the accelerometer bias left uncorrected, and fit the slope of log error against log time between 2 and 10 s. Predict first: integrated twice, what power of $t$ does each error grow with?
+## Step 5. Your turn: which bias costs more? {#ch08-step-yourturn}
+
+Run the integration twice, once with only the gyroscope's bias left in and once with only the accelerometer's.
+
+From the table in [Section 8.3](08-03-integrating-and-why-it-drifts.qmd#ch08-laws), what slope do you expect for each, and what error after ten seconds?
 
 ```python
-e_gyro = run(..., ba)  # gap 1: leave the gyro bias in
-e_acc = run(bg, ...)  # gap 2: leave the accelerometer bias in
-sel = (h >= 2) & (h <= 10)
-for name, e in (("gyro bias left in", e_gyro), ("accel bias left in", e_acc)):
-    print(name, np.polyfit(np.log(h[sel]), np.log(e[sel]), 1)[0])
+only_gyro = drift(bg=..., ba=ba)  # leave the gyroscope's bias in
+only_acc = drift(bg=bg, ba=...)  # leave the accelerometer's bias in
 ```
 
 ::: {.callout-note collapse="true"}
-## Solution and its output
+## Solution
 
 ```{python}
-e_gyro = run(0 * bg, ba)
-e_acc = run(bg, 0 * ba)
-sel = (h >= 2) & (h <= 10)
-for name, e in (
-    ("gyro bias left in", e_gyro),
-    ("accel bias left in", e_acc),
-    ("both removed", e_corr),
+only_gyro = drift(bg=0 * bg)
+only_acc = drift(ba=0 * ba)
+G, T10 = 9.81, 10.0
+tilting = np.hypot(bg[0], bg[1])  # a turn about the vertical makes no tilt
+whole = np.linalg.norm(ba)  # all three axes move the position
+for name, e, law in (
+    ("gyroscope", only_gyro, G * tilting * T10**3 / 6),
+    ("accelerometer", only_acc, whole * T10**2 / 2),
 ):
-    print(
-        f"{name:19s}: error after 10 s {e[-1]:7.3f} m, slope 2-10 s"
-        f" {np.polyfit(np.log(h[sel]), np.log(e[sel]), 1)[0]:.2f}"
-    )
-# the vertical, in the IMU frame at the start
-up_I = R_WI[i0].T @ [0, 0, 1]
-# the part of b_g that tilts the vertical
-bg_tilt = np.linalg.norm(np.cross(bg, up_I))
-print(
-    f"hand calculation, g |b_g x up| t^3 / 6 at 10 s: {G * bg_tilt * 10 ** 3 / 6:.3f} m"
-)
-print(
-    "hand calculation, |b_a| t^2 / 2 at 10 s:  "
-    f" {np.linalg.norm(ba) * 10 ** 2 / 2:.3f} m"
-)
+    print(f"{name:14s} slope {slope(e):.2f}, after 10 s {e[-1]:.2f} m,"
+          f" formula {law:.2f} m")
 ```
 
-The gyro bias grows the error with slope 2.93, close to the cube the hand argument gives: a tilt growing like $t$, a stray acceleration growing like $t$, integrated twice. Its 7.681 m after 10 s is near the hand calculation's 7.578 m. The accelerometer bias grows it with slope 1.99, a square, as a constant acceleration should; the hand value, 10.912 m against 10.272 m measured, assumes the bias keeps one direction in the world, which it does not while the sensor turns with the walker. So over 10 s the accelerometer bias costs more here, but the gyro's error grows a power of $t$ faster and overtakes it on longer runs. With both removed, this one start still drifts by 1.060 m in 10 s, with slope 1.92; the lab's 60 starts give the spread below.
-
+The accelerometer's bias costs more in the first ten seconds. The gyroscope's grows with the cube of the time and passes it after about 14 s, where $g\,b_g t/3 = b_a$ in the formulas. Together they do not add up to the 16 m exactly, since the two errors point in different directions.
 :::
 
-One start is one sample. The lab runs 60 starts spread evenly over the walk, from 5 s after the first common time to 15 s before the last, and shifts the IMU clock by the time offset it measured against the trajectory. Your two functions can run the same experiment; it takes about 260,000 integration steps. The prediction: the medians and the slope come out equal to the lab's record `results/ch08/fix_velocity/full/fix_velocity.json`, which the check D1 requires to lie between 1.5 and 3.5.
+## The whole walk {#ch08-step-full}
 
-```{python}
-delta = lab["time_offset_s"]
-ta, tb = max(t[0], ts[0]) + 1, min(t[-1], ts[-1]) - 1
-gw = np.arange(ta, tb, 0.05)
-pw, Rw = imu_track(ts, T, gw)  # <1>
-drift = []
-for st in np.linspace(gw[0] + 5, gw[-1] - 15, 60):
-    j0 = int(np.searchsorted(gw, st))
-    ja = j0 - 20
-    kA, kB = np.searchsorted(t, gw[ja] + delta), np.searchsorted(t, gw[j0] + delta)
-    R, p, v = (
-        Rw[j0].copy(),
-        pw[j0].copy(),
-        velocity_from_window(t, acc, gyr, kA, kB, Rw[ja], pw[ja], pw[j0], ba, bg),
-    )
-    k0, E = kB, []
-    for n in range(1, 201):
-        k1 = np.searchsorted(t, gw[j0] + delta + n * 0.05)
-        R, p, v = integrate(t, acc, gyr, k0, k1, R, p, v, ba, bg)
-        k0 = k1
-        E.append(np.linalg.norm(p - pw[j0 + n]))
-    drift.append([E[19], E[39], E[99], E[199]])
-med = np.median(drift, 0)
-rec = json.loads(Path("results/ch08/fix_velocity/full/fix_velocity.json").read_text())
-slope = np.polyfit(np.log([2, 5, 10]), np.log(med[1:]), 1)[0]
-print(
-    "medians at 1, 2, 5, 10 s (cm):",
-    (med * 100).round(1),
-    " the lab's:",
-    (np.array(rec["median_m"]) * 100).round(1),
-)
-print(
-    f"slope 2-10 s: {slope:.2f} (the lab's {rec['slope_2_10s']:.2f}); largest"
-    f" difference in a median {np.abs(med - rec['median_m']).max():.1e} m; D1 (1.5 to"
-    f" 3.5): {1.5 <= slope <= 3.5}"
-)
-```
-1. The whole walk on the 20 Hz grid, smoothed once, as the lab does: smoothing a short piece would change the values near its ends
-
-Your functions reproduce the record to the last bit: medians of 2.0, 5.5, 25.7 and 97.4 cm at 1, 2, 5 and 10 s, and a slope of 1.78 between 2 and 10 s, inside the band D1 requires. The median grows more slowly than the $t^3$ of a gyro bias and the $t^2$ of an accelerometer bias; what sets its slope was not separated here.
-
-
-## Run the full labs {#ch08-step-full}
+The 60 starts of Step 4 already cover the walk. The lab's programs repeat them with another integrator, first with velocities differentiated from the reference positions and then with those of Step 4:
 
 ```bash
-python -m labs.ch08.imu runs/ch08/imu --smoke && python -m labs.ch08.imu runs/ch08/imu
+python -m labs.ch08.imu runs/ch08/imu
 python -m labs.ch08.fix_velocity runs/ch08/imu runs/ch08/fix_velocity
 ```
 
-The first lab's D1 failed (slope 1.28) because each start used a velocity differentiated from the reference positions, good to only about 8 cm/s. The second lab replaced it with the IMU window of step 4, and D1 passed unchanged.
+## Save it {.unnumbered}
+
+`recon3d/imu.py` is complete with the two rotation fits of Chapter 9. The tests repeat the cases worked out by hand and compare the integrator with that of [Chapter 29](../29-lidar-inertial-odometry/index.qmd):
+
+```bash
+python -m pytest tests/test_imu.py
+```

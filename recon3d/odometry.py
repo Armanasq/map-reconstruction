@@ -9,7 +9,7 @@ from scipy.spatial.transform import Rotation
 
 from . import spires
 from .pcd import xyz
-from .register import Fit, difference, exp, kabsch, plane_system, transform
+from .register import Fit, difference, exp, kabsch, observability, plane_system, transform
 
 
 def read_sweep(a, near=1.0, far=60.0):
@@ -92,9 +92,10 @@ def register_to_map(source, world, guess, huber=0.1, iterations=30, hold=10, tol
         T = exp(x) @ T
         if np.linalg.norm(x) < tolerance:
             converged = True; break
-    r, _ = plane_system(transform(T, source[i]), middle, N)
-    size, axis = np.linalg.eigh(N.T @ N / len(N))
-    return Fit(T, float(np.sqrt(np.mean(r ** 2))), len(i) / len(source), float(size[0]), axis[:, 0], it, converged)
+    S = transform(T, source[i]); r, _ = plane_system(S, middle, N)
+    size, axis = np.linalg.eigh(N.T @ N / len(N)); held, motions, centre, arm = observability(S, N)
+    return Fit(T, float(np.sqrt(np.mean(r ** 2))), len(i) / len(source), float(size[0]), axis[:, 0], it, converged,
+               float(held[0]), motions[:, 0], float(arm), centre)
 
 
 def ate(X, G):

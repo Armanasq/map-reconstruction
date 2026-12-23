@@ -3,6 +3,172 @@ title: "24.6 Comparison with the survey"
 subtitle: "Chapter 24 · Range error and identifiability"
 ---
 
-Chapter 6 measured the total range error against the survey directly: about +2.0 cm at 2–4 m (the return lands behind the surface), close to zero between 4 and 15 m, and −3.2 cm beyond 25 m. The fit here predicts the part it can identify, $\kappa\rho + b - c$, as 3.9 cm at 2–4 m, 4.2 cm at 4–15 m and 7.4 cm beyond 25 m, where only 349 returns fall on patches. The unknown remainder $c/\cos\alpha$ is missing from these numbers, so they are not directly comparable. The trend is: Chapter 6's error falls by about 5 cm from near to far, and the fit's rises by 3.5 cm.
+```{python}
+#| include: false
+exec(open("../_setup.py").read())
+```
 
-The disagreement in trend is not explained here. Three differences are known. The reference poses were registered to the survey [@tao2025oxford], so Chapter 6's residuals contain what is left of that registration. Chapter 6's patches are surveyed surfaces, while this chapter's are planar voxels found in the returns. And the scale here is identified from small range spreads, since a 0.5 m patch spans only a few centimetres of range within one visit. The comparison is a consistency check, not a confirmation, and here the check is not met. The survey was not read in this chapter. Its only role is through Chapter 6's published numbers.
+An offset of 3.7 cm with a standard error of 0.3 mm looks like a calibration. It is one only if it is a constant of the sensor. Then it is the same on every surface, and it explains the offsets of the map from the survey.
+
+## The same on every surface {#ch24-surfaces}
+
+The next cell fits the ground and the walls of the 10 m square separately. The functions of Section 24.2 are imported as `lab`, where `flat_patches` has the name `patches`.
+
+```{python}
+import numpy as np
+from recon3d.observations import square_returns
+from labs.ch24 import rangeerr as lab
+
+lab.THICK = 0.025  # as in Section 24.2
+VISITS = [(1, 210), (1789, 2016), (3787, 4099), (4100, 4498), (6594, 6827)]
+ids = np.concatenate([np.linspace(a, b, 60).astype(int) for a, b in VISITS])
+corner = np.array([-30.0, 5.0])
+o, p, sweep = square_returns("kb04", ids, corner, 10)
+patch, normal, centre, _ = lab.patches(p)
+use = np.flatnonzero(patch >= 0)
+y, X, _, nu = lab.design(p[use], o[use], patch[use], normal, centre)
+steep = np.abs(nu) > 0.17
+use, y, X, nu = use[steep], y[steep], X[steep, :2], nu[steep]
+group = 2 * patch[use] + (nu > 0)
+up = np.abs(normal[patch[use], 2])
+visit = np.searchsorted([a for a, _ in VISITS], sweep[use], side="right")
+
+def offset(which):
+    """b - c and its standard error in cm, from the returns `which`."""
+    g = np.unique(group[which], return_inverse=True)[1].ravel()
+    rng = np.random.default_rng(1)
+    beta, se, *_ = lab.fit(y[which], X[which], g, g.max() + 1, 200, rng)
+    return 100 * beta[1], 100 * se[1], g.max() + 1
+
+parts = {"all": up >= 0, "ground": up > 0.95, "walls": up < 0.3}
+result = {name: offset(which) for name, which in parts.items()}
+for name, (value, se, m) in result.items():
+    print(f"{name:6s} {m:4d} patches: b - c {value:5.2f} cm ({se:.2f})")
+
+print("           b - c        ground minus walls (cm)")
+gap = []
+for v in range(1, 6):
+    value, se, _ = offset(visit == v)
+    (a, sa, _), (b, sb, _) = (
+        offset(parts[name] & (visit == v)) for name in ("ground", "walls"))
+    gap.append(a - b)
+    print(f"visit {v} {value:6.2f} ({se:.2f})", end=" ")
+    print(f"{a - b:13.2f} ({np.hypot(sa, sb):.2f})")
+print(f"mean of the five      {np.mean(gap):13.2f}", end=" ")
+print(f"({np.std(gap, ddof=1) / 5**0.5:.2f})")
+```
+
+The ground gives nearly three times the value of the walls. A constant offset of the sensor cannot do that, because it does not depend on what the beam hits.
+
+How certain is the difference of 2.8 cm? The errors in brackets come from drawing patches at random, as if each were an independent sample. All patches of one visit share the pose errors of that visit, though. Taken visit by visit the difference lies between −10.5 and +4.5 cm, and the mean of the five has a standard error of nearly 3 cm.
+
+## Three explanations {#ch24-rivals}
+
+Three causes could make ground and walls differ:
+
+- The poses. A sweep that is 1 cm too high shifts all ground patches and no wall
+- The distance. If the range error changes over the first metres, surfaces at different distances get different values. Half of the ground returns here are nearer than 3.6 m, half of the wall returns farther than 6.7 m
+- The surface. A beam may reach into grass before it returns, and that adds to the range on the ground only
+
+Each of them gets its own unknowns in the fit. For the poses these are six numbers per sweep, as in [Section 24.4](24-04-fixed-poses-and-free-poses.qmd). For the distance, a free curve through six points between 2 and 15 m replaces $\kappa$ and $b - c$. In every fit the ground may differ from the walls by a constant $d$. If the poses or the distance are the cause, $d$ should vanish once they are free. If the surface is the cause, it should stay.
+
+Whether the fits can really tell the causes apart is checked first, on made-up ranges. They use the beams and patches of the walk and have one cause each. Three functions are imported from [`labs/ch24/surfaces.py`](https://github.com/Armanasq/map-reconstruction/blob/main/labs/ch24/surfaces.py):
+
+- `made_up` puts every return exactly onto its patch, adds the given range error and 1.2 cm of noise along the beam, and then moves each visit and each sweep by a random pose error, if one is given
+- `prepare` finds the patches again in these returns, keeps ground and walls, and builds the columns of Section 24.2 and the pose columns of Section 24.4
+- `solve` fits them with the chosen unknowns free. The first number it returns is $d$, with a standard error from redrawn patches
+
+```{python}
+from labs.ch24.surfaces import made_up, prepare, solve
+
+def constant(rho, ground):
+    return np.full(len(rho), 0.03)
+
+def fading(rho, ground):
+    return 0.02 * np.exp(-(rho - 3) / 2)  # 2 cm at 3 m, a third of it at 5 m
+
+def grass(rho, ground):
+    return 0.03 + 0.028 * ground
+
+rng = np.random.default_rng(24)
+wrong = dict(visit_pose=(0.01, 0.15), sweep_pose=(0.01, 0.10))  # m, degrees
+worlds = {
+    "poses": made_up(p, o, sweep, constant, rng, **wrong)[:3],
+    "distance": made_up(p, o, sweep, fading, rng)[:3],
+    "surface": made_up(p, o, sweep, grass, rng)[:3],
+}
+worlds = {name: prepare(*world) for name, world in worlds.items()}
+walk = prepare(p, o, sweep)
+
+fits = {"nothing": "fixed", "poses": "sweeps", "distance": "range",
+        "both": "range+sweeps"}
+print("d, ground minus walls (cm)")
+print("set free", *worlds, "  the walk")
+for title, variant in fits.items():
+    d = [100 * solve(world, variant, 0, rng)[0][0] for world in worlds.values()]
+    beta, se = solve(walk, variant, 20, rng)
+    print(f"{title:8s}", *(f"{x:{len(name)}.1f}" for name, x in zip(worlds, d)), end="")
+    print(f"{100 * beta[0]:5.1f} ({100 * se[0]:.1f})")
+```
+
+The three made-up columns show how alike the causes look. With nothing free, a range error that fades from 2 cm gives 2.5 cm, nearly the value of the walk, and grass gives 3.0. Wrong poses can give anything: −0.4 cm here, and between −5.4 and +1.7 in four more draws. Freeing the right unknowns separates them. The difference falls to 0.3 cm or less in the row of its own cause, and what the grass adds stays in every row. The last 0.3 cm come from finding the patches in noisy returns.
+
+The walk fits none of the three alone:
+
+- With free poses its difference is 0.6 cm with an error of 0.6. If the grass acted alone, 3 cm would have stayed
+- With a free range error 2.0 cm stay, so a range error alone is not enough
+- With both free the difference is back at 2.9 cm
+
+The last row speaks for a real difference of the surfaces that errors of the poses and of the range hide in the second row. It is weak evidence. Leaving out one visit moves the 2.9 cm to between 2.2 and 3.4, a curve through other points gives 2.2, and all of it comes from one square. The [run records](https://github.com/Armanasq/map-reconstruction/tree/main/results/ch24/surfaces) hold these fits and the four draws of wrong poses.
+
+If the poses are right, the 3.7 cm are therefore no constant offset of the sensor. If they are wrong, these ranges cannot decide it, because the difference is 0.6 or 2.9 cm depending on whether the range error may change with the distance. Which mixture of poses, distance and surface produces the 3.7 cm stays open. A second square with walls and ground at equal distances would help, and so would a visit that does not depend on the same trajectory.
+
+## The offsets of the map {#ch24-offsets}
+
+An error $\Delta\rho$ of the range moves a patch by $\Delta\rho\cos\alpha$ away from the sensor. With the three terms of [Section 24.1](24-01-what-separates-the-parameters.qmd) this is $(\kappa\rho + b - c)\cos\alpha + c$. The unknown $c$ is the same for all patches, so between patches that are seen at different angles the offset must change by $-(b-c)$ per unit of $\cos\alpha$, counted towards the sensor. This can be compared with the survey although $c$ is unknown.
+
+```{python}
+#| label: fig-ch24-offsets
+#| fig-cap: "Offset of each patch from the survey, positive towards the sensor, against the mean cosine of incidence. Lines: the slope that the b − c of each group requires, through the group's middle. The patches fall more steeply than the lines, and walls and ground do not share one line."
+#| fig-alt: "Two clouds of dots. Ground patches, at cosines of 0.2 to 0.65, fall from plus 15 to minus 17 millimetres. Wall patches, at cosines of 0.55 to 0.9, fall from plus 22 to plus 6 millimetres. At a cosine of 0.6 the wall patches lie almost 40 millimetres higher than the ground patches. The two lines are flatter than the clouds."
+import matplotlib.pyplot as plt
+from scipy.spatial import cKDTree
+from recon3d.observations import plane_offset, survey_square
+
+survey = survey_square("kb04", corner, 10)
+e, _ = plane_offset(p[use], survey, cKDTree(survey), o[use])
+known = np.isfinite(e) & (np.abs(e) < 0.10)
+fig, ax = plt.subplots(figsize=(6.6, 3.8))
+line = {}
+for name, color in (("ground", "#f47230"), ("walls", "#257de0")):
+    which = known & parts[name]
+    g = np.unique(group[which], return_inverse=True)[1].ravel()
+    count = np.bincount(g)
+    enough = count >= 50
+    off = (np.bincount(g, e[which]) / count)[enough]
+    cos = (np.bincount(g, np.abs(nu[which])) / count)[enough]
+    rng = np.random.default_rng(1)
+    again = [np.polyfit(*np.c_[cos, off][rng.integers(0, len(cos), len(cos))].T, 1)[0]
+             for _ in range(500)]
+    value, se, _ = offset(parts[name])
+    print(f"{name}: median offset {1000 * np.median(off):+.0f} mm at cosine", end=" ")
+    line[name] = np.polyfit(cos, off, 1)
+    print(f"{np.median(cos):.2f}; slope {100 * line[name][0]:.1f} cm", end="")
+    print(f" ({100 * np.std(again):.1f}), from the ranges {-value:.1f} ({se:.1f})")
+    ax.plot(cos, 1000 * off, ".", color=color, alpha=0.6, label=name)
+    x = np.array([cos.min(), cos.max()])
+    ax.plot(x, 1000 * np.median(off) - 10 * value * (x - np.median(cos)), color=color)
+apart = np.polyval(line["walls"], 0.6) - np.polyval(line["ground"], 0.6)
+print(f"walls minus ground at cosine 0.6, by these slopes: {1000 * apart:.0f} mm")
+ax.set(xlabel="mean cosine of incidence", ylabel="towards the sensor (mm)")
+ax.legend()
+plt.show()
+```
+
+The offsets fall with the cosine in both groups, but more steeply than the fitted $b - c$ allows. And at a cosine of 0.6, which both groups contain, the walls stand 38 mm nearer to the sensor than the ground, relative to the survey. An error that depends only on the angle cannot produce that.
+
+## Chapter 6's errors {#ch24-chapter-6}
+
+[Chapter 6](../06-lidar-as-a-measuring-instrument/06-06-systematic-effects.qmd) measured the error of the range against the survey directly. At 2 to 4 m the range is 2.0 cm too long in the median, between 4 and 15 m nearly right, and beyond 25 m 3.2 cm too short. It is tempting to compare this with the fitted $\kappa$ and $b - c$, but they do not predict it. The error along the beam is $\kappa\rho + b - c + c/\cos\alpha$. The last term is unknown, and it changes with the distance as well, because far ground is seen at a flatter angle.
+
+Chapter 6 does show an error that changes with the distance, which is the second of the three explanations. No range in this course is corrected with the 3.7 cm. A calibration would need hard, smooth surfaces at known distances, seen at many angles by a scanner that stands still.

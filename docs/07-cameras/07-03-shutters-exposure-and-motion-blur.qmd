@@ -3,6 +3,168 @@ title: "7.3 Shutters, exposure and motion blur"
 subtitle: "Chapter 7 · Cameras"
 ---
 
-A global shutter exposes every pixel over the same interval. A rolling shutter exposes the rows one after another, so on a moving camera each row sees the scene from a slightly different pose [@meingast2005geometric], and straight edges lean [@szeliski2022computer, sec. 9.3.2]. The three Spires cameras have global shutters [@tao2025oxford, abstract], so the course treats the images as globally exposed.
+```{python}
+#| include: false
+exec(open("../_setup.py").read())
+```
 
-Exposure time sets the blur. A camera turning at $\omega$ rad/s during an exposure $t_e$ smears a point over about $f\omega t_e$ pixels. For example, 5 ms at 1 rad/s is 3.5 px for this lens. The walk turns at a median of 0.31 rad/s and at 1.3 rad/s at the 99th percentile (Section 1.6). Blur of a few pixels softens edges and biases feature positions along the direction of motion. The cameras ran with automatic exposure, with the three exposure intervals aligned at their middle [@tao2025oxford, under "Hardware"]. The exposure times of the recording are not in the image files, and this chapter does not estimate them.
+While the shutter is open the rig moves on, and every point of the scene is smeared into a short line. Its length is the speed of the picture across the sensor times the exposure time. The IMU gives the speed for the whole walk. The exposure time is not in the image files, but it can be estimated from the pictures.
+
+```{python}
+import numpy as np
+import matplotlib.pyplot as plt
+from pathlib import Path
+```
+
+## How fast the picture moves {#ch07-flow}
+
+Let the camera turn with the angular rate $\boldsymbol\omega$ and move with the velocity $\mathbf v$, both along its own axes. A fixed point of the scene then moves the other way in the camera's frame:
+
+$$
+\dot{\mathbf X} = -\boldsymbol\omega\times\mathbf X - \mathbf v .
+$$ {#eq-ch07-flow}
+
+The first term moves the direction of the point at the same rate at every distance. The second is divided by the distance, so walking past a wall 6 m away at 1.2 m/s moves it at 0.2 rad/s. Near the axis one radian is $f$ pixels, so a turn of $\omega$ moves the picture at $f\omega$ pixels per second. Elsewhere in the image, the speed follows from projecting the point twice, a short time apart. The gyroscope of [Chapter 8](../08-inertial-sensing/index.qmd), turned into the camera's axes, gives $\boldsymbol\omega$:
+
+```{python}
+from recon3d import spires as SP
+from recon3d.camera import Fisheye
+
+camera = Fisheye.from_yaml(SP.ROOT / "calibration/cam0.yaml")
+
+def flow(camera, X, w, v=(0, 0, 0)):
+    """Pixels per second at which the points X (n, 3) cross the image."""
+    h = 1e-4
+    ahead = X + h * (-np.cross(w, X) - np.asarray(v))
+    return (camera.project(ahead) - camera.project(X)) / h
+
+print("turn of 0.3 rad/s to the right, a point ahead: ",
+      flow(camera, np.array([[0, 0, 6.0]]), [0, 0.3, 0])[0].round(0), "px/s")
+print("walking at 1.2 m/s, a wall 3 m to the right and 6 m ahead: ",
+      flow(camera, np.array([[3.0, 0, 6]]), [0, 0, 0], [0, 0, 1.2])[0].round(0), "px/s")
+print("the same walk, a camera that looks straight at that wall: ",
+      flow(camera, np.array([[0, 0, 3.0]]), [0, 0, 0], [1.2, 0, 0])[0].round(0), "px/s")
+
+t, _, gyr = SP.imu("kb04")
+w = gyr @ SP.T_CAM0_IMU[:3, :3].T  # rows: camera axes
+speed = camera.fx * np.hypot(w[:, 0], w[:, 1])
+print("speed at the centre of the image over the walk (px per ms):")
+print("  median", np.median(speed).round(-1) / 1000, " 99th percentile",
+      np.percentile(speed, 99).round(-1) / 1000)
+```
+
+At the median turning rate of the walk the picture moves by one pixel in 4.5 ms, and in fast turns by one pixel in 1 ms.
+
+The front camera looks along the path, and what it sees at the sides drifts by slowly. Its blur comes mostly from turning. The two side cameras look straight at the walls, and a wall 3 m away crosses their image at 279 px/s from walking alone, faster than the 209 px/s of a typical turn.
+
+## Global and rolling shutters {#ch07-shutter}
+
+A *global* shutter exposes all pixels over the same interval. A *rolling* shutter starts each row a little after the one above it, so on a moving camera every row is taken from another pose [@meingast2005geometric]. If 1,080 rows are read in 20 ms while the picture moves sideways at 0.7 px/ms, the last row is shifted by 14 px against the first, and a vertical edge leans by that much. Every row then needs its own pose, just as every return of a LiDAR sweep does ([Chapter 14](../14-motion-distortion-and-de-skewing/index.qmd)).
+
+The three cameras of this rig have global shutters [@tao2025oxford, abstract], so one pose describes an image. Each camera sets its own exposure time, but the three exposures are centred on a common moment, and that moment is the time stamp [@tao2025oxford, p. 844]. Blur is then symmetric about the position that belongs to the time stamp. If the stamp marked the start of the exposure, every feature would lie half a blur length away from it.
+
+## The exposure time, estimated from the images {#ch07-exposure}
+
+Turning sideways blurs upright edges and leaves level ones sharp. The ratio
+
+$$
+q = \ln\frac{\text{mean square of the horizontal differences}}{\text{mean square of the vertical differences}},
+$$ {#eq-ch07-sharpness}
+
+taken over neighbouring pixels in the middle of the image, therefore falls with the length $L$ of the blur along the rows. For small $L$ the fall is $cL^2$, since a symmetric blur has no first-order effect. The scene also changes $q$, so frames 0.15 s apart are compared, which show almost the same scene at different turning rates. With an exposure time $t_e$ the blur is $L = f\omega_y t_e$, and
+
+$$
+\Delta q = -c f^2 t_e^2\,\Delta(\omega_y^2) .
+$$
+
+The constant $c$ comes from blurring real frames by known amounts. Averaging shifted copies would add the blur of the interpolation, so the box of length $L$ is applied to the Fourier transform, where it is a multiplication by $\operatorname{sinc}(Lf_u)$:
+
+```{python}
+import io
+import zipfile
+from PIL import Image
+
+archive = zipfile.ZipFile(SP.seq_dir("kb04") / "raw/images.zip")
+names = sorted(
+    n for n in archive.namelist() if n.startswith("cam0/") and n.endswith(".jpg")
+)
+stamp = np.array([float(Path(n).stem) for n in names])
+
+def middle(i):
+    """The grey middle of image i, 600 rows by 640 columns."""
+    photo = Image.open(io.BytesIO(archive.read(names[i]))).convert("L")
+    return np.asarray(photo, dtype=float)[250:850, 400:1040]
+
+def sharpness(g):
+    across, down = np.diff(g, axis=1)[:-1], np.diff(g, axis=0)[:, :-1]
+    return np.log(np.mean(across**2) / np.mean(down**2))
+
+def blur(g, L):
+    """g smeared along its rows over L pixels."""
+    f = np.fft.rfftfreq(g.shape[1])
+    return np.fft.irfft2(np.fft.rfft2(g) * np.sinc(L * f), g.shape)
+
+rng = np.random.default_rng(1)
+lengths = np.array([0.25, 0.5, 1, 2])
+fall = []
+for i in rng.choice(len(names) - 10, 20, replace=False):
+    g = middle(i)
+    fall.append([sharpness(g) - sharpness(blur(g, L)) for L in lengths])
+c = np.median(fall, axis=0) / lengths**2
+print("blur (px)     ", lengths)
+print("fall of q     ", np.median(fall, axis=0).round(3))
+print("fall / L² = c ", c.round(3))
+```
+
+Up to a blur of one pixel $c$ changes little, and its value at 0.5 px, 0.111, is used below.
+
+An exposure of 1.4 ms blurs by one pixel at a turn of 1 rad/s. The estimate is useful if its error, from resampling the pairs, is small enough to tell 1.4 ms from zero. The pairs with the largest change of the squared rate carry most of the information, so 200 of them are taken, with 100 more at random.
+
+`slope` finds the line with the smallest sum of *absolute* distances, which a few odd pairs cannot pull away. It repeats a least-squares fit in which every pair is weighted by one over its distance from the last line, like `irls` in the [hands-on page of Chapter 3](../03-mathematical-toolkit/00-hands-on.qmd#ch03-step-robust). The dots of the figure are medians, whose standard error is 1.25 times that of a mean for normally distributed values.
+
+```{python}
+#| label: fig-ch07-exposure
+#| fig-cap: "Change of sharpness between frames 0.15 s apart, against the change of the squared yaw rate. Dots: medians of groups of 25 pairs, with their standard error. Lines: what an exposure of 1, 2 and 4 ms would do."
+#| fig-alt: "The dots lie on a shallow falling line through zero, the one for 1 millisecond. The lines for 2 and 4 milliseconds are much steeper."
+from scipy.ndimage import gaussian_filter1d
+
+wy = np.interp(stamp, t, gaussian_filter1d(w[:, 1], 2))
+change = wy[3:] ** 2 - wy[:-3] ** 2
+pick = np.concatenate(
+    [np.argsort(-np.abs(change))[:400:2], rng.choice(len(change), 100, replace=False)]
+)
+dw = change[pick]
+dq = np.array([sharpness(middle(i + 3)) - sharpness(middle(i)) for i in pick])
+
+def slope(x, y):
+    """Line through zero with the least sum of absolute distances."""
+    w = np.ones(len(x))
+    for _ in range(30):
+        a = np.sum(w * x * y) / np.sum(w * x * x)
+        w = 1 / np.maximum(np.abs(y - a * x), 0.01)
+    return a
+
+unit = c[1] * (camera.fx * 1e-3) ** 2  # fall of q per (rad/s)² and ms²
+a = -slope(dw, dq) / unit
+draws = rng.integers(0, len(dw), (500, len(dw)))
+again = np.array([-slope(dw[d], dq[d]) / unit for d in draws])
+print(f"{len(pick)} pairs: exposure² = {a:.2f} ± {again.std():.2f} ms²")
+
+order = np.array_split(np.argsort(dw), len(dw) // 25)
+x = [np.median(dw[o]) for o in order]
+y = [np.median(dq[o]) for o in order]
+e = [1.25 * dq[o].std() / np.sqrt(len(o)) for o in order]
+plt.errorbar(x, y, e, fmt="o", ms=4, label="measured")
+ends = np.array([min(x), max(x)])
+for ms, style in ((1, "-"), (2, "--"), (4, ":")):
+    plt.plot(ends, -unit * ms**2 * ends, style, color="#4a4741", label=f"{ms} ms")
+plt.ylim(-0.35, 0.35)
+plt.xlabel("change of the squared yaw rate (rad²/s²)")
+plt.ylabel("change of q")
+plt.legend()
+plt.show()
+```
+
+The front camera's exposure was 1.0 ms, with a standard error of 0.03 ms. This is a value for the walk as a whole, since the camera may have changed it on the way. At that exposure the blur in the middle of the image is 0.2 px at the median turning rate and reaches 1 px only in the fastest hundredth of the walk.
+
+The estimate assumes that nothing but blur makes upright edges softer when the rig turns. [Exercise 7](exercises.qmd) asks for the exposure that a faster robot would need.

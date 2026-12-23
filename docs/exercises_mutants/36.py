@@ -1,0 +1,35 @@
+"""Mistakes that the tests of Chapter 36's programming exercises have to catch (docs/tools/check_exercises.py)."""
+
+MUTANTS = {
+    "ch36-tiles": {
+        "clouds whose centre is in the tile": [("uv + reach >= [x, y]", "uv >= [x, y]"), ("uv - reach <=", "uv <=")],
+        "two standard deviations and no more": [("q = 2 * np.log(np.maximum(opacity[front] / CUT, 1))", "q = np.full(len(front), 4.0)")],
+        "the 2 of the exponent forgotten": [("q = 2 * np.log", "q = np.log")],
+        "the reach along the axes of the shape in space": [("np.stack([S[:, 0, 0], S[:, 1, 1]], -1)", "np.stack([S[:, 1, 1], S[:, 0, 0]], -1)")],
+        "the camera of the whole picture for every tile": [("            k[:2, 2] -= x, y\n", "")],
+        "the principal point moved the wrong way": [("k[:2, 2] -= x, y", "k[:2, 2] += x, y")],
+        "rows and columns exchanged in the principal point": [("k[:2, 2] -= x, y", "k[:2, 2] -= y, x")],
+        "the shift of the principal point piles up": [("k = K.copy()", "k = K")],
+        "narrow tiles at the sides left empty": [("range(0, size[0], tile)", "range(0, size[0] - tile + 1, tile)")],
+        "the background forgotten": [("(h, w), behind, near)", "(h, w), 0.0, near)")],
+        "clouds behind the camera drawn": [("front = np.flatnonzero(mean @ T[2, :3] + T[2, 3] > near)", "front = np.arange(len(mean))"), ("(h, w), behind, near)", "(h, w), behind, -np.inf)")],
+        "the numbers of the clouds in front taken for those of all": [("i = front[touch.all(1)]", "i = np.flatnonzero(touch.all(1))")],
+        "the whole picture in one list": [("    front = np.flat", "    tile = max(size)\n    front = np.flat")],
+    },
+    "ch36-split": {
+        "divided by 1.6 all round": [("s[:, 0] *= np.sqrt(1 - a * a)", "s /= 1.6")],
+        "the halves as long as the whole": [("    s[:, 0] *= np.sqrt(1 - a * a)\n", "")],
+        "the length shortened by the shift and not by its square": [("s[:, 0] *= np.sqrt(1 - a * a)", "s[:, 0] *= 1 - a")],
+        "along the shortest axis": [("s[:, :1] * U[:, :, 0]", "s[:, 2:] * U[:, :, 2]"), ("s[:, 0] *=", "s[:, 2] *=")],
+        "a row of U for a column": [("U[:, :, 0]", "U[:, 0]")],
+        "axes of V and not of U": [("U, s, _ = np.linalg.svd(shape)", "_, s, U = np.linalg.svd(shape)")],
+        "the opacity kept": [("o = opacity / (2 * np.sqrt(1 - a * a))", "o = opacity")],
+        "half the opacity, the smaller volume forgotten": [("(2 * np.sqrt(1 - a * a))", "2")],
+        "the merge weighted by opacity alone": [("m = opacity * np.abs(np.linalg.det(shape))", "m = opacity.copy()")],
+        "the merge without weights": [("c = m @ mean / m.sum()", "c = mean.mean(0)")],
+        "the spread of the centres forgotten": [(" + (m[:, None] * away).T @ away", "")],
+        "a covariance where its root belongs": [("np.linalg.cholesky(S / m.sum())", "S / m.sum()")],
+        "a determinant with a sign": [("opacity * np.abs(np.linalg.det(shape))", "opacity * np.linalg.det(shape)")],
+        "an opacity above 1": [("min(1.0, m.sum() / np.linalg.det(A))", "m.sum() / np.linalg.det(A)")],
+    },
+}

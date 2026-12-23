@@ -109,6 +109,36 @@ def test_point_jacobian_against_finite_differences():
         assert np.abs(J - Jn).max() < 1e-6 * (1 + np.abs(p).max())
 
 
+def test_adjoint_moves_a_change_from_the_right_to_the_left():
+    T = se3.make(np.eye(3), [40.0, 0, 0]); turn = np.r_[np.zeros(5), np.radians(0.1)]      # 40 m from the origin, 0.1 deg to the left
+    assert np.abs(se3.adjoint(T) @ turn - [0, -40 * np.radians(0.1), 0, 0, 0, np.radians(0.1)]).max() < 1e-15
+    for q, t, xi in zip(rand_quat(100), RNG.normal(size=(100, 3)) * 10, RNG.normal(size=(100, 6))):
+        T = se3.make(se3.quat_to_rot(q), t)
+        assert np.abs(se3.exp_se3(se3.adjoint(T) @ xi) @ T - T @ se3.exp_se3(xi)).max() < 1e-11
+
+
+def test_exp_se3_against_the_matrix_exponential():
+    from scipy.linalg import expm
+    for xi in RNG.normal(size=(200, 6)):
+        M = np.zeros((4, 4)); M[:3, :3] = np.cross(np.eye(3), xi[3:]); M[:3, 3] = xi[:3]      # no function of se3 used
+        assert np.abs(expm(M) - se3.exp_se3(xi)).max() < 1e-12
+
+
+def test_slerp_between_close_poses_of_opposite_sign():
+    q0, q1 = np.array([0, 0, 0, 1.0]), -Rotation.from_rotvec([0, 0, np.radians(1)]).as_quat()
+    for s in (0.25, 0.5, 0.75):
+        assert abs(np.degrees(Rotation.from_quat(se3.slerp(q0, q1, s)).magnitude()) - s) < 1e-9
+
+
+def test_quaternions_in_bulk_and_an_unknown_order():
+    q = rand_quat(20); assert np.abs(se3.quat_to_rot(q) - np.array([se3.quat_to_rot(x) for x in q])).max() < 1e-15
+    try:
+        se3.quat_to_rot(q, "xyz")
+    except ValueError:
+        return
+    raise AssertionError("an unknown order was accepted")
+
+
 if __name__ == "__main__":
     for k, f in list(globals().items()):
         if k.startswith("test_"):

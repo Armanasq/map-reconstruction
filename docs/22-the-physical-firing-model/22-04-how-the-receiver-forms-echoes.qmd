@@ -3,18 +3,117 @@ title: "22.4 How the receiver forms echoes"
 subtitle: "Chapter 22 · The physical firing model"
 ---
 
-The receiver does not see surfaces. It sees one waveform, the sum of the pulses that come back. With a Gaussian pulse of standard deviation $\sigma_p$, measured in range, the waveform of the detected returns is
+```{python}
+#| include: false
+exec(open("../_setup.py").read())
+```
+
+When two surfaces lie less than about a metre apart, the sensor usually reports one range, and in about half of the cases that range lies between them. The receiver sees one waveform, the sum of the returning pulses. With Gaussian pulses of standard deviation $\sigma_p$, measured in metres of range, it is
 
 $$
 f(x) = \sum_j S_j \exp\!\left(-\frac{(x - r_j)^2}{2\sigma_p^2}\right),
-$$
+$$ {#eq-ch22-wave}
 
-and the receiver reports a local maximum of $f$ as an echo, a common way to find the range [@huang2023neural, sec. 3.2]. Full-waveform laser scanners record $f$ itself, which can then be decomposed into Gaussians [@wagner2006gaussian]. The QT64 reports ranges, not $f$, and its manual does not say how it finds them. The model assumes that they are the peaks.
+and every local maximum of $f$ is taken as an echo, a common way to find the range [@huang2023neural, sec. 3.2]. Full-waveform scanners record $f$ and allow it to be decomposed into Gaussians afterwards [@wagner2006gaussian]. The QT64 reports only ranges, and its manual does not say how it finds them, so the local maximum is an assumption.
 
-Two returns closer than the pulse can resolve merge into one echo. For two equal pulses the sum has one maximum when their separation is at most $2\sigma_p$, and two otherwise. The second derivative of $f$ at the midpoint changes sign exactly there. The merged echo is reported at the midpoint. With unequal heights the merged peak moves towards the stronger return, and the separation at which the pair splits grows. That shift is how a merged echo ends up between two surfaces.
+## Two equal pulses {#ch22-two-pulses}
 
-This is a different effect from mixing across the footprint. Mixing happens when sub-rays land on different surfaces. Whether their returns then merge or stay apart is decided in the receiver, by their separation and heights. A wall edge with the beam half on the wall and half on the wall 3 m behind gives two separate echoes. A window reveal 10 cm deep gives one merged echo between the two.
+Let the pulses have height 1 and lie at $\pm\Delta/2$. The second derivative of one pulse at distance $x$ from its centre is $\frac1{\sigma_p^2}\big(\frac{x^2}{\sigma_p^2} - 1\big)e^{-x^2/2\sigma_p^2}$. At the midpoint both pulses have $x = \Delta/2$, so $f''$ changes sign at $\Delta = 2\sigma_p$. Closer pulses have one maximum there, and more distant ones a dip between two maxima. With unequal heights the merged maximum moves towards the stronger pulse, and the separation needed for two maxima grows.
 
-Chapter 6 found no two echoes of one slot closer than 0.31 m among every 20th sweep. If that were where equal pulses split, $\sigma_p$ would be about 0.155 m, a pulse of about 1 ns standard deviation, and this chapter was built with that value. It is wrong for this sensor. [Section 6.4](../06-lidar-as-a-measuring-instrument/06-04-multiple-returns.qmd) later looked at 51,000 beams on depth steps: more than half still give one merged range at steps of up to a metre, which a pulse of 0.155 m cannot produce, and values between 0.45 and 0.70 m fit about equally well. The smallest separation was the wrong statistic, one rare pair among millions.
+A maximum is a place where the slope changes from positive to negative. The function below looks for sign changes on a grid and then halves the interval around each until it is narrower than $10^{-14}$ m.
 
-The value enters the simulations of this chapter and the next, where it is part of the invented scene and does no harm to the checks of the code. Anyone who takes the model to the recording has to change it first.
+```{python}
+# recon3d/firing.py: echoes
+import numpy as np
+
+def echoes(r, h, pulse=0.5):
+    """Positions of the maxima of the waveform, for pulses at r (n,), heights h (n,)."""
+    r, h = np.asarray(r, float), np.asarray(h, float)
+    if len(r) < 2:
+        return r.copy()
+
+    def slope(x):
+        far = x[:, None] - r
+        return np.sum(-h * far * np.exp(-0.5 * (far / pulse) ** 2), axis=1)
+
+    x = np.arange(r.min() - pulse / 10, r.max() + pulse / 10, pulse / 50)
+    s = slope(x)
+    low = x[:-1][(s[:-1] > 0) & (s[1:] <= 0)]
+    high = low + pulse / 50
+    for _ in range(45):
+        middle = (low + high) / 2
+        rising = slope(middle) > 0
+        low, high = np.where(rising, middle, low), np.where(rising, high, middle)
+    return (low + high) / 2
+
+for gap in (0.8, 0.99, 1.01, 1.5):
+    x = echoes([0, gap], [1, 1])
+    print(f"equal pulses {gap:.2f} m apart: echoes at", x.round(3))
+for share in (0.9, 0.7, 0.5, 0.3, 0.1):
+    x = echoes([0, 0.8], [share, 1 - share])
+    print(f"0.8 m apart, near share {share}:", x.round(3))
+```
+
+## Comparison with dead time {#ch22-dead-time}
+
+Another receiver would also explain why close surfaces give one echo. Suppose the electronics need some time to recover after an echo and miss anything within that dead time. The two receivers differ in the range they report. With dead time it is the range of the near surface. With merging pulses it lies between the surfaces, at a place that depends on how the light is divided.
+
+::: {.callout-tip appearance="simple"}
+## Predict
+
+For steps of 0.5 to 1 m, and a beam of round cross-section cut by the edge at a random place: sketch how often each receiver would report each position between the near surface (0) and the far one (1).
+:::
+
+The simulation uses the pulse of 0.5 m and a beam as wide as the 0.6° between firings, the values that [Section 6.4](../06-lidar-as-a-measuring-instrument/06-04-multiple-returns.qmd#how-long-is-the-pulse) fitted to the shares of the three kinds of result.
+
+```{python}
+#| label: fig-ch22-between
+#| fig-cap: "Where the single echo of an edge lies between the near surface (0) and the far surface (1), for steps of 0.5 to 1 m. Bars: recording. Line: pulses of 0.5 m that merge. A receiver with dead time would report only the two ends. The recording has a second group around 0.35 that merging pulses do not produce."
+#| fig-alt: "A histogram from minus 0.1 to 1.1 with peaks at 0 and just below 1 and a lower hump at 0.3 to 0.5. The line for merging pulses is high at both ends and falls smoothly to its lowest value in the middle, without the hump."
+import matplotlib.pyplot as plt
+from recon3d import spires as SP
+from recon3d.firing import firings, flanked
+
+sweeps = SP.Sweeps("kb04")
+steps, place = [], []
+for i in range(1000, 6000, 50):
+    near, far, near_i, far_i = firings(sweeps[i])
+    before, after, _, _ = flanked(near, far, near_i)
+    low, step = np.fmin(before, after), np.abs(after - before)
+    use = (step > 0.5) & (step < 1.0) & (far - near < 0.02)
+    steps.append(step[use])
+    place.append((near[use] - low[use]) / step[use])
+steps, place = np.concatenate(steps), np.concatenate(place)
+inside = (place > -0.1) & (place < 1.1)
+print(f"{len(place):,} edges with one echo, {np.mean(~inside):.1%} of them elsewhere")
+
+g = np.random.default_rng(0)
+u = g.uniform(-1, 1, 4000)  # where the edge cuts the beam
+share = (np.arccos(u) - u * np.sqrt(1 - u**2)) / np.pi  # light on the near side
+merged = []
+for q, step in zip(share, g.choice(steps, len(u))):
+    top = echoes([0, step], [q, 1 - q])
+    if len(top) == 1:
+        merged.append(top[0] / step)
+merged = np.array(merged)
+
+bins = np.linspace(-0.1, 1.1, 25)
+fig, ax = plt.subplots(figsize=(6.6, 3.3))
+ax.hist(place[inside], bins, density=True, color="#b9b5ac", label="recording")
+ax.hist(merged, bins, density=True, histtype="step", lw=2, color="#257de0",
+        label="merging pulses")
+ax.set(xlabel="position between near (0) and far (1) surface", ylabel="density")
+ax.legend()
+plt.show()
+for name, x in (("recording", place[inside]), ("merging", merged)):
+    print(f"{name:10s} between 0.1 and 0.9: {np.mean((x > 0.1) & (x < 0.9)):.0%}")
+print("dead time  between 0.1 and 0.9: 0%")
+```
+
+Half of the single echoes lie between the surfaces, where dead time can put none, so the pulses do merge. The amount in between is not a new success of the model, because the pulse was fitted to it. The positions are new, and they agree only in part. The model puts most of these echoes close to one of the surfaces, while the recording has a group at a third of the way. The sensor's rule for the range is therefore not exactly the local maximum. We do not know what it is.
+
+## Pulse length {#ch22-pulse-length}
+
+The smallest separation of two echoes in every 20th sweep is 0.31 m. If equal pulses split at $2\sigma_p$, this suggests a pulse of 0.155 m, and that value is wrong by a factor of three. A minimum over 424,017 pairs is set by the most unusual one. The depth steps, which use all edges, give 0.45 to 0.70 m ([Section 6.4](../06-lidar-as-a-measuring-instrument/06-04-multiple-returns.qmd#how-long-is-the-pulse)).
+
+The simulations of our lab and of Chapter 23 use 0.155 m for an invented scene. Their event probabilities are therefore those of a sensor with a shorter pulse than the QT64's.

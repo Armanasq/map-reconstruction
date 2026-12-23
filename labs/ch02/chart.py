@@ -61,11 +61,13 @@ def chart(rows):
     return "\n".join(o), table
 
 
-def mechanism(theta_deg=65.0, k=0.42, a_deg=-12.0):
+def mechanism(theta_deg=65.0, k=0.42, a_deg=-12.0, phone=False):
     """Figure 2.2: one ray meeting a circle of radius 1 at incidence theta. The samples k in front of and k behind the
-    hit carry the same projective value |k| but lie at different true distances (drawn exactly, k exaggerated)."""
+    hit carry the same projective value |k| but lie at different true distances (drawn exactly, k exaggerated).
+    A phone has no room for the sentences beside the samples: there these are A and B, and the sentences stand below."""
     import numpy as np
-    W, H, s, ox, oy = 640, 262, 250.0, 300.0, 312.0
+    W, H, s, ox, oy = (350, 276, 250.0, 243.0, 322.0) if phone else (640, 262, 250.0, 300.0, 312.0)
+    end, kind = ("-p", "chart on-phone") if phone else ("", "chart on-wide")
     P = lambda q: (ox + s * q[0], oy - s * q[1])
     a, th = np.radians(a_deg), np.radians(theta_deg)
     n = np.array([np.sin(a), np.cos(a)]); t = np.array([np.cos(a), -np.sin(a)]); hit = n
@@ -73,10 +75,10 @@ def mechanism(theta_deg=65.0, k=0.42, a_deg=-12.0):
     xf, xb = hit - k * u, hit + k * u
     sf, sb = xf / np.linalg.norm(xf), xb / np.linalg.norm(xb)                # nearest surface points
     df, db = np.linalg.norm(xf) - 1, 1 - np.linalg.norm(xb)
-    arc = " ".join("{:.1f},{:.1f}".format(*P((np.sin(b), np.cos(b)))) for b in np.radians(np.linspace(-62, 62, 90)))
-    o = [f'<svg class="chart" viewBox="0 0 {W} {H}" role="img" aria-labelledby="f22t f22d">',
-         '<title id="f22t">Projective distance on a curved surface</title>',
-         f'<desc id="f22d">A ray meets a circle at {theta_deg:.0f} degrees from the normal. Two samples sit the same distance k along the ray, '
+    arc = " ".join("{:.1f},{:.1f}".format(*P((np.sin(b), np.cos(b)))) for b in np.radians(np.linspace(-62, 62, 90)) if ox + s * np.sin(b) < W - 2)
+    o = [f'<svg class="{kind}" viewBox="0 0 {W} {H}" role="img" aria-labelledby="f22t{end} f22d{end}">',
+         f'<title id="f22t{end}">Projective distance on a curved surface</title>',
+         f'<desc id="f22d{end}">A ray meets a circle at {theta_deg:.0f} degrees from the normal. Two samples sit the same distance k along the ray, '
          f'one before the hit and one after. The one in front is {df / (k * np.cos(th)):.2f} times k cos theta from the surface, the one behind '
          f'{db / (k * np.cos(th)):.2f} times. Drawn to scale with k = {k} R.</desc>',
          f'<polyline class="line s3" points="{arc}"/>']
@@ -90,14 +92,22 @@ def mechanism(theta_deg=65.0, k=0.42, a_deg=-12.0):
     for q, cls in ((xf, "s1"), (xb, "s1"), (hit, "s3")):
         c = P(q); o.append(f'<circle class="dot {cls}" cx="{c[0]:.1f}" cy="{c[1]:.1f}" r="5"/>')
     lab = lambda q, dx, dy, txt, anchor="start": o.append(f'<text class="lab" x="{P(q)[0] + dx:.1f}" y="{P(q)[1] + dy:.1f}" text-anchor="{anchor}">{txt}</text>')
+    if phone:
+        lab(xf, 8, -7, "A"); lab(xb, 8, 17, "B"); lab(hit, 8, -10, "hit")
+        lab(hit + 0.55 * t, 21, -11, "tangent plane", "end"); lab(hit - 0.75 * u, -6, -14, f"ray, {theta_deg:.0f}° from the normal")
+        lab(np.array([np.sin(np.radians(-58)), np.cos(np.radians(-58))]), 10, 14, "surface, radius R")
+        for y, line in ((234, f"A, k before the hit: {df / k:.3f} k from the surface"), (252, f"B, k after the hit: {db / k:.3f} k from the surface"),
+                        (270, f"A and B from the tangent plane: {np.cos(th):.3f} k")):
+            o.append(f'<text class="lab" x="4" y="{y}">{line}</text>')
+        return "\n".join(o + ["</svg>"])
     lab(xf, 10, -16, f"in front, k before the hit: {df / k:.3f} k from the surface")
-    lab(xb, 12, 18, f"behind, k after the hit: {db / k:.3f} k")
+    lab(xb, 4, 34, f"behind, k after the hit: {db / k:.3f} k", "end")
     lab(hit, 10, -12, "hit")
-    lab(hit + 0.55 * t, -4, 20, f"tangent plane: both {np.cos(th):.3f} k")
+    lab(hit + 0.55 * t, 7, 4, f"tangent plane: both {np.cos(th):.3f} k")
     lab(np.array([np.sin(np.radians(-58)), np.cos(np.radians(-58))]), 10, 14, "surface, radius R")
     lab(hit - 0.75 * u, -6, -14, f"ray, {theta_deg:.0f}° from the normal")
     o.append("</svg>")
-    return "\n".join(o)
+    return "\n".join(o) + "\n" + mechanism(theta_deg, k, a_deg, phone=True)
 
 
 if __name__ == "__main__":

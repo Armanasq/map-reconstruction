@@ -3,22 +3,280 @@ title: "Exercises"
 subtitle: "Chapter 12 · Evaluating a 3D reconstruction"
 ---
 
-1. By hand. A map has 1,000 points, 900 of them within 5 cm of the survey. The survey has 10,000 points, 4,000 of them within 5 cm of the map. Give precision, recall and F-score at 5 cm.
+1. A map has 1,000 points, 900 of them within 5 cm of the survey. The survey has 10,000 points, 4,000 of them within 5 cm of the map. Give precision, recall and F-score at 5 cm.
 
-   <details><summary>Answer</summary>0.9, 0.4 and $2 \cdot 0.36 / 1.3 = 0.554$</details>
+   <details><summary>Solution</summary>0.9, 0.4 and $2 \cdot 0.36 / 1.3 = 0.554$</details>
 
-2. Hausdorff. The lab's map has a Hausdorff distance of 64.5 m to the survey. What does that number say about the map?
+2. The lab's map has a Hausdorff distance of 64.5 m to the survey. What does that number say about the map?
 
-   <details><summary>Answer</summary>that one point, in one of the two sets, is 64.5 m from the other set. Nothing about the rest. One stray point sets it, which is why the course does not use it to compare methods</details>
+   <details><summary>Solution</summary>that at least one point, in one of the two sets, is 64.5 m from the other set. It says nothing about all the other points</details>
 
-3. Which wall. The map is shifted 5 cm along $x$. A point lies exactly on a wall whose normal is $(0, 1, 0)$. What is its distance to the survey after the shift, by the plane model? And for a wall with normal $(1, 0, 0)$?
+3. The map is shifted 5 cm along $x$. A point lies exactly on a wall whose normal is $(0, 1, 0)$. What is its distance to the survey after the shift, by the plane model? And for a wall with normal $(1, 0, 0)$?
 
-   <details><summary>Answer</summary>0, since it slides along the wall; 5 cm, which fails a strict 5 cm threshold</details>
+   <details><summary>Solution</summary>0 for the first wall, since the point slides along it. 5 cm for the second, which just misses the 5 cm threshold, because only distances below it count</details>
 
-4. Voxels. On a flat wall, a map is filtered to 10 cm voxels whose means fall on a regular 10 cm grid in the wall's plane. What is the largest distance from a survey point on that wall to the nearest map point?
+4. On a flat wall, a map is filtered to 10 cm voxels whose means fall on a regular 10 cm grid in the wall's plane. What is the largest distance from a survey point on that wall to the nearest map point?
 
-   <details><summary>Answer</summary>half the diagonal of a 10 cm square, $5\sqrt{2} = 7.1$ cm</details>
+   <details><summary>Solution</summary>half the diagonal of a 10 cm square, $5\sqrt{2} = 7.1$ cm</details>
 
-5. Recall that cannot rise. Using the table of Section 12.4, what is the highest recall at 5 cm against the whole survey that a reconstruction from this walk could plausibly reach?
+5. Use the table of Section 12.4 to estimate the highest recall at 5 cm against the whole survey that a reconstruction from this walk could reach.
 
-   <details><summary>Answer</summary>about 0.88, if it reached every survey point within 15 m of the path (56.8 of 64.6 million) and nothing beyond. A method can see further than 15 m, so this is a guide rather than a bound</details>
+   <details><summary>Solution</summary>0.88, if it reached every survey point within 15 m of the path (56.8 of 64.6 million) and nothing beyond. The lab's map already finds 15 % of the points beyond 15 m, which makes it 0.90, and with more sweeps that share would grow</details>
+
+## Programming
+
+Put a starter into a file of your own, write the function, paste the test under it and run the file with Python. The tests make their own data.
+
+### 6. Precision without the whole survey in memory {#precision-by-squares}
+
+The survey of Keble College and its k-d tree take more than 2 GB of memory, and other surveys are larger. Suppose the survey lies on disk in ground squares, and `load(i, j)` returns the points with $i\,s \le x < (i+1)\,s$ and $j\,s \le y < (j+1)\,s$, an array (m, 3) that may be empty. Write `precision_by_squares(points, load, side, taus)`, which computes the precision of a map at several thresholds from these squares. It has to equal the precision against the whole survey exactly, not nearly.
+
+The nearest survey point of a map point may lie across the edge of its square:
+
+```text
+square (-1, 0) | square (0, 0)
+       map  x  |  o  survey
+        -0.01  0  0.01 m
+```
+
+With only its own square loaded, this map point has no neighbour and counts as wrong.
+
+```{.python .starter}
+import numpy as np
+from scipy.spatial import cKDTree
+
+def precision_by_squares(points, load, side, taus):
+    """Share of the map points (n, 3) nearer than each tau (m) to the survey.
+    load(i, j) gives the survey points of one ground square of the given side (m)."""
+    ...
+```
+
+```{.python .test}
+import tracemalloc
+
+def on_disk(survey, side):
+    """The survey cut into squares, a function that loads one, and its log."""
+    square = np.floor(survey[:, :2] / side).astype(int)
+    order = np.lexsort(square.T)
+    cut = np.nonzero(np.any(np.diff(square[order], axis=0), axis=1))[0] + 1
+    rows = {tuple(square[r[0]].tolist()): r for r in np.split(order, cut)}
+    log = []
+
+    def load(i, j):
+        log.append((i, j))
+        return survey[rows[i, j]] if (i, j) in rows else np.zeros((0, 3))
+    return load, log
+
+# across the edge, and exactly at the threshold, which does not count
+survey = np.array([[0.01, 5, 0], [25, 5, 0.5], [35, 5, 1.0]])
+load, _ = on_disk(survey, 10.0)
+points = np.array([[-0.01, 5, 0], [25, 5, 0], [35, 5, 0], [500, 500, 0]])
+assert precision_by_squares(points, load, 10.0, [0.05, 0.5, 1.0]).tolist() == [
+    0.25, 0.25, 0.5]
+
+# 400,000 survey points on 100 x 100 m around the origin
+rng = np.random.default_rng(12)
+survey = np.c_[rng.uniform(-50, 50, (400_000, 2)), rng.normal(0, 0.02, 400_000)]
+points = np.c_[rng.normal(0, 25, (30_000, 2)), rng.normal(0, 0.1, 30_000)]
+truth = cKDTree(survey).query(points)[0]
+for side, taus in ((10.0, [0.05, 0.1, 0.2]), (0.7, [0.1, 1.5])):
+    few = points if side > 1 else points[:300]
+    load, log = on_disk(survey, side)
+    tracemalloc.start()
+    got = precision_by_squares(few, load, side, taus)
+    peak = tracemalloc.get_traced_memory()[1]
+    tracemalloc.stop()
+    want = [np.mean(truth[:len(few)] < tau) for tau in taus]
+    assert np.array_equal(got, want), (side, got, want)
+    assert side < 1 or peak < 0.5 * survey.nbytes, "too much of the survey in memory"
+    print(f"squares of {side} m: {len(log)} loads, peak {peak / 1e6:.1f} MB")
+```
+
+<details><summary>Hint</summary>
+
+Only hits up to the largest threshold matter. How many squares away can a survey point at that distance be, in each direction? Add up hits, not shares: the squares do not hold equally many map points.
+
+</details>
+
+<details><summary>Solution</summary>
+
+```{.python .solution}
+import numpy as np
+from scipy.spatial import cKDTree
+
+def precision_by_squares(points, load, side, taus):
+    """Share of the map points (n, 3) nearer than each tau (m) to the survey.
+    load(i, j) gives the survey points of one ground square of the given side (m)."""
+    taus = np.asarray(taus, float)
+    reach = taus.max()
+    rings = int(np.ceil(reach / side))
+    square = np.floor(points[:, :2] / side).astype(np.int64)
+    order = np.lexsort(square.T)
+    cut = np.nonzero(np.any(np.diff(square[order], axis=0), axis=1))[0] + 1
+    hits = np.zeros(len(taus))
+    for rows in np.split(order, cut):
+        i, j = square[rows[0]]
+        q = points[rows]
+        lo, hi = q[:, :2].min(0) - reach, q[:, :2].max(0) + reach
+        around = []
+        for a in range(i - rings, i + rings + 1):
+            for b in range(j - rings, j + rings + 1):
+                s = load(a, b)
+                near = np.all((s[:, :2] >= lo) & (s[:, :2] <= hi), axis=1)
+                around.append(s[near])
+        around = np.concatenate(around)
+        if len(around):
+            d = cKDTree(around).query(q, distance_upper_bound=reach)[0]
+            hits += (d[:, None] < taus).sum(0)
+    return hits / len(points)
+```
+
+The number of squares to load on each side is the largest threshold divided by the side, rounded up. With squares of 10 m that is one, and with squares of 0.7 m and a threshold of 1.5 m it is three.
+
+The crop to the reach is what keeps the memory small. Around a square of 10 m a margin of 20 cm adds 8 % to the area, where nine whole squares would be nine times the area. In the test the peak is 1.7 MB for a survey of 9.6.
+
+The price is reading. Every survey square is loaded up to nine times, 2,556 loads for 284 squares with map points. Going through the squares column by column and keeping three columns in memory would load each one once.
+
+The mean distances, accuracy and completeness, cannot be computed in this way, because a single stray point may have its nearest neighbour anywhere. This is one more reason to report shares. For recall the roles are exchanged, and it is the map that has to be cut into squares.
+
+</details>
+
+### 7. One vote per occupied cube {#surface-precision}
+
+A map shows two surfaces of 16 m² each. The floor is right and the wall stands 10 cm off, so half of the surface is right, and with 400 points per square metre on both the precision is 0.5. Now put twenty times as many points on the floor and leave the wall as it is. No point has improved, and the precision is 0.95.
+
+This also happens without any intent. A LiDAR carried through a room puts far more returns on the near floor than on a wall across the quadrangle, and a method may interpolate where it is sure of itself.
+
+Write `surface_precision(points, hit, cell)`, in which each cube of side `cell` that holds map points has one vote, the share of its points that are hits. A cube with three points of which two hit, and a cube with a single miss, give $(\tfrac23 + 0)/2 = \tfrac13$, where the plain precision is $\tfrac24$.
+
+```{.python .starter}
+import numpy as np
+
+def surface_precision(points, hit, cell):
+    """Mean over the occupied cubes of side `cell` (m) of the share of hits in each.
+    points (n, 3), hit (n,) bool."""
+    ...
+```
+
+```{.python .test}
+p = np.array([[0.01, 0, 0], [0.05, 0, 0], [0.09, 0, 0], [-0.01, 0, 0]])
+hit = np.array([True, True, False, False])
+assert np.isclose(surface_precision(p, hit, 0.1), 1 / 3)
+order = [3, 1, 0, 2]
+assert np.isclose(surface_precision(p[order], hit[order], 0.1), 1 / 3), "the order"
+
+def two_surfaces(floor, wall, seed=12):
+    """A right floor and a wrong wall, 4 x 4 m each, with so many points per m2."""
+    rng = np.random.default_rng(seed)
+    n, m = 16 * floor, 16 * wall
+    a = np.c_[rng.uniform(0, 4, (n, 2)), rng.uniform(0.01, 0.02, n)]
+    b = np.c_[rng.uniform(4.41, 4.42, m), rng.uniform(0, 4, (m, 2))]
+    return np.r_[a, b], np.arange(n + m) < n
+
+for floor, wall in ((400, 400), (8000, 400), (400, 8000)):
+    p, hit = two_surfaces(floor, wall)
+    fair = surface_precision(p, hit, 0.1)
+    print(f"{floor}, {wall} per m2: by points {hit.mean():.3f}, per cube {fair:.3f}")
+    assert abs(fair - 0.5) < 0.02
+```
+
+<details><summary>Solution</summary>
+
+```{.python .solution}
+import numpy as np
+
+def surface_precision(points, hit, cell):
+    """Mean over the occupied cubes of side `cell` (m) of the share of hits in each.
+    points (n, 3), hit (n,) bool."""
+    cube = np.floor(points / cell).astype(np.int64)
+    _, row, n = np.unique(cube, axis=0, return_inverse=True, return_counts=True)
+    return float(np.mean(np.bincount(row.ravel(), hit) / n))
+```
+
+The score stays within 0.01 of a half in all three cases, where the plain precision goes from 0.50 to 0.95 and to 0.05. What is left comes from cubes that happen to hold no point. At 400 points per square metre a cube of 10 cm expects four, and $e^{-4} = 2\,\%$ of the cubes stay empty, which costs the thinner surface that many votes.
+
+The official 1 cm voxel filter works in the same direction and stops exact copies, but it still admits 10,000 points per square metre of floor.
+
+The votes have a price, which Section 12.5 measured with one point kept per cube: a stray point alone in its cube now weighs as much as a full piece of wall. A map with few but isolated errors gets a lower score than by points. The result also depends on `cell`, so the cell size belongs next to the number. Nor is a vote per cube a vote per square metre. A wall that stands at 45° to the cubes passes through more of them, and one whose points are spread over two layers of cubes votes twice. [Section 16.5](../16-surfaces-from-points/16-05-scores-against-the-survey.qmd#votes-or-area) weights by area instead.
+
+</details>
+
+### 8. Recall lost to the spacing {#grid-recall}
+
+A perfect map of a wall has its points on a square grid of spacing $a$, in the wall's plane. Which share of the wall lies nearer than $\tau$ to a map point? Exercise 4 found that nothing is lost once $\tau$ reaches $a/\sqrt2$. Derive the formula for every $\tau$, write `grid_recall(spacing, tau)` for an array of thresholds, and check it by simulation.
+
+By symmetry one square of the grid is enough, with the map point at its centre. The covered part is a disc of radius $\tau$. What happens when $\tau > a/2$?
+
+<figure>
+<svg class="chart" viewBox="0 10 350 142" role="img" aria-labelledby="fgr-t fgr-d" style="max-width:26rem">
+<title id="fgr-t">The disc covered by one map point, in its square of the grid</title>
+<desc id="fgr-d">Three equal squares with a point at the centre. In the first a small disc lies inside the square. In the second the disc is wider than the square and is cut off at its four sides, leaving the corners uncovered. In the third the disc reaches the corners.</desc>
+<defs><clipPath id="fgr-c"><rect x="125" y="20" width="100" height="100"/></clipPath><clipPath id="fgr-e"><rect x="245" y="20" width="100" height="100"/></clipPath></defs>
+<g style="fill-opacity:.35"><circle class="bar s1" cx="55" cy="70" r="35"/><circle class="bar s1" cx="175" cy="70" r="60" clip-path="url(#fgr-c)"/><circle class="bar s1" cx="295" cy="70" r="71" clip-path="url(#fgr-e)"/></g>
+<rect class="grid" x="5" y="20" width="100" height="100" style="fill:none"/><rect class="grid" x="125" y="20" width="100" height="100" style="fill:none"/><rect class="grid" x="245" y="20" width="100" height="100" style="fill:none"/>
+<circle class="dot s1" cx="55" cy="70" r="4"/><circle class="dot s1" cx="175" cy="70" r="4"/><circle class="dot s1" cx="295" cy="70" r="4"/>
+<text class="lab" x="55" y="145" text-anchor="middle">τ below a/2</text><text class="lab" x="175" y="145" text-anchor="middle">a/2 to a/√2</text><text class="lab" x="295" y="145" text-anchor="middle">τ = a/√2</text>
+</svg>
+<figcaption>The part of one grid square that lies within τ of the map point at its centre, for three thresholds.</figcaption>
+</figure>
+
+```{.python .starter}
+import numpy as np
+
+def grid_recall(spacing, tau):
+    """Share of a plane nearer than tau (a number or an array, m) to the points of a
+    square grid with the given spacing (m)."""
+    ...
+```
+
+```{.python .test}
+from scipy.spatial import cKDTree
+
+assert np.isclose(grid_recall(0.10, 0.05), np.pi / 4), "the disc touches the sides"
+assert np.isclose(grid_recall(0.10, 0.025), np.pi / 16)
+assert np.isclose(grid_recall(0.10, 0.1 / np.sqrt(2)), 1)
+assert np.allclose(grid_recall(0.02, np.array([0, 0.05, 0.2])), [0, 1, 1])
+
+rng = np.random.default_rng(12)
+g = np.arange(-20, 21) * 0.10
+grid = np.stack(np.meshgrid(g, g), -1).reshape(-1, 2)
+wall = rng.uniform(-1.5, 1.5, (400_000, 2))
+d = cKDTree(grid).query(wall)[0]
+tau = np.array([0.03, 0.05, 0.055, 0.06, 0.065, 0.07])
+measured = np.mean(d[:, None] < tau, axis=0)
+said = grid_recall(0.10, tau)
+for row in zip(100 * tau, said, measured):
+    print("tau {:.1f} cm: formula {:.4f}, simulated {:.4f}".format(*row))
+assert np.abs(said - measured).max() < 0.004  # five binomial standard errors
+```
+
+<details><summary>Hint</summary>
+
+Beyond $a/2$ the disc sticks out over the four sides, by four equal circular segments. A segment is a sector minus a triangle. With $h = a/2$ the sector's half angle is $\arccos(h/\tau)$. The segments do not overlap before $\tau = a/\sqrt2$.
+
+</details>
+
+<details><summary>Solution</summary>
+
+$$R(\tau) = \frac{\pi\tau^2 - 4\left(\tau^2 \arccos\frac h\tau - h\sqrt{\tau^2 - h^2}\right)}{a^2}, \qquad h = \frac a2 \le \tau \le \frac{a}{\sqrt2},$$
+
+without the bracket below $h$, and 1 above $a/\sqrt2$.
+
+```{.python .solution}
+import numpy as np
+
+def grid_recall(spacing, tau):
+    """Share of a plane nearer than tau (a number or an array, m) to the points of a
+    square grid with the given spacing (m)."""
+    h = spacing / 2
+    r = np.clip(np.asarray(tau, float), 0, h * np.sqrt(2))
+    wide = np.maximum(r, h)  # below h this gives segments of area zero
+    segment = wide**2 * np.arccos(h / wide) - h * np.sqrt(wide**2 - h**2)
+    return (np.pi * r**2 - 4 * segment) / spacing**2
+```
+
+The two calls that limit $\tau$ replace a branch for each case and keep the arc cosine inside its domain, so an array may mix all three.
+
+At 5 cm a grid of 10 cm loses 21 % of a perfect wall, and one of 7 cm loses nothing. In Section 12.5 the filter with 10 cm voxels lowered the recall from 0.805 to 0.584. The formula alone would give $0.785 \times 0.805 = 0.63$. The rest of the loss needs another reason. One candidate is that the means of real voxels do not form a regular grid, and an uneven spacing leaves larger holes than an even one with as many points. Test it by moving the points of the grid at random.
+
+</details>

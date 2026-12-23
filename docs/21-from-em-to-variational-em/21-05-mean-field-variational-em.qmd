@@ -3,20 +3,291 @@ title: "21.5 Mean-field variational EM"
 subtitle: "Chapter 21 · Mathematical foundations: from EM to variational EM"
 ---
 
-If the posterior over the hidden variables cannot be computed, the E-step cannot set $q$ to it. Variational EM keeps the bound of Section 21.2 but restricts $q$ to a family that can be handled, and maximises $\mathcal L$ over that family. The bound is then called the evidence lower bound, ELBO [@blei2017variational, sec. 2.2]. The gap is the KL divergence from $q$ to the true posterior, and it no longer reaches zero.
+```{python}
+#| include: false
+exec(open("../_setup.py").read())
+```
 
-With priors on the parameters they become hidden variables too. The lab gives $\mu_v \sim \mathcal N(0, 1\,\text{m}^2)$, the precision $\tau = 1/\sigma^2 \sim \mathrm{Gamma}(10^{-3}, 10^{-3})$ and $\pi \sim \mathrm{Beta}(1, 1)$. It uses the mean-field family $q(z)\, q(\mu)\, q(\tau)\, q(\pi)$, in which every factor is independent of the others. Each factor's best form, with the others fixed, is $\log q_j = \mathbb E_{-j}[\log p(x, \text{all})] + \text{const}$ [@blei2017variational, sec. 2.4], and here every factor stays in the family of its prior. Write $\rho_i$ for the probability that distance $i$ came from the surface, under $q(z)$. Up to a constant that both parts share, its logarithm is
+EM returns one position per voxel, whether the voxel has 47 readings or one. The variational version returns a distribution over the position, whose width shows how much the readings determine it, and it does the same for $\sigma$ and the share.
+
+By Bayes' rule this distribution is proportional to the prior times the probability of the readings. For one voxel with known $\sigma$ and $\pi$ it can be computed on a grid of positions. For a map it cannot, because all voxels share $\sigma$ and $\pi$ and every reading has a hidden cause. Mean-field variational EM instead finds the closest distribution of a simple form, where closeness is measured by the bound of [Section 21.2](21-02-em-from-a-lower-bound.qmd).
+
+## The bound with random parameters {#the-same-bound}
+
+The bound holds for any hidden quantity $h$ and any distribution $q(h)$:
 
 $$
-\mathbb E[\log \pi] + \tfrac12 \mathbb E[\log \tau] - \tfrac12 \log (2 \cdot 3.14159\dots) - \tfrac12 \mathbb E[\tau]\big((d_i - m_v)^2 + s_v^2\big),
+\begin{aligned}
+\log p(d) &\ge \mathbb E_q\big[\log p(d,h)\big]\\
+&\quad\ - \mathbb E_q\big[\log q(h)\big],\\
+\text{gap} &= \mathrm{KL}\big(q(h)\,\|\,p(h\mid d)\big).
+\end{aligned}
+$$ {#eq-ch21-jensen-again}
+
+Now $h$ contains everything unknown: the causes $z$, the positions $\mu_v$, the precision $\tau = 1/\sigma^2$ and the share $\pi$. The left side is a constant, the evidence, and the right side is the evidence lower bound, ELBO [@blei2017variational, sec. 2.2]. A larger ELBO means a smaller gap, so maximising it brings $q$ closer to the exact posterior.
+
+The parameters need priors. We use weak ones: $\mu_v \sim \mathcal N(0, 1\ \text{m}^2)$, which is almost flat over the band of 30 cm; $\tau \sim \operatorname{Gamma}(a_0, b_0)$ with $a_0 = b_0 = 10^{-3}$; and $\pi \sim \operatorname{Beta}(1,1)$, which is flat between 0 and 1. A Beta density is proportional to $\pi^{a-1}(1-\pi)^{b-1}$, and after $n_1$ successes and $n_0$ failures a flat prior becomes $\operatorname{Beta}(1+n_1, 1+n_0)$.
+
+The simple form is a product, $q(z)\,q(\mu)\,q(\tau)\,q(\pi)$, in which the factors are independent of each other. This is the mean-field family. The exact posterior is not such a product, so the gap does not close.
+
+## The updates {#one-rule}
+
+With all factors but $q_j$ fixed, the ELBO depends on $q_j$ through $\mathbb E_{q_j}[f(h_j)] - \mathbb E_{q_j}[\log q_j]$, where $f(h_j) = \mathbb E_{\text{others}}[\log p(d,h)]$. Up to a constant this is the negative KL divergence from $q_j$ to the density proportional to $e^f$, so it is largest when the two are equal [@blei2017variational, sec. 2.4]:
+
+$$
+\begin{aligned}
+\log q_j(h_j) &= \mathbb E_{\text{others}}\big[\log p(d,h)\big]\\
+&\quad\ + \text{const} .
+\end{aligned}
+$$ {#eq-ch21-cavi}
+
+The terms of the joint log-probability that contain unknowns are
+
+$$
+\begin{aligned}
+&\sum_i\Big\{ z_i\Big[\log\pi + \tfrac12\log\tau - \tfrac\tau2(d_i-\mu)^2\Big]\\
+&\qquad {}+ (1-z_i)\log(1-\pi)\Big\}\\
+&\ {}- \tfrac{\mu^2}{2s_0^2} + (a_0{-}1)\log\tau - b_0\tau .
+\end{aligned}
 $$
 
-against $\mathbb E[\log(1-\pi)] - \log 2T$ for the uniform part. The third term is the Gaussian's own constant, written out because the letter $\pi$ is taken by the mixture's share. The two probabilities are then scaled to add up to one. The surface position gets $q(\mu_v) = \mathcal N(m_v, s_v^2)$ with
+For the position, the terms are $-\tfrac12\mathbb E[\tau]\sum r_i(d_i-\mu)^2 - \mu^2/2s_0^2$, where $r_i$ is the probability of $z_i=1$ under $q(z)$. They are quadratic in $\mu$, so $q(\mu)$ is normal with
 
 $$
-s_v^{-2} = 1 + \mathbb E[\tau] \textstyle\sum_{i \in v} \rho_i, \qquad m_v = s_v^2\, \mathbb E[\tau] \textstyle\sum_{i \in v} \rho_i d_i,
+\begin{aligned}
+\frac1{s^2} &= \frac1{s_0^2} + \mathbb E[\tau]\sum_i r_i,\\
+m &= s^2\,\mathbb E[\tau]\sum_i r_i d_i .
+\end{aligned}
+$$ {#eq-ch21-qmu}
+
+For the precision, the expected square under $q(\mu)$ is $\mathbb E(d_i-\mu)^2 = (d_i-m)^2 + s^2$, and the terms have the form of a Gamma density with
+
 $$
+\begin{aligned}
+a &= a_0 + \tfrac12\sum_i r_i,\\
+b &= b_0 + \tfrac12\sum_i r_i\big[(d_i-m)^2+s^2\big] .
+\end{aligned}
+$$ {#eq-ch21-qtau}
 
-where the 1 is the prior's precision in m⁻². The precision gets a Gamma and $\pi$ a Beta, from the same sums. Each update is a coordinate ascent on the ELBO, so the ELBO never falls, and the lab checks that.
+The $s^2$ is missing in EM. A voxel with one reading has $m = d_1$ and a squared distance of zero, which EM counts as evidence for a very small $\sigma$. Here the uncertainty of the voxel's position is added.
 
-A mean-field posterior is usually too narrow. Factorising $q$ ignores the dependence between $\mu_v$ and the labels of its distances, and minimising $\mathrm{KL}(q \,\|\, p)$ prefers a $q$ that sits inside the posterior over one that covers it [@blei2017variational, sec. 2.3]. The lab measures that on synthetic voxels: the share of true positions inside the 95 % interval of $q(\mu_v)$.
+The share has $q(\pi) = \operatorname{Beta}(1+\sum r_i,\ 1+\sum(1-r_i))$. The causes follow the E-step, with expectations in place of the parameters:
+
+$$
+\begin{aligned}
+&\log\frac{r_i}{1-r_i}\\
+&\quad = \mathbb E\log\pi + \tfrac12\mathbb E\log\tau\\
+&\qquad {}- \tfrac12\log(2\cdot 3.14\ldots)\\
+&\qquad {}- \tfrac12\mathbb E[\tau]\big[(d_i-m)^2+s^2\big]\\
+&\qquad {}- \mathbb E\log(1-\pi) + \log 2T .
+\end{aligned}
+$$ {#eq-ch21-qz}
+
+The two expected logarithms are $\mathbb E\log\tau = \psi(a) - \log b$ for a Gamma and $\mathbb E\log\pi = \psi(a) - \psi(a+b)$ for a Beta, where $\psi$ is the digamma function.
+
+The ELBO is easiest to compute directly after the update of $q(z)$. Each prior, together with the term $-\mathbb E\log q$ of its factor, gives minus the KL divergence of that factor from its prior. What remains is, for every reading, the bound of Section 21.2 with $\mathbb E\log a$ and $\mathbb E\log b$ in place of $\log a$ and $\log b$. The new $q(z)$ closes the gap of that bound, so it equals the value that `logaddexp` computes in the E-step. The ELBO is therefore the sum of these values minus the KL divergences.
+
+```{python}
+# recon3d/mixture.py: kl_normal, kl_gamma, kl_beta
+import numpy as np
+import matplotlib.pyplot as plt
+from scipy.special import digamma, gammaln
+
+def kl_normal(m, s, prior):
+    """From N(m, s^2) to N(0, prior^2)."""
+    return 0.5 * ((m**2 + s**2) / prior**2 - 1) - np.log(s / prior)
+
+def kl_gamma(a, b, a0, b0):
+    """From Gamma(a, b) to Gamma(a0, b0), b being rates."""
+    kl = (a - a0) * digamma(a) - gammaln(a) + gammaln(a0)
+    return kl + a0 * np.log(b / b0) + a * (b0 - b) / b
+
+def kl_beta(a, b):
+    """From Beta(a, b) to the flat Beta(1, 1)."""
+    kl = gammaln(a + b) - gammaln(a) - gammaln(b)
+    kl += (a - 1) * (digamma(a) - digamma(a + b))
+    return kl + (b - 1) * (digamma(b) - digamma(a + b))
+```
+
+These formulas can be checked by integrating $q\log(q/p)$ on a grid:
+
+```{python}
+from scipy import stats
+
+def kl_by_sum(q, p, x):
+    return np.sum(np.exp(q(x)) * (q(x) - p(x))) * (x[1] - x[0])
+
+x = np.linspace(-1, 1, 400_001)
+n1, n0 = stats.norm(0.1, 0.03), stats.norm(0, 0.5)
+print(f"normal {kl_normal(0.1, 0.03, 0.5):.6f}", end=" ")
+print(f"{kl_by_sum(n1.logpdf, n0.logpdf, x):.6f}")
+x = np.linspace(1e-6, 40, 400_001)
+g1, g0 = stats.gamma(5, scale=1 / 2), stats.gamma(1.5, scale=1 / 0.3)
+print(f"gamma  {kl_gamma(5, 2, 1.5, 0.3):.6f} {kl_by_sum(g1.logpdf, g0.logpdf, x):.6f}")
+x = np.linspace(1e-6, 1 - 1e-6, 400_001)
+b1, b0 = stats.beta(8, 3), stats.beta(1, 1)
+print(f"beta   {kl_beta(8, 3):.6f} {kl_by_sum(b1.logpdf, b0.logpdf, x):.6f}")
+```
+
+The loop handles many voxels at once, with `cell` as in Section 21.3.
+
+```{python}
+# recon3d/mixture.py: fit_variational
+def fit_variational(
+    cell, d, mu, sigma=0.02, share=0.9, rounds=300, tol=1e-10,
+    prior=1.0, a0=1e-3, b0=1e-3, band=0.15,
+):
+    """Mean m and standard deviation s (cells,) of each position, the central values
+    of sigma and the share, and the bound before every round."""
+    cells, n = len(mu), len(d)
+    m, s = mu.copy(), np.full(cells, 0.01)
+    a, b = 1.0, sigma**2
+    yes, no = 1 + share * n, 1 + (1 - share) * n
+    bound = []
+    for _ in range(rounds):
+        tau, total = a / b, digamma(yes + no)  # <1>
+        square = (d - m[cell]) ** 2 + s[cell] ** 2
+        wall = digamma(yes) - total + 0.5 * (digamma(a) - np.log(b))
+        wall = wall - 0.5 * np.log(2 * np.pi) - 0.5 * tau * square
+        rest = digamma(no) - total - np.log(2 * band)
+        logp = np.logaddexp(wall, rest)
+        r = np.exp(wall - logp)
+        kl = kl_normal(m, s, prior).sum() + kl_gamma(a, b, a0, b0) + kl_beta(yes, no)
+        bound.append(logp.sum() - kl)
+        weight = np.bincount(cell, r, cells)  # <2>
+        s = 1 / np.sqrt(1 / prior**2 + tau * weight)
+        m = s**2 * tau * np.bincount(cell, r * d, cells)
+        a = a0 + 0.5 * weight.sum()  # <3>
+        b = b0 + 0.5 * np.sum(r * ((d - m[cell]) ** 2 + s[cell] ** 2))
+        yes, no = 1 + weight.sum(), 1 + n - weight.sum()
+        if len(bound) > 1 and bound[-1] - bound[-2] < tol * abs(bound[-1]):
+            break
+    return m, s, np.sqrt(b / a), yes / (yes + no), np.array(bound)
+
+from recon3d.mixture import e_step, never_falls
+
+d = np.array([
+    -28, -24, -23, -14, 2, 8, 16, 19, 23, 25, 30, 31, 35, 40, 44, 47,
+    47, 47, 49, 50, 52, 53, 54, 55, 57, 57, 59, 63, 64, 64, 65, 66,
+    66, 66, 67, 67, 67, 68, 68, 71, 71, 72, 73, 78, 78, 80, 84,
+]) / 1000
+one = np.zeros(len(d), int)
+m, s, sigma, share, bound = fit_variational(one, d, np.array([d.mean()]))
+print(f"wall at {1000 * m[0]:.1f} mm with standard deviation {1000 * s[0]:.1f} mm")
+print(f"sigma {1000 * sigma:.1f} mm, share {share:.2f}, {len(bound)} rounds,", end=" ")
+print(f"never falls: {never_falls(bound)}")
+```
+1. The causes, @eq-ch21-qz
+2. The positions, @eq-ch21-qmu
+3. The precision, @eq-ch21-qtau, and the share
+
+## Small starting values of sigma {#does-it-still-collapse}
+
+This is the experiment of [Section 21.3](21-03-what-monotone-ascent-guarantees-and-what-it-does.qmd#when-there-is-no-top) on the same piece of wall.
+
+```{python}
+from recon3d.observations import square_returns
+from recon3d.tsdf import updates
+from recon3d.voxels import pack
+
+VISITS = [(1, 210), (1789, 2016), (3787, 4099), (4100, 4498), (6594, 6827)]
+ids = np.concatenate([np.linspace(a, b, 60).astype(int) for a, b in VISITS])[::3]
+o, p, _ = square_returns("kb04", ids, np.array([-28.0, 6.5]), 3, pad=0)
+k, d_map, _ = updates(o, p)
+key, cell, count = np.unique(pack(k), return_inverse=True, return_counts=True)
+mean = np.bincount(cell, d_map) / count
+for start in (0.020, 0.001):
+    m, s, sigma, share, bound = fit_variational(
+        cell, d_map, mean, start, rounds=100, tol=-1
+    )
+    print(f"start {1000 * start:.0f} mm: sigma {1000 * sigma:.1f} mm,", end=" ")
+    print(f"share {share:.6f}, bound {bound[-1]:,.0f},", end=" ")
+    print(f"never falls: {never_falls(bound)}")
+    for name, some in (("one reading", count == 1), ("20 or more", count >= 20)):
+        print(f"   voxels with {name}: known to {1000 * np.median(s[some]):.0f} mm")
+```
+
+From 20 mm, voxels with one reading have a standard deviation of 31 mm and voxels with 20 or more 7 mm. The start at 1 mm ends at a different useless solution: the share is zero, all readings are assigned to the uniform part and the positions keep their prior. Its bound is lower by 69,000, so comparing the bounds selects the right solution. Under EM the comparison selected the wrong one.
+
+## Intervals that are too narrow {#too-sure}
+
+To test the widths, simulate voxels with known positions and count how often the 95 % interval contains the truth. In the lab it was 92.2 % of 1,000 voxels. Mean-field distributions are expected to be too narrow [@blei2017variational, sec. 2.3], but there are three possible reasons here:
+
+- the product form ignores that the position and the causes depend on each other
+- the distribution covers one maximum, and the truth may be near another
+- $\sigma$ and $\pi$ are estimated and slightly wrong
+
+With known $\sigma$ and $\pi$ the exact posterior of one voxel can be summed on a grid, which removes the third. The effect of the first can be calculated. By Section 21.3 the information about $\mu$ is $(1-M')\sum r_i/\sigma^2$, where $M'$ is the share lost with the hidden causes. The mean-field width $\sigma/\sqrt{\sum r_i}$ leaves out the factor $1-M'$, so dividing it by $\sqrt{1-M'}$ should correct it.
+
+```{python}
+def simulate(voxels, per, g, share=0.8, sigma=0.01):
+    truth = g.uniform(-0.05, 0.05, voxels)
+    cell = np.repeat(np.arange(voxels), per)
+    wall = truth[cell] + g.normal(0, sigma, len(cell))
+    other = g.uniform(-0.15, 0.15, len(cell))
+    return truth, cell, np.where(g.random(len(cell)) < share, wall, other)
+
+def exact_interval(d, sigma, share, grid):
+    """The central 95 % of the exact posterior, for readings d (voxels, per)."""
+    logp = sum(e_step(x[:, None], grid[None], sigma, share)[1] for x in d.T)
+    p = np.exp(logp - logp.max(1, keepdims=True))
+    c = p.cumsum(1) / p.sum(1, keepdims=True)
+    return grid[(c > 0.025).argmax(1)], grid[(c > 0.975).argmax(1)]
+
+g = np.random.default_rng(5)
+grid = np.arange(-0.15, 0.15, 0.0002)
+voxels = 4000
+print("readings  variational  known sigma  widened  exact  on a wrong hill")
+for per in (5, 10, 20, 50):
+    truth, cell, x = simulate(voxels, per, g)
+    middle = np.median(x.reshape(voxels, per), axis=1)
+    m, s, *_ = fit_variational(cell, x, middle)
+    inside = [np.mean(np.abs(m - truth) < 1.96 * s)]
+    m = middle
+    for _ in range(300):  # sigma and share known
+        r, _ = e_step(x, m[cell], 0.01, 0.8)
+        weight = np.bincount(cell, r)
+        m = np.bincount(cell, r * x) / weight
+    s = 0.01 / np.sqrt(weight)
+    doubt = r * (1 - r) * ((x - m[cell]) / 0.01) ** 2
+    missing = np.minimum(np.bincount(cell, doubt) / weight, 0.95)
+    for width in (s, s / np.sqrt(1 - missing)):
+        inside.append(np.mean(np.abs(m - truth) < 1.96 * width))
+    low, high = exact_interval(x.reshape(voxels, per), 0.01, 0.8, grid)
+    inside.append(np.mean((truth >= low - 1e-4) & (truth <= high + 1e-4)))
+    print(f"{per:8d}", *(f"{100 * v:9.1f} %" for v in inside), end="")
+    print(f"{100 * np.mean(np.abs(m - truth) > 0.02):8.1f} %")
+```
+
+With 4,000 voxels the standard error of these percentages is about 0.35. The exact intervals reach 95 %. The mean-field intervals stay near 93 % for 50 readings as for 10, and knowing $\sigma$ and $\pi$ does not help. The correction brings them to 95 % from 10 readings on, so the product form is the main cause. With 5 readings the correction is not enough, and there 1.5 % of the voxels are more than 2 cm from the truth, near another maximum.
+
+In the voxel beside the rib the two distributions can be compared directly. The next cell draws the exact one, summed on a grid, and the mean-field one (@fig-ch21-belief).
+
+```{python}
+#| label: fig-ch21-belief
+#| fig-cap: "Distribution of the wall's position in the voxel beside the rib, with σ = 2 cm and a share of 0.85 taken as known. The mean-field distribution has the centre of the exact one and is narrower."
+#| fig-alt: "Two bell curves between 40 and 70 mm, both centred near 54 mm. The dashed mean-field curve is a little higher and narrower than the solid exact one."
+fine = np.linspace(0.03, 0.08, 1001)
+logp = sum(e_step(x, fine, 0.02, 0.85)[1] for x in d)
+exact = np.exp(logp - logp.max())
+exact /= exact.sum() * (fine[1] - fine[0]) * 1000
+m = d.mean()
+for _ in range(300):
+    r, _ = e_step(d, m, 0.02, 0.85)
+    m = np.sum(r * d) / r.sum()
+s = 0.02 / np.sqrt(r.sum())
+fig, ax = plt.subplots(figsize=(6.6, 3.2))
+ax.plot(1000 * fine, exact, c="#4a4741", label="exact")
+narrow = stats.norm(1000 * m, 1000 * s).pdf(1000 * fine)
+ax.plot(1000 * fine, narrow, "--", c="#f47230", label="mean field")
+ax.set(xlabel="wall at (mm)", ylabel="density (per mm)")
+ax.legend()
+plt.show()
+step = fine[1] - fine[0]
+centre = np.sum(fine * exact) * step * 1000
+spread = np.sqrt(np.sum((fine - centre) ** 2 * exact) * step * 1000)
+print(f"exact: {1000 * centre:.1f} mm, width {1000 * spread:.2f} mm")
+print(f"mean field: {1000 * m:.1f} mm, width {1000 * s:.2f} mm")
+```
+
+For the voxel beside the rib the widths differ by 0.3 mm. The 95 % interval, 54 ± 7 mm, does not contain the 63 mm that the wall beside the voxel suggests. The width describes the uncertainty under the model, and the model assumes that the other readings are uniform over 30 cm, which readings from a rib are not.

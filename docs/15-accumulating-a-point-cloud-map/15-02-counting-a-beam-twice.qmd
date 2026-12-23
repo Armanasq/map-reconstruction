@@ -8,7 +8,7 @@ subtitle: "Chapter 15 · Accumulating a point-cloud map"
 exec(open("../_setup.py").read())
 ```
 
-Print a few lines of a raw sweep in the order of ring and azimuth, and something looks wrong:
+Here are a few lines of a raw sweep in the order of ring and azimuth:
 
 ```{python}
 import numpy as np
@@ -29,13 +29,15 @@ for i in some:
     print(f"{ring[i]:4d} {az[i]:12.3f} {r[i]:11.4f} {ms:11.3f}")
 ```
 
-Everything is there twice. The sensor runs in dual-return mode and reports two echoes for each firing, the first and the last [@hesai2024qt64, sec. 3.1]. A beam that meets one surface has one echo. It is first and last at once, and the sensor writes it down both times.
+Every coordinate appears twice. (Two neighbouring directions can also share their times, a habit of the driver that [Section 14.6](../14-motion-distortion-and-de-skewing/14-06-one-input-format-for-every-later-method.qmd#ch14-slot-time) explains.) The sensor runs in dual-return mode and reports two echoes for each firing, the first and the last [@hesai2024qt64, sec. 3.1]. A beam that meets one surface has one echo, which is both first and last, and the sensor writes it down both times.
 
-Keeping both does not move a single point of the map. It changes every count, and later chapters live on counts. Two beams reach the same voxel, say. One meets the wall squarely and brings the wall's range twice. The other is split by the edge of a branch and brings one echo from the branch and one from the wall. Their mean gives the first beam twice the say of the second about where the wall is, for no physical reason. The harm is worse where a count stands for confidence. The mean of $n$ independent readings with standard deviation $\sigma$ is good to $\sigma/\sqrt n$. If they are $n/2$ readings written twice, it is good to $\sigma/\sqrt{n/2}$, and the formula with $n$ in it claims a precision $\sqrt2$ times better than the truth.
+Keeping both copies moves no point of the map, but it changes every count, and later chapters use counts as weights. Suppose two beams reach the same voxel. One meets the wall squarely and brings the wall's range twice. The other is split by the edge of a branch and brings one echo from the branch and one from the wall. In a mean over the voxel the first beam then counts twice as much as the second, for no physical reason.
 
-## Find the second copies {#ch15-copies}
+Copies also make a map look more certain than it is. The mean of $n$ independent readings with standard deviation $\sigma$ is good to $\sigma/\sqrt n$. If they are $n/2$ readings written twice, it is good to $\sigma/\sqrt{n/2}$, and the formula with $n$ in it claims a precision $\sqrt2$ times better than the truth.
 
-The two copies carry the same coordinates but not the same time: the driver stamps them 167 µs apart (Chapter 6). So look for neighbours in the sorted list with the same ring, the same direction and the same range:
+## Removing the second copies {#ch15-copies}
+
+The two copies have the same coordinates but different times, because the driver stamps them 167 µs apart (Chapter 6). They can be found as neighbours in a sorted list with the same ring, the same direction and the same range:
 
 ```{python}
 def second_copies(p, ring, az_tol=0.05, r_tol=1e-4):
@@ -59,11 +61,11 @@ print("same as recon3d.spires:", np.array_equal(copy, SP.dual_duplicate_mask(a))
 1. The last key is the first to sort by: ring, then azimuth within the ring. Copies end up next to each other
 2. `np.diff` compares row $k+1$ with row $k$, so the mask belongs to rows 1 onwards of the sorted list, and `order` takes it back to the file's order
 
-The four points of the test are a wall hit once and written twice, then a beam 0.6° further on with two echoes, at 5 m and at 7. Only the second point is a copy. Two echoes at different ranges are two measurements and both stay.
+The four test points are a wall hit once and written twice, then a beam 0.6° further on with two echoes, at 5 m and at 7. Only the second point is a copy. Two echoes at different ranges are two measurements, and both stay.
 
-## What is left of a sweep {#ch15-copies-where}
+## Where a beam meets two surfaces {#ch15-copies-where}
 
-Sorting the firings of this sweep by what came back shows where the sensor saw one surface and where it saw two:
+Sort the firings of this sweep by what came back:
 
 ```{python}
 #| label: fig-ch15-echoes
@@ -80,7 +82,7 @@ kind = np.where(echoes == 0, 0, np.where(copies > 0, 1, 2))
 up = p[ring == 63, 2].mean() > p[ring == 0, 2].mean()
 fig, ax = plt.subplots(figsize=(8, 2.4))
 s = ax.imshow(kind, aspect="auto", interpolation="nearest",
-              cmap=ListedColormap(["#ffffff", "#a9c8ee", "#d9541e"]),
+              cmap=ListedColormap(["none", "#a9c8ee", "#d9541e"]),
               origin="lower" if up else "upper")
 ax.set(xlabel="firing (0.6° each)", ylabel="ring")
 ax.grid(False)
@@ -91,6 +93,6 @@ for k, name in enumerate(("nothing", "one surface", "two surfaces")):
     print(f"{name:13s} {np.mean(kind == k):6.1%} of the firings")
 ```
 
-Hardly any beam on the ground or the brickwork has two echoes. The windows have them, floor by floor. A pulse that meets glass gives an echo on the glass and another from behind it or from what the glass reflects [@yun2018reflection, sec. 1 and fig. 1]; a beam that straddles an edge of the frame gives one from each side of it (Chapter 6). The thin line runs along the foot of the walls, where the cameras show a flower bed. These 2 % of the firings carry two different ranges, and it is worth remembering where they sit when [Section 15.4](15-04-ghosts.qmd) goes looking for points that are not on any surface.
+Hardly any beam on the ground or the brickwork has two echoes, while the windows have them floor by floor. A pulse that meets glass gives an echo on the glass and another from behind it or from what the glass reflects [@yun2018reflection, sec. 1 and fig. 1]; a beam that straddles an edge of the frame gives one from each side of it (Chapter 6). The thin line runs along the foot of the walls, where the cameras show a flower bed. These 2 % of the firings return in [Section 15.4](15-04-ghosts.qmd), among the points that lie far from any surveyed surface.
 
-The lab counted the copies over all 6,828 sweeps with the function the course uses from here on, and compared the count with Chapter 11's, which came from separate code. Both give 189,860,073, which is 95.72 % of the firings with two echoes and 47.9 % of all the returns in the recording. With the copies gone, the range limits applied and the three sweeps left out that the trajectory does not cover, 202,706,152 returns remain. They are the map's raw material.
+The lab counted the copies over all 6,828 sweeps and compared the count with Chapter 11's, which came from separate code. Both give 189,860,073, which is 95.72 % of the firings with two echoes and 47.9 % of all the returns in the recording. Without the copies, the returns outside the range limits and the three sweeps that the trajectory does not cover, 202,706,152 returns remain for the map.

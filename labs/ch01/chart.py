@@ -1,4 +1,4 @@
-"""Write the Figure 1.3 chart (inline SVG + table) and the colour keys of Figures 1.2 and 1.3 into Chapter 1.
+"""Write the Figure 1.5 chart (inline SVG + table) and the colour keys of Figures 1.2 and 1.5 into Chapter 1.
 
     python labs/ch01/chart.py SWEEP_JSON
 
@@ -67,7 +67,7 @@ def chart(c):
 
 def ramp_key():
     stops = "".join(f'<stop offset="{i / (len(SEQ_BLUE) - 1):.3f}" stop-color="{h}"/>' for i, h in enumerate(SEQ_BLUE))
-    ticks = "".join(f'<line class="grid" x1="{20 + 300 * v / 20:.1f}" x2="{20 + 300 * v / 20:.1f}" y1="30" y2="34"/><text class="tick" x="{20 + 300 * v / 20:.1f}" y="47" text-anchor="middle">{v}</text>' for v in range(0, 21, 5))
+    ticks = "".join(f'<line class="grid" x1="{20 + 300 * v / 20:.1f}" x2="{20 + 300 * v / 20:.1f}" y1="30" y2="34"/><text class="tick" x="{20 + 300 * v / 20:.1f}" y="47" text-anchor="middle">{v}{"+" * (v == 20)}</text>' for v in range(0, 21, 5))
     return (f'<svg class="key" viewBox="0 0 560 56" role="img" aria-label="Colour key: distance to the survey, light blue 0 cm to dark blue 20 cm or more; grey, no survey point within 2 m.">'
             f'<defs><linearGradient id="seqk">{stops}</linearGradient></defs><rect x="20" y="16" width="300" height="12" fill="url(#seqk)"/>{ticks}'
             f'<text class="tick" x="330" y="26">cm to the survey</text>'

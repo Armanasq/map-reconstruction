@@ -3,19 +3,254 @@ title: "21.3 What monotone ascent guarantees, and what it does not"
 subtitle: "Chapter 21 · Mathematical foundations: from EM to variational EM"
 ---
 
-Each step cannot lower the log-likelihood [@dempster1977maximum, Theorem 1]. After the E-step $\log p(x \mid \theta^{(t)}) = \mathcal L(q^{(t)}, \theta^{(t)})$. The M-step can only raise $\mathcal L$, and $\mathcal L$ never exceeds the log-likelihood, so
+```{python}
+#| include: false
+exec(open("../_setup.py").read())
+```
+
+One round of EM consists of the E-step and the M-step of [Section 21.2](21-02-em-from-a-lower-bound.qmd). Write $\theta$ for $\mu,\sigma,\pi$ together. After the E-step of round $t$ the bound equals the log-likelihood, $\mathcal L(q^{(t)},\theta^{(t)}) = \ell(\theta^{(t)})$. The M-step does not lower $\mathcal L$, and $\mathcal L$ never exceeds $\ell$, so
 
 $$
-\log p(x \mid \theta^{(t+1)}) \ge \mathcal L(q^{(t)}, \theta^{(t+1)}) \ge \mathcal L(q^{(t)}, \theta^{(t)}) = \log p(x \mid \theta^{(t)}).
+\begin{aligned}
+\ell(\theta^{(t+1)}) &\ge \mathcal L(q^{(t)},\theta^{(t+1)})\\
+&\ge \mathcal L(q^{(t)},\theta^{(t)})\\
+&= \ell(\theta^{(t)}) .
+\end{aligned}
+$$ {#eq-ch21-ascent}
+
+The log-likelihood never falls [@dempster1977maximum, Theorem 1]. This gives a test for any implementation, on any data, without knowing the answer: if the log-likelihood falls, there is a bug.
+
+```{python}
+# recon3d/mixture.py: never_falls
+import numpy as np
+import matplotlib.pyplot as plt
+from recon3d.mixture import e_step
+
+def m_step(d, r):
+    """The M-step of Section 21.2."""
+    mu = np.sum(r * d) / r.sum()
+    return mu, np.sqrt(np.sum(r * (d - mu) ** 2) / r.sum()), r.mean()
+
+def em(d, mu, sigma, share, rounds=300, tol=1e-10):
+    """EM for one voxel. Returns mu, sigma, share and the log-likelihood before
+    every round."""
+    trace = []
+    for _ in range(rounds):
+        r, logp = e_step(d, mu, sigma, share)
+        trace.append(logp.sum())
+        mu, sigma, share = m_step(d, r)
+        if len(trace) > 1 and trace[-1] - trace[-2] < tol * abs(trace[-1]):
+            break
+    return mu, sigma, share, np.array(trace)
+
+def never_falls(trace, rel=1e-9):
+    """Whether no value lies below the one before it by more than rounding."""
+    trace = np.asarray(trace)
+    return bool(np.all(np.diff(trace) >= -rel * np.abs(trace[1:])))
+
+d = np.array([
+    -28, -24, -23, -14, 2, 8, 16, 19, 23, 25, 30, 31, 35, 40, 44, 47,
+    47, 47, 49, 50, 52, 53, 54, 55, 57, 57, 59, 63, 64, 64, 65, 66,
+    66, 66, 67, 67, 67, 68, 68, 71, 71, 72, 73, 78, 78, 80, 84,
+]) / 1000
+mu, sigma, share, trace = em(d, d.mean(), 0.02, 0.9)
+print(f"the voxel beside the rib: wall at {1000 * mu:.1f} mm,", end=" ")
+print(f"sigma {1000 * sigma:.1f} mm, share {share:.2f}")
+print(f"{len(trace)} rounds, never falls: {never_falls(trace)}")
+
+g = np.random.default_rng(21)
+n = 100_000
+known = np.where(
+    g.random(n) < 0.8, g.normal(0.013, 0.010, n), g.uniform(-0.15, 0.15, n))
+mu, sigma, share, trace = em(known, known.mean(), 0.02, 0.9)
+print(f"known answer 13, 10, 0.80: {1000 * mu:.2f} mm, {1000 * sigma:.2f} mm,", end=" ")
+print(f"{share:.3f}, never falls: {never_falls(trace)}")
+print(f"mean of the same readings: {1000 * known.mean():.2f} mm")
+```
+
+`never_falls` allows a fall of one part in $10^9$, because a sum of 100,000 logarithms has rounding errors in its last digits.
+
+The theorem leaves three questions open: which maximum is reached, how fast, and whether a maximum exists.
+
+## Several maxima {#which-hill}
+
+If the log-likelihood is bounded, its values converge, and under mild conditions EM can only come to rest at stationary points: maxima, or in odd cases saddle points and minima [@wu1983convergence]. With $\sigma$ = 5 mm the 47 readings have two maxima.
+
+```{python}
+#| label: fig-ch21-hills
+#| fig-cap: "First panel: log-likelihood of the wall's position with σ = 5 mm. Triangles mark where EM comes to rest from starts along the whole axis. Second panel: two readings with σ = 20 mm and a share of 0.9. Halfway between them the close pair has its maximum and the distant pair a dip."
+#| fig-alt: "First panel: a curve with a low hill at minus 22 mm, a shoulder near 25 mm and a high hill at 62 mm, with triangles on the two tops. Second panel: two curves about zero, one with a single top in the middle and one with two tops at minus 55 and plus 55 mm and a dip between them."
+def rest_at(d, start, sigma, share, rounds=3000):
+    """Where EM ends when only the position moves."""
+    for _ in range(rounds):
+        r, _ = e_step(d, start, sigma, share)
+        start = np.sum(r * d) / r.sum()
+    return start
+
+def curve(d, grid, sigma, share):
+    return np.array([e_step(d, m, sigma, share)[1].sum() for m in grid])
+
+grid = np.linspace(-0.12, 0.12, 481)
+ends = np.unique([round(rest_at(d, m, 0.005, 0.85), 5) for m in grid[::20]])
+fig, ax = plt.subplots(1, 2, figsize=(9, 3.3), layout="constrained")
+ax[0].plot(1000 * grid, curve(d, grid, 0.005, 0.85), c="#4a4741")
+ax[0].plot(1000 * ends, curve(d, ends, 0.005, 0.85), "^", c="#f47230")
+ax[0].set(xlabel="wall at (mm)", ylabel="log-likelihood", title="47 readings, σ = 5 mm")
+for gap, style in ((0.06, "-"), (0.11, "--")):
+    pair = np.array([-gap / 2, gap / 2])
+    ax[1].plot(1000 * grid, curve(pair, grid, 0.02, 0.9), style,
+               label=f"{1000 * gap:.0f} mm apart")
+ax[1].set(xlabel="wall at (mm)", ylabel="log-likelihood",
+          title="two readings, σ = 20 mm")
+ax[1].legend(loc="lower center")
+plt.show()
+for m in ends:
+    height = curve(d, [m], 0.005, 0.85)[0]
+    print(f"rests at {1000 * m:6.1f} mm, log-likelihood {height:6.1f}")
+```
+
+EM on a map starts each voxel at the mean of its readings. For two readings 110 mm apart the mean is the bottom of the dip in the second panel. By symmetry EM stays there, and any small disturbance sends it to one side or the other.
+
+Let both readings lie at a distance $\delta$ from their midpoint, with responsibility $r$. The curve has a dip there if $(1 - r)\,\delta^2 > \sigma^2$ ([Exercise 3](exercises.qmd)). When the wall has a very small share, $r$ is close to 0 and the limit is $\delta = \sigma$, a separation of $2\sigma$. The larger its share, the closer $r$ is to 1 at the midpoint, and the further apart the readings have to be. Without a uniform part $r = 1$ and there is never a dip. For two shares in between:
+
+```{python}
+for share in (0.9, 0.73):
+    gaps = np.arange(0.02, 0.2, 0.0005)
+    r, _ = e_step(gaps / 2, 0, 0.02, share)
+    dip = gaps[(1 - r) * (gaps / 2) ** 2 > 0.02**2][0]
+    print(f"share {share}: a dip from {1000 * dip:.0f} mm on, {dip / 0.02:.1f} sigma")
+```
+
+In a map this affects voxels with few readings. We fitted the mixture to 717,375 real voxels twice, the second time from a start that differed by noise of $10^{-12}$ m. After 300 rounds 13,681 voxels (1.9 %) had moved by more than 1 mm, some by 30 cm, and the shared $\pi$ had changed from 0.7303 to 0.7313. We tested three causes in turn, and expected each to explain at least 90 % of the voxels that the ones before it had left:
+
+- 81 % of these voxels start at a minimum of their own log-likelihood, against 15 % of all voxels
+- none of the rest has a flat log-likelihood, with nearly all its readings in the uniform part and a position free to drift
+- of the rest, 99.7 % have two or more maxima, against 26 % of the voxels that did not move. A small change of the shared $\pi$ can send such a voxel to another maximum
+
+The first cause explains most of the voxels but fewer than we had expected, and the second explains none. The voxels that moved are poorly observed, with two readings in the median against five over all voxels. Two correct programs that add up their sums in a different order will therefore disagree in some voxels. They should be compared after a few rounds, or with the share fixed.
+
+## Rate of convergence {#how-fast}
+
+Near its resting place each round of EM leaves a fixed fraction of the remaining distance. One round maps $\mu$ to $M(\mu) = \sum r_i d_i/\sum r_i$, where the $r_i$ depend on $\mu$:
+
+$$
+\begin{aligned}
+r_i &= \Big[1 + \tfrac{(1-\pi)/2T}{\pi\,\mathcal N(d_i;\mu,\sigma^2)}\Big]^{-1}\\
+\Rightarrow\quad \frac{\partial r_i}{\partial\mu} &= r_i(1-r_i)\,\frac{d_i-\mu}{\sigma^2} .
+\end{aligned}
+$$ {#eq-ch21-resp-again}
+
+At the resting place $\mu = M(\mu)$, so the two terms from the quotient rule combine to
+
+$$
+\begin{aligned}
+&M'(\mu)\\
+&\quad = \frac{\sum_i \frac{\partial r_i}{\partial\mu}\,(d_i-\mu)}{\sum_i r_i}\\[.6ex]
+&\quad = \frac{\sum_i r_i(1-r_i)\,(d_i-\mu)^2/\sigma^2}{\sum_i r_i} .
+\end{aligned}
+$$ {#eq-ch21-rate}
+
+This is the fraction. It is zero when every reading is assigned with certainty, because then $r_i(1-r_i) = 0$, and it grows with the number of doubtful readings. It also has a second meaning. The first derivative of the log-likelihood is $\ell' = \sum r_i(d_i-\mu)/\sigma^2$. Differentiating again, with $\partial r_i/\partial\mu$ from above, gives its curvature:
+
+$$
+\begin{aligned}
+\ell'' &= \sum_i\frac{\partial r_i}{\partial\mu}\,\frac{d_i-\mu}{\sigma^2} - \sum_i\frac{r_i}{\sigma^2}\\
+&= -(1 - M')\,\frac{\sum_i r_i}{\sigma^2} .
+\end{aligned}
 $$
 
-That is all it guarantees. The sequence of log-likelihoods converges if it is bounded above. Under regularity conditions the limit points of the parameters are stationary points of the likelihood [@wu1983convergence]. Such a point can be a local maximum or, in exceptional cases, a saddle point, and which one EM reaches depends on where it started. Near the solution EM converges linearly, at a rate set by the fraction of the information that the hidden variables hold [@dempster1977maximum, sec. 3]. When the components overlap, that fraction is close to one and EM is slow.
+The factor $\sum r_i/\sigma^2$ is the information the readings would carry if their causes were known, so $M'$ is the share of that information that is lost because the causes are hidden. @dempster1977maximum [sec. 3] show this for EM in general, and Section 21.5 uses it to explain intervals that are too narrow.
 
-The guarantee also needs the log-likelihood to have a maximum, and the voxel model with $\sigma$ estimated has none. A voxel can place $\mu_v$ exactly on one of its distances and give the rest to the uniform part. As $\sigma \to 0$ that one term grows without bound while the others stay finite. EM follows the ascent faithfully into this degenerate solution. The lab's first smoke run did exactly that, and the lab's history records it. The models below fix $\sigma$ at the 2 cm precision the QT64 manual states [@hesai2024qt64, sec. 1.4], or put a prior on it.
+```{python}
+# recon3d/mixture.py: missing_share
+def missing_share(d, mu, sigma, share):
+    """The part of the information about mu that is lost with the hidden causes."""
+    r, _ = e_step(d, mu, sigma, share)
+    return np.sum(r * (1 - r) * ((d - mu) / sigma) ** 2) / r.sum()
 
-Which stationary point EM reaches can depend on differences far below anything measured. The lab fitted the Gaussian-plus-uniform model to the largest smoke square twice, 717,375 voxels and 9.2 million distances. The second fit started from the voxel means plus Gaussian noise of $10^{-12}$ m. After 300 iterations, 13,681 voxels (1.9 %) differed by more than 1 mm, some by 30 cm, and the shared $\pi$ moved from 0.7303 to 0.7313. Two causes, each found by its own test (`labs/ch21/diag_split.py`), account for those voxels:
+for sigma, start in ((0.04, 0.1), (0.02, 0.1), (0.005, 0.1)):
+    end = rest_at(d, start, sigma, 0.85)
+    m, off = start, []
+    while abs(m - end) > 1e-10:
+        off.append(m - end)
+        r, _ = e_step(d, m, sigma, 0.85)
+        m = np.sum(r * d) / r.sum()
+    close = np.argmax(np.abs(off) < 1e-4)
+    print(f"sigma {1000 * sigma:2.0f} mm: ratio of the last two steps", end=" ")
+    print(f"{off[-1] / off[-2]:.4f}, by the formula", end=" ")
+    print(f"{missing_share(d, end, sigma, 0.85):.4f}; {close} rounds to 0.1 mm")
+```
 
-- 81 % of them start at a minimum of their own log-likelihood in $\mu_v$, against 15 % of all voxels. A voxel with two distances more than $2\sigma$ apart starts at their mean, which is the low point between two peaks, and a perturbation decides which peak it climbs
-- almost all of the rest (99.7 %, against 26 % of voxels that did not move) have two or more maxima. They change maximum when the shared $\pi$ moves, because the voxels of the first group moved it
+At a ratio of 0.16 a round gains 0.8 of a decimal place, and at 0.71 one decimal place takes seven rounds. In the lab a fit stopped after 300 rounds, or when a round raised the log-likelihood by less than one part in $10^{10}$. On the full region eleven of twelve fits reached 300.
 
-The first hypothesis was written with a threshold of 90 % and reached 81 %, so it is recorded as failed even though it explains most of the effect. The median voxel that moved has two distances, against five for all voxels. The same sensitivity explains what the lab found when its E-step was rewritten to run in parallel. The two versions add the same numbers in a different order. On the smoke run they agree to $10^{-16}$ for the plain mean and variational EM, but the mixture's $\pi$ differs in the fifth digit and one square has 62 more triangles.
+## No maximum {#when-there-is-no-top}
+
+In a map every voxel $v$ has its own $\mu_v$, while $\sigma$ and $\pi$ are shared. If $\sigma$ is also estimated, the log-likelihood has no upper bound. Take a voxel with a single reading $d_1$ and set $\mu_v = d_1$. Its density is $\pi/(\sqrt{2\pi}\,\sigma)$, which grows without limit as $\sigma\to 0$, while the density of every other reading stays above $(1-\pi)/2T$.
+
+Whether EM finds this solution depends on the start. The next cell runs it on a 3 m wide piece of the wall, with a third of the sweeps of Section 21.1. The array `cell` holds the voxel number of each reading, and `np.bincount(cell, x)` adds up `x` within every voxel. `m_step` is written again for many voxels, and this version replaces the one of Section 21.2 in `recon3d/mixture.py`.
+
+```{python}
+# recon3d/mixture.py: m_step
+from recon3d.observations import square_returns
+from recon3d.tsdf import updates
+from recon3d.voxels import pack
+
+print(np.bincount([0, 0, 1, 1, 1], [1, 2, 10, 20, 30]))  # sums of voxels 0 and 1
+
+VISITS = [(1, 210), (1789, 2016), (3787, 4099), (4100, 4498), (6594, 6827)]
+ids = np.concatenate([np.linspace(a, b, 60).astype(int) for a, b in VISITS])[::3]
+o, p, s = square_returns("kb04", ids, np.array([-28.0, 6.5]), 3, pad=0)
+k, d_map, ray = updates(o, p)
+key, cell, count = np.unique(pack(k), return_inverse=True, return_counts=True)
+mean = np.bincount(cell, d_map) / count
+print(f"{len(d_map):,} readings in {len(key):,} voxels,", end=" ")
+print(f"{np.mean(count == 1):.0%} of them with one reading")
+
+def m_step(cell, d, r, mu):
+    """M-step with one position per voxel: mu (cells,), one sigma, one share."""
+    cells = len(mu)
+    weight = np.bincount(cell, r, cells)
+    mu, some = mu.copy(), weight > 0  # a voxel without a wall reading keeps its mu
+    mu[some] = np.bincount(cell, r * d, cells)[some] / weight[some]
+    sigma = np.sqrt(np.sum(r * (d - mu[cell]) ** 2) / r.sum())
+    return mu, max(sigma, 1e-6), min(r.mean(), 1 - 1e-12)
+
+print("start of sigma   after 10 rounds   after 100   log-likelihood   never falls")
+for start in (0.020, 0.002, 0.001):
+    mu, sigma, share, trace, seen = mean, start, 0.9, [], []
+    for _ in range(100):
+        r, logp = e_step(d_map, mu[cell], sigma, share)
+        trace.append(logp.sum())
+        mu, sigma, share = m_step(cell, d_map, r, mu)
+        seen.append(1000 * sigma)
+    print(f"{1000 * start:11.0f} mm {seen[9]:14.3f} mm {seen[99]:8.3f} mm", end=" ")
+    print(f"{trace[-1]:16,.0f}   {never_falls(trace)}")
+```
+
+From 20 mm, and from 2 mm, EM settles near $\sigma$ = 25.6 mm. From 1 mm it runs to 0.001 mm, the floor set in the code to avoid dividing by zero, and its log-likelihood there is higher by 70,000. Comparing log-likelihoods would therefore select the useless solution. On voxels with fewer readings than these the fit can collapse from a start at 20 mm too, as it did in the lab.
+
+One remedy is to fix $\sigma$ at a value from another source. The lab uses the range precision of 2 cm from the manual of the QT64 [@hesai2024qt64, sec. 1.4]. Another is a prior that makes a very small $\sigma$ improbable, as in [Section 21.5](21-05-mean-field-variational-em.qmd).
+
+`fit_mixture` is the loop of `em` for many voxels. It keeps $\sigma$ where it is unless told otherwise:
+
+```{python}
+# recon3d/mixture.py
+def fit_mixture(
+    cell, d, mu, sigma=0.02, share=0.9, free_sigma=False, rounds=300, tol=1e-10
+):
+    """EM from the start mu (cells,). Returns mu, sigma, share and the log-likelihood
+    before every round."""
+    trace = []
+    for _ in range(rounds):
+        r, logp = e_step(d, mu[cell], sigma, share)
+        trace.append(logp.sum())
+        mu, new_sigma, share = m_step(cell, d, r, mu)
+        sigma = new_sigma if free_sigma else sigma
+        if len(trace) > 1 and trace[-1] - trace[-2] < tol * abs(trace[-1]):
+            break
+    return mu, sigma, share, np.array(trace)
+
+mu, sigma, share, trace = fit_mixture(cell, d_map, mean)
+print(f"sigma kept at {1000 * sigma:.0f} mm, share of the wall {share:.2f}", end=", ")
+print(f"{len(trace)} rounds, never falls: {never_falls(trace)}")
+```

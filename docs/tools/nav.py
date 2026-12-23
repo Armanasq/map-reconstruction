@@ -12,6 +12,8 @@ import html, json, os, re, sys, urllib.parse
 from html.parser import HTMLParser
 from pathlib import Path
 
+import phone                                                       # charts laid out again for a phone
+
 DOCS = Path(__file__).resolve().parents[1]; SITE = DOCS / "_site"
 
 # The stages of a reconstruction, in the order data flows through them, and the chapters that build each one.
@@ -96,7 +98,7 @@ def entry(text, h, attr="", more=""):
 def short_name(label, n):
     """What the head of a phone says about this page: a name that is never cut. A title that does not fit beside its number is left out."""
     m = re.match(r"(\d+\.\d+)\s+(.*)", label or ""); word = (label or "").split(":")[0]
-    words = (m[1], m[2]) if m else (f"Chapter {n}", "") if not label else (f"Chapter {n}", {"Results and open issues": "Results", "Run it yourself": "Run it"}.get(word, word))
+    words = (m[1], m[2]) if m else (f"Chapter {n}", "") if not label else (f"Chapter {n}", {"Run the lab": "Run"}.get(word, word))
     return f'<span class="cn-short" aria-hidden="true"><span>{esc(words[0])}</span>' + (f" <span>{esc(words[1])}</span>" if words[1] else "") + "</span>"
 
 
@@ -133,7 +135,7 @@ def navigator(top, parts, here, toc):
             f'<li class="cn-named"><a href="{esc(c[1])}"><span><span class="cn-word">{w} chapter</span> {esc(c[0])}</span></a></li>' for w, c in near) + "</ul>")
         crumb = [(name, None if cur else href)] + ([(label, None)] if label else []); phone = short_name(label, n_)
     elif toc:
-        o.append(toc)
+        o.append('<h2 class="cn-part">On this page</h2>' + toc)
     o.append(f'<details class="cn-all"{"" if k is not None else " open"}><summary>All chapters</summary><ul class="cn-top">')
     o += [f'<li><a href="{esc(h)}"{" aria-current=page" if h.split("../")[-1] == here else ""}>{esc(t_)}</a></li>' for t_, h in top]
     o.append("</ul>")
@@ -181,7 +183,7 @@ def page_end(parts, here):
 
 
 SKIP = {"a", "h1", "h2", "h3", "h4", "h5", "h6", "pre", "code", "script", "style", "svg", "button", "summary", "label", "option", "title", "textarea"}
-UNIT = r"(?:mm²|cm²|km²|m²|cm³|m³|nm|µm|mm|cm|dm|km|m|ns|µs|ms|s|min|h|Hz|kHz|MHz|GHz|kB|MB|GB|TB|KiB|MiB|GiB|rad|mrad|px|pixels|kg|W|V|K|%|°|°/s|m/s|points|returns|sweeps)"
+UNIT = r"(?:mm²|cm²|km²|m²|cm³|m³|nm|µm|mm|cm|dm|km|m|ns|µs|ms|s|min|h|dB|Hz|kHz|MHz|GHz|kB|MB|GB|TB|KiB|MiB|GiB|rad|mrad|px|pixels|kg|W|V|K|%|°|°/s|m/s|points|returns|sweeps)"
 REF = re.compile(r"\b(Chapter|Section)[ \u00a0\n](\d{1,2})(?:\.(\d{1,2}))?(?![\d.]*\d)")
 OUTSIDE = re.compile(r"(?i)(handbook|textbook|manual|szeliski|bishop|hartley|barfoot|thrun|et al\.|paper|thesis|specification|dissertation)[^.;]{0,60}$")
 
@@ -231,6 +233,7 @@ def text_pass(t, here, targets, missing):
             return words if h == here or (not m[3] and f"{n:02d}" == own) else f'<a class="cn-ref" href="{"../" * here.count("/")}{h}">{words}</a>'
         done = REF.sub(link, piece)
         done = re.sub(rf"(?<![\w.])([\d.,]*\d) (?={UNIT}(?![\w]))", "\\1\u00a0", done)
+        done = re.sub(r"(?<=\S) ± (?=[\d.])", "\u00a0±\u00a0", done)
         done = re.sub(r"\b(Figure|Table|Eq\.|Eqs\.|Step|Listing) (?=\d)", "\\1\u00a0", done)
         done = re.sub(r"\bFigure\u00a0(\d+(?:\.\d+)?)(?![\d.]*\d)", lambda m: f'<a class="cn-ref" href="#figure-{m[1]}">{m[0]}</a>' if m[1] in figures and "figcaption" not in open_ else m[0], done)
         out.append(done); before += piece
@@ -319,13 +322,15 @@ def long_code(t):
 def columns(lines):
     """Which printed lines are rows of a table, whose columns must stay under each other. The others are sentences and may wrap."""
     gaps = [{e for m in re.finditer(r"(?<=\S) {2,}(?=\S)", l) for e in (("end", m.start()), ("start", m.end()))} for l in lines]
-    shape = [re.sub(r"[-+]?\d[\d,.]*", "0", re.sub(r"\s+", " ", l.strip())) for l in lines]; many = [len(re.findall(r"\S {2,}\S", l)) > 1 for l in lines]; own = [False] * len(lines)
+    shape = [re.sub(r"[-+]?\d[\d,.]*|\b(?:inf|nan)\b", "0", re.sub(r"\s+", " ", l.strip()).replace("[ ", "[").replace("( ", "(")) for l in lines]; many = [len(re.findall(r"(?<=\S) {2,}(?=\S)", l)) > 1 for l in lines]; own = [False] * len(lines)
+    after = [s.partition(": ")[2] for s in shape]; often = lambda i, j, w: w[i] == w[j] and "0" in w[i] and w[i].count(" ") > 1 and w.count(w[i]) > 2      # three lines or more with the same words and other numbers, or behind other names
     for i, l in enumerate(lines):
         near = [j for j in (i - 1, i + 1) if 0 <= j < len(lines) and lines[j].strip()]
         spaces = lambda j: [k for k, ch in enumerate(lines[j]) if ch == " "]
         own[i] = bool(l.strip()) and (bool(re.search("[\u2500-\u259f|]", l)) and bool(near)                                    # rules and bars
             or bool(re.match(r"\s*\[\s*(\[|[-\d.])", l)) and any(re.match(r"\s*\[", lines[j]) for j in near)                     # the rows of an array
-            or any(gaps[i] & gaps[j] or (many[i] and many[j]) or (shape[i] == shape[j] and spaces(i) == spaces(j) and len(spaces(i)) > 1) for j in near))
+            or any(gaps[i] & gaps[j] or (many[i] and many[j]) or (shape[i] == shape[j] and spaces(i) == spaces(j) and len(spaces(i)) > 1) or often(i, j, shape) or often(i, j, after)
+                   or (gaps[j] and re.search(r"^ {8,}|\S {3,}\S", l)) for j in near))                                        # names above columns seldom stand over them exactly
     return own
 
 
@@ -349,10 +354,11 @@ def plates(t):
     return re.sub(r'(<figure class="plate">.*?</figure>)', lambda m: re.sub(r'<img\b[^>]*?src="([^"]+)"[^>]*>', lambda k: f'<a class="cn-full" href="{k[1]}" title="Open at full size">{k[0]}</a>', m[1]) if "<a" not in m[1].split("<figcaption")[0] else m[1], t, flags=re.S)
 
 
-def cited(t):
-    """The works a page cites stand under a heading of their own; on the page they followed the last sentence without a break."""
+def cited(here, t):
+    """The works a page cites stand under a heading of their own; on the page they followed the last sentence without a break.
+    The page of a chapter's references has that word as its title."""
     i = t.find('<div id="refs"')
-    return t if i < 0 or re.search(r"</h[23]>\s*$", t[max(0, i - 200):i]) else t[:i] + '<h2 class="cn-refs">Cited on this page</h2>' + t[i:]
+    return t if i < 0 or here.endswith("/references.html") or re.search(r"</h[23]>\s*$", t[max(0, i - 200):i]) else t[:i] + '<h2 class="cn-refs">References</h2>' + t[i:]
 
 
 def targets_of(parts):
@@ -415,7 +421,7 @@ def rewrite(path, missing):
     # scripts are set aside while the text is worked on: a bench keeps its steps, with their markup, in one
     held = []
     t = re.sub(r"<script\b[^>]*>.*?</script>", lambda m: held.append(m[0]) or f"<script data-held={len(held) - 1}></script>", t, flags=re.S)
-    t = narrative(outputs(cited(long_code(plates(flows(t)))))); t = describe(tables(text_pass(t, here, targets_of(parts), missing)))
+    t = narrative(outputs(cited(here, long_code(plates(flows(phone.phones(t))))))); t = describe(tables(text_pass(t, here, targets_of(parts), missing)))
     t = re.sub(r"<code>(?=[^<]*[ -])([^<\n]{3,22})</code>", r'<code class="cn-keep">\1</code>', t)          # a short expression stays in one piece
     t = re.sub(r"<script data-held=(\d+)></script>", lambda m: held[int(m[1])], t)
     head = f'<link rel="stylesheet" href="{root}assets/nav.css"><script>document.documentElement.classList.add("cn-js")</script>'
@@ -452,7 +458,7 @@ def search_index(names):
     if not f.exists():
         return
     rows = json.loads(f.read_text(encoding="utf-8"))
-    rows = [r_ for r_ in rows if r_.get("section") not in ("Sections of this chapter", "The works in full", "References")]
+    rows = [r_ for r_ in rows if r_.get("section") not in ("Sections", "Notes", "References")]
     for r_ in rows:
         r_["title"] = names.get(r_["href"].split("#")[0], r_["title"])
         r_["text"] = re.sub(r"^\s*3D Map Reconstruction\s*(Road map|Course map)\s*", "", r_["text"])
@@ -480,6 +486,12 @@ def main():
             if m and " | 3D Map Reconstruction" in m[1]:
                 names[f.relative_to(SITE).as_posix()] = html.unescape(m[1]).split(" | 3D")[0]
     search_index(names)
+    for f in SITE.glob("site_libs/quarto-nav/quarto-nav.js"):   # Quarto's script stops at a link inside a drawing, whose href is an object
+        s = f.read_text(encoding="utf-8")
+        new = s.replace("if (links[i].href) {", 'if (links[i].href && typeof links[i].href === "string") {')
+        if new == s and 'typeof links[i].href' not in s:
+            sys.exit("navigator: quarto-nav.js has changed, the guard for links in drawings does not apply")
+        f.write_text(new, encoding="utf-8")
     print(f"navigator: {done} of {len(files)} pages")
     for page, what in sorted(set(missing)):
         print(f"navigator: {page}: {what} has no page to link to")

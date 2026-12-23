@@ -4,22 +4,31 @@ Conventions used everywhere in the course:
   quaternions are Hamilton (i j = k) and stored x, y, z, w (scalar last), the order of the TUM trajectory format and
   of SciPy. `quat_to_rot(q, order="wxyz")` reads scalar-first input explicitly; nothing guesses the order.
   A pose T_ab is a 4 x 4 matrix taking coordinates in frame b to frame a: x_a = T_ab x_b. Composition: T_ac = T_ab T_bc.
-  Perturbations are on the right: T exp(xi), xi = (rho, phi), translation first.
+  Perturbations are on the right: T exp(xi), xi = (rho, phi), translation first. adjoint(T) turns one into the same change on
+  the left: exp(adjoint(T) xi) T = T exp(xi).
 """
 import numpy as np
 
 
-def skew(w):
-    return np.array([[0, -w[2], w[1]], [w[2], 0, -w[0]], [-w[1], w[0], 0]], float)
+def skew(v):
+    """The matrix of the cross product: skew(v) @ p is np.cross(v, p)."""
+    return np.array([[0, -v[2], v[1]], [v[2], 0, -v[0]], [-v[1], v[0], 0]], float)
 
 
 def quat_to_rot(q, order="xyzw"):
-    """Unit quaternion to rotation matrix. order names how q is stored: 'xyzw' (scalar last) or 'wxyz'."""
+    """Rotation matrix of a quaternion (4,), or matrices (n, 3, 3) of quaternions (n, 4). order names how q is stored:
+    'xyzw' (scalar last) or 'wxyz'."""
     q = np.asarray(q, float)
-    x, y, z, w = (q if order == "xyzw" else q[[1, 2, 3, 0]]) / np.linalg.norm(q)
-    return np.array([[1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
-                     [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
-                     [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)]])
+    q = q / (np.linalg.norm(q) if q.ndim == 1 else np.linalg.norm(q, axis=-1, keepdims=True))
+    if order == "wxyz":
+        q = q[..., [1, 2, 3, 0]]
+    elif order != "xyzw":
+        raise ValueError(f"order must be 'xyzw' or 'wxyz', not {order!r}")
+    x, y, z, w = np.moveaxis(q, -1, 0)
+    R = np.array([[1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+                  [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+                  [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)]])
+    return np.moveaxis(R, (0, 1), (-2, -1))
 
 
 def rot_to_quat(R):
@@ -41,8 +50,9 @@ def qmul(a, b):
     return np.r_[aw * bv + bw * av + np.cross(av, bv), aw * bw - av @ bv]
 
 
-def exp_so3(w):
-    th = np.linalg.norm(w); K = skew(w)
+def exp_so3(phi):
+    """The rotation matrix of the rotation vector phi (radians), Rodrigues' formula."""
+    th = np.linalg.norm(phi); K = skew(phi)
     if th < 1e-8:
         return np.eye(3) + K + K @ K / 2
     return np.eye(3) + np.sin(th) / th * K + (1 - np.cos(th)) / th ** 2 * K @ K
@@ -64,8 +74,9 @@ def log_so3(R):
     return th * a
 
 
-def left_jacobian(w):
-    th = np.linalg.norm(w); K = skew(w)
+def left_jacobian(phi):
+    """The mean of exp(s phi) over s from 0 to 1: what turning on the way does to a straight step."""
+    th = np.linalg.norm(phi); K = skew(phi)
     if th < 1e-8:
         return np.eye(3) + K / 2
     return np.eye(3) + (1 - np.cos(th)) / th ** 2 * K + (th - np.sin(th)) / th ** 3 * K @ K
@@ -98,6 +109,11 @@ def apply(T, p):
 def apply_dir(T, d):
     """Directions (normals, rays): rotate only."""
     return np.asarray(d) @ T[:3, :3].T
+
+
+def adjoint(T):
+    """The 6 x 6 matrix with exp(adjoint(T) xi) T = T exp(xi), translation first: a change in the body's axes, in the world's."""
+    R, t = T[:3, :3], T[:3, 3]; return np.block([[R, skew(t) @ R], [np.zeros((3, 3)), R]])
 
 
 def slerp(q0, q1, s):

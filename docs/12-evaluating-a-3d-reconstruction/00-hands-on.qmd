@@ -8,9 +8,9 @@ subtitle: "Chapter 12 · Evaluating a 3D reconstruction"
 exec(open("../_setup.py").read())
 ```
 
-A score is only useful if you know what moves it. This page computes the dataset's own metrics [@tao2025oxford, sec. 6.2] for a small map, checks them by hand and against the dataset's evaluation code, then moves the map by known amounts and changes the reference region to see how each number responds. Every output was printed by the cell above it on the course machine.
+Move a whole map of Keble College by 5 cm, and most of its points still lie within 5 cm of the survey. On this page you compute the dataset's own metrics [@tao2025oxford, sec. 6.2] for a small map, check them by hand and against the dataset's evaluation code, and then measure what a known error and a different reference do to them.
 
-Before this page you need Sections 12.1 to 12.5 and the environment from [Setup](../setup/index.qmd). The map is made with the pose per return of [Chapter 1](../01-what-3d-map-reconstruction-is/00-hands-on.qmd#ch01-step-deskew), from the library. The data are the sweeps, the trajectory and the survey of Chapter 1. Step 4 also needs a clone of the dataset authors' own repository; [Run it yourself](run-it-yourself.qmd) has the two commands. All other steps work without it.
+The page uses Sections 12.1 to 12.5 and the sweeps, trajectory and survey of Chapter 1, in the environment from [Setup](../setup/index.qmd). The map has one pose per return, as in [Chapter 1](../01-what-3d-map-reconstruction-is/00-hands-on.qmd#ch01-step-deskew). Only Step 4 also needs a clone of the dataset authors' repository, for which [Run the lab](run-it-yourself.qmd) has the two commands.
 
 ```{mermaid}
 flowchart LR
@@ -22,7 +22,7 @@ flowchart LR
   S --> T2["change the reference region:<br/>does recall change?"]
 ```
 
-Start Python in the repository root, in the environment from [Setup](../setup/index.qmd), with these three lines. Every cell below assumes them.
+Run from the repository root, in the [course environment](../setup/index.qmd):
 
 ```python
 import numpy as np
@@ -32,57 +32,56 @@ from pathlib import Path
 
 ## Step 1. The metrics on six points {#ch12-step-hand}
 
-Two sets: a reconstruction $\mathcal R$ and a reference $\mathcal G$. For each point of one set, take the distance to the nearest point of the other. Accuracy is the mean distance from $\mathcal R$ to $\mathcal G$, completeness the mean from $\mathcal G$ to $\mathcal R$, two measures of the DTU benchmark [@aanaes2016large]. Precision at $\tau$ is the share of $\mathcal R$ closer than $\tau$ to $\mathcal G$; recall the share of $\mathcal G$ closer than $\tau$ to $\mathcal R$; F is their harmonic mean, as in Tanks and Temples [@knapitsch2017tanks, eqs. 3 to 7].
+For each point of the map $\mathcal M$, take the distance to the nearest point of the survey $\mathcal G$, and the other way round. Accuracy is the mean distance from $\mathcal M$ to $\mathcal G$, and completeness the mean from $\mathcal G$ to $\mathcal M$, two measures of the DTU benchmark [@aanaes2016large]. Precision at $\tau$ is the share of $\mathcal M$ closer than $\tau$ to $\mathcal G$, recall is the share of $\mathcal G$ closer than $\tau$ to $\mathcal M$, and F is their harmonic mean, as in Tanks and Temples [@knapitsch2017tanks, eqs. 3 to 7].
 
-On a line: $\mathcal R = \{0, 1, 5\}$ and $\mathcal G = \{0.02, 1.1, 2\}$ (metres). By hand, with $\tau = 0.2$:
+The six points of [Section 12.1](12-01-distances-between-point-sets.qmd) gave the distances 0.02, 0.1 and 3 m from the map to the survey, and 0.02, 0.1 and 1 m back. With $\tau = 0.2$ m, precision, recall and F are 2/3, the accuracy is $(0.02+0.1+3)/3 = 1.04$ m and the completeness $(0.02+0.1+1)/3 = 0.3733$ m. The mean of these last two, 0.7067, is the Chamfer distance as this course uses it, and the largest distance of all, 3, is the Hausdorff distance.
 
-| point | nearest in the other set | distance | under 0.2? |
-|---|---|---|---|
-| R: 0 | 0.02 | 0.02 | yes |
-| R: 1 | 1.1 | 0.1 | yes |
-| R: 5 | 2 | 3.0 | no |
-| G: 0.02 | 0 | 0.02 | yes |
-| G: 1.1 | 1 | 0.1 | yes |
-| G: 2 | 1 | 1.0 | no |
-
-So precision is 2/3, recall 2/3, F 2/3, accuracy $(0.02+0.1+3)/3 = 1.04$ and completeness $(0.02+0.1+1)/3 = 0.3733$.
-
-If you solved the bench of [Section 12.2](12-02-the-metrics.qmd#compute-them-on-six-points), you have both functions already. They compared every point with every other, which for 20 million map points and 65 million survey points would be $10^{15}$ distances. Now write the two functions every later chapter uses. The nearest-neighbour search is a k-d tree [@bentley1975multidimensional], SciPy's `cKDTree` [@virtanen2020scipy]; everything else is counting.
+The functions of the exercise in [Section 12.2](12-02-the-metrics.qmd#compute-them-on-six-points) compared every point with every other. For 20 million map points and 65 million survey points that would be $10^{15}$ distances. A k-d tree [@bentley1975multidimensional], here SciPy's `cKDTree` [@virtanen2020scipy], finds the nearest point without computing them all:
 
 ```{python}
+# recon3d/metrics.py
+import numpy as np
 from scipy.spatial import cKDTree
 
-def nearest(a, b):
+def distances(a, b):
+    """For each point of a, the distance to the nearest point of b."""
     return cKDTree(b).query(a, workers=-1)[0]  # <1>
 
-def score(d_acc, d_cmp, taus=(0.03, 0.05, 0.1, 0.2)):
-    out = dict(accuracy=d_acc.mean(), completeness=d_cmp.mean(), at={})
-    for t in taus:
-        p, r = (d_acc < t).mean(), (d_cmp < t).mean()  # <2>
-        out["at"][t] = dict(
-            precision=p, recall=r, f=0.0 if p + r == 0 else 2 * p * r / (p + r)
-        )  # <3>
+def scores(d_acc, d_cmp, thresholds=(0.03, 0.05, 0.1, 0.2)):
+    """The metrics from the distances map to survey and survey to map."""
+    accuracy, completeness = float(d_acc.mean()), float(d_cmp.mean())
+    out = dict(
+        accuracy=accuracy,
+        completeness=completeness,
+        chamfer=(accuracy + completeness) / 2,
+        hausdorff=float(max(d_acc.max(), d_cmp.max())),
+        at={},
+    )
+    for t in thresholds:
+        p, r = float((d_acc < t).mean()), float((d_cmp < t).mean())  # <2>
+        f = 0.0 if p + r == 0 else 2 * p * r / (p + r)  # <3>
+        out["at"][str(t)] = dict(precision=p, recall=r, f_score=f)  # <4>
     return out
 
 R = np.array([[0, 0, 0], [1, 0, 0], [5, 0, 0]], float)
 G = np.array([[0.02, 0, 0], [1.1, 0, 0], [2, 0, 0]], float)
-s = score(nearest(R, G), nearest(G, R), taus=(0.2,))
+s = scores(distances(R, G), distances(G, R), thresholds=(0.2,))
 print(
-    f"accuracy {s['accuracy']:.4f}, completeness {s['completeness']:.4f}, at 0.2:",
-    {k: round(float(v), 4) for k, v in s["at"][0.2].items()},
+    f"accuracy {s['accuracy']:.4f}, completeness {s['completeness']:.4f},"
+    f" Chamfer {s['chamfer']:.4f}, Hausdorff {s['hausdorff']:.1f}, at 0.2:",
+    {k: round(v, 4) for k, v in s["at"]["0.2"].items()},
 )
 ```
 1. The tree is built on `b`, the set searched; `query` returns (distances, indices), and only the distances are needed
 2. Strictly less than $\tau$, as the dataset's evaluation code does [@spires-tools]. A point exactly at $\tau$ does not count
 3. The harmonic mean is undefined when both shares are zero; F is then 0
+4. The threshold is a string and the numbers are plain Python floats, so the result can be written to a JSON file and read back unchanged
 
-The printed values are the hand calculation's.
-
-Note what the example already shows. The one stray reconstruction point at 5 m dominates accuracy but costs precision only one point in three. Means are fragile; shares at a threshold are not.
+The values agree with the hand calculation. The stray point at 5 m contributes 3 m of the 3.12 m summed for the accuracy, but only one point in three of the precision.
 
 ## Step 2. A small map {#ch12-step-map}
 
-Thirty sweeps from the middle of the walk, every 10th from sweep 3000 to 3290, de-skewed with the reference trajectory, then the official preprocessing: crop to the survey's bounding box and replace the points in each 1 cm voxel by their mean, with the `voxel_down_sample` of Open3D [@zhou2018open3d].
+The map holds thirty sweeps from the middle of the walk, every 10th from sweep 3000 to 3290, de-skewed with the reference trajectory. As in the official benchmark, it is cropped to the survey's bounding box, and the points in each 1 cm voxel are replaced by their mean, with the `voxel_down_sample` of Open3D [@zhou2018open3d]. In the code, `M` holds the returns and `X` the map that is scored.
 
 ```{python}
 import open3d as o3d
@@ -109,14 +108,14 @@ print(f"survey: {len(Gall):,} points")
 
 ## Step 3. Score it {#ch12-step-score}
 
-The reference for recall matters, so start with the survey near the map: survey points inside the map's box, padded by 1 m.
+For recall, start with the survey points near the map, those inside the map's box padded by 1 m.
 
 ```{python}
 lo, hi = X.min(0) - 1, X.max(0) + 1
 Gm = Gall[np.all((Gall >= lo) & (Gall <= hi), 1)]
-d_acc = nearest(X, Gall)  # map -> whole survey
-d_cmp = nearest(Gm, X)  # survey near the map -> map
-s = score(d_acc, d_cmp)
+d_acc = distances(X, Gall)  # map -> whole survey
+d_cmp = distances(Gm, X)  # survey near the map -> map
+s = scores(d_acc, d_cmp)
 print(f"survey points in the map's box: {len(Gm):,}")
 print(
     f"accuracy {s['accuracy'] * 100:.2f} cm, completeness"
@@ -124,14 +123,14 @@ print(
 )
 for t, v in s["at"].items():
     print(
-        f"tau = {t * 100:4.0f} cm: precision {v['precision']:.3f}, "
-        f"recall {v['recall']:.3f}, F {v['f']:.3f}"
+        f"tau = {float(t) * 100:4.0f} cm: precision {v['precision']:.3f}, "
+        f"recall {v['recall']:.3f}, F {v['f_score']:.3f}"
     )
 ```
 
 ## Step 4. Agree with the course's and the dataset's code {#ch12-step-official}
 
-Your `nearest` and `score` against two other implementations on the same map: the course's `recon3d.metrics`, and the dataset's own evaluation in `oxspires_tools/eval.py`, loaded from a clone of its repository [@spires-tools] at commit b456e1e:
+Precision is high and recall low, because thirty sweeps cover only a part of this box and put few points on what they do cover. Before you interpret the numbers further, compare your `distances` and `scores` with two other implementations on the same map. One is the course's `recon3d.metrics`, the other the dataset's own evaluation in `oxspires_tools/eval.py`, loaded from a clone of its repository [@spires-tools] at commit b456e1e. Set the environment variable `OXSPIRES_REPO` to the folder of that clone before you start Python:
 
 ```{python}
 import importlib.util, os
@@ -148,48 +147,52 @@ lab = metrics.scores(metrics.distances(X, Gall), metrics.distances(Gm, X))
 worst_lab = max(
     abs(s["accuracy"] - lab["accuracy"]), abs(s["completeness"] - lab["completeness"])
 )
+# distances from the dataset's code, not from yours
+off_acc, _ = ev.get_distances(X, Gall, compute_recall=False)
+_, off_cmp = ev.get_distances(X, Gm, compute_precision=False)
+worst_d = max(np.abs(off_acc - d_acc).max(), np.abs(off_cmp - d_cmp).max())
 worst = 0.0
 for t in (0.03, 0.05, 0.1, 0.2):
     off = ev.get_recon_metrics_from_dist(
-        d_acc, d_cmp, precision_threshold=t, recall_threshold=t
+        off_acc, off_cmp, precision_threshold=t, recall_threshold=t
     )
-    ours, l = s["at"][t], lab["at"][str(t)]
+    ours, l = s["at"][str(t)], lab["at"][str(t)]
     worst = max(
         worst,
         abs(off["precision"] - ours["precision"]),
         abs(off["recall"] - ours["recall"]),
-        abs(off["f1_score"] - ours["f"]),
+        abs(off["f1_score"] - ours["f_score"]),
     )
     worst_lab = max(
         worst_lab,
         abs(l["precision"] - ours["precision"]),
         abs(l["recall"] - ours["recall"]),
-        abs(l["f_score"] - ours["f"]),
+        abs(l["f_score"] - ours["f_score"]),
     )
 print("official keys:", sorted(off))
 print(
-    f"your score vs recon3d.metrics: largest difference {worst_lab:.1e} over accuracy,"
+    f"your scores vs recon3d.metrics: largest difference {worst_lab:.1e} over accuracy,"
     " completeness and 4 thresholds"
 )
 print(
-    f"your score vs the dataset's eval.py: largest difference {worst:.1e} over"
-    " precision, recall and F at 4 thresholds"
+    f"your distances vs the dataset's eval.py: largest difference {worst_d:.1e} m;"
+    f" scores: {worst:.1e} over precision, recall and F at 4 thresholds"
 )
 ```
 
 ## Step 5. Move the map by a known amount {#ch12-step-shift}
 
-Shift the whole map along $x$ by 1 to 20 cm. Precision must fall, and how fast it falls depends on the scene: a wall facing $x$ moves away from its survey by the full shift, a wall parallel to $x$ slides along itself and does not move away at all. Measure it on every point of the map (the cell samples only maps of more than a million):
+Shift the whole map along $x$ by 1 to 20 cm and compute its precision again.
 
 ::: {.callout-tip appearance="simple"}
-## Predict before you run
+## Predict
 
 The map's precision at 5 cm is 0.873. After a 5 cm shift along $x$, will it be above or below 0.5?
 :::
 
 ```{python}
 #| label: fig-ch12-hands-shift
-#| fig-cap: "Precision of the 30-sweep map at 5 and 10 cm against a shift of the whole map along x."
+#| fig-cap: "Precision of the 30-sweep map at 5 and 10 cm against a shift of the whole map along x. Shifts up to 2 cm hardly change it."
 rng = np.random.default_rng(0)
 Xs = X[rng.choice(len(X), min(1_000_000, len(X)), replace=False)]
 tree = cKDTree(Gall)
@@ -212,11 +215,11 @@ plt.legend()
 plt.show()
 ```
 
-A 5 cm error of the whole map costs much less than "half the points beyond 5 cm", because only surfaces facing the direction of the error move away from the survey. Step 7 asks you to predict that from the survey's local planes.
+A wall facing $x$ moves away from its survey by the full shift, while a wall parallel to $x$ and the level ground slide along themselves and do not move away at all.
 
 ## Step 6. Recall depends on what you call the reference {#ch12-step-region}
 
-The survey covers the whole college. A map from 30 sweeps sees a small part of it. Recall against the whole survey therefore measures coverage of the college, not the quality of the map. Compare three references:
+The survey covers the whole college, and 30 sweeps see a small part of it. The recall of this map therefore depends on which part of the survey it is asked to cover:
 
 ```{python}
 path = T[:, :3, 3]
@@ -228,19 +231,21 @@ for name, ref in (
     ("survey in the map's box", Gm),
     ("survey within 15 m of the whole walk", Gall[near_path]),
 ):
-    r = (nearest(ref, X) < 0.05).mean()
+    r = (distances(ref, X) < 0.05).mean()
     print(f"{name:38s} {len(ref):>12,} points, recall at 5 cm {r:.3f}")
 ```
 
-This page measures the 15 m horizontally, from the map plan. The lab measures it in 3D, which leaves out high roofs and gives 56.8 million survey points instead of the number above, so the two recalls under the name "within 15 m" are not the same quantity. Each number is correct for its question, and the questions differ. A results table that reports recall without saying against what cannot be compared with another.
+The recall is low against all three references, since even the smallest of them, the map's box, contains much that these 30 sweeps never saw.
+
+The third number cannot be compared with the lab's recall "within 15 m of the path". Here the 15 m are measured horizontally, as on a plan, while the lab measures them in 3D, which leaves out high roofs. A recall can only be compared with another if both state exactly which part of the reference they count.
 
 ## Step 7. Your turn: predict the shift from the survey's planes {#ch12-step-predict}
 
-Step 5 measured precision after a shift. Can it be predicted from the unshifted map alone? Model the survey near each map point $\mathbf p$ as a plane through its nearest survey point $\mathbf q$ with normal $\mathbf n$ (the direction of least spread of $\mathbf q$'s 20 survey neighbours). Split $\mathbf p - \mathbf q$ into its part along the normal, $s = \mathbf n \cdot (\mathbf p - \mathbf q)$, and the rest, $g^2 = \lVert \mathbf p - \mathbf q\rVert^2 - s^2$. A shift $d$ along $x$ changes only the first:
+The precision after a shift can be predicted from the unshifted map. Model the survey near each map point $\mathbf p$ as a plane through its nearest survey point $\mathbf q$ with normal $\mathbf n$ (the direction of least spread of $\mathbf q$'s 20 survey neighbours). Split $\mathbf p - \mathbf q$ into its part along the normal, $s = \mathbf n \cdot (\mathbf p - \mathbf q)$, and the rest, $g^2 = \lVert \mathbf p - \mathbf q\rVert^2 - s^2$. A shift $d$ along $x$ changes only the first:
 
 $$\hat d = \sqrt{(s + d\,n_x)^2 + g^2}.$$
 
-The lab makes the same prediction for its larger map. Fill in the gaps and compare predicted with measured precision at 5 cm. Predict first: will the plane model predict precision too high or too low?
+Fill in the gaps and compare predicted with measured precision at 5 cm. Predict first whether the plane model will give a precision that is too high or too low.
 
 ```python
 sp = Xs[:200_000]
@@ -261,7 +266,7 @@ for d in (0.05, 0.10):
 ```
 
 ::: {.callout-note collapse="true"}
-## Solution and its output
+## Solution
 
 ```{python}
 sp = Xs[:200_000]
@@ -280,22 +285,19 @@ for d in (0.05, 0.10):
     )
 ```
 
-The plane model predicts precision too low: 0.820 against 0.833 measured after a 5 cm shift, and 0.677 against 0.709 after 10 cm, a gap of 0.032. That is more than the 0.02 the lab allows, and the prediction fails the same way on the lab's own sample. The lab's cause test (`labs/ch12/diag_g1.py`) found most of the gap on points whose survey neighbourhood is not planar, where a single normal does not describe how the distance changes; on planar neighbourhoods the prediction is much closer. Your output is that failed check, reproduced.
+The plane model predicts a precision that is too low, by 0.03 after a 10 cm shift. Most of the gap comes from points where the survey is not planar, such as corners and plants, because a single normal does not describe there how the distance changes. On planar neighbourhoods the prediction is much closer ([the lab](the-lab.qmd#a-known-error)).
 
 :::
 
-## Predict before you run
+## The whole walk {#ch12-step-full}
 
-- The full lab's map uses every 10th sweep of the walk instead of 30. Will its precision at 5 cm be higher or lower than this page's?
-- Recall against the whole survey: will a map of the whole walk come close to 1?
-
-## Run the full lab {#ch12-step-full}
+The lab scores a map from every 10th sweep of the walk:
 
 ```bash
-export OXSPIRES_REPO=<clone of oxford_spires_dataset>
+export OXSPIRES_REPO=../oxford_spires_dataset
 python -m labs.ch12.evaluate runs/ch12/evaluate "$OXSPIRES_REPO" --smoke
 python -m labs.ch12.evaluate runs/ch12/evaluate "$OXSPIRES_REPO"
 python -m labs.ch12.diag_g1 runs/ch12/diag_g1
 ```
 
-Results: `results/ch12/evaluate/full/evaluate.json`. The two readers of the survey agree, and so do the course's metrics and the official ones. The prediction of step 7 failed there too; [the lab](the-lab.qmd#a-known-error) shows what was found about the cause.
+Its precision at 5 cm is lower than on this page, 0.82. Its recall against the whole survey is 0.73 and not close to 1, since the walk never passed many of the surfaces that the survey recorded. [The lab](the-lab.qmd) discusses both, and the plane model of Step 7, which misses the lab's limit of 0.02 on the full map too. Our records: `results/ch12/evaluate/full/evaluate.json`.

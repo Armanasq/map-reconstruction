@@ -3,6 +3,132 @@ title: "21.6 Online and incremental EM"
 subtitle: "Chapter 21 · Mathematical foundations: from EM to variational EM"
 ---
 
-A streaming system sees each sweep once. Online EM [@cappe2009line], a relative of the incremental EM of @neal1998view, keeps running sums of the sufficient statistics, here $\sum r_i$, $\sum r_i d_i$ and $\sum r_i d_i^2$ per voxel. Each new batch's E-step uses the current parameters, its statistics are added to the sums, and the M-step is recomputed from them. Old responsibilities are never revisited. With step sizes $\gamma_t$ that satisfy $\sum \gamma_t = \infty$ and $\sum \gamma_t^2 < \infty$, with independent data whose distribution does not change over the stream, and provided the running statistics stay in a bounded set, online EM converges to the stationary points of the likelihood that an endless stream would give [@cappe2009line, Theorem 5]. These are not in general those of the batch likelihood of a finite recording.
+```{python}
+#| include: false
+exec(open("../_setup.py").read())
+```
 
-A walk is not stationary in that sense. The early sweeps of a voxel are made with parameters fitted to few data, and their responsibilities are never corrected. The lab measures how far one pass in sweep order ends from the batch solution. With $\pi$ held at 1 every responsibility is 1, the sums are those of Chapter 18's running mean, and the online result must equal the batch mean exactly. Check O1 tests that.
+EM reads all readings in every round. A robot that maps while it walks sees each sweep once, and storing every reading of every voxel is what fusion avoids: for a mean it keeps a count and a sum.
+
+With $\sigma$ fixed, the M-step also needs only sums, $\sum r_i$ and $\sum r_i d_i$ for each voxel and $\sum r_i$ over the map for the share. They can be updated sweep by sweep. The difference from batch EM is in the $r_i$. Batch EM recomputes them in every round, while a stream computes each one once, from the parameters at that moment.
+
+```{python}
+# recon3d/mixture.py: Stream
+import numpy as np
+from recon3d.mixture import e_step, fit_mixture
+
+class Stream:
+    """The mixture, fitted in one pass. Holds two sums per voxel; sigma is fixed."""
+
+    def __init__(self, cells, sigma=0.02, share=0.9):
+        self.weight, self.moment = np.zeros(cells), np.zeros(cells)
+        self.mu = np.full(cells, np.nan)
+        self.sigma, self.share, self.seen = sigma, share, 0
+
+    def add(self, cell, d, learn_share=True):
+        """Take in the readings d (n,) of one sweep, which belong to voxels cell."""
+        cells = len(self.mu)
+        count = np.bincount(cell, minlength=cells)
+        new = np.isnan(self.mu) & (count > 0)  # <1>
+        self.mu[new] = np.bincount(cell, d, cells)[new] / count[new]
+        if self.share == 1:
+            r = np.ones(len(d))
+        else:
+            r, _ = e_step(d, self.mu[cell], self.sigma, self.share)
+        self.weight += np.bincount(cell, r, cells)
+        self.moment += np.bincount(cell, r * d, cells)
+        self.seen += len(d)
+        some = self.weight > 0
+        self.mu[some] = self.moment[some] / self.weight[some]
+        if learn_share and self.share < 1:
+            self.share = min(self.weight.sum() / self.seen, 1 - 1e-12)
+```
+1. A voxel that is seen for the first time starts at the mean of that sweep's readings
+
+Three sweeps with one reading each show the effect of the order:
+
+```{python}
+s = Stream(1)
+for x in (0.0, 0.0, 0.060):
+    s.add(np.array([0]), np.array([x]), learn_share=False)
+    print(f"reading {1000 * x:3.0f} mm: weight {s.weight[0]:.3f},", end=" ")
+    print(f"wall at {1000 * s.mu[0]:5.2f} mm")
+s = Stream(1)
+for x in (0.060, 0.0, 0.0):
+    s.add(np.array([0]), np.array([x]), learn_share=False)
+print(f"the same three, the last one first: {1000 * s.mu[0]:.2f} mm")
+```
+
+The first reading of a voxel gets nearly full weight, because the voxel starts exactly on it. If it is an outlier, the readings after it are judged from the wrong position.
+
+## The wall as a stream {#on-the-wall}
+
+The next cell processes the piece of wall from [Section 21.3](21-03-what-monotone-ascent-guarantees-and-what-it-does.qmd#when-there-is-no-top) sweep by sweep, in three orders, and compares the positions with the batch fit. The comparison uses voxels with at least 20 readings whose mean is within 5 cm of the voxel's centre.
+
+```{python}
+from recon3d.observations import square_returns
+from recon3d.tsdf import updates
+from recon3d.voxels import pack
+
+VISITS = [(1, 210), (1789, 2016), (3787, 4099), (4100, 4498), (6594, 6827)]
+ids = np.concatenate([np.linspace(a, b, 60).astype(int) for a, b in VISITS])[::3]
+o, p, sweep = square_returns("kb04", ids, np.array([-28.0, 6.5]), 3, pad=0)
+k, d, ray = updates(o, p)
+key, cell, count = np.unique(pack(k), return_inverse=True, return_counts=True)
+mean = np.bincount(cell, d) / count
+batch, _, share, _ = fit_mixture(cell, d, mean)
+near = (np.abs(mean) < 0.05) & (count >= 20)
+print(f"batch: share {share:.3f}; {near.sum():,} voxels compared")
+
+def stream(order, **start):
+    s = Stream(len(key), **start)
+    for i in order:
+        now = sweep[ray] == i
+        if now.any():
+            s.add(cell[now], d[now])
+    return s
+
+def report(name, mu, share):
+    e = 1000 * np.abs(mu - batch)[near]
+    print(f"{name:10s} share {share:.3f},", end=" ")
+    print(f"median difference {np.median(e):4.1f} mm,", end="")
+    print(f" one in ten above {np.percentile(e, 90):3.0f} mm")
+
+report("mean", mean, 1)
+shuffled = np.random.default_rng(0).permutation(ids)
+orders = (("as walked", ids), ("backwards", ids[::-1]), ("shuffled", shuffled))
+for name, order in orders:
+    s = stream(order)
+    report(name, s.mu, s.share)
+```
+
+In the median voxel the stream is closer to the batch fit than the mean is. In the worst tenth of the voxels it is off by at least 3 to 9 cm, depending on the order, and there the mean, with 3 cm, is as close as the best of the three orders. A voxel can be that far off because its early readings were misjudged and not corrected, or because it reached another maximum of its likelihood. Continuing with batch rounds from the stream's result separates the two, since only a voxel at another maximum stays where it is.
+
+```{python}
+def more_rounds(mu, rounds=500):
+    for _ in range(rounds):
+        r, _ = e_step(d, mu[cell], 0.02, share)
+        weight = np.maximum(np.bincount(cell, r), 1e-300)
+        mu = np.bincount(cell, r * d) / weight
+    return mu
+
+walked = stream(ids).mu
+far = near & (np.abs(walked - batch) > 0.03)
+stay = np.abs(more_rounds(walked) - more_rounds(batch))[far] > 0.01
+print(f"{far.sum()} voxels are more than 3 cm off, {stay.mean():.0%} of them stay off")
+```
+
+A third of these voxels are at another maximum. The other two thirds had been held back by early responsibilities.
+
+With the share fixed at 1 every $r_i$ is 1, and the stream must give fusion's mean:
+
+```{python}
+s = stream(ids, share=1)
+print(f"share 1 against the mean: {np.abs(s.mu - mean).max():.1e} m at most")
+```
+
+## Convergence {#what-is-promised}
+
+The incremental EM of @neal1998view stores each reading's last contribution and replaces it when the reading is judged again. Its bound never falls, but it needs memory for every reading. The online EM of @cappe2009line forgets the readings and lets old contributions fade with step sizes $\gamma_t$ that satisfy $\sum\gamma_t = \infty$ and $\sum\gamma_t^2 < \infty$. The plain sums above correspond to $\gamma_t = 1/t$. For independent readings from a distribution that does not change, and as long as the running sums stay bounded, it converges to stationary points of the likelihood that an endless stream would give [@cappe2009line, Theorem 5].
+
+A walk does not meet these conditions. A voxel gets some tens of readings, and they come in separate visits from different distances and sides.

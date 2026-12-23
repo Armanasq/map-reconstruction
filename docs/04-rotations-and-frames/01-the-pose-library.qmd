@@ -8,9 +8,11 @@ subtitle: "Chapter 4 · Rotations, rigid motion and coordinate frames"
 exec(open("../_setup.py").read())
 ```
 
-The hands-on page wrote the conversions of this chapter and broke the frame chain on purpose. Every later chapter calls those conversions millions of times, through `recon3d/se3.py`, SciPy [@virtanen2020scipy] and GTSAM [@gtsam-docs], and trusts them. This page is about what it takes to deserve that trust: which conventions a small rotation and pose library has to fix and write down, where its formulas lose digits, which interpolation formula to use, and the tests that would catch each mistake. Every claim is measured on the reference trajectory of Keble College 04, with SciPy, gtsam or extended precision as the second opinion.
+Leave the sign check out of the pose interpolation, and the median error over the walk of Keble College 04 grows by a tenth of a percent. At nine moments, however, the sensor is turned by up to 180° between two poses, and points 20 m away land tens of metres from where they belong.
 
-Start Python in the repository root, in the environment from [Setup](../setup/index.qmd), with these three lines. Every cell below assumes them.
+The tests of the [hands-on page](00-hands-on.qmd#ch04-step-tests) use random numbers. This page runs `recon3d/se3.py` on the recorded trajectory, compares it with SciPy [@virtanen2020scipy] and GTSAM [@gtsam-docs], and measures the damage of the mistakes that random numbers miss.
+
+Run from the repository root, in the [course environment](../setup/index.qmd):
 
 ```python
 import numpy as np
@@ -18,531 +20,251 @@ import matplotlib.pyplot as plt
 from pathlib import Path
 ```
 
+## What the data require {#ch04-eng-size}
+
 ```{python}
+import time
 from recon3d import se3, spires as SP
 from scipy.spatial.transform import Rotation
-import json, time
-from pathlib import Path
 
 path = SP.seq_dir("kb04") / "processed/trajectory/gt-tum.txt"
-raw = np.loadtxt(path, ndmin=2)  # t, x, y, z, qx, qy, qz, qw
 ts, T = SP.tum(path)
-Q = raw[:, 4:8]
+Q = np.loadtxt(path)[:, 4:]  # x, y, z, w
+
+norms = np.linalg.norm(Q, axis=1)
+flips = np.nonzero((Q[1:] * Q[:-1]).sum(1) < 0)[0]
+print(f"{len(ts):,} poses in {ts[-1] - ts[0]:.0f} s")
+print(f"largest |1 - |q||: {np.abs(norms - 1).max():.0e}")
 print(
-    f"{len(ts):,} poses over {ts[-1] - ts[0]:.1f} s, median spacing"
-    f" {np.median(np.diff(ts)) * 1000:.1f} ms"
+    f"w < 0 in {np.mean(Q[:, 3] < 0):.0%}, sign changes between neighbours:"
+    f" {len(flips)}"
 )
-```
 
-## What the library has to carry, in numbers {#ch04-eng-size}
-
-Before choosing types or formulas, look at what the data will push through them:
-
-```{python}
-qn = np.linalg.norm(Q, axis=1)
-flips = np.nonzero(np.einsum("ij,ij->i", Q[1:], Q[:-1]) < 0)[0]  # <1>
+R = Rotation.from_matrix(T[:, :3, :3])
 dt = np.diff(ts)
-rel = np.einsum("nji,njk->nik", T[:-1, :3, :3], T[1:, :3, :3])
-step = np.linalg.norm(Rotation.from_matrix(rel).as_rotvec(), axis=1)
-rate = np.degrees(step[dt > 1e-3] / dt[dt > 1e-3])
-print(f"quaternion norms: largest |1 - |q|| = {np.abs(qn - 1).max():.1e}")
+rate = np.degrees((R[:-1].inv() * R[1:]).magnitude()[dt > 1e-3] / dt[dt > 1e-3])
 print(
-    f"quaternions with w < 0: {(Q[:, 3] < 0).sum():,} ({np.mean(Q[:, 3] < 0):.0%}); "
-    f"consecutive pairs with q_i . q_i+1 < 0: {len(flips)}"
-)
-print(
-    f"rotation rate: median {np.median(rate):.1f} deg/s, 99th percentile"
-    f" {np.percentile(rate, 99):.0f}, largest {rate.max():.0f}"
-)
-print(
-    "farthest pose from the frame's origin:"
-    f" {np.linalg.norm(T[:, :3, 3], axis=1).max():.1f} m"
-)
-lab = json.loads(Path("results/ch18/fusion/full/fusion.json").read_text())
-n_ret = lab["A1"]["returns_read"]
-floor = json.loads(Path("results/ch04/extrinsic/full/extrinsic.json").read_text())[
-    "variants"
-]["V0"]["median_finite_m"]
-print(f"returns that each need their own interpolated pose: {n_ret:,}")
-print(
-    "the correct map's median distance to the survey (Chapter 4 lab):"
-    f" {floor * 100:.2f} cm"
-)
-budget = floor / 100 / 60  # <2>
-print(
-    f"error budget for the library: {floor / 100 * 1000:.2f} mm at 60 m, i.e."
-    f" {budget:.1e} rad"
+    f"turning rate: median {np.median(rate):.0f} deg/s, 99 % below"
+    f" {np.percentile(rate, 99):.0f} deg/s"
 )
 ```
-1. A quaternion and its negative are the same rotation. Whoever wrote the file did not keep consecutive quaternions in one hemisphere, so the sign jumps between neighbours
-2. One hundredth of the map's own error at the de-skew's 60 m range limit. Anything the library adds below this is invisible in every later chapter
 
-Four requirements come out of these lines.
+The quaternions have unit length to rounding. `quat_to_rot` still normalises them, because another file may have been written with six decimals. A quarter have a negative scalar part, and between nine neighbours the sign changes. Whoever wrote the file did not keep consecutive quaternions on one side. Those nine places are where the missing check does its damage.
 
-The file's quaternions are unit to within a few units of rounding, so normalising them on reading changes nothing here. A reader still normalises, because the next file may have been written with six decimals, and the cost is one division.
-
-A quarter of the rotations have a negative scalar part and nine neighbouring pairs change sign. Any code that blends quaternions component by component, or averages them, must first bring them into one hemisphere. The interpolation section measures what happens when it does not.
-
-The library must work on arrays of poses, not one pose per call. Two hundred million returns each need an interpolated pose. Timed on 20,000 query times, a Python loop over the library's scalar `slerp` against SciPy's batched rotations:
+The map of the walk needs a pose for each of some 200 million returns, so speed counts. Compare `slerp` in a loop with a version for arrays:
 
 ```{python}
-tq = np.linspace(ts[100], ts[-100], 20_000)
-t0 = time.perf_counter()
-G = SP.interp(ts, T, tq)
-t_batch = time.perf_counter() - t0
-t0 = time.perf_counter()
-for t in tq:
+some = np.linspace(ts[100], ts[-100], 20_000)
+start = time.process_time()
+SP.interp(ts, T, some)
+arrays = time.process_time() - start
+start = time.process_time()
+for t in some:
     j = np.searchsorted(ts, t)
-    i = j - 1
-    s = (t - ts[i]) / (ts[j] - ts[i])
-    R1 = se3.quat_to_rot(se3.slerp(Q[i], Q[j], s))
-t_loop = time.perf_counter() - t0
-print(
-    f"per-pose loop / batched: {t_loop / t_batch:.0f} x slower; for every return of the"
-    f" walk the loop would take about {t_loop / len(tq) * n_ret / 3600:.1f} h"
-)
+    s = (t - ts[j - 1]) / (ts[j] - ts[j - 1])
+    se3.quat_to_rot(se3.slerp(Q[j - 1], Q[j], s))
+loop = time.process_time() - start
+print(f"20,000 poses: loop {loop / arrays:.0f} times as long as arrays")
+print(f"200 million poses in the loop: {loop / len(some) * 200e6 / 3600:.1f} h")
 ```
 
-That is why `se3.py` stays scalar and readable, as a reference to read next to the equations, while the pipeline's hot path (`SP.interp`, `SP.deskew`) uses SciPy's batched `Rotation`. Two implementations of the same algebra are a liability unless a test ties them together, and `tests/test_ch04.py` does that for every function the two share.
+`se3.py` therefore stays as it is, one pose at a time and close to the equations. Loops over returns use SciPy's `Rotation` or the array version of the hands-on page. The tests in `tests/test_ch04.py` tie the scalar functions to SciPy.
 
-The last requirement is the budget: whatever the library itself adds must stay well below $3.5\times10^{-6}$ rad, or 0.21 mm at 60 m. The rest of the page measures each source of error against that number.
+## Six conventions {#ch04-eng-conventions}
 
-## Conventions are part of the type {#ch04-eng-conventions}
+A pose library has to fix six conventions, and none of them can be seen in the numbers:
 
-A rotation library has more conventions than it has functions, and none of them can be seen in the numbers. Six must be fixed and written at the top of the file. `se3.py` writes them in its docstring:
-
-| Choice | Course's value | A mismatch, measured where |
+| Choice | In this course | A mismatch is measured in |
 |---|---|---|
-| quaternion storage order | x, y, z, w (TUM, SciPy) | [hands-on Step 2](00-hands-on.qmd#ch04-step-order), lab V2 and V4 |
-| quaternion multiplication | Hamilton, $ij = k$ | lab V5 (JPL read as Hamilton) |
-| transform direction and name | $T_{ab}$ maps $b$ to $a$: $\mathbf x_a = T_{ab}\mathbf x_b$ | lab V3 ($T_{LB}$ used as $T_{BL}$) |
-| active or passive | active: $R\mathbf x$ rotates the point, $T_{ab}$ re-expresses it | lab V5 is the same symptom |
-| perturbation side | right, $T\exp(\boldsymbol\xi)$, $\boldsymbol\xi$ in the body frame | below |
-| tangent order | $\boldsymbol\xi = (\boldsymbol\rho, \boldsymbol\phi)$, translation first | below |
+| storage order of a quaternion | x, y, z, w (TUM, SciPy) | [hands-on, Step 3](00-hands-on.qmd#ch04-step-order) |
+| quaternion multiplication | Hamilton, $ij = k$ | [Section 4.2](04-02-quaternion-conventions.qmd#ch04-which) |
+| direction and name of a transform | $T_{ab}$ takes $b$ to $a$ | [lab](lab-wrong-frames-in-a-real-map.qmd), V3 |
+| what a rotation does | $R\mathbf x$ turns the point | [lab](lab-wrong-frames-in-a-real-map.qmd), V5, which looks the same |
+| side of a small change | right, $T\exp(\boldsymbol\xi)$ | below |
+| order of the six numbers | translation first | below |
 
-The first four rows were measured on real sweeps by the [lab](lab-wrong-frames-in-a-real-map.qmd). The last two matter only once something optimises poses, and the course does that from Chapter 27 on, with gtsam in Chapter 30. gtsam orders its tangent rotation first [@gtsam-docs, `Pose3`]. Check both libraries against each other with a pose that has distinct numbers in every slot:
+gtsam puts the rotation first [@gtsam-docs, `Pose3`]. A pose with a different number in every slot shows whether the order is right:
 
 ```{python}
 import gtsam
 
-x = np.array([0.3, -0.2, 0.5, 0.4, -0.1, 0.2])  # rho, phi
-# gtsam wants phi, rho
-G_gtsam = gtsam.Pose3.Expmap(np.r_[x[3:], x[:3]]).matrix()
+x = np.array([0.3, -0.2, 0.5, 0.4, -0.1, 0.2])  # translation, rotation
+theirs = lambda x: gtsam.Pose3.Expmap(x).matrix()
+swapped = theirs(np.r_[x[3:], x[:3]])
 print(
-    "se3.exp_se3(rho, phi) against gtsam Expmap(phi, rho):"
-    f" {np.abs(se3.exp_se3(x) - G_gtsam).max():.1e}"
+    "exp_se3 against gtsam, halves exchanged:"
+    f" {np.abs(se3.exp_se3(x) - swapped).max():.0e}"
 )
 
-# 1 cm forward, 0.1 deg of yaw
-c = np.r_[0.01, 0, 0, 0, 0, np.radians(0.1)]
-D20 = np.random.default_rng(0).normal(size=(500, 3))
-D20 *= 20 / np.linalg.norm(D20, axis=1, keepdims=True)
-moved = np.linalg.norm(
-    se3.apply(gtsam.Pose3.Expmap(c).matrix(), D20) - se3.apply(se3.exp_se3(c), D20),
-    axis=1,
-)
-Rs = gtsam.Pose3.Expmap(c).matrix()
+small = np.r_[0.01, 0, 0, 0, 0, np.radians(0.1)]  # 1 cm ahead, 0.1 deg to the left
+wrong = theirs(small)
 print(
-    "read by gtsam as (phi, rho): rotation"
-    f" {np.degrees(Rotation.from_matrix(Rs[:3, :3]).magnitude()):.2f} deg, translation"
-    f" {np.linalg.norm(Rs[:3, 3]) * 1000:.1f} mm"
-)
-print(
-    "the same 6 numbers handed to gtsam unswapped: points at 20 m move by a median"
-    f" {np.median(moved) * 100:.1f} cm"
+    "not exchanged: gtsam turns by"
+    f" {np.degrees(np.linalg.norm(se3.log_so3(wrong[:3, :3]))):.2f} deg and shifts by"
+    f" {np.linalg.norm(wrong[:3, 3]) * 1000:.1f} mm"
 )
 ```
 
-The first line says the two libraries implement the same exponential to rounding, once the order is right. The second says what a forgotten swap costs: a correction of 1 cm forward and 0.1° of yaw becomes a rotation of 0.57° about the $x$ axis and a shift of 1.7 mm, which moves points at 20 m by 18 cm. Nothing raises an error, since both are valid six-vectors.
+With the exchange the two libraries agree to rounding. Without it a correction of 1 cm ahead and 0.1° of yaw becomes a roll of 0.57° and a shift of 1.7 mm.
 
-The side of the perturbation is the same kind of mistake, and the walk shows its size. Write each step of the trajectory as a body-frame increment, $\boldsymbol\xi_i = \log(T_i^{-1}T_{i+1})$, so that $T_{i+1} = T_i\exp(\boldsymbol\xi_i)$ exactly. Then apply each increment on the wrong side:
+The side of a small change matters as much. Write each step of the walk as $\boldsymbol\xi_i = \log(T_i^{-1}T_{i+1})$, so that $T_{i+1} = T_i\exp(\boldsymbol\xi_i)$, and apply it on either side:
 
 ```{python}
-xi = np.array([se3.log_se3(se3.inv(T[i]) @ T[i + 1]) for i in range(len(T) - 1)])
-right = np.array([
-    np.linalg.norm((T[i] @ se3.exp_se3(xi[i]))[:3, 3] - T[i + 1, :3, 3])
-    for i in range(len(xi))
-])
-left = np.array([
-    np.linalg.norm((se3.exp_se3(xi[i]) @ T[i])[:3, 3] - T[i + 1, :3, 3])
-    for i in range(len(xi))
-])
-steps = np.linalg.norm(np.diff(T[:, :3, 3], axis=0), axis=1)
-print(f"one step of the walk: median {np.median(steps) * 100:.1f} cm")
+xi = np.array([se3.log_se3(se3.inv(A) @ B) for A, B in zip(T[:-1], T[1:])])
+place = T[1:, :3, 3]
+right = np.array([(A @ se3.exp_se3(x))[:3, 3] for A, x in zip(T, xi)])
+left = np.array([(se3.exp_se3(x) @ A)[:3, 3] for A, x in zip(T, xi)])
+off = np.linalg.norm(left - place, axis=1)
 print(
-    "increment applied on the right (as defined): largest position error"
-    f" {right.max():.1e} m"
+    "one step of the walk: median"
+    f" {np.median(np.linalg.norm(np.diff(T[:, :3, 3], axis=0), axis=1)) * 100:.1f} cm"
+)
+print(f"on the right: off by at most {np.abs(right - place).max():.0e} m")
+print(
+    f"on the left:  off by {np.median(off) * 100:.1f} cm in the median,"
+    f" {np.percentile(off, 99):.2f} m at 99 %"
 )
 print(
-    f"applied on the left: median error {np.median(left) * 100:.1f} cm, 99th percentile"
-    f" {np.percentile(left, 99):.2f} m"
-)
-d_origin = np.linalg.norm(T[:-1, :3, 3], axis=1)
-print(
-    f"median distance of a pose from the origin: {np.median(d_origin):.0f} m;"
-    " correlation of the left-side error with the pose's distance from the origin:"
-    f" {np.corrcoef(d_origin, left)[0, 1]:.2f}"
+    "distance of the rig from the origin: median"
+    f" {np.median(np.linalg.norm(place, axis=1)):.0f} m"
 )
 ```
 
-A left perturbation rotates about the world's origin, not about the sensor, and takes the step's translation along the world's axes instead of the body's. One wrongly applied step of 5 cm becomes an error of 41 cm in the median. The rotation about the origin is the part with a lever arm: the median pose is 40 m from the origin, and the error correlates with that distance at 0.44, so the lever arm is part of the error, not all of it. In a georeferenced frame, kilometres from its origin, the lever-arm part would grow in proportion. The [Chapter 30 solver page](../30-loop-closure-and-pose-graph-optimisation/01-building-the-solver.qmd#ch30-eng-jac) derives the Jacobians that follow from right perturbation and checks them numerically. This page only fixes the convention and gives the conversion between the two sides, $\exp(\mathrm{Ad}_T\boldsymbol\xi)\,T = T\exp(\boldsymbol\xi)$ [@sola2018micro, eq. 32], which is tested below.
+On the left the step's rotation acts about the world's origin, 40 m away in the median, as in [Section 4.4](04-04-lie-groups-for-practitioners.qmd#ch04-left-right). In a map with national grid coordinates, hundreds of kilometres from their origin, a turn of 1° on the wrong side moves the rig by kilometres.
 
-## Composing the whole walk: does a rotation stay a rotation? {#ch04-eng-drift}
+## Interpolation formulas {#ch04-eng-interp}
 
-A classic worry is that products of many rotation matrices drift away from orthogonality, and that a library must re-orthonormalise after every product. Measure it rather than assume it. Rebuild the whole trajectory from its 17,438 increments, $G_{i+1} = G_i\,(T_i^{-1}T_{i+1})$, in float64 and in float32, and in float32 with re-orthonormalisation after every product.
+Between two recorded poses the position goes in a straight line and the rotation by slerp. Other formulas are common:
 
-The prediction, written before the first run: in float64 the orthogonality error $\max|R^\top R - I|$ stays below $10^{-13}$ and the end position within $10^{-11}$ m of the recorded one. In float32 each product adds rounding of about $6\times10^{-8}$; if those add like a random walk, the orthogonality error after 17,438 products is near $\sqrt{17438}\times6\times10^{-8}\approx8\times10^{-6}$, between $10^{-6}$ and $10^{-4}$. The end position error stays below 1 mm. Re-orthonormalising lowers the orthogonality error but not the position error, because it corrects the shape of the matrix, not which rotation it is.
+- nlerp mixes the two quaternions like numbers and normalises the result
+- a mixture of the two matrices, used as it is
+- the curve of constant $\boldsymbol\xi$, $T_0\exp(s\log(T_0^{-1}T_1))$, which moves the position along an arc
 
-```{python}
-#| label: fig-ch04-eng-drift
-#| fig-cap: "Orthogonality error of the composed rotation along the walk, max |R^T R - I|, for the walk rebuilt from its 17,438 increments. Grey dashed: the random-walk prediction for float32, 6e-8 times the square root of the number of products."
-Ti = np.linalg.inv(T)
-inc = Ti[:-1] @ T[1:]
-
-def compose(dtype, fix=None):
-    G = T[0].astype(dtype)
-    I_ = inc.astype(dtype)
-    orth = np.empty(len(I_))
-    pos = np.empty(len(I_))
-    for i in range(len(I_)):
-        G = G @ I_[i]
-        if fix == "svd":
-            U, _, Vt = np.linalg.svd(G[:3, :3])
-            G[:3, :3] = U @ Vt  # <1>
-        R64 = G[:3, :3].astype(np.float64)
-        orth[i] = np.abs(R64.T @ R64 - np.eye(3)).max()
-        pos[i] = np.linalg.norm(G[:3, 3].astype(np.float64) - T[i + 1, :3, 3])
-    U, sv, Vt = np.linalg.svd(G[:3, :3].astype(np.float64))
-    # rotation error, shape removed
-    ang = Rotation.from_matrix((U @ Vt).T @ T[-1, :3, :3]).magnitude()
-    return orth, pos, np.abs(sv - 1).max(), ang
-
-runs = {
-    "float64": compose(np.float64),
-    "float32": compose(np.float32),
-    "float32, re-orthonormalised": compose(np.float32, "svd"),
-}
-for name, (orth, pos, sv, ang) in runs.items():
-    print(
-        f"{name:28s} orthogonality at the end {orth[-1]:.1e}, position error at the end"
-        f" {pos[-1] * 1000:.2e} mm (largest {pos.max() * 1000:.2e}), heading error at"
-        f" the end {ang:.1e} rad, stretch at 60 m {sv * 60 * 1000:.3f} mm"
-    )
-n = np.arange(1, len(inc) + 1)
-for name, (orth, *_) in runs.items():
-    plt.loglog(n, orth, label=name)
-plt.loglog(n, 6e-8 * np.sqrt(n), "--", c="#9a958c", label="6e-8 sqrt(n)")
-plt.xlabel("products")
-plt.ylabel("max |R^T R - I|")
-plt.legend()
-plt.show()
-```
-1. The nearest orthogonal matrix in the Frobenius sense is $UV^\top$ from the singular value decomposition [@higham1986computing, sec. 2.2]; here its determinant is +1, so it is a rotation
-
-The float64 and float32 predictions held. In float64 the composed walk ends $9\times10^{-13}$ m from the recorded pose with an orthogonality error of $3\times10^{-14}$: re-orthonormalising in float64 would buy nothing over this walk. In float32 the orthogonality error reaches $1.1\times10^{-5}$, close to the random-walk line, and the end position is 0.15 mm off. Re-orthonormalising brought the orthogonality error down by two orders of magnitude and left the position error where it was, as predicted (0.21 mm at the end instead of 0.15).
-
-Against the budget the result splits. The float32 position error and its heading error, $2.0\times10^{-6}$ rad, are within it. A matrix that is $1.1\times10^{-5}$ away from orthogonal also stretches points, and at 60 m that stretch is 0.33 mm, about one and a half times the 0.21 mm budget. Re-orthonormalising removes the stretch (0.003 mm) but leaves a heading error of $3.6\times10^{-6}$ rad, right at the budget. So float32 composition over one walk of this length is marginal whichever way it is done, and composing in float64 makes the question disappear. The course composes in float64 and keeps float32 only for point storage, in a local frame (Section 3.6).
-
-## exp and log at the edges {#ch04-eng-edges}
-
-Every formula of Sections 4.1 to 4.4 divides by something that vanishes somewhere: $\theta$ at the identity, $\sin\theta$ at a half turn. The edges are not exotic. The rig's own extrinsic is an exact half turn, and the rotation between two poses of the walk facing opposite ways is close to one.
-
-Start with the angle of a rotation, which every error metric in the course computes. The textbook formula is $\theta = \arccos\frac{\operatorname{tr}R - 1}{2}$:
+As in Section 4.5, hide a pose in the middle of a gap of known length and compare. The error is now the mean displacement of 500 points 20 m from the sensor, which counts position and rotation together.
 
 ```{python}
-def angle_acos(R):
-    return np.arccos(np.clip((np.trace(R) - 1) / 2, -1, 1))
+D = np.random.default_rng(0).normal(size=(500, 3))
+D *= 20 / np.linalg.norm(D, axis=1, keepdims=True)  # 20 m away in all directions
 
-def angle_atan2(R):
-    # sin(theta) * axis
-    v = np.array([R[2, 1] - R[1, 2], R[0, 2] - R[2, 0], R[1, 0] - R[0, 1]]) / 2
-    return np.arctan2(np.linalg.norm(v), (np.trace(R) - 1) / 2)
+def formulas(a, b, s):
+    p = (1 - s) * T[a, :3, 3] + s * T[b, :3, 3]
+    mix = lambda q1: se3.quat_to_rot((1 - s) * Q[a] + s * q1)  # it normalises
+    near = Q[b] if Q[a] @ Q[b] >= 0 else -Q[b]
+    return {
+        "slerp": se3.make(se3.quat_to_rot(se3.slerp(Q[a], Q[b], s)), p),
+        "nlerp": se3.make(mix(near), p),
+        "nlerp, no sign check": se3.make(mix(Q[b]), p),
+        "mixed matrices": (1 - s) * T[a] + s * T[b],
+        "constant xi": T[a] @ se3.exp_se3(s * se3.log_se3(se3.inv(T[a]) @ T[b])),
+    }
 
-for th in (1e-9, 1e-8, 2e-8, 1e-7, 1e-6):
-    R = Rotation.from_rotvec([0, 0, th]).as_matrix()
-    print(
-        f"true angle {th:.0e} rad: arccos gives {angle_acos(R):.3e}, atan2 gives"
-        f" {angle_atan2(R):.3e}"
-    )
-print(
-    "smallest non-zero angle arccos can return:"
-    f" {np.arccos(1 - np.finfo(float).epsneg):.2e} rad"
-)
-```
+def triples(gap, tolerance=0.05):  # as in Section 4.5
+    m = np.arange(len(ts))
 
-Near the identity $\cos\theta = 1 - \theta^2/2$, and $\theta^2/2$ disappears into the rounding of 1. Arccos itself cannot return anything between 0 and $1.5\times10^{-8}$ rad, and going through the trace of $R$, where three numbers near 1 are added, loses a little more: a true angle of $2\times10^{-8}$ rad still reads as exactly zero, and $10^{-7}$ reads as $9.9\times10^{-8}$. That is far below the budget, so the course's error tables are safe, but a unit test that compares two rotations by `angle_acos(...) < 1e-10` passes for pairs up to $2\times10^{-8}$ rad apart and tests nothing there. The atan2 form uses the sine part, which keeps full relative precision.
+    def nearest(t):
+        j = np.clip(np.searchsorted(ts, t), 1, len(ts) - 1)
+        return np.where(t - ts[j - 1] <= ts[j] - t, j - 1, j)
 
-The logarithm has the opposite problem, at the other end. `se3.log_so3` takes $\theta$ from arccos, uses $\theta\,\mathbf v/\sin\theta$ away from a half turn and switches to the symmetric part of $R$ within $10^{-3}$ rad of $\pi$. Here $\mathbf v$ is the antisymmetric part read off $R$. The prediction, written before the first run, from the derivative of arccos: near $\pi$ the rounding $u \approx 1.1\times10^{-16}$ of the cosine becomes an angle error $u/(\pi-\theta)$. On the generic branch that error is divided again by $\sin\theta \approx \pi-\theta$, so the rotation vector is off by about $\pi u/(\pi-\theta)^2$, worst just outside the switch at about $3\times10^{-10}$ rad. On the symmetric branch the error is about $u/(\pi-\theta)$, $10^{-8}$ rad at $\pi - 10^{-8}$.
-
-The independent answer is a rotation built from a known rotation vector in 80-bit extended precision and rounded once to float64. SciPy, which converts to a quaternion by a variant of Shepperd's method [@markley2008unit] and takes the angle with an atan2, is the second implementation. A third is six lines that reuse the library's own `rot_to_quat`:
-
-```{python}
-#| label: fig-ch04-eng-log
-#| fig-cap: "Error of the rotation vector returned by three logarithms, against the distance of the true angle from a half turn. Worst of 20 random axes per angle. Grey lines: the predictions, dashed u/(pi - theta) and dotted pi u/(pi - theta)^2, with u = 1.1e-16. The library switches branch at 1e-3 rad."
-def exact_R(w):  # <1>
-    w = np.asarray(w, np.longdouble)
-    th = np.sqrt((w * w).sum())
-    a = w / th
-    K = np.array([[0, -a[2], a[1]], [a[2], 0, -a[0]], [-a[1], a[0], 0]], np.longdouble)
-    return (
-        np.eye(3, dtype=np.longdouble) + np.sin(th) * K + (1 - np.cos(th)) * (K @ K)
-    ).astype(np.float64)
-
-def log_quat(R):
-    q = se3.rot_to_quat(R)
-    s = np.linalg.norm(q[:3])  # <2>
-    return q[:3] * (2 * np.arctan2(s, q[3]) / s if s > 0 else 2.0 / q[3])
-
-print(
-    f"extended precision: {np.finfo(np.longdouble).precision} decimal digits against"
-    f" float64's {np.finfo(float).precision}"
-)
-rng = np.random.default_rng(4)
-gaps = np.logspace(-12, -0.5, 36)
-err = {"se3.log_so3": [], "SciPy": [], "log_quat": []}
-for g in gaps:
-    worst = dict.fromkeys(err, 0.0)
-    for _ in range(20):
-        a = rng.normal(size=3)
-        w = (np.pi - g) * a / np.linalg.norm(a)
-        R = exact_R(w)
-        for k, f in (
-            ("se3.log_so3", se3.log_so3),
-            ("SciPy", lambda R: Rotation.from_matrix(R).as_rotvec()),
-            ("log_quat", log_quat),
-        ):
-            worst[k] = max(worst[k], np.linalg.norm(f(R) - w))
-    for k in err:
-        err[k].append(worst[k])
-for g in (1e-1, 2e-3, 1e-4, 1e-6, 1e-7, 1e-8, 1e-10):
-    i = np.argmin(np.abs(np.log(gaps / g)))
-    print(
-        f"pi - theta = {gaps[i]:.0e}: "
-        + ", ".join(f"{k} {v[i]:.1e}" for k, v in err.items())
-    )
-near0 = max(
-    np.linalg.norm(log_quat(exact_R(w)) - w) for w in rng.normal(size=(200, 3)) * 1e-7
-)
-print(
-    "closest to pi that arccos can return: pi -"
-    f" {np.pi - np.arccos(-1 + np.finfo(float).epsneg):.2e} rad"
-)
-print(f"log_quat near the identity (|w| ~ 1e-7): worst error {near0:.1e} rad")
-u = np.finfo(float).epsneg
-for k, v in err.items():
-    plt.loglog(gaps, np.maximum(v, 1e-17), "o-", ms=3, label=k)
-plt.loglog(gaps, u / gaps, "--", c="#9a958c", lw=0.8)
-plt.loglog(gaps, np.pi * u / gaps**2, ":", c="#9a958c", lw=0.8)
-plt.axvline(1e-3, c="#4a4741", lw=0.6)
-plt.ylim(1e-17, 1e-6)
-plt.xlabel("pi - theta (rad)")
-plt.ylabel("error of the rotation vector (rad)")
-plt.legend()
-plt.show()
-```
-1. The reference is computed in a different precision from the code under test, which is what makes it an independent answer: rounding errors of float64 code cannot reproduce themselves in it
-2. Shepperd's method [@shepperd1978quaternion] divides by the largest of four candidates, so the quaternion is accurate everywhere, including at half turns. The angle then comes from atan2 of two well-conditioned numbers
-
-The prediction held in shape and size down to $\pi - \theta \approx 10^{-8}$: the library's error follows the dotted line on the generic branch, peaks just outside the switch at $1.4\times10^{-10}$, and follows the dashed line on the symmetric branch up to $9\times10^{-9}$. Closer to the half turn it stops following the line and jumps up and down from one angle to the next in the figure, with a printed $1.5\times10^{-8}$ at $\pi - \theta = 9\times10^{-11}$, where the line predicted a hundred times more. The printed limit of arccos explains the ceiling: arccos cannot return an angle closer to $\pi$ than $1.5\times10^{-8}$, so the angle is either exactly $\pi$ or that far from it. The prediction did not foresee that ceiling. SciPy and `log_quat` stay at or below $10^{-15}$ across the whole range.
-
-Is this a bug? Not for the course. The worst library error is $1.5\times10^{-8}$ rad, which moves a point at 60 m by less than a micrometre, more than two orders of magnitude inside the budget. It matters for two other things. It sets how tight a test may be: `tests/test_ch04.py` checks the logarithm at $\pi - 10^{-7}$ with a tolerance of $10^{-6}$, and the curve puts the error there near $10^{-9}$, so a tolerance of $10^{-8}$ would still pass; a tolerance of $10^{-12}$ would fail on a correct implementation of the library's formula. And it shows that moving the branch threshold, $10^{-3}$, cannot fix the worst case, which sits at the half turn itself, where the angle comes from arccos on either branch. `log_quat` removes the branch and the problem together. This page does not change the library; the lab results of every chapter were computed with it, and replacing it is a change that needs its own re-run.
-
-## Which interpolation formula {#ch04-eng-interp}
-
-The hands-on page measured how the error of interpolated poses grows with the gap. Here the gap stays fixed and the formula changes. Five ways to get the rotation between two recorded poses, all with linear interpolation of the position except the last:
-
-- slerp [@shoemake1985animating], as `SP.interp` does it
-- nlerp: blend the quaternions component by component, then normalise
-- matrix lerp: blend the rotation matrices and use the result as it is
-- matrix lerp followed by the nearest rotation (SVD)
-- the SE(3) geodesic, $T_0\exp(s\log(T_0^{-1}T_1))$, which couples translation to rotation like a screw
-
-Each is scored as in the hands-on page: drop every $k$-th pose, interpolate the one in the middle of the gap and compare with the recorded pose, now through the displacement of 500 points 20 m from the sensor in all directions. The predictions, written before the run: nlerp and slerp differ by less than 1 % of their common error at every gap, because their difference is third order in the gap's angle, and the gap's angle is small. Matrix lerp shrinks points by $1 - \cos(\Omega/2)$ for a gap angle $\Omega$, which is visible. The SE(3) geodesic is no better than the decoupled interpolation, since a walker's head does not turn about the path.
-
-```{python}
-def interpolants(i, j, s):
-    T0, T1 = T[i], T[j]
-    p = (1 - s) * T0[:3, 3] + s * T1[:3, 3]
-    out = {}
-    out["slerp"] = SP.interp(
-        ts[[i, j]], T[[i, j]], [ts[i] + s * (ts[j] - ts[i])], max_gap=np.inf
-    )[0]
-    q0, q1 = Q[i], Q[j]
-    for name, qq in (
-        ("nlerp", q1 if q0 @ q1 >= 0 else -q1),
-        ("nlerp, no hemisphere check", q1),
-    ):  # <1>
-        out[name] = se3.make(se3.quat_to_rot((1 - s) * q0 + s * qq), p)
-    M = (1 - s) * T0[:3, :3] + s * T1[:3, :3]
-    out["matrix lerp"] = se3.make(M, p)
-    U, _, Vt = np.linalg.svd(M)
-    out["matrix lerp + SVD"] = se3.make(U @ Vt, p)
-    out["SE(3) geodesic"] = T0 @ se3.exp_se3(s * se3.log_se3(se3.inv(T0) @ T1))
-    return out
-
-def disp20(G, Tr):
-    return np.linalg.norm(se3.apply(G, D20) - se3.apply(Tr, D20), axis=1).mean()
+    a, b = nearest(ts - gap / 2), nearest(ts + gap / 2)
+    off = np.maximum(np.abs(ts - ts[a] - gap / 2), np.abs(ts[b] - ts - gap / 2))
+    ok = (a < m) & (m < b) & (off <= tolerance * gap / 2)
+    return a[ok], m[ok], b[ok]
 
 table = {}
-for k in (2, 4, 8, 16):
-    keep = np.arange(0, len(ts), k)
-    a_, m_, b_ = keep[:-1], keep[:-1] + k // 2, keep[1:]
-    # skip gaps the file already has
-    ok = ts[b_] - ts[a_] < 0.15 * k / 2 * 1.5
-    rows = {}
-    for a, m, b in zip(a_[ok], m_[ok], b_[ok]):
-        for name, G in interpolants(a, b, (ts[m] - ts[a]) / (ts[b] - ts[a])).items():
-            rows.setdefault(name, []).append(
-                (disp20(G, T[m]), np.linalg.norm(G[:3, 3] - T[m, :3, 3]))
-            )
-    table[k] = {name: np.array(r) for name, r in rows.items()}
-    print(
-        f"gap {k * 50} ms ({ok.sum():,} midpoints): mean displacement at 20 m, median"
-        " over midpoints"
-    )
-    base = np.median(table[k]["slerp"][:, 0])
-    for name, r in table[k].items():
+for gap in (0.1, 0.2, 0.4, 0.8):
+    errors = {}
+    for a, m, b in zip(*(x[::4] for x in triples(gap))):
+        G = formulas(a, b, (ts[m] - ts[a]) / (ts[b] - ts[a]))
+        places = {name: se3.apply(M, D) for name, M in G.items()}
+        apart = lambda A, B: np.linalg.norm(A - B, axis=1).mean()
+        for name, A in places.items():
+            errors.setdefault(name, []).append((
+                apart(A, se3.apply(T[m], D)),
+                np.linalg.norm(G[name][:3, 3] - T[m, :3, 3]),
+                apart(A, places["slerp"]),  # used at the end of this page
+            ))
+    table[gap] = {k: np.array(v) for k, v in errors.items()}
+    print(f"gap of {gap * 1000:.0f} ms, {len(errors['slerp']):,} poses")
+    print("                         points at 20 m (mm)     position (mm)")
+    print("                         median       worst      median")
+    for name, e in table[gap].items():
         print(
-            f"   {name:27s} {np.median(r[:, 0]) * 1000:8.2f} mm "
-            f" ({np.median(r[:, 0]) / base - 1:+7.2%} against slerp)  worst"
-            f" {r[:, 0].max():6.2f} m   position alone"
-            f" {np.median(r[:, 1]) * 1000:6.3f} mm"
+            f"  {name:21s} {np.median(e[:, 0]) * 1000:8.2f}"
+            f" {e[:, 0].max() * 1000:11,.0f} {np.median(e[:, 1]) * 1000:11.3f}"
         )
 ```
-1. The file's quaternions are taken as they are. The hemisphere check flips the second one when the two lie on opposite sides; slerp in `se3.py` and SciPy both do it [@sola2017quaternion, sec. 2.7, gives the test]
 
-Two predictions held and one failed. nlerp and slerp agree to a hundredth of a percent at every gap, so the choice between them is free on this trajectory. Matrix lerp is worse by 0.3 to 1.8 % in the median, most at the longest gap, and the SVD repairs it to within 0.03 %. The SE(3) geodesic was not worse: its position error is 4 % smaller at gaps of 200 and 400 ms and 1 % smaller at 800 ms, and its rotation is the same as slerp's, so the 20 m displacement hardly moves. This page did not test why the screw motion fits the position better at those gaps; at 100 ms, the shortest gap measured, the two differ by 0.1 %.
+nlerp and slerp give the same result here to less than 0.01 mm. The mixed matrix is no longer a rotation. It shrinks the cloud slightly, which makes the median error 0.2 % larger at 100 ms and 1 % larger at 800 ms. The curve of constant $\boldsymbol\xi$ places the sensor 3 to 4 % better than a straight line up to 400 ms, but at 20 m the rotation decides, and that is the same as slerp's.
 
-The worst case is the line without the hemisphere check. Its median looks like everyone else's, because the sign flips are rare. At the nine flips themselves it does this:
+Without the sign check the median hardly changes, because the signs differ in few gaps. The worst error is 31 m.
+
+The nine places where the file changes the sign are found in the gaps of the file itself:
 
 ```{python}
 for i in flips:
-    o = interpolants(i, i + 1, 0.5)
-    ang = np.degrees(
-        np.linalg.norm(
-            Rotation.from_matrix(
-                o["nlerp, no hemisphere check"][:3, :3].T @ o["slerp"][:3, :3]
-            ).as_rotvec()
-        )
+    G = formulas(i, i + 1, 0.5)
+    A, B = G["slerp"][:3, :3], G["nlerp, no sign check"][:3, :3]
+    angle = np.degrees(
+        (Rotation.from_matrix(A).inv() * Rotation.from_matrix(B)).magnitude()
     )
     print(
-        f"poses {i}-{i + 1} at t = {ts[i] - ts[0]:6.1f} s: unchecked nlerp is"
-        f" {ang:6.1f} deg from slerp at the midpoint"
+        f"{ts[i] - ts[0]:6.1f} s: half way between the poses, turned by"
+        f" {angle:5.1f} deg"
     )
 ```
 
-Every one is a half turn, because the blend of $\mathbf q$ and $-\mathbf q'$ at $s = 0.5$ is a small difference vector whose direction is decided by the tiny rotation between the poses. Every return in those nine 50 ms windows would be thrown across the map. The output is still a unit quaternion and a valid rotation matrix, so a check of norm or orthogonality passes. The test that sees it compares the interpolant with its two ends: the angle from $\mathbf q_0$ to the interpolant can never exceed the angle from $\mathbf q_0$ to $\mathbf q_1$. It is in the test list below.
-
-Put these differences next to the other errors of the same pipeline. The interpolation error itself, at the 100 ms gap, is a mean displacement at 20 m of 49 mm, and the hands-on page's $\Delta t^2$ scaling puts about a quarter of that at the native 50 ms. The choice among slerp, nlerp and the geodesic changes it by at most 0.17 mm. A clock offset between LiDAR and trajectory, the subject of [Chapter 9](../09-calibration-and-time-synchronisation/09-02-time-offsets.qmd), does more:
+In the middle, $\mathbf q_0$ and $-\mathbf q_1$ nearly cancel. What remains is a tiny vector whose direction has nothing to do with the pose, and normalising blows it up to a valid rotation. [Section 4.5](04-05-interpolating-poses.qmd#fig-ch04-flip) shows one of them. A check of length or of $R^\top R$ passes. The mistake is found by the invariant of the [hands-on page](00-hands-on.qmd#ch04-step-tests), that an interpolated pose is never farther from the first than the second one is. Applied to the nine pairs of the file:
 
 ```{python}
-tq = ts[20:-20:3]
-A0, A1 = SP.interp(ts, T, tq), SP.interp(ts, T, tq + 1e-3)
-ok = np.isfinite(A0[:, 0, 0]) & np.isfinite(A1[:, 0, 0])
-d1ms = np.array([disp20(a, b) for a, b in zip(A0[ok], A1[ok])])
+def stays_on_the_arc(interpolate):
+    """No interpolated rotation is farther from the first pose than the second one is."""
+    turned = lambda a, b: (
+        Rotation.from_quat(a).inv() * Rotation.from_quat(b)
+    ).magnitude()
+    return all(
+        turned(Q[i], interpolate(Q[i], Q[i + 1], s)) <= turned(Q[i], Q[i + 1]) + 1e-12
+        for i in flips
+        for s in (0.25, 0.5, 0.75)
+    )
+
+print("slerp stays on the arc:         ", stays_on_the_arc(se3.slerp))
 print(
-    "a 1 ms clock offset: mean displacement at 20 m, median"
-    f" {np.median(d1ms) * 1000:.1f} mm, 99th percentile"
-    f" {np.percentile(d1ms, 99) * 1000:.1f} mm"
-)
-print(
-    "largest median difference between slerp, nlerp and the geodesic over all gaps: "
-    f"{max(abs(np.median(table[k][n][:, 0]) - np.median(table[k]['slerp'][:, 0])) for k in table for n in ('nlerp', 'SE(3) geodesic')) * 1000:.2f} mm"
+    "nlerp without check stays on it:",
+    stays_on_the_arc(lambda a, b, s: (1 - s) * a + s * b),
 )
 ```
 
-One millisecond of clock error moves points at 20 m by more than the choice of interpolation formula does at any gap. A library can be exact and the frame chain still wrong by more than the library's whole budget, because the error comes from upstream: the time stamps that select the poses.
-
-## Testing it {#ch04-eng-tests}
-
-`tests/test_ch04.py` keeps twelve property tests against SciPy. The ones below are the additional tests this page's findings call for, each with an answer that does not come from the code under test:
+For comparison with the choice of formula, shift the clock between LiDAR and trajectory by 1 ms, the subject of [Section 9.2](../09-calibration-and-time-synchronisation/09-02-time-offsets.qmd):
 
 ```{python}
-from scipy.linalg import expm
-
-def hat(x):
-    M = np.zeros((4, 4))
-    M[:3, :3] = se3.skew(x[3:])
-    M[:3, 3] = x[:3]
-    return M
-
-def adjoint(Tm):
-    R, t = Tm[:3, :3], Tm[:3, 3]
-    A = np.zeros((6, 6))
-    A[:3, :3] = A[3:, 3:] = R
-    A[:3, 3:] = se3.skew(t) @ R
-    return A
-
-# SciPy's generic expm, no Lie formulas
-def test_exp_se3_against_matrix_exponential():
-    for x in xi[::50]:
-        assert np.abs(expm(hat(x)) - se3.exp_se3(x)).max() < 1e-14
-
-def test_left_and_right_perturbation_by_adjoint():
-    for i in range(0, len(xi), 250):
-        assert (
-            np.abs(
-                expm(hat(adjoint(T[i]) @ xi[i])) @ T[i] - T[i] @ expm(hat(xi[i]))
-            ).max()
-            < 1e-12
+at = ts[20:-20:3]
+A, B = SP.interp(ts, T, at), SP.interp(ts, T, at + 1e-3)
+ok = np.isfinite(A[:, 0, 0]) & np.isfinite(B[:, 0, 0])
+moved = [
+    np.linalg.norm(se3.apply(a, D) - se3.apply(b, D), axis=1).mean()
+    for a, b in zip(A[ok], B[ok])
+]
+print(
+    f"1 ms: points at 20 m move by {np.median(moved) * 1000:.1f} mm in the median,"
+    f" {np.percentile(moved, 99) * 1000:.0f} mm at 99 %"
+)
+print("the same points, placed by two formulas, lie this far apart (median, mm):")
+print("  gap            " + "".join(f"{gap * 1000:5.0f} ms" for gap in table))
+for name in ("nlerp", "mixed matrices", "constant xi"):
+    print(
+        f"  {name:15s}" + "".join(
+            f"{np.median(t[name][:, 2]) * 1000:8.2f}" for t in table.values()
         )
-
-# the recorded poses are the answer
-def test_increments_rebuild_the_recorded_walk():
-    G = T[0].copy()
-    for x in xi:
-        G = G @ se3.exp_se3(x)
-    assert np.linalg.norm(G[:3, 3] - T[-1, :3, 3]) < 1e-9
-
-def test_double_cover_on_the_files_negative_quaternions():
-    neg = Q[Q[:, 3] < 0]
-    for q in neg[::20]:
-        assert np.abs(se3.quat_to_rot(q) - se3.quat_to_rot(-q)).max() < 1e-15
-        # returns w >= 0, i.e. -q
-        assert np.abs(se3.rot_to_quat(se3.quat_to_rot(q)) + q).max() < 1e-12
-
-def test_interpolant_stays_on_the_arc(interp):
-    for i in flips:
-        q0, q1 = Q[i], Q[i + 1]
-        full = Rotation.from_quat(q0).inv() * Rotation.from_quat(q1)
-        for s in (0.25, 0.5, 0.75):
-            part = Rotation.from_quat(q0).inv() * Rotation.from_quat(interp(q0, q1, s))
-            assert part.magnitude() <= full.magnitude() + 1e-12
-
-# tolerance from the curve above
-def test_log_near_half_turn_to_its_precision():
-    for g in (1e-4, 1e-6, 1e-8):
-        w = np.array([0.6, -0.8, 0.0]) * (np.pi - g)
-        assert np.linalg.norm(se3.log_so3(exact_R(w)) - w) < 10 * u / g
-        assert np.linalg.norm(log_quat(exact_R(w)) - w) < 1e-14
-
-nlerp_unchecked = lambda q0, q1, s: (1 - s) * q0 + s * q1
-for test, args in (
-    (test_exp_se3_against_matrix_exponential, ()),
-    (test_left_and_right_perturbation_by_adjoint, ()),
-    (test_increments_rebuild_the_recorded_walk, ()),
-    (test_double_cover_on_the_files_negative_quaternions, ()),
-    (test_interpolant_stays_on_the_arc, (se3.slerp,)),
-    (test_interpolant_stays_on_the_arc, (nlerp_unchecked,)),
-    (test_log_near_half_turn_to_its_precision, ()),
-):
-    name = test.__name__ + (f"[{args[0].__name__}]" if args else "")
-    try:
-        test(*args)
-        print("passed:", name)
-    except AssertionError:
-        print("FAILED:", name)
+    )
 ```
 
-The arc test fails for the unchecked nlerp, as it should: it is the one test in the list written to see that mistake. The rebuild test is the one that sees a wrong perturbation side, since the left-applied increments of the conventions section end tens of centimetres off per step. A round trip $\log(\exp(\boldsymbol\xi)) = \boldsymbol\xi$ sees neither, because a library that is consistently left-handed, or consistently unchecked, round-trips perfectly.
-
-Some mistakes no test of the library can see. A trajectory file holding $T_{BW}$ read as $T_{WB}$, or a JPL quaternion read as Hamilton, gives valid rotations that pass every property above. Those are caught only against the world: the survey comparison of the lab, or a frame-checked type that carries the names of the frames, which is the exercise below.
+In a gap of 100 ms, one millisecond of clock error moves the points 13 times as far as the choice between slerp and constant $\boldsymbol\xi$. In a gap of 800 ms the choice moves them twice as far as the clock error, but neither place is nearer to the truth. What matters most is the gap itself. With poses 100 ms apart the walker's rocking costs 95 mm at 20 m in the middle of the gap, whichever formula is used.
 
 ## Your turn: a transform that knows its frames {#ch04-eng-yourturn}
 
-Write a transform type that carries its two frame names, so that $T_{ab}$ composes with $T_{cd}$ only if $b = c$, its inverse swaps the names, and applying it to points requires the points to be in its source frame. Then rebuild the rig's IMU extrinsic, which `recon3d/spires.py` computes as `T_BASE_LIDAR @ inv(T_CAM0_LIDAR) @ T_CAM0_IMU`, and make the mistake of leaving the inverse out.
+Write a transform type that carries its two frame names, so that $T_{ab}$ composes with $T_{cd}$ only if $b = c$, its inverse swaps the names, and applying it to points requires the points to be in its source frame. Then rebuild the pose of the rig's IMU, which `recon3d/spires.py` computes as `T_BASE_LIDAR @ inv(T_CAM0_LIDAR) @ T_CAM0_IMU`, and make the mistake of leaving the inverse out.
 
-Predict first: of the lab's five broken chains V1 to V5, which would your type refuse at the line where it is written, and which would it let through?
+Which of the lab's five broken chains V1 to V5 would your type refuse, and which would it let through?
 
 ```python
 class FrameError(Exception):
@@ -572,7 +294,7 @@ T_base_imu = ...
 ```
 
 ::: {.callout-note collapse="true"}
-## Solution and its output
+## Solution
 
 ```{python}
 class FrameError(Exception):
@@ -633,9 +355,9 @@ p, frame = (V5 @ T_base_lidar).apply(np.array([[3.0, 4.0, 1.0]]), "lidar")
 print(f"V5 composes without complaint and puts a point in '{frame}' at {p.round(2)}")
 ```
 
-The right chain reproduces the library's IMU extrinsic to rounding. Leaving out the inverse is refused at the line where it is written; computed without the type, that extrinsic would be 3.5 cm and 120° wrong, and any inertial code downstream would integrate the gyroscope about the wrong axes.
+With the wrong extrinsic, off by 120°, any inertial code would integrate the gyroscope about the wrong axes.
 
-The type catches only mistakes in which a transform's names are wrong, and V3 is the only one of the lab's five. V1, V2, V4 and V5 put wrong numbers under correct names: a rotation left out, a quaternion read in the wrong order, a JPL quaternion taken as Hamilton. Those pass every frame check and every property test of the library, and were caught by the survey. A frame-checked type is cheap and removes one class of error at the source; it does not replace a comparison with the world.
+Of the lab's five, the type catches only V3, where the names of the transform are wrong. The other four put wrong numbers under correct names. Those pass every frame check and every property test of the library, and only the comparison with the survey found them.
 
 :::
 

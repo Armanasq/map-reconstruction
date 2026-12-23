@@ -82,7 +82,9 @@ failed as written. diag_edge.py: the jumps are systematic at the start, where ev
 smoke sub-ray memberships change for a 1e-6 m move (stone wall, front hedge layer), none for -1e-6 m at the true offsets. B3 FAIL (offsets within 3 se for 96 % of 1,057 elements, log backscatter 82 %, transmittance 49 % of
 104; existence right for 95.4 %); B4 FAIL (clutter probability +5.2 se, incidence term -6.5 se; the other four within
 2 se). The fit's bound, 207,033, is 3,286 below the bound at the true parameters (210,319): the search ends short of
-the maximum, so B3 and B4 do not test the estimator's error bars.
+the maximum, so B3 and B4 do not test the estimator's error bars there. The truth-start fit does test them (23 Dec): outside
+3 se lie 54 of 576 log backscatters, 7 of 123 transmittances and 11 of 576 offsets, where 1.6, 0.3 and 1.6 are expected.
+The standard errors are too small or the estimates biased; B3 passes there because it allows 10 %.
 History: smoke 13 (E-pass refreshed after existence steps): B1 PASS (no fall in 600 recorded bounds), B2 PASS. Bound
 69,810 at the 150-iteration cap, still rising by about 0.02 per iteration, against the truth start's 70,208. B3 FAIL
 (offsets 94.6 %, existence 95.2 %, backscatter 77.3 %, transmittance 72.4 %); B4 FAIL (pc +3.3, offset -3.0,

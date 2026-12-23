@@ -3,23 +3,341 @@ title: "35.1 The volume rendering equation"
 subtitle: "Chapter 35 · Neural radiance fields"
 ---
 
-A neural radiance field [@mildenhall2020nerf] describes a scene by two functions of position: a density $\sigma(\mathbf x) \ge 0$, the probability per metre that a ray stops at $\mathbf x$, and a colour $\mathbf c(\mathbf x, \mathbf d)$ emitted towards direction $\mathbf d$. A pixel's colour is the expected colour along its ray $\mathbf r(t) = \mathbf o + t\mathbf d$ [@mildenhall2020nerf, eq. 1], the model of combined emission and absorption of volume rendering [@max1995optical],
+```{python}
+#| include: false
+exec(open("../_setup.py").read())
+```
+
+A stereo method gives every pixel one depth. On the rim of a bush a pixel receives light from two surfaces, and one depth cannot describe it. The photograph below is one of the benchmark's undistorted images, reduced to a fifth with the block average of [Section 34.1](../34-multi-view-stereo/34-01-plane-sweeping-and-patchmatch-stereo.qmd), this time in colour.
+
+Run from the repository root, in the [course environment](../setup/index.qmd).
+
+```{python}
+import numpy as np
+import matplotlib.pyplot as plt
+from PIL import Image
+from recon3d import spires as SP
+from recon3d.stereo import benchmark_views, metric_poses, shrink
+
+views = benchmark_views("runs/nvs/nvs_keble_04")
+ts, T_ref = SP.tum(SP.seq_dir("kb04") / "processed/trajectory/gt-tum.txt")
+world_poses, _, _ = metric_poses(views, ts, T_ref)
+
+def photo(i, factor=5):
+    """Colour image (h, w, 3), 0 to 1, and calibration of photograph i, reduced."""
+    full = np.asarray(Image.open(views[i]["path"]).convert("RGB"), float) / 255
+    planes = [shrink(full[..., k], views[i]["K"], factor) for k in range(3)]
+    return np.stack([p[0] for p in planes], -1), planes[0][1]
+
+image, K = photo(820)
+print("image", image.shape, f"focal length {K[0, 0]:.1f} px")
+```
+
+```{python}
+#| label: fig-ch35-rim
+#| fig-cap: "Photograph 820, reduced to 200 by 108 pixels, and the marked part of it. Along the rim of the bush, pixels have mixed colours of leaf and wall."
+#| fig-alt: "A striped brick facade with windows, a round green bush in front of its foot. The enlargement shows the rim of the bush as single pixels: between the green of the leaves and the red and grey of the wall lie pixels of mixed colours."
+fig, ax = plt.subplots(1, 2, figsize=(8.4, 3.2), width_ratios=[1.9, 1])
+c0, r0, s = 74, 60, 24
+ax[0].imshow(image, interpolation="nearest")
+ax[0].add_patch(plt.Rectangle((c0 - 0.5, r0 - 0.5), s, s, fill=False, ec="w", lw=1.5))
+ax[1].imshow(image[r0 : r0 + s, c0 : c0 + s], interpolation="nearest")
+for a, name in zip(ax, ("photograph 820", "rim of the bush")):
+    a.set_title(name)
+    a.axis("off")
+plt.show()
+```
+
+A radiance field [@mildenhall2020nerf] describes such a scene without surfaces. Every point of space has a density, which stops light, and a colour. A ray that grazes the bush is partly stopped there, and the rest goes on to the wall. The rule that turns density and colour into a picture is older than radiance fields [@max1995optical].
+
+## The chance that a ray gets far {#survival}
+
+Follow a ray from the camera, $\mathbf r(t) = \mathbf o + t\,\mathbf d$, with $\mathbf d$ of length 1 so that $t$ is in metres. The density $\sigma(\mathbf x)\ge0$ is defined by what it does: over a short step $dt$, a ray that has arrived at $\mathbf x$ is stopped with probability $\sigma\,dt$. So $\sigma$ has the unit 1/m, and in a uniform medium a ray gets $1/\sigma$ far on average.
+
+Let $T(t)$ be the probability of getting as far as $t$. To reach $t+dt$ the ray must reach $t$ and then not be stopped:
 
 $$
-\begin{aligned}
-C &= \int_{t_n}^{t_f} T(t)\,\sigma(\mathbf r(t))\,\mathbf c(\mathbf r(t), \mathbf d)\,dt, \\
-T(t) &= \exp\!\Big(-\int_{t_n}^{t}\sigma(\mathbf r(s))\,ds\Big),
-\end{aligned}
+T(t+dt) = T(t)\,\big(1-\sigma\,dt\big)
+\quad\Longrightarrow\quad \frac{dT}{dt} = -\sigma\,T
+\quad\Longrightarrow\quad T(t) = \exp\!\Big(-\!\int_0^t\!\sigma\,ds\Big).
+$$ {#eq-survival}
+
+The ray stops between $t$ and $t+dt$ with probability $T\sigma\,dt$, and there it takes the colour $\mathbf c$ of the place. With probability $T(t_f)$ it meets nothing before the end $t_f$ and shows the background $\mathbf c_\text{bg}$. The pixel is the average over these outcomes:
+
+$$
+\mathbf C = \int_0^{t_f} T(t)\,\sigma(t)\,\mathbf c(t)\,dt + T(t_f)\,\mathbf c_\text{bg} .
 $$ {#eq-vre}
 
-where $T(t)$ is the probability that the ray travels to $t$ without stopping. With samples $t_i$ and spacings $\delta_i$, the integral becomes a sum of alpha-composited segments [@mildenhall2020nerf, eq. 3], $\alpha_i = 1 - e^{-\sigma_i \delta_i}$ and $C \approx \sum_i T_i \alpha_i \mathbf c_i$ with $T_i = \prod_{j<i}(1 - \alpha_j)$. The weights $w_i = T_i\alpha_i$ also give an expected depth $\sum_i w_i t_i$ and an opacity $\sum_i w_i$.
+This is equation 1 of @mildenhall2020nerf with a background added. It assumes that light travels straight and is not scattered on its way, and that being stopped at one place is independent of being stopped at the next, which holds for fog and not for a fence. The colour here belongs to the place, while the field of @mildenhall2020nerf lets it depend on the viewing direction as well. A pixel is treated as one ray, although a real pixel gathers light from a cone.
 
-The quadrature can be checked by hand. A slab of constant density $\sigma$ between depths $a$ and $b$ has opacity $1 - e^{-\sigma(b - a)}$ and expected stopping depth
+[Chapter 17](../17-occupancy-and-free-space/index.qmd) used the same two events for a LiDAR beam, which was not stopped before its return and was stopped at it.
+
+## From an integral to a sum {#sum}
+
+Cut the ray into bins of length $\delta_i$, and suppose that density and colour are constant in each. Light that passes bin $i$ is multiplied by $e^{-\sigma_i\delta_i}$. If $T_i$ is what is left in front of bin $i$, then $T_{i+1} = T_i\,e^{-\sigma_i\delta_i}$, and the share that stops in the bin is the difference:
 
 $$
-\frac{1}{1 - e^{-\sigma L}}\int_0^{L} (a + s)\,\sigma e^{-\sigma s}\,ds = a + \frac{1}{\sigma} - \frac{L\,e^{-\sigma L}}{1 - e^{-\sigma L}}, \qquad L = b - a .
+w_i = T_i - T_{i+1} = T_i\big(1-e^{-\sigma_i\delta_i}\big),
+\qquad
+\mathbf C = \sum_i w_i\,\mathbf c_i + T_{n+1}\,\mathbf c_\text{bg} .
+$$ {#eq-weights}
+
+For a field that is constant in the bins this sum equals the integral exactly, so all of the error comes from how badly the bins fit the real field. The fraction $\alpha_i = 1-e^{-\sigma_i\delta_i}$ is called the opacity of the bin. Written with it, @eq-weights is the compositing sum of @mildenhall2020nerf [eq. 3].
+
+```{python}
+# recon3d/render.py: weights, composite
+def weights(sigma, delta):
+    """Share of the ray that stops in each bin (rays, bins), and the share that is left
+    in front of each bin and behind the last one (rays, bins + 1)."""
+    crossed = np.cumsum(sigma * delta, axis=-1)
+    T = np.exp(-np.concatenate([np.zeros_like(crossed[..., :1]), crossed], axis=-1))
+    return T[..., :-1] - T[..., 1:], T
+
+def composite(sigma, colour, delta, behind=0.0):
+    """Colour (rays, channels) of rays through bins of constant sigma (rays, bins) and
+    colour (rays, bins, channels), in front of a background."""
+    w, T = weights(sigma, delta)
+    return (w[..., None] * colour).sum(-2) + T[..., -1:] * behind, w, T  # <1>
+
+# by hand: three bins of 1 m, the middle one lets half of the light through
+sigma = np.array([[0.0, np.log(2), 100.0]])
+colour = np.array([[[0, 0, 1.0], [1, 0, 0], [0, 1, 0]]])
+C, w, T = composite(sigma, colour, np.ones((1, 3)))
+print("weights", w[0], " light left", T[0], " colour", C[0])
+```
+1. `...` stands for all the axes in front, so the same lines work for one ray or a thousand. `w[..., None]` gives the weights a third axis of length 1, which NumPy repeats over the colour channels
+
+The first bin is empty, so its blue does not show. Half of the light stops in the red bin and the other half in the green one behind it.
+
+## Two known answers {#known-answers}
+
+A slab of density $\sigma$ from $a$ to $b$ stops the share $A = 1-e^{-\sigma L}$ of a ray, with $L=b-a$. The mean of the places where it stops is
+
+$$
+\frac1A\int_0^{L}(a+s)\,\sigma e^{-\sigma s}\,ds = a+\frac1\sigma-\frac{L\,e^{-\sigma L}}{A} .
 $$
 
-For $\sigma = 2$, $a = 1$ and $b = 2$ this is an opacity of 0.86466 and a depth of 1.34348 m. Check N1 of the lab renders that slab with 1,024 samples and gets 0.86519 and 1.34291, within the 1e-3 its criterion allows.
+With $\sigma=2$ per metre between 1 and 2 m, the share is 0.86466 and the mean 1.34348 m. If the depth of each bin's middle is passed in place of a colour, `composite` returns the mean depth. The cell tries bins whose edges fall on the faces of the slab, and bins shifted by 0.3 of their length.
 
-Two choices make the sampling efficient on an outdoor walk. The lab spaces its first 64 samples uniformly in inverse depth between 0.02 and 1,000 units, which puts most of them close to the camera and few far away, as mip-NeRF 360 does for scenes without bounds [@barron2022mip, sec. 2]. It draws 64 more from the weights of the first pass, where the surface is, the hierarchical sampling of NeRF [@mildenhall2020nerf, sec. 5.2].
+```{python}
+A = 1 - np.exp(-2)
+D = 1 + 1 / 2 - np.exp(-2) / A
+
+def slab(edges):
+    """Opacity and mean depth of the slab of density 2 between 1 and 2 m."""
+    middle, delta = (edges[1:] + edges[:-1]) / 2, np.diff(edges)
+    sigma = np.where((middle > 1) & (middle < 2), 2.0, 0.0)
+    depth, w, _ = composite(sigma, middle[:, None], delta)
+    return w.sum(), depth[0] / w.sum()
+
+print("bins   edges on the faces           edges shifted")
+print("       opacity     depth (m)        opacity     depth (m)")
+for n in (30, 120, 480, 1920):
+    row = []
+    for shift in (0, 0.3):
+        a, d = slab(np.linspace(0, 3, n + 1) + shift * 3 / n)
+        row += [abs(a - A), abs(d - D)]
+    print(
+        f"{n:4d}   {row[0]:.1e}     {row[1]:.1e}          {row[2]:.1e}     {row[3]:.1e}"
+    )
+```
+
+With aligned bins the opacity is right to rounding, for 30 bins as for 1,920. The depth is not, because light does not stop at the middle of a bin on average. That error falls sixteenfold when the bins become four times shorter. With shifted bins the faces cut through a bin, which then counts wholly or not at all, and the error falls only in proportion to the bin length. Real surfaces almost always cut a bin. That is why a radiance field spends a second sampling pass on short bins near the surface ([hands-on page](00-hands-on.qmd)).
+
+The slab is constant in its bins and cannot test the step from integral to sum. The next cell uses a smooth density and compares with SciPy's integral of @eq-vre.
+
+```{python}
+from scipy.integrate import quad
+
+density = lambda t: 3 * np.exp(-0.5 * ((t - 2) / 0.4) ** 2)
+shade = lambda t: 0.5 + 0.4 * np.sin(3 * t)
+light = lambda t: np.exp(-quad(density, 0, t)[0])
+exact = quad(lambda t: light(t) * density(t) * shade(t), 0, 4)[0] + light(4) * 0.9
+for n in (20, 80, 320):
+    t = (np.arange(n) + 0.5) * 4 / n
+    C, _, _ = composite(density(t), shade(t)[:, None], np.full(n, 4 / n), 0.9)
+    print(f"{n:3d} bins: {C[0]:.7f}, off by {abs(C[0] - exact):.1e}")
+print(f"integral: {exact:.7f}")
+```
+
+## The derivative with respect to density {#derivative}
+
+To find a field from photographs, the program must know how a pixel changes with every density and every colour along its ray. For a colour this is $\partial\mathbf C/\partial\mathbf c_k = w_k$.
+
+For a density, use $\tau_k=\sigma_k\delta_k$ and raise it a little. Nothing changes in front of bin $k$. Everything behind it is dimmed by the same factor, so each $w_i$ with $i>k$ changes at the rate $-w_i$, and the background's share at the rate $-T_{n+1}$. In the bin itself $w_k=T_k-T_{k+1}$, where only $T_{k+1}$ depends on $\tau_k$, at the rate $-T_{k+1}$. Together:
+
+$$
+\frac{\partial\mathbf C}{\partial\tau_k}
+= T_{k+1}\,\mathbf c_k - \Big(\sum_{i>k}w_i\,\mathbf c_i + T_{n+1}\,\mathbf c_\text{bg}\Big) .
+$$ {#eq-dtau}
+
+More density at $k$ adds the colour of $k$ and removes the light that arrives from behind it. The derivative is zero in two cases that matter for the geometry. If the place has the same colour as what lies behind it, the picture does not depend on whether anything is there. If $T_{k+1}=0$, the place is behind something solid, and no photograph from this side constrains it.
+
+A loss $L$ made from the pixels has $\mathbf g=\partial L/\partial\mathbf C$, and the chain rule needs only the product of $\mathbf g$ with these derivatives:
+
+```{python}
+# recon3d/render.py: composite_back
+def composite_back(g, colour, delta, w, T, behind=0.0):
+    """From dL/d(pixel) g (rays, channels) to dL/dsigma (rays, bins) and dL/dcolour."""
+    part = w[..., None] * colour
+    farther = np.cumsum(part[..., ::-1, :], axis=-2)[..., ::-1, :] - part  # <1>
+    farther = farther + T[..., -1:, None] * behind
+    slope = T[..., 1:, None] * colour - farther
+    return (slope * g[..., None, :]).sum(-1) * delta, w[..., None] * g[..., None, :]
+```
+1. `[::-1]` turns the bins round, so the running sum starts at the far end. It includes bin $k$ itself, which is taken off again
+
+A fit with a slightly wrong derivative still goes downhill for a while, so an error here is easy to miss. To test the function, move one number by $\pm10^{-6}$, compute the loss twice, and divide the difference by the distance. This is far too slow for a fit, since it costs two pictures per number.
+
+```{python}
+# recon3d/render.py: by_differences
+rng = np.random.default_rng(0)
+sigma, delta = 2 * rng.random((3, 12)), 0.4 * rng.random((3, 12))
+colour, wanted = rng.random((3, 12, 3)), rng.random((3, 3))
+
+def loss(sigma, colour):
+    return ((composite(sigma, colour, delta, 0.3)[0] - wanted) ** 2).sum()
+
+def by_differences(f, x, h=1e-6):
+    """Derivative of f by every number in x, by moving each a little both ways."""
+    g = np.zeros_like(x)
+    for i in np.ndindex(x.shape):
+        up, down = x.copy(), x.copy()
+        up[i] += h
+        down[i] -= h
+        g[i] = (f(up) - f(down)) / (2 * h)
+    return g
+
+C, w, T = composite(sigma, colour, delta, 0.3)
+g_sigma, g_colour = composite_back(2 * (C - wanted), colour, delta, w, T, 0.3)
+for name, mine, theirs in (
+    ("density", g_sigma, by_differences(lambda s: loss(s, colour), sigma)),
+    ("colour", g_colour, by_differences(lambda c: loss(sigma, c), colour)),
+):
+    print(
+        f"{name:8s} largest derivative {np.abs(theirs).max():.3f},"
+        f" largest disagreement {np.abs(mine - theirs).max():.1e}"
+    )
+```
+
+## A picture from LiDAR returns {#from-returns}
+
+The formula can be tried on a real scene before anything is fitted. The rig walked past this wall and took photographs 816 to 824, one every 0.9 s, with a LiDAR sweep every 0.1 s. Every return is a place where something stops light, and the photograph of the same moment gives its colour. The next cells take the sweeps of the eight photographs around 820, fill the cells that hold a return, and draw them from the position of photograph 820, which is not used.
+
+Everything is put in the axes of camera 820, $x$ to the right, $y$ down and $z$ towards the wall, inside a box that holds the wall, the bushes and the path.
+
+```{python}
+# recon3d/render.py: pixel_rays
+HELD, TRAIN = 820, (816, 817, 818, 819, 821, 822, 823, 824)
+LO, HI = np.array([-6.0, -4.0, 1.2]), np.array([6.0, 2.4, 6.2])  # metres
+frame = world_poses[HELD]
+poses = world_poses @ np.linalg.inv(frame)  # <1>
+sweeps = SP.Sweeps("kb04")
+
+def returns(i):
+    """The sweep taken with photograph i: origins and end points of the rays that end
+    inside the box."""
+    s = np.argmin(np.abs(sweeps.t + 0.05 - views[i]["t"]))  # <2>
+    a = sweeps[s]
+    x = SP.deskew(a[~SP.dual_duplicate_mask(a)], ts, T_ref)
+    o, p = (q @ frame[:3, :3].T + frame[:3, 3] for q in (x["o"], x["p"]))
+    inside = ((p > LO) & (p < HI)).all(1)
+    return o[inside], p[inside]
+
+def pixel_rays(K, T, shape):
+    """Origin and unit direction (h w, 3) in the world of the ray of every pixel."""
+    v, u = np.mgrid[: shape[0], : shape[1]]
+    d = np.stack([u, v, np.ones_like(u)], -1).reshape(-1, 3) @ np.linalg.inv(K).T
+    d = d / np.linalg.norm(d, axis=1, keepdims=True) @ T[:3, :3]  # <3>
+    return np.tile(-T[:3, :3].T @ T[:3, 3], (len(d), 1)), d
+
+step = np.linalg.norm(np.linalg.inv(poses[list(TRAIN)])[:, :3, 3], axis=1)
+print("distance to camera 820:", step.round(2), "m")
+```
+1. Camera $i$ from world, times world from camera 820: from now on "the world" is camera 820
+2. A sweep lasts 0.1 s, so its middle is 0.05 s after its start
+3. $K^{-1}(u,v,1)^\top$ points along the ray in the camera's axes. Multiplying a row by $R$ from the right applies $R^\top$, camera to world
+
+```{python}
+CELL = 0.08
+shape = np.ceil((HI - LO) / CELL).astype(int)
+
+def cell_number(x):
+    """Number of the cell that holds each point, and whether it lies in the box."""
+    i = np.floor((x - LO) / CELL).astype(int)
+    ok = ((i >= 0) & (i < shape)).all(-1)
+    return (
+        np.where(ok, (i[..., 0] * shape[1] + i[..., 1]) * shape[2] + i[..., 2], 0),
+        ok,
+    )
+
+hits, total = np.zeros(shape.prod()), np.zeros((shape.prod(), 3))
+for i in TRAIN:
+    picture, K_i = photo(i)
+    _, p = returns(i)
+    c = p @ poses[i][:3, :3].T + poses[i][:3, 3]
+    c = c[c[:, 2] > 0.5]
+    uv = np.round((c @ K_i.T)[:, :2] / c[:, 2:]).astype(int)  # <1>
+    ok = ((uv >= 0) & (uv < picture.shape[1::-1])).all(1)
+    p = (c[ok] - poses[i][:3, 3]) @ poses[i][:3, :3]
+    cell, _ = cell_number(p)
+    rgb = picture[uv[ok, 1], uv[ok, 0]]
+    hits += np.bincount(cell, minlength=len(hits))
+    for k in range(3):
+        total[:, k] += np.bincount(cell, rgb[:, k], len(hits))
+mean_colour = total / np.maximum(hits, 1)[:, None]
+print(f"{int(hits.sum()):,} coloured returns in {np.count_nonzero(hits):,} cells")
+
+def render(o, d, sigma_filled=60.0, bin_length=0.04):
+    """Colours, light left and mean depths of rays through the filled cells."""
+    out = []
+    for a in range(0, len(o), 4000):  # <2>
+        t = np.arange(1.0, 10.0, bin_length) + bin_length / 2
+        x = o[a : a + 4000, None] + t[:, None] * d[a : a + 4000, None]
+        cell, ok = cell_number(x)
+        sigma = sigma_filled * (ok & (hits[cell] > 0))
+        C, w, T = composite(sigma, mean_colour[cell], np.full(sigma.shape, bin_length))
+        out.append(np.column_stack([C, T[:, -1], (w * t).sum(1)]))
+    out = np.concatenate(out)
+    return out[:, :3], out[:, 3], out[:, 4] / np.maximum(1 - out[:, 3], 1e-9)
+
+o, d = pixel_rays(K, poses[HELD], image.shape[:2])
+drawn, left, depth = render(o, d)
+seen = left < 0.5
+error = (drawn - image.reshape(-1, 3))[seen]
+psnr = -10 * np.log10(np.mean(error**2))
+print(f"{seen.mean():.0%} of the pixels meet a filled cell; there PSNR {psnr:.1f} dB")
+```
+1. The pinhole projection. The LiDAR sits about 10 cm from the camera, so near the rim of the bush a return can take the colour of a leaf that hides it from the camera
+2. 21,600 rays of 225 bins are processed in portions, to keep the memory small
+
+PSNR, the peak signal-to-noise ratio, is the mean squared error on a logarithmic scale ([Section 35.5](35-05-evaluating-geometry-and-appearance-separately.qmd#psnr)). An error of a tenth of the full range gives 20 dB.
+
+```{python}
+#| label: fig-ch35-from-returns
+#| fig-cap: "The view of photograph 820 rendered with the sum above from cells that hold LiDAR returns, and the photograph. The cells were coloured by the eight neighbouring photographs. White: the ray met no filled cell."
+#| fig-alt: "Two pictures of the same facade. The rendered one is coarse, built of blocks, but windows, stone bands, the bush and the path are in their places; the sides and the top are white, with scattered white pixels near the borders. The photograph is sharp."
+fig, ax = plt.subplots(1, 2, figsize=(8.4, 2.6))
+page = np.where(seen[:, None], drawn, 1.0).reshape(image.shape)
+for a, im, name in zip(ax, (page, image), ("rendered from returns", "photograph 820")):
+    a.imshow(im.clip(0, 1), interpolation="nearest")
+    a.set_title(name)
+    a.axis("off")
+plt.show()
+```
+
+The rays that meet a filled cell, 79 % of the pixels, reproduce the photograph at 18.7 dB, although nothing was fitted. The white areas lie outside the box or have no return. Sections 35.2 to 35.4 fit a field to the photographs, first without the LiDAR and then with it.
+
+Keep `weights`, `composite`, `composite_back` and `pixel_rays` in `recon3d/render.py`. The finished file is in the repository. It also holds the functions that the next sections write, so their first cells can import them. Its class `Facade` wraps the cells above for the later fits. `photo(i)` and `returns(i)` do what they do here, and `rays(i)` gives the origins, directions and colours of the pixels whose rays leave the box through its back or its floor, with the mask of these pixels.
+
+```{python}
+from recon3d import render as R
+
+wall = R.Facade()
+print(
+    "module and page agree:",
+    np.array_equal(wall.photo(820)[0], image),
+    np.array_equal(wall.returns(819)[1], returns(819)[1]),
+    np.array_equal(R.composite(sigma, colour, delta, 0.3)[0], C),
+)
+```

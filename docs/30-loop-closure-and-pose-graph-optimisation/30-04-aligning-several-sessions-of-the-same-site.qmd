@@ -3,14 +3,159 @@ title: "30.4 Aligning several sessions of the same site"
 subtitle: "Chapter 30 · Loop closure and pose-graph optimisation"
 ---
 
-Spires holds five sequences of Keble College, named with the date 2024-03-12 [@spires-page]; this course uses sequences 02 to 05 [@tao2025oxford, Table 3]. Each session's odometry starts in its own frame, at the walker's first pose. A loop between two sessions is found and verified exactly as within one session; what changes is the graph. @mcdonald2013real [sec. 3.5] keep one pose graph per session and an unknown rigid transform per session, its anchor, into a common global frame. Here that frame is the first session's. A loop between sessions $A$ and $B$ then constrains
+```{python}
+#| include: false
+exec(open("../_setup.py").read())
+```
+
+Spires holds five sequences of Keble College, named with the date 2024-03-12 [@spires-page], and this course uses sequences 02 to 05 [@tao2025oxford, Table 3]. Each walk's odometry counts from its own first pose, so two maps of the same building do not lie on top of each other. This section places walk 03 in the frame of walk 04.
+
+Run from the repository root, in the [course environment](../setup/index.qmd).
+
+```python
+import numpy as np
+import matplotlib.pyplot as plt
+from pathlib import Path
+```
+
+```{python}
+from recon3d import spires as SP
+from recon3d.graph import Edge, normal_equations, odometry_edges, solve_robust
+from recon3d.register import difference, kabsch, transform
+from recon3d.se3 import inv
+
+z = np.load("results/ch30/sessions/full/lio/sessions.npz")
+A, B = z["Xa"], z["Xb"]  # keyframes every 2 m of walks 03 and 04
+a = np.searchsorted(z["ka"], z["loops"][:, 0])
+b = np.searchsorted(z["kb"], z["loops"][:, 1])
+Z = np.array([inv(B[j]) @ T @ A[i] for T, i, j in zip(z["Ts"], a, b)])  # <1>
+
+def reference(key, k):
+    path = SP.seq_dir(key) / "processed/trajectory/gt-tum.txt"
+    moment = SP.Sweeps(key).t[k] + 0.05  # <2>
+    return SP.interp(*SP.tum(path), moment) @ SP.T_BASE_LIDAR
+
+RA, RB = reference("kb03", z["ka"]), reference("kb04", z["kb"])
+off = np.array([difference(inv(RB[j]) @ RA[i], Zk) for Zk, i, j in zip(Z, a, b)])
+print(f"{len(A)} keyframes of walk 03, {len(B)} of walk 04, {len(Z)} loops between them")
+print(
+    f"the loops against the reference: median {np.median(off[:, 0]) * 100:.1f} cm and"
+    f" {np.median(off[:, 1]):.2f} degrees"
+)
+```
+1. The record holds, for each loop, the transform between the two frames that this loop alone would give. Taking the two keyframe poses back out of it leaves the measurement: the pose of a keyframe of 03 seen from one of 04
+2. A sweep lasts 0.1 s and `t` is the time of its start, so this is its middle
+
+The loops between the walks were found and verified as in Section 30.1.
+
+## One transform per loop {#ch30-rigid}
+
+If both walks were exact, a single loop would be enough. It gives the pose of keyframe $i$ of walk 03 seen from keyframe $j$ of walk 04, so a point given in the frame of 03 goes to the frame of 04 by
 
 $$
-Z_{ij} \approx X^{A}_i{}^{-1}\; T_{AB}\; X^{B}_j,
+T_{BA} = X^B_j\, Z\, (X^A_i)^{-1} .
 $$ {#eq-ch30-ms}
 
-and $T_{AB}$ is estimated with the poses. If each session's odometry is trusted and only the anchor is unknown, the problem reduces to one rigid transform from many verified loops. That is a robust average of the per-loop estimates of $T_{AB}$.
+The next cell computes this transform from each of the 94 loops and compares where it places two points.
 
-## A known answer from the reference
+```{python}
+each = np.array([B[j] @ Zk @ inv(A[i]) for Zk, i, j in zip(Z, a, b)])
+middle = A[a][:, :3, 3].mean(0)
+there = np.array([transform(T, middle[None])[0] for T in each])
+print("standard deviation of the 94 answers in x, y, z (m)")
+print("  for the first pose of walk 03   ", each[:, :3, 3].std(0).round(2))
+print("  for the middle of the loops     ", there.std(0).round(2))
+print(f"a robust average keeps {np.sum(z['w'] > 0.5)} of them")
+```
 
-Spires gives each session a reference trajectory in the survey's frame. The reference transform between two sessions' odometry frames is therefore computable without touching the method: align each session's odometry to its own reference once, and compose the two alignments. The lab uses that only to score the estimated $T_{AB}$.
+In height the transforms scatter by 1.1 m at the first pose of walk 03, although the median loop is right to two centimetres. The disagreement is smaller for a point near the loops, because a small tilt then has a shorter lever arm, but it does not vanish.
+
+The usual way to get one transform out of the 94 is a robust average, in which transforms far from the others get no weight. It is the row "one rigid transform" in the table below. Here it keeps 13 loops and discards 81, although the discarded ones are not wrong. A single rigid transform assumes that each walk is rigid, and both have bent by decimetres.
+
+## Two walks in one graph {#ch30-joint}
+
+In one graph both walks can bend. It holds the 374 keyframes of walk 04 and after them the 135 of walk 03, each walk with its own steps, and the loops as edges between the two. The transform needs no unknown of its own, because it follows from the poses once a loop connects the two chains. The number of free directions of $H$ shows this:
+
+```{python}
+sigma = np.r_[[0.05] * 3, np.radians([0.5] * 3)]
+n = len(B)
+steps = odometry_edges(B, sigma)
+steps += [Edge(e.i + n, e.j + n, e.Z, sigma) for e in odometry_edges(A, sigma)]
+loops = [Edge(int(j), int(i) + n, Zk, sigma, True) for Zk, i, j in zip(Z, a, b)]
+start = np.concatenate([B, each[0] @ A])  # <1>
+for name, E in (
+    ("two walks", steps),
+    ("with one loop", steps + loops[:1]),
+    ("with all loops", steps + loops),
+):
+    H, _, _ = normal_equations(E, start)
+    size = np.linalg.eigvalsh(H.toarray())
+    print(f"{name:14s} free directions: {np.sum(size < 1e-12 * size[-1])}")
+```
+1. The solver needs a start, and any single loop gives one
+
+Two unconnected walks have twelve free directions, six each. One loop removes six. The other six are the common motion of [Section 30.2](30-02-pose-graphs-and-factor-graphs.qmd#ch30-gauge), which no relative measurement can fix.
+
+```{python}
+joint, _ = solve_robust(steps + loops, start)
+newB, newA = joint.X[:n], joint.X[n:]
+print(
+    f"cost {joint.cost:.1f} for {joint.freedom} surplus equations; loops switched off:"
+    f" {int(np.sum(joint.weights == 0))}\n"
+)
+
+def rms(P, Q):
+    P, Q = P[:, :3, 3], Q[:, :3, 3]
+    return np.sqrt(np.mean(np.sum((transform(kabsch(P, Q), P) - Q) ** 2, axis=1)))
+
+print("RMS error (m)          walk 03   walk 04   both together   where they meet")
+real = np.concatenate([RB, RA])
+for name, P, Q in (
+    ("one rigid transform", z["T"] @ A, B),
+    ("one graph", newA, newB),
+):
+    meet = [
+        difference(inv(RB[j]) @ RA[i], inv(Q[j]) @ P[i])[0] for i, j in zip(a, b)
+    ]  # <1>
+    print(
+        f"{name:20s} {rms(P, RA):9.3f} {rms(Q, RB):9.3f}"
+        f" {rms(np.concatenate([Q, P]), real):15.3f} {np.median(meet):17.3f}"
+    )
+```
+1. At every loop, the pose of one keyframe seen from the other, against the reference. The last column is the median of the distance
+
+The joint graph switches off no loop. The error of walk 03 falls by a factor of four and that of walk 04 by three, although no loop within a walk was used, because the two walks drifted differently and each corrects the other. Where they meet, their relative position is now 1.4 cm from the reference instead of 0.9 m.
+
+```{python}
+#| label: fig-ch30-sessions
+#| fig-cap: "Error of each keyframe's position after both walks together were aligned once to the reference. Above, one rigid transform between the walks. Below, one graph. The marks at the bottom are keyframes with a loop to the other walk."
+#| fig-alt: "Two panels with a curve per walk. In the upper panel errors start near 1.5 m and stay above 0.2 m for long stretches. In the lower panel both walks stay near 0.1 m, with peaks of 0.2 to 0.4 m where no loop is near."
+fig, axes = plt.subplots(2, 1, sharex=True, sharey=True, figsize=(7, 6))
+for ax, name, P, Q in (
+    (axes[0], "one rigid transform", z["T"] @ A, B),
+    (axes[1], "one graph", newA, newB),
+):
+    all_ = np.concatenate([Q, P])[:, :3, 3]
+    e = transform(kabsch(all_, real[:, :3, 3]), all_) - real[:, :3, 3]
+    e = np.linalg.norm(e, axis=1)
+    ax.plot(e[:n], label="walk 04")
+    ax.plot(e[n:], label="walk 03")
+    ax.plot(np.unique(b), 0 * np.unique(b), "|", c="C0")
+    ax.plot(np.unique(a), 0 * np.unique(a) - 0.03, "|", c="C1")
+    ax.set_ylabel("error (m)")
+    ax.set_title(name, fontsize=9)
+axes[1].legend(loc="upper right")
+axes[1].set_xlabel("keyframe, one every 2 m")
+plt.tight_layout()
+plt.show()
+```
+
+The remaining peaks lie in stretches without loops to the other walk, as in the corridor of Section 30.2.
+
+@mcdonald2013real [sec. 3.5] write the same problem with one more unknown per session, an anchor that places the session in a common frame. The poses of a session then keep their own coordinates, and a session can be solved by itself until the first loop to another arrives. With two finished walks and a few hundred keyframes the plain graph is enough.
+
+## One transform for two bent walks {#ch30-s1}
+
+The averaged transform should agree with the one from the two reference trajectories within 0.3 m and 1°, and it is 0.69 m and 2.27° off ([Section 30.5](30-05-the-lab.qmd)). The reference value is fitted to two whole walks, the average to the few loops that agree with each other. If the walks are bent, the two differ even if every loop is perfect.
+
+For joining two maps it matters more how well they agree where they overlap, the last column of the table above. We added that column after the transform had missed its limit, so the failure stands. The reference has errors of a centimetre or two of its own [@tao2025oxford, p. 847].

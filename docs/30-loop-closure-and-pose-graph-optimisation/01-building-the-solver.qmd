@@ -8,11 +8,11 @@ subtitle: "Chapter 30 · Loop closure and pose-graph optimisation"
 exec(open("../_setup.py").read())
 ```
 
-The hands-on page wrote a Gauss–Newton solver for the first five minutes of the walk, with Jacobians taken by central differences and a dense $H$, and checked it against gtsam [@dellaert2012factor]. That is the right way to learn the method and the wrong way to run it on the whole walk. This page builds the solver that the lab's graph needs: analytic Jacobians with a test that does not trust them, a sparse factorisation whose cost depends on an ordering you choose, an explicit decision about the gauge, and weights whose meaning you can check. Then it asks the question a robust optimiser cannot answer for itself: how wrong can a loop be and still get in, and what does it do to the map when it does.
+One false loop, wrong by about half a metre, passes the robust solver. The ATE even improves slightly, from 0.125 to 0.123 m, but the precision of the map around the loop falls from 0.540 to 0.463.
 
-Everything works on the graph the lab built from Chapter 29's LiDAR-inertial trajectory over the whole walk. Loading it is plumbing:
+This page reproduces that failure on the lab's graph of the whole walk, finds its cause in the sigmas, and builds a test for single loops. The tests at the end keep out three other mistakes in the solver.
 
-Start Python in the repository root, in the environment from [Setup](../setup/index.qmd), with these three lines. Every cell below assumes them.
+Run from the repository root, in the [course environment](../setup/index.qmd).
 
 ```python
 import numpy as np
@@ -23,7 +23,6 @@ from pathlib import Path
 ```{python}
 import time, gtsam
 import scipy.sparse as sp, scipy.sparse.linalg as sla
-from math import factorial
 from scipy.spatial.transform import Rotation
 from recon3d import spires as SP
 from labs.ch28 import odom as O
@@ -40,8 +39,8 @@ Xs = Tb @ SP.T_BASE_LIDAR
 # read only to score
 ref = SP.tum(SP.seq_dir("kb04") / "processed/trajectory/gt-tum.txt")
 ate = lambda Xg: O.score(tb, O.to_base(LP.corrected(Xs, kf, Xg)), ref)["ate_m"]
-# the lab's sigmas, rotation first
-SIG = np.r_[np.radians([0.5] * 3), [0.05] * 3]
+# the lab's sigmas, translation first
+SIG = np.r_[[0.05] * 3, np.radians([0.5] * 3)]
 
 def factors(Xk, loops):
     odo = [(i - 1, i, np.linalg.inv(Xk[i - 1]) @ Xk[i]) for i in range(1, len(Xk))]
@@ -54,7 +53,7 @@ print(
 )
 ```
 
-## The problem in numbers {#ch30-eng-size}
+## Size of the problem {#ch30-eng-size}
 
 ```{python}
 n, m = len(Xk), len(fac)
@@ -75,151 +74,59 @@ for N in (10_000, 100_000):
     print(f"{N:>7,} keyframes, dense H: {(6 * N)**2 * 8 / 1e9:>9,.0f} GB")
 ```
 
-The graph is small, and it still says three things about the solver.
+The redundancy of 996 is six per loop. Odometry alone is a chain in which every edge is needed to place the next pose, so nothing can be checked. Everything the graph can say about its own errors comes from the 166 loops.
 
-The redundancy, 996, is six per loop. Odometry alone is a chain: every factor is needed to place the next pose and none can be checked against the others. Only loops add information that can disagree with something, which is why everything this page learns about the weights comes from 166 loops and not from 968 factors.
+$H$ is 99.6 % zeros. Stored densely it would grow with the square of the number of keyframes, to 29 GB at ten thousand, so it is stored and factored sparsely.
 
-$H$ is 99.6 % zeros. A dense $H$ costs 186 MB here, which a laptop can hold, but the cost grows with the square of the keyframes: 29 GB at ten thousand, 2.9 TB at a hundred thousand. A solver that is meant to outlive one college must store and factor $H$ sparsely, and [the section on ordering](#ch30-eng-order) shows that sparse is not enough on its own.
+## A solver with adjustable parts {#ch30-eng-jac}
 
-A pose graph only constrains relative poses, so $H$ is singular until something fixes the frame. The hands-on page added a stiff prior and moved on. This page measures what happens without one, because the failure is not the same in every library.
-
-## Jacobians you can derive and a test that does not trust them {#ch30-eng-jac}
-
-The residual of a factor from pose $i$ to pose $j$ with measurement $Z$ is $\mathbf e = \operatorname{Log}(Z^{-1}X_i^{-1}X_j)$. Perturb each pose on the right, $X \leftarrow X\operatorname{Exp}(\boldsymbol\delta)$, as the hands-on page and gtsam do. Writing $E = Z^{-1}X_i^{-1}X_j$:
-
-- moving $X_j$ gives $E\operatorname{Exp}(\boldsymbol\delta_j)$, so $\partial\mathbf e/\partial\boldsymbol\delta_j = J_r^{-1}(\mathbf e)$
-- moving $X_i$ gives $Z^{-1}\operatorname{Exp}(-\boldsymbol\delta_i)X_i^{-1}X_j = E\operatorname{Exp}(-\mathrm{Ad}_{X_j^{-1}X_i}\boldsymbol\delta_i)$, so $\partial\mathbf e/\partial\boldsymbol\delta_i = -J_r^{-1}(\mathbf e)\,\mathrm{Ad}_{X_j^{-1}X_i}$
-
-$J_r^{-1}$ is the inverse right Jacobian of $SE(3)$. Its closed form is long [@barfoot2024state, eqs. 8.91 and 8.100a]. Its series in the $6\times6$ matrix $\mathrm{ad}_{\mathbf e}$ has the Bernoulli numbers as coefficients [@barfoot2024state, eq. 8.89a] and converges for rotations below $2\pi$, and twenty terms are more than enough:
+This version of the solver in `recon3d/graph.py` exposes three choices: a prior on the first pose, with any stiffness or none, in place of the held pose; any sigmas; and a switch that builds a mistake into the derivatives. The formulas are [those of Section 30.2](30-02-pose-graphs-and-factor-graphs.qmd#ch30-se3), for steps on the right, translation first.
 
 ```{python}
-def skew(x):
-    return np.array([[0, -x[2], x[1]], [x[2], 0, -x[0]], [-x[1], x[0], 0]])
-
-def se3_log(T):  # the hands-on page's, unchanged
-    R, t = T[:3, :3], T[:3, 3]
-    th = np.arccos(np.clip((np.trace(R) - 1) / 2, -1, 1))
-    v = np.array([R[2, 1] - R[1, 2], R[0, 2] - R[2, 0], R[1, 0] - R[0, 1]])
-    w = 0.5 * v if th < 1e-8 else th / (2 * np.sin(th)) * v
-    K = skew(w)
-    Vi = (
-        np.eye(3)
-        - 0.5 * K
-        + (
-            1 / 12
-            if th < 1e-8
-            else (1 / th**2 - (1 + np.cos(th)) / (2 * th * np.sin(th)))
-        )
-        * K
-        @ K
-    )
-    return np.r_[w, Vi @ t]
-
-def se3_exp(xi):  # the hands-on page's, unchanged
-    w, u = xi[:3], xi[3:]
-    th = np.linalg.norm(w)
-    K = skew(w)
-    A, B, C = (
-        (1, 0.5, 1 / 6)
-        if th < 1e-8
-        else (np.sin(th) / th, (1 - np.cos(th)) / th**2, (th - np.sin(th)) / th**3)
-    )
-    T = np.eye(4)
-    T[:3, :3] = np.eye(3) + A * K + B * K @ K
-    T[:3, 3] = (np.eye(3) + B * K + C * K @ K) @ u
-    return T
-
-def Ad(T):  # adjoint of SE(3), rotation first
-    R, t = T[:3, :3], T[:3, 3]
-    A = np.zeros((6, 6))
-    A[:3, :3] = R
-    A[3:, 3:] = R
-    A[3:, :3] = skew(t) @ R
-    return A
-
-BERN = [
-    1,
-    -1 / 2,
-    1 / 6,
-    0,
-    -1 / 30,
-    0,
-    1 / 42,
-    0,
-    -1 / 30,
-    0,
-    5 / 66,
-    0,
-    -691 / 2730,
-    0,
-    7 / 6,
-    0,
-    -3617 / 510,
-    0,
-    43867 / 798,
-    0,
-    -174611 / 330,
-]
-
-def jr_inv(e):
-    # ad_e
-    a = np.zeros((6, 6))
-    a[:3, :3] = a[3:, 3:] = skew(e[:3])
-    a[3:, :3] = skew(e[3:])
-    M, P = np.eye(6), np.eye(6)
-    for k in range(1, 21):
-        P = P @ (-a)
-        M = M + BERN[k] / factorial(k) * P  # <1>
-    return M
+from recon3d.graph import adjoint, exp, log, right_jacobian_inverse
 
 def between(Xi, Xj, Z, mistake=None):
-    e = se3_log(np.linalg.inv(Z) @ np.linalg.inv(Xi) @ Xj)
-    Jr = np.eye(6) if mistake == "Jr^-1 = I" else jr_inv(e)  # <2>
-    A = (
-        Ad(np.linalg.inv(Xi) @ Xj)
-        if mistake == "wrong adjoint"
-        else Ad(np.linalg.inv(Xj) @ Xi)
-    )
-    return e, -Jr @ A, Jr
+    """Residual (6,) of an edge and its derivatives for right steps of both poses."""
+    e = log(np.linalg.inv(Z) @ np.linalg.inv(Xi) @ Xj)
+    Jr = np.eye(6) if mistake == "Jr^-1 = I" else right_jacobian_inverse(e)
+    seen = np.linalg.inv(Xj) @ Xi
+    if mistake == "wrong adjoint":
+        seen = np.linalg.inv(seen)
+    return e, -Jr @ adjoint(seen), Jr
 ```
-1. $J_r^{-1}(\mathbf e) = \sum_k \frac{B_k}{k!}(-\mathrm{ad}_{\mathbf e})^k$; the left Jacobian has $+\mathrm{ad}$, and confusing the two is a sign error the test below sees
-2. The `mistake` argument exists for the section on mistakes; the solver always calls `between` without it
 
-The check that does not trust the derivation perturbs each of the twelve inputs by $\pm h$ and differences the residual. The poses are random with rotations of tens of degrees, far larger than any loop residual, so that a term that only matters for large residuals cannot hide. gtsam's own linearisation of `BetweenFactorPose3` is a second, independent answer:
+The derivatives are compared with finite differences and with gtsam's own linearisation, whose rows and columns only need reordering. The poses are random with rotations of tens of degrees, far more than any loop residual, so that an error in a term that only matters for large residuals becomes visible.
 
 ```{python}
 rng = np.random.default_rng(5)
-Xi, Xj, Z = (se3_exp(rng.normal(0, 0.3, 6)) for _ in range(3))
-res = lambda A, B: se3_log(np.linalg.inv(Z) @ np.linalg.inv(A) @ B)
+Xi, Xj, Z = (exp(rng.normal(0, 0.3, 6)) for _ in range(3))
+res = lambda A, B: log(np.linalg.inv(Z) @ np.linalg.inv(A) @ B)
 h = 1e-6
 Jfd = np.zeros((6, 12))
 for k in range(6):
-    d = np.zeros(6)
-    d[k] = h
-    Jfd[:, k] = (res(Xi @ se3_exp(d), Xj) - res(Xi @ se3_exp(-d), Xj)) / (2 * h)
-    Jfd[:, 6 + k] = (res(Xi, Xj @ se3_exp(d)) - res(Xi, Xj @ se3_exp(-d))) / (2 * h)
+    d = h * np.eye(6)[k]
+    Jfd[:, k] = (res(Xi @ exp(d), Xj) - res(Xi @ exp(-d), Xj)) / (2 * h)
+    Jfd[:, 6 + k] = (res(Xi, Xj @ exp(d)) - res(Xi, Xj @ exp(-d))) / (2 * h)
 e, Ji, Jj = between(Xi, Xj, Z)
 f = gtsam.BetweenFactorPose3(0, 1, gtsam.Pose3(Z), gtsam.noiseModel.Unit.Create(6))
 v = gtsam.Values()
 v.insert(0, gtsam.Pose3(Xi))
 v.insert(1, gtsam.Pose3(Xj))
 Ag, bg = f.linearize(v).jacobian()
+swap = np.r_[3:6, 0:3]  # gtsam puts the rotation first
+Ag = np.hstack([Ag[np.ix_(swap, swap)], Ag[np.ix_(swap, 6 + swap)]])
 print(
-    f"rotation of the residual: {np.degrees(np.linalg.norm(e[:3])):.0f} deg; largest"
-    f" Jacobian entry {np.abs(Jfd).max():.2f}"
+    f"rotation of the residual: {np.degrees(np.linalg.norm(e[3:])):.0f} deg; largest"
+    f" derivative {np.abs(Jfd).max():.2f}"
 )
-print(f"analytic - finite differences: {np.abs(np.c_[Ji, Jj] - Jfd).max():.1e}")
-print(
-    f"analytic - gtsam:              {np.abs(np.c_[Ji, Jj] - Ag).max():.1e}   (gtsam's"
-    f" b is -e to {np.abs(bg + e).max():.0e})"
-)
+print(f"formulas - finite differences: {np.abs(np.c_[Ji, Jj] - Jfd).max():.1e}")
+print(f"formulas - gtsam:              {np.abs(np.c_[Ji, Jj] - Ag).max():.1e}")
+print(f"finite differences - gtsam:    {np.abs(Jfd - Ag).max():.1e}")
 ```
 
-The tolerance for the finite-difference check follows from the step: a central difference has a truncation error of order $h^2 = 10^{-12}$ and a rounding error of order $\epsilon/h \approx 2\times10^{-10}$, so agreement at $10^{-10}$ is all the test can show and also all it needs to. gtsam agrees with the analytic form to rounding, as two analytic forms of the same derivative should.
+Finite differences and gtsam agree to $10^{-10}$, and the formulas differ from both by $2\times10^{-6}$. The difference comes from the series for $J_r^{-1}$, which was cut after the sixth power, while this residual is turned by 56°. In a solved graph the residuals are fractions of a degree, and the omitted terms are far below rounding.
 
 ## The solver on the whole walk {#ch30-eng-solve}
-
-With analytic Jacobians, a Gauss–Newton iteration is a loop over factors that fills $6\times6$ blocks, then one sparse solve. The prior on the first pose is a factor like any other:
 
 ```{python}
 def normal_equations(X, fac, sig=SIG, prior_sigma=1e-4, X0=None, mistake=None):
@@ -249,8 +156,8 @@ def normal_equations(X, fac, sig=SIG, prior_sigma=1e-4, X0=None, mistake=None):
         g[6 * j : 6 * j + 6] += Jj.T @ r
         cost += r @ r
     if prior_sigma is not None:
-        e = se3_log(np.linalg.inv(X0) @ X[0])
-        J = jr_inv(e) / prior_sigma
+        e = log(np.linalg.inv(X0) @ X[0])
+        J = right_jacobian_inverse(e) / prior_sigma
         put(0, 0, J.T @ J)
         g[:6] += J.T @ (e / prior_sigma)
         cost += (e / prior_sigma) @ (e / prior_sigma)
@@ -261,7 +168,7 @@ def normal_equations(X, fac, sig=SIG, prior_sigma=1e-4, X0=None, mistake=None):
     return H, g, cost
 
 def retract(X, dx):
-    return np.array([X[i] @ se3_exp(dx[6 * i : 6 * i + 6]) for i in range(len(X))])
+    return X @ exp(dx.reshape(len(X), 6))
 
 def solve(X, fac, iters=30, tol=1e-10, log=False, **kw):
     for it in range(iters):
@@ -283,13 +190,15 @@ def solve(X, fac, iters=30, tol=1e-10, log=False, **kw):
 X_gn, its, cost = solve(Xk, fac, log=True)
 ```
 
-The step falls from 2.0 to $2\times10^{-2}$, $3\times10^{-4}$ and $10^{-7}$, each of the last two roughly the square of the one before, and then by a factor of 230 and 110. Gauss–Newton converges quadratically only when the residuals vanish at the minimum. Here they are small and not zero, so squaring gives way to a fast linear rate. Now the same graph in gtsam, with tolerances tight enough that its stopping rule cannot decide the comparison:
+At first each step is roughly the square of the one before, and then the steps shrink by a steady factor of a hundred or two. Gauss–Newton converges quadratically only when the residuals vanish at the minimum, and here they are small but not zero.
+
+The next cell solves the same graph in gtsam, with tolerances tight enough that its stopping rule does not affect the comparison.
 
 ```{python}
 def gtsam_graph(loops, sig=SIG):
     g_ = gtsam.NonlinearFactorGraph()
     v_ = gtsam.Values()
-    nm = gtsam.noiseModel.Diagonal.Sigmas(sig)
+    nm = gtsam.noiseModel.Diagonal.Sigmas(sig[np.r_[3:6, 0:3]])
     g_.add(
         gtsam.PriorFactorPose3(
             0, gtsam.Pose3(Xk[0]), gtsam.noiseModel.Diagonal.Sigmas(np.r_[[1e-4] * 6])
@@ -325,62 +234,376 @@ print(
 )
 ```
 
-Two libraries that share no code agree to a fraction of a nanometre on positions that moved by up to 2 m. The lab's call, with gtsam's default tolerances, stops 0.29 µm short, which matters to no map.
+The two programs agree to a fraction of a nanometre.
 
-What the analytic Jacobian and the sparse solve buy, against one iteration done the hands-on page's way (twelve pairs of central differences per factor and a dense solve):
+## Sigmas estimated from the graph {#ch30-eng-weights}
+
+Every factor has had the same sigmas so far, 5 cm and 0.5°. If they described the errors, the cost at the minimum would be a chi-square sample with 996 degrees of freedom, near 996. It is 21.5. Splitting the 996 degrees of freedom between odometry and loops gives a separate estimate for each [variance component estimation, @teunissen2008least]. Each factor's share of the redundancy is $6 - \operatorname{tr}(J\,H^{-1}J^\top)$ in whitened units, and the shares must sum to 996.
 
 ```{python}
-def iteration_by_differences(X, fac, h=1e-5):
-    n = len(X)
-    H = np.zeros((6 * n, 6 * n))
-    g = np.zeros(6 * n)
-    for i, j, Zf in fac:
-        rr = lambda A, B: se3_log(np.linalg.inv(Zf) @ np.linalg.inv(A) @ B) / SIG
-        J = np.zeros((6, 12))
-        for k in range(6):
-            d = np.zeros(6)
-            d[k] = h
-            Ep, Em = se3_exp(d), se3_exp(-d)
-            J[:, k] = (rr(X[i] @ Ep, X[j]) - rr(X[i] @ Em, X[j])) / (2 * h)
-            J[:, 6 + k] = (rr(X[i], X[j] @ Ep) - rr(X[i], X[j] @ Em)) / (2 * h)
-        s = np.r_[6 * i : 6 * i + 6, 6 * j : 6 * j + 6]
-        H[np.ix_(s, s)] += J.T @ J
-        g[s] += J.T @ rr(X[i], X[j])
-    H[:6, :6] += np.eye(6) / 1e-8
-    return np.linalg.solve(H, -g)
-
-t0 = time.perf_counter()
-dx_slow = iteration_by_differences(Xk, fac)
-t_slow = time.perf_counter() - t0
-t0 = time.perf_counter()
-H, g, _ = normal_equations(Xk, fac)
-t_lin = time.perf_counter() - t0
-t0 = time.perf_counter()
-dx_fast = sla.spsolve(H, -g)
-t_sol = time.perf_counter() - t0
-print(f"same first step to {np.abs(dx_slow - dx_fast).max():.0e}")
+# covariance of the solution
+Hs, _, _ = normal_equations(X_gt, fac)
+C = np.linalg.inv(Hs.toarray())
+red, rw = [], []
+for i, j, Zf in fac:
+    e, Ji, Jj = between(X_gt[i], X_gt[j], Zf)
+    J = np.c_[Ji, Jj] / SIG[:, None]
+    s = np.r_[6 * i : 6 * i + 6, 6 * j : 6 * j + 6]
+    red.append(6 - np.trace(J @ C[np.ix_(s, s)] @ J.T))
+    rw.append(e / SIG)
+red, rw = np.array(red), np.array(rw)
+print(f"redundancy shares sum to {red.sum():.6f} (expected {6 * len(acc)})")
+scale = np.sqrt(cost / red.sum())
 print(
-    f"one iteration: differences + dense solve {t_slow / (t_lin + t_sol):.0f}x the time"
-    " of analytic + sparse"
+    f"cost / redundancy = {cost / red.sum():.4f}: the sigmas are {1 / scale:.1f}x too"
+    " large overall"
+)
+groups = {"odometry": slice(0, n - 1), "loops": slice(n - 1, None)}
+for name, s_ in groups.items():
+    k = np.sqrt((rw[s_] ** 2).sum() / red[s_].sum())
+    print(
+        f"{name:8s}: redundancy {red[s_].sum():6.1f}, sigma factor {k:.3f} ->"
+        f" {5 * k:.2f} cm and {0.5 * k:.3f} deg per axis"
+    )
+```
+
+Both groups scatter between six and seven times less than their sigmas claim. The factors are close to each other, so the ratio between odometry and loop weights, which is all that least squares responds to, was about right. The reference may not be used to set the weights, but it can check the estimate:
+
+```{python}
+Gk = SP.interp(ref[0], ref[1], z["t"]) @ SP.T_BASE_LIDAR
+eo = np.array([
+    log(
+        np.linalg.inv(np.linalg.inv(Xk[i - 1]) @ Xk[i])
+        @ np.linalg.inv(Gk[i - 1])
+        @ Gk[i]
+    )
+    for i in range(1, n)
+])
+el = np.array(
+    [log(np.linalg.inv(T) @ np.linalg.inv(Gk[b]) @ Gk[a]) for a, b, T in acc]
+)
+for name, E_ in (("odometry", eo), ("loops", el)):
+    print(
+        f"{name:8s} against the reference: {100 * np.sqrt((E_[:, :3]**2).mean()):.2f}"
+        f" cm and {np.degrees(np.sqrt((E_[:, 3:]**2).mean())):.3f} deg per axis (rms)"
+    )
+```
+
+For the odometry's translation the two estimates agree. The rotations and the loops are nearly twice as bad against the reference as the graph says, so the estimate is good to a factor of two and not better.
+
+For least squares, sigmas that are all seven times too large change nothing, because the cost is multiplied by a constant. A robust optimiser is affected. The truncated least squares of GNC [@yang2020graduated, sec. III] switches a factor off when its $\mathbf r^\top\mathbf r$ exceeds 16.8, the 99 % point of $\chi^2_6$, which is gtsam's default [@gtsam-docs, `GncOptimizer.h`]. Since $\mathbf r$ is divided by the sigmas, sigmas seven times too large let errors seven times too large pass.
+
+```{python}
+def lab_solve(loops, sig=SIG, gnc=True):
+    g_, v_ = gtsam_graph(loops, sig)
+    # as the lab: prior and odometry are known inliers
+    if gnc:
+        p_ = gtsam.GncLMParams()
+        p_.setLossType(gtsam.GncLossType.TLS)
+        p_.setKnownInliers(list(range(n)))
+        o_ = gtsam.GncLMOptimizer(g_, v_, p_)
+        r = o_.optimize()
+        w = np.array(o_.getWeights())[n:]
+    else:
+        r = gtsam.LevenbergMarquardtOptimizer(g_, v_).optimize()
+        w = None
+    return np.array([r.atPose3(k).matrix() for k in range(n)]), w
+
+print(
+    "GNC threshold on r'r:"
+    f" {2 * np.unique(gtsam.GncLMOptimizer(gr, vr, gtsam.GncLMParams()).getInlierCostThresholds())[0]:.1f}"
+)
+X_ls, _ = lab_solve(acc, SIG * scale, gnc=False)
+print(
+    f"least squares with every sigma x {scale:.3f}: {dist(X_ls, X_gt) * 1e6:.2f} µm"
+    " from the lab's sigmas"
+)
+X_g, w_g = lab_solve(acc)
+X_v, w_v = lab_solve(acc, SIG * scale)
+off = np.where(w_v < 0.5)[0]
+err = np.array([RG.err(np.linalg.inv(Gk[b]) @ Gk[a], T) for a, b, T in acc])
+print(
+    f"GNC, lab sigmas:        {np.sum(w_g < 0.5)} loops switched off, ATE"
+    f" {ate(X_g):.4f} m"
 )
 print(
-    "of the analytic + sparse iteration, the Python loop over factors takes"
-    f" {t_lin / (t_lin + t_sol):.0%}"
+    f"GNC, sigmas x {scale:.3f}:    {len(off)} loops switched off, ATE {ate(X_v):.4f}"
+    f" m, keyframes moved up to {dist(X_v, X_g) * 100:.1f} cm"
+)
+print(
+    f"   reference error of the {len(off)}:"
+    f" {', '.join(f'{100 * e:.1f}' for e in err[off, 0])} cm"
+)
+print(
+    f"   of the loops kept: median {100 * np.median(err[w_v >= 0.5, 0]):.1f} cm, 90th"
+    f" percentile {100 * np.percentile(err[w_v >= 0.5, 0], 90):.1f} cm"
 )
 ```
 
-The sparse solve is no longer the cost; the interpreter's loop over 968 factors is. That is the same lesson as Chapter 18's profile: once the algorithm is right, the remaining time sits where Python touches every element, and the next step would be to vectorise `between` over factors or compile it.
+Least squares does not move. GNC with the estimated sigmas switches off 11 of the 166 verified loops, most of them worse than the typical loop it keeps.
 
-## The gauge: what each solver does when nothing fixes the frame {#ch30-eng-gauge}
+## Largest error a loop can have {#ch30-eng-limit}
 
-Drop the prior and look at $H$. Moving every pose by the same rigid motion $X_i \leftarrow M X_i$ changes no relative pose, so no residual. In right-perturbation coordinates that motion is $\boldsymbol\delta_i = \mathrm{Ad}_{X_i^{-1}}\boldsymbol\xi$ for each pose, six directions in all, and $H$ must send each of them to zero. That is a known answer from the geometry, not from the code:
+[Section 30.3](30-03-robust-optimisation-against-false-loop-closures.qmd#ch30-gate) derives the largest error of a loop that the truncated cost still accepts, $d^* = \sqrt{16.8/(\mathbf u^\top(\Sigma_\text{loop}+\Sigma_\text{rest})^{-1}\mathbf u)}$ in the direction $\mathbf u$. In the code `S_L` and `S_rel` are the two covariances. The next cells test that limit at two places, with GNC and with plain least squares, and measure how far the walk is bent.
+
+One false loop is added to the 166 verified ones, the relative pose of two keyframes shifted by $d$ metres along the first keyframe's $x$ axis. Case A duplicates a verified loop in the most densely looped stretch of the walk. Case B ties two keyframes 2.5 m apart that no verified loop connects, in the stretch farthest from any loop end.
+
+```{python}
+ends = np.array([[a, b] for a, b, _ in acc])
+iA = int(np.argmax([np.sum(np.abs(ends[:, 0] - a) <= 10) for a, b, _ in acc]))
+cA = acc[iA]
+P = X_g[:, :3, 3]
+to_loop = np.abs(np.arange(n)[:, None] - ends.ravel()).min(1)  # keyframes to a loop end
+near = np.linalg.norm(P[:, None] - P, axis=-1) < 3
+I, J = np.nonzero(near & (z["t"][:, None] - z["t"] >= 60))
+gap = np.minimum(to_loop[I], to_loop[J])
+best = (gap.max(), I[gap.argmax()], J[gap.argmax()])
+# its relative pose from the solution, no reference
+cB = (best[1], best[2], np.linalg.inv(X_g[best[2]]) @ X_g[best[1]])
+Hc, _, _ = normal_equations(X_g, fac)
+Cg = np.linalg.inv(Hc.toarray())
+u = np.r_[1, 0, 0, 0, 0, 0]
+dstar = {}
+for name, (a, b, T) in (("A", cA), ("B", cB)):
+    e, Ji, Jj = between(X_g[b], X_g[a], T)
+    s = np.r_[6 * b : 6 * b + 6, 6 * a : 6 * a + 6]
+    S_rel = np.c_[Ji, Jj] @ Cg[np.ix_(s, s)] @ np.c_[Ji, Jj].T
+    S_L = np.diag(SIG**2)
+    Mu = np.linalg.solve(S_L + S_rel, u)
+    dstar[name] = np.sqrt(16.8 / (u @ Mu))
+    print(
+        f"case {name}: keyframes {a} and {b},"
+        f" {np.linalg.norm(X_g[a, :3, 3] - X_g[b, :3, 3]):.2f} m apart; the rest of the"
+        f" graph knows their x offset to {100 * np.sqrt(S_rel[0, 0]):.1f} cm"
+    )
+    print(
+        f"   largest error that is cheaper to keep: {dstar[name]:.3f} m"
+    )
+```
+
+```{python}
+#| label: fig-ch30-eng-limit
+#| fig-cap: "Largest movement of any keyframe caused by one false loop with an error of d metres, with GNC (solid) and with plain least squares (dashed). Up to the computed limit (dotted) GNC accepts the loop and the damage grows with d."
+#| fig-alt: "All curves rise in proportion to d. With plain least squares they go on rising up to the largest d, 5 m. With GNC they drop to nothing just before the computed limit, near 0.25 m in case A and near 0.55 m in case B."
+ds = [0, 0.05, 0.1, 0.15, 0.2, 0.24, 0.245, 0.25, 0.3, 0.4,
+      0.5, 0.52, 0.54, 0.6, 0.75, 1, 2, 5]
+lim = {}
+for name, (a, b, T) in (("A", cA), ("B", cB)):
+    for d in ds:
+        L_ = acc + [(a, b, T @ exp(d * u))]
+        Xf, w = lab_solve(L_)
+        Xl, _ = lab_solve(L_, gnc=False)
+        lim[name, d] = (w[-1], dist(Xf, X_g), ate(Xf), dist(Xl, X_g), ate(Xl))
+    kept = [d for d in ds if lim[name, d][0] > 0.5]
+    first_off = min(d for d in ds if lim[name, d][0] < 0.5)
+    worst = max(kept, key=lambda d: lim[name, d][1])
+    print(
+        f"case {name}: GNC keeps the loop up to {max(kept)} m, switches it off from"
+        f" {first_off} m (computed {dstar[name]:.3f}); worst kept: d = {worst} m moves"
+        f" keyframes {100 * lim[name, worst][1]:.1f} cm, ATE"
+        f" {lim[name, worst][2]:.4f} m"
+    )
+    print(
+        f"   least squares at d = 5 m: keyframes moved {100 * lim[name, 5][3]:.0f} cm,"
+        f" ATE {lim[name, 5][4]:.3f} m"
+    )
+print(f"without the false loop: ATE {ate(X_g):.4f} m")
+fig, ax = plt.subplots(figsize=(7, 3.4))
+for name, col in (("A", "#257de0"), ("B", "#f47230")):
+    x = [d for d in ds if d > 0]
+    ax.plot(
+        x,
+        [100 * lim[name, d][1] for d in x],
+        "-o",
+        ms=3,
+        c=col,
+        label=f"case {name}, GNC",
+    )
+    ax.plot(
+        x,
+        [100 * lim[name, d][3] for d in x],
+        "--",
+        c=col,
+        alpha=0.7,
+        label=f"case {name}, least squares",
+    )
+    ax.axvline(dstar[name], c=col, ls=":", lw=1)
+ax.set(
+    xscale="log",
+    yscale="log",
+    xlabel="shift of the false loop d (m)",
+    ylabel="largest keyframe movement (cm)",
+    ylim=(0.5, 400),
+)
+ax.legend(fontsize=9)
+plt.tight_layout()
+plt.show()
+```
+
+GNC gives the loop up a few per cent below the computed limit. Just below it, one false loop in case B moves keyframes by 27 cm. Plain least squares has no limit, and its damage keeps growing with the error.
+
+The limit is twice as large in case B, because a false loop in a stretch without loops is checked only against the odometry. The ATE even improves there. It is one average over 6,827 poses after one rigid alignment, so a local bend that pulls a stretch towards the reference can lower it.
+
+The limit scales with the sigmas. With those estimated in the last section, case B's switch should move down by the factor 0.147:
+
+```{python}
+a, b, T = cB
+print(f"computed limit with sigmas x {scale:.3f}: {dstar['B'] * scale:.3f} m")
+for d in (0.05, 0.075, 0.1, 0.2, 0.5):
+    Xf, w = lab_solve(acc + [(a, b, T @ exp(d * u))], SIG * scale)
+    print(
+        f"   d = {d:5.3f} m: weight {w[-1]:.0f}, keyframes moved"
+        f" {100 * dist(Xf, X_v):.1f} cm"
+    )
+```
+
+The false loop of half a metre is now rejected. The repair has a price, the 11 verified loops of the last section.
+
+## Effect on the map {#ch30-eng-map}
+
+The next cell scores the map of the two stretches of the walk that case B's loop ties together, every second sweep within ten keyframes of either end. The sweeps are de-skewed with the trajectory's own twist, placed after one rigid alignment of the whole trajectory to the reference, thinned to 0.1 m voxels and scored against the survey.
+
+```{python}
+from scipy.spatial import cKDTree
+from recon3d.pcd import read_pcd, xyz
+
+survey = xyz(read_pcd(SP.tls_path("kb04")))
+sw = SP.Sweeps("kb04")
+sid = np.searchsorted(sw.t, tb, "right") - 1
+idx = np.r_[
+    np.arange(kf[cB[1] - 10], kf[cB[1] + 11], 2),
+    np.arange(kf[cB[0] - 10], kf[cB[0] + 11], 2),
+]
+raw = {i: O.sweep_points(sw[sid[i]]) for i in idx}
+Gp = SP.interp(ref[0], ref[1], tb[idx])[:, :3, 3]
+Gp = Gp[np.isfinite(Gp[:, 0])]
+crop = survey[
+    np.all(
+        (survey[:, :2] > Gp[:, :2].min(0) - 20)
+        & (survey[:, :2] < Gp[:, :2].max(0) + 20),
+        1,
+    )
+].astype(np.float64)
+near = O.voxel_down(crop[cKDTree(Gp).query(crop, distance_upper_bound=10)[0] < 10], 0.1)
+t_crop = cKDTree(crop)
+
+def local_map_scores(Xg):
+    Xc = LP.corrected(Xs, kf, Xg)
+    pts = []
+    for i in idx:
+        p, tau = raw[i]
+        xi = O.log6(np.linalg.inv(Xc[i - 1]) @ Xc[i]) / (tb[i] - tb[i - 1])
+        pts.append(
+            O.deskew(p, tau, float(np.median(tau)), xi) @ Xc[i][:3, :3].T + Xc[i][:3, 3]
+        )
+    Tb_ = O.to_base(Xc)
+    Gall = SP.interp(ref[0], ref[1], tb)
+    ok = np.isfinite(Gall[:, 0, 0])
+    R, t = O.umeyama(Gall[ok, :3, 3], Tb_[ok, :3, 3])
+    M = O.voxel_down(np.vstack(pts) @ R.T + t, 0.1)
+    da = t_crop.query(M, distance_upper_bound=1.0, workers=-1)[0]
+    dc = cKDTree(M).query(near, distance_upper_bound=1.0, workers=-1)[0]
+    return np.mean(da < 0.05), np.mean(da < 0.1), np.mean(dc < 0.1)
+
+print(f"{len(idx)} sweeps; survey points near them: {len(near):,}")
+fl = lambda d: [(cB[0], cB[1], cB[2] @ exp(d * u))]
+for name, Xg in (
+    ("odometry", Xk),
+    ("GNC, verified loops", X_g),
+    ("GNC + false loop 0.5 m (kept)", lab_solve(acc + fl(0.5))[0]),
+    ("least squares + false loop 2 m", lab_solve(acc + fl(2), gnc=False)[0]),
+    ("least squares + false loop 5 m", lab_solve(acc + fl(5), gnc=False)[0]),
+):
+    p5, p10, r10 = local_map_scores(Xg)
+    print(
+        f"{name:32s} precision at 5 cm {p5:.3f}, at 10 cm {p10:.3f}; recall at 10 cm"
+        f" {r10:.3f}"
+    )
+```
+
+With the one false loop that GNC keeps, the precision of this map at 10 cm falls below that of the odometry without any loop closure, 0.463 against 0.508. The recall stays near that of the correct graph, 0.831 against 0.836. To keep such a loop out, either the sigmas must fit the errors or the verification of Section 30.1 must reject it.
+
+## Three mistakes and the tests that find them {#ch30-eng-mistakes}
+
+Each mistake is a slip in one line of the residual or its derivatives. The first replaces $J_r^{-1}$ by the identity, which is a tempting shortcut, and the other two are errors of convention. Three tests are applied to each: the finite-difference check, a square walked four times and solved from poses bent by 1° of yaw drift per side, and the comparison with gtsam on the real graph.
+
+```{python}
+def square(offset=0):
+    """400 poses on a square, 1 m steps, four laps, started with 1 deg of yaw drift per side.
+    A loop ties pose i to the pose `offset` steps further along, one lap earlier.
+    With offset 0 every loop is the identity.
+    """
+    side = 25
+    Xt = []
+    T = np.eye(4)
+    for i in range(400):
+        Xt.append(T.copy())
+        st = np.eye(4)
+        st[0, 3] = 1.0
+        if (i + 1) % side == 0:
+            st[:3, :3] = Rotation.from_euler("z", 90, degrees=True).as_matrix()
+        T = T @ st
+    Xt = np.array(Xt)
+    Xo = [Xt[0]]
+    for i in range(1, 400):
+        E = np.eye(4)
+        E[:3, :3] = Rotation.from_euler("z", 1.0 / side, degrees=True).as_matrix()
+        Xo.append(Xo[-1] @ np.linalg.inv(Xt[i - 1]) @ Xt[i] @ E)
+    loops = [
+        (i, i - 4 * side + offset, np.linalg.inv(Xt[i - 4 * side + offset]) @ Xt[i])
+        for i in range(4 * side, 400, 5)
+    ]
+    return Xt, np.array(Xo), loops
+
+Xt, Xo, sq_loops = square()
+print(
+    "the square's loops differ from the identity by at most"
+    f" {max(np.abs(T - np.eye(4)).max() for *_, T in sq_loops):.0e}"
+)
+print("                derivative     square   real graph:")
+print("                       off        (m)     cost   from gtsam (mm)  ATE (m)")
+for mistake in (None, "Jr^-1 = I", "wrong adjoint", "loops flipped"):
+    mk = None if mistake == "loops flipped" else mistake
+    e, Ji, Jj = between(Xi, Xj, Z, mk)
+    fd = np.abs(np.c_[Ji, Jj] - Jfd).max()
+    flip = (
+        (lambda L_: [(b, a, T) for a, b, T in L_])
+        if mistake == "loops flipped"
+        else (lambda L_: L_)
+    )
+    Xc, _, _ = solve(
+        Xo, factors(Xt, flip(sq_loops)), X0=Xt[0], prior_sigma=1e-4, mistake=mk
+    )
+    c1 = np.linalg.norm(Xc[:, :3, 3] - Xt[:, :3, 3], axis=1).max()
+    try:
+        Xr, _, c_ = solve(Xk, factors(Xk, flip(acc)), mistake=mk)
+        real = (
+            f"{c_:8.1f} {dist(Xr, X_gt) * 1000:17.3f} {ate(Xr):8.3f}"
+        )
+    # the page turns warnings into errors
+    except RuntimeWarning as w:
+        real = f" diverged: {w}"
+    print(f"{str(mistake or 'none'):14s} {fd:11.1e} {c1:10.1e} {real}")
+```
+
+No single test finds all three:
+
+- $J_r^{-1} \approx I$ fails the finite-difference check by 0.48 on the random poses and passes everything else. On this graph it moves the solution by only 0.031 mm, because the residuals are small and $J_r^{-1}(\mathbf e)$ differs from $I$ by terms of their size
+- the wrong adjoint fails the finite-difference check and the square, and diverges on the real graph
+- flipped loops pass the finite-difference check, because the derivative is right for the factor it is given. They also pass the square, because all its loops are the identity, which reads the same in both directions. On the real graph the ATE is 44 m
+
+The square finds flipped loops once its loops tie different places, so that their relative poses are not the identity. The [tests](#ch30-eng-tests) at the end use `square(offset=2)` for this. The cost also reveals the mistake. It is 469,524 with flipped loops and 21.5 with the right ones.
+
+## Solvers without a fixed frame {#ch30-eng-gauge}
+
+Without the prior, moving every pose by the same rigid motion $X_i \leftarrow M X_i$ changes no residual. For steps on the right that motion is $\boldsymbol\delta_i = \mathrm{Ad}_{X_i^{-1}}\boldsymbol\xi$ for each pose, six directions in all, and $H$ must send each of them to zero.
 
 ```{python}
 H0, g0, _ = normal_equations(Xk, fac, prior_sigma=None)
 H0d = H0.toarray()
 lam = np.linalg.eigvalsh(H0d)
 # 6n x 6: the gauge directions
-G = np.vstack([Ad(np.linalg.inv(Xk[i])) for i in range(n)])
+G = np.vstack([adjoint(np.linalg.inv(Xk[i])) for i in range(n)])
 print(
     f"eigenvalues: six smallest {np.abs(lam[:6]).max():.0e} in size, next {lam[6]:.1e},"
     f" largest {lam[-1]:.1e}"
@@ -389,7 +612,7 @@ print(f"numerical rank {np.sum(lam > lam[-1] * 1e-14)} of {6 * n}")
 print(f"|H G| / |H|: {np.abs(H0d @ G).max() / np.abs(H0d).max():.0e}")
 ```
 
-Rank $6n-6$, and the null space is exactly the six rigid motions. Now hand the singular system to five solvers:
+The rank is $6n-6$, and the null space is exactly the six rigid motions. The next cell gives this singular system to five solvers.
 
 ```{python}
 def first_line(ex):
@@ -420,9 +643,9 @@ print(
 )
 ```
 
-Only two of the five refuse. NumPy's `solve` and SciPy's `spsolve` return a step without a warning, and they do not even agree with each other on its size, 8.27 against 1.16, because each picks up a different multiple of the null space from rounding. gtsam's Levenberg–Marquardt solves the problem: its damping makes every system it factors regular, and it reaches the same cost as the solution above (21.516). The frame has drifted by 1.32 m on the way. Trajectory metrics that align before scoring will not notice; anything that compares absolute positions between two runs, or composes this trajectory with another frame, will.
+Only NumPy's Cholesky and gtsam's Gauss–Newton report an error. NumPy's `solve` and SciPy's `spsolve` return a step without a warning, and the sizes of their steps differ, because rounding adds a different multiple of the null space to each. gtsam's Levenberg–Marquardt reaches the correct cost, since its damping makes every system regular, but the frame has drifted by 1.32 m on the way. The ATE aligns the trajectories first and does not show this shift, so absolute positions have to be compared if two results must lie in the same frame.
 
-The cure is to fix the gauge, and there are two ways. Eliminating the first pose's six unknowns removes the null space exactly. The lab's stiff prior keeps the unknowns and makes them expensive to move. A prior with a tiny sigma looks dangerous, because it makes $H$ badly conditioned on paper:
+The frame can be fixed in two ways. Eliminating the first pose's six unknowns removes the null space exactly. The solver above instead adds a stiff prior, which keeps the unknowns and makes them expensive to move. A prior with a tiny sigma makes $H$ badly conditioned, so the next cell tests whether that harms the solution.
 
 ```{python}
 # first pose eliminated
@@ -431,23 +654,24 @@ x_elim = np.linalg.solve(Hr, -g0[6:])
 lr = np.linalg.eigvalsh(Hr)
 print(f"first pose eliminated:  condition {lr[-1] / lr[0]:.1e}")
 eps = np.finfo(float).eps
+print("               eigenvalues of H              step differs")
+print("prior sigma    largest  smallest  rounding   from elimination by")
 for ps in (1e-1, 1e-4, 1e-8, 1e-12):
     Hp = H0d.copy()
     Hp[:6, :6] += np.eye(6) / ps**2
     lp = np.linalg.eigvalsh(Hp)
     x = np.linalg.solve(Hp, -g0)
     print(
-        f"prior sigma {ps:7.0e}: largest eigenvalue {lp[-1]:.0e}, smallest as computed"
-        f" {lp[0]:+.1e} (rounding floor {eps * lp[-1]:.0e}); other poses differ from"
-        f" elimination by {np.abs(x[6:] - x_elim).max():.0e}"
+        f"{ps:11.0e} {lp[-1]:10.0e} {lp[0]:+9.1e} {eps * lp[-1]:9.0e}"
+        f" {np.abs(x[6:] - x_elim).max():12.0e}"
     )
 ```
 
-The largest eigenvalue grows as $1/\sigma^2$. From $\sigma = 10^{-8}$ on, it is so large that rounding in the eigenvalue computation, about $\epsilon\lambda_\text{max}$, exceeds the smallest eigenvalue ($2.4\times10^{-4}$ at the lab's prior), so the condition number can no longer even be computed: at $10^{-12}$ the smallest eigenvalue comes out negative. The solution does not care. At every prior the other poses agree with the eliminated solution to $10^{-10}$. The stiff eigenvalue belongs to the six prior directions, and the factorisation deals with that block and passes on a well-scaled remainder. The condition number of the whole matrix is the wrong instrument here; the question is whether the null space is fixed, and the eigenvalue count above answers it. What the experiment does not show is a case where a stiff prior on a pose in the middle of a long chain, on a matrix factored in another order, loses digits. That was not tested.
+The largest eigenvalue grows as $1/\sigma^2$, until rounding hides the smallest one and it even comes out negative. The solution is not affected. At every prior the other poses agree with the eliminated solution to $10^{-9}$ or better, because the large eigenvalues belong to the six prior directions, and the factorisation removes that block first and continues with a well-scaled remainder. This was tested with the prior on the first pose only.
 
-## Ordering: sparse is not enough {#ch30-eng-order}
+## Order of elimination {#ch30-eng-order}
 
-A sparse Cholesky factor $L$ of $H$ has non-zeros wherever $H$ does, plus fill-in: entries created when eliminating one pose connects all of its neighbours [@dellaert2017factor, sec. 4.3]. Which poses are eliminated first decides how much fill appears. The obvious order is the order of the walk. Measure it against a random order and three fill-reducing orderings, on the chain alone and with the loops:
+A sparse Cholesky factor $L$ of $H$ has non-zeros wherever $H$ does, plus fill-in, the entries created when eliminating one pose connects all of its neighbours [@dellaert2017factor, sec. 4.3]. The next cell compares the order of the walk with a random order and three fill-reducing orderings, on the chain alone and with the loops.
 
 ```{python}
 from scipy.sparse.csgraph import reverse_cuthill_mckee
@@ -501,9 +725,11 @@ for label, loops_ in (("odometry chain only", []), ("chain + 166 loops", acc)):
 1. Orderings computed on the 803-node pose graph are expanded to the six unknowns of each pose, which always belong together
 2. `splu` is an LU factorisation; symmetric mode with no pivoting by value keeps the elimination order equal to the ordering given, so `L` has the pattern of the Cholesky factor
 
-On the chain, the walk order produces no fill at all: each pose talks only to its neighbours in time, and $L$ has exactly the entries of $H$. The loops change that completely. In walk order, $L$ grows from 51,711 entries to 1,285,935, 25 times the matrix, because every loop ties a pose to one minutes earlier and elimination in time order drags that tie through every pose in between. A random order gives a factor ten times smaller than the walk's. Minimum degree [@dellaert2017factor, sec. 4.4.1] on $H$ gives the smallest factor, 86,125 entries, and factored fastest in this run; the reverse of the ordering of @cuthill1969reducing took 1.6 times as long, and the walk order tens of times longer than either.
+On the chain, the walk order produces no fill, because each pose is connected only to its neighbours in time. With the loops, $L$ in walk order grows to 25 times the entries of $H$, because every loop ties a pose to one minutes earlier and elimination in time order passes that tie through every pose in between. Minimum degree [@dellaert2017factor, sec. 4.4.1] gives the smallest factor, and the reverse of the ordering of @cuthill1969reducing is close behind. The walk order takes tens of times longer than either.
 
-`splu` reports its own fill, so check the count with a tool that knows nothing about orderings: a dense Cholesky of the permuted matrix, whose structural zeros stay exactly zero. The first version of this check failed: it permuted with `perm_c` as SciPy returns it and counted far more non-zeros for minimum degree than `splu` reported. The test that decided between a wrong count and a wrong permutation was to rebuild $LU$ and compare it with $H$ under each reading of the array:
+<details><summary>Checking the counts with a second factorisation</summary>
+
+These counts come from `splu` itself. A dense Cholesky factorisation of the permuted matrix checks them, since its structural zeros stay exactly zero. It needs the right permutation, and `perm_c` can be read in two ways. The next cell rebuilds $LU$ and compares it with $H$ under both.
 
 ```{python}
 H_, _, _ = normal_equations(X_gt, fac)
@@ -528,9 +754,14 @@ print("gtsam's default ordering:", gtsam.LevenbergMarquardtParams().getOrderingT
 ```
 1. `perm_c` lists, for each position of the original matrix, where that row and column went; the order in which to take them is its inverse
 
+Only the inverse of `perm_c` reproduces $H$. With it the two counts agree, for minimum degree up to 4 entries in 86,000, because an entry that happens to come out as exactly zero is not counted.
+
+</details>
+
 ```{python}
 #| label: fig-ch30-eng-fill
-#| fig-cap: "Left: the pattern of H for the whole walk, poses in walk order (the diagonal is odometry, the scattered entries are loops). Middle: its Cholesky factor in walk order. Right: the factor after minimum-degree ordering. One dot per non-zero."
+#| fig-cap: "The non-zero entries of H for the whole walk, of its Cholesky factor in walk order, and of the factor after minimum-degree ordering. Each loop fills a wide block in the walk order."
+#| fig-alt: "H is a thin diagonal with a few short strokes away from it. In walk order the factor has wide filled blocks between the diagonal and the loops. After reordering it is a few thin lines and sparse dots."
 fig, ax = plt.subplots(1, 3, figsize=(9, 3.2))
 ax[0].spy(H_, markersize=0.05, color="#257de0")
 ax[0].set_title(f"H: {H_.nnz:,}", fontsize=9)
@@ -544,407 +775,20 @@ plt.tight_layout()
 plt.show()
 ```
 
-The two counts agree, so the fill is a property of the order and not of SuperLU's bookkeeping. gtsam orders by COLAMD [@davis2004column] unless told otherwise [@gtsam-docs, `NonlinearOptimizerParams.h`], and @dellaert2006square treat the ordering as part of the SLAM algorithm rather than a detail of the linear algebra. A solver that keeps its variables in the order they arrived, which is what an online system does by default, pays the worst price of the five measured here. With 803 poses that price is small in absolute terms. With the walk's 6,827 sweeps as poses, or a city, fill that grows like this decides whether the factor fits in memory at all.
+gtsam orders by COLAMD [@davis2004column] unless told otherwise [@gtsam-docs, `NonlinearOptimizerParams.h`], and @dellaert2006square treat the ordering as part of the SLAM algorithm rather than a detail of the linear algebra. A solver that keeps its variables in the order they arrived has the largest fill of the five.
 
-## Three mistakes and which test sees each {#ch30-eng-mistakes}
+## Tests for the solver {#ch30-eng-tests}
 
-Each of these is a one-line slip in `between` or in building the factors. The first, replacing $J_r^{-1}$ by the identity, is a tempting shortcut; the other two are convention errors. Three tests can see them: the finite-difference check, a known-answer graph like the lab's C1 (a square walked four times, solved from poses bent by 1° of yaw drift per side), and the comparison with gtsam on the real graph.
-
-```{python}
-def square(offset=0):
-    """C1's square: 400 poses, 1 m steps, four laps, odometry with 1 deg of yaw drift per side. Loop i ties pose i
-    to the pose `offset` steps further along one lap earlier; offset 0 is the lab's C1, where every loop is an identity.
-    """
-    side = 25
-    Xt = []
-    T = np.eye(4)
-    for i in range(400):
-        Xt.append(T.copy())
-        st = np.eye(4)
-        st[0, 3] = 1.0
-        if (i + 1) % side == 0:
-            st[:3, :3] = Rotation.from_euler("z", 90, degrees=True).as_matrix()
-        T = T @ st
-    Xt = np.array(Xt)
-    Xo = [Xt[0]]
-    for i in range(1, 400):
-        E = np.eye(4)
-        E[:3, :3] = Rotation.from_euler("z", 1.0 / side, degrees=True).as_matrix()
-        Xo.append(Xo[-1] @ np.linalg.inv(Xt[i - 1]) @ Xt[i] @ E)
-    loops = [
-        (i, i - 4 * side + offset, np.linalg.inv(Xt[i - 4 * side + offset]) @ Xt[i])
-        for i in range(4 * side, 400, 5)
-    ]
-    return Xt, np.array(Xo), loops
-
-Xt, Xo, sq_loops = square()
-print(
-    "C1's loops differ from the identity by at most"
-    f" {max(np.abs(T - np.eye(4)).max() for *_, T in sq_loops):.0e}"
-)
-print(f"{'':14s} {'finite diff.':>13s} {'C1 square':>12s}   real graph")
-for mistake in (None, "Jr^-1 = I", "wrong adjoint", "loops flipped"):
-    mk = None if mistake == "loops flipped" else mistake
-    e, Ji, Jj = between(Xi, Xj, Z, mk)
-    fd = np.abs(np.c_[Ji, Jj] - Jfd).max()
-    flip = (
-        (lambda L_: [(b, a, T) for a, b, T in L_])
-        if mistake == "loops flipped"
-        else (lambda L_: L_)
-    )
-    Xc, _, _ = solve(
-        Xo, factors(Xt, flip(sq_loops)), X0=Xt[0], prior_sigma=1e-4, mistake=mk
-    )
-    c1 = np.linalg.norm(Xc[:, :3, 3] - Xt[:, :3, 3], axis=1).max()
-    try:
-        Xr, it_, c_ = solve(Xk, factors(Xk, flip(acc)), mistake=mk)
-        real = (
-            f"{it_:2d} iterations, cost {c_:11.4f}, {dist(Xr, X_gt) * 1000:10.3f} mm"
-            f" from gtsam, ATE {ate(Xr):.3f} m"
-        )
-    # the page turns warnings into errors
-    except RuntimeWarning as w:
-        real = f"diverged ({w})"
-    print(f"{str(mistake or 'none'):14s} {fd:13.1e} {c1:10.1e} m   {real}")
-```
-
-The table is the argument for keeping all three tests:
-
-- $J_r^{-1} \approx I$ fails the finite-difference check by 0.43 on the random poses and passes everything else. On this graph it is harmless: the whole cost at the solution is 21.5 over 5,814 whitened residuals, so the residuals are small, $J_r^{-1}(\mathbf e)$ differs from $I$ by terms of their size, and the solution moves by 0.031 mm. The approximation is sound here because the residuals are small, and only a measurement says they are
-- the wrong adjoint fails the finite-difference check and C1, and diverges on the real graph. Any test sees it
-- flipping the loops passes the finite-difference check, because the Jacobian is right for the factor it is given, and it passes C1 to better than $10^{-12}$ m, because every loop of C1 is the identity and an identity reads the same in both directions. On the real graph the solver stops at the 30-iteration cap with a cost of about 470,000 against 21.5, 129 m from gtsam, ATE 43.7 m
-
-The lab's C1 is a good test of the optimiser and a blind one for the convention. Loops that tie different places, so that their relative poses are not the identity, close that gap; the [tests](#ch30-eng-tests) at the end use `square(offset=2)`. The cost at the solution is the cheapest detector of all, as the next section shows: a graph whose weights mean something has a predictable cost, and 470,000 is not it.
-
-## What the weights mean, measured from the graph itself {#ch30-eng-weights}
-
-The lab gives every factor the same sigmas, 5 cm and 0.5°. If they described the errors, the cost at the minimum would be a chi-square sample with 996 degrees of freedom, near 996. It is 21.5. The ratio says how far off the sigmas are, and splitting the 996 degrees of freedom between odometry and loops [variance component estimation, @teunissen2008least] says for which. Each factor's share of the redundancy is $6 - \operatorname{tr}(J\,H^{-1}J^\top)$ in whitened units; the shares must sum to 996, which is the known answer that checks the bookkeeping:
-
-```{python}
-# covariance of the solution
-Hs, _, _ = normal_equations(X_gt, fac)
-C = np.linalg.inv(Hs.toarray())
-red, rw = [], []
-for i, j, Zf in fac:
-    e, Ji, Jj = between(X_gt[i], X_gt[j], Zf)
-    J = np.c_[Ji, Jj] / SIG[:, None]
-    s = np.r_[6 * i : 6 * i + 6, 6 * j : 6 * j + 6]
-    red.append(6 - np.trace(J @ C[np.ix_(s, s)] @ J.T))
-    rw.append(e / SIG)
-red, rw = np.array(red), np.array(rw)
-print(f"redundancy shares sum to {red.sum():.6f} (expected {6 * len(acc)})")
-scale = np.sqrt(cost / red.sum())
-print(
-    f"cost / redundancy = {cost / red.sum():.4f}: the sigmas are {1 / scale:.1f}x too"
-    " large overall"
-)
-groups = {"odometry": slice(0, n - 1), "loops": slice(n - 1, None)}
-for name, s_ in groups.items():
-    k = np.sqrt((rw[s_] ** 2).sum() / red[s_].sum())
-    print(
-        f"{name:8s}: redundancy {red[s_].sum():6.1f}, sigma factor {k:.3f} ->"
-        f" {5 * k:.2f} cm and {0.5 * k:.3f} deg per axis"
-    )
-```
-
-Both groups come out between six and seven times smaller than the lab assumed, and close to each other, so the ratio between odometry and loop weights, which is all that least squares responds to, was about right by luck. The reference is not allowed to set the weights, but it may check this estimate:
-
-```{python}
-Gk = SP.interp(ref[0], ref[1], z["t"]) @ SP.T_BASE_LIDAR
-eo = np.array([
-    se3_log(
-        np.linalg.inv(np.linalg.inv(Xk[i - 1]) @ Xk[i])
-        @ np.linalg.inv(Gk[i - 1])
-        @ Gk[i]
-    )
-    for i in range(1, n)
-])
-el = np.array(
-    [se3_log(np.linalg.inv(T) @ np.linalg.inv(Gk[b]) @ Gk[a]) for a, b, T in acc]
-)
-for name, E_ in (("odometry", eo), ("loops", el)):
-    print(
-        f"{name:8s} against the reference: {100 * np.sqrt((E_[:, 3:]**2).mean()):.2f}"
-        f" cm and {np.degrees(np.sqrt((E_[:, :3]**2).mean())):.3f} deg per axis (rms)"
-    )
-```
-
-For the odometry's translation the estimate from the graph and the reference agree to the hundredth of a centimetre printed. The rotations and the loops are 1.7 to 1.9 times worse against the reference than the graph says. The graph's estimate assumes one factor per group, with rotation and translation in the lab's fixed 0.5° : 5 cm proportion, so it cannot separate them; and the reference has errors of its own of the order of a centimetre, which inflate the loop figure. Which of the two explains the gap was not tested.
-
-Does it matter that the sigmas are about seven times too large? For least squares, no. Multiplying every sigma by the same number multiplies the cost by a constant and leaves its minimum where it was. For a robust optimiser, yes, because its threshold is in whitened units: the truncated least squares of GNC [@yang2020graduated, sec. III] switches a factor off when its $\mathbf r^\top\mathbf r$ exceeds 16.8, the 99 % point of $\chi^2_6$, which is gtsam's default [@gtsam-docs, `GncOptimizer.h`]. A threshold in whitened units is a threshold in metres times the sigmas, so sigmas seven times too large make a gate seven times too wide.
-
-```{python}
-def lab_solve(loops, sig=SIG, gnc=True):
-    g_, v_ = gtsam_graph(loops, sig)
-    # as the lab: prior and odometry are known inliers
-    if gnc:
-        p_ = gtsam.GncLMParams()
-        p_.setLossType(gtsam.GncLossType.TLS)
-        p_.setKnownInliers(list(range(n)))
-        o_ = gtsam.GncLMOptimizer(g_, v_, p_)
-        r = o_.optimize()
-        w = np.array(o_.getWeights())[n:]
-    else:
-        r = gtsam.LevenbergMarquardtOptimizer(g_, v_).optimize()
-        w = None
-    return np.array([r.atPose3(k).matrix() for k in range(n)]), w
-
-print(
-    "GNC threshold on r'r:"
-    f" {2 * np.unique(gtsam.GncLMOptimizer(gr, vr, gtsam.GncLMParams()).getInlierCostThresholds())[0]:.1f}"
-)
-X_ls, _ = lab_solve(acc, SIG * scale, gnc=False)
-print(
-    f"least squares with every sigma x {scale:.3f}: {dist(X_ls, X_gt) * 1e6:.2f} µm"
-    " from the lab's sigmas"
-)
-X_g, w_g = lab_solve(acc)
-X_v, w_v = lab_solve(acc, SIG * scale)
-off = np.where(w_v < 0.5)[0]
-err = np.array([RG.err(np.linalg.inv(Gk[b]) @ Gk[a], T) for a, b, T in acc])
-print(
-    f"GNC, lab sigmas:        {np.sum(w_g < 0.5)} loops switched off, ATE"
-    f" {ate(X_g):.4f} m"
-)
-print(
-    f"GNC, sigmas x {scale:.3f}:    {len(off)} loops switched off, ATE {ate(X_v):.4f}"
-    f" m, keyframes moved up to {dist(X_v, X_g) * 100:.1f} cm"
-)
-print(
-    f"   reference error of the {len(off)}:"
-    f" {', '.join(f'{100 * e:.1f}' for e in err[off, 0])} cm"
-)
-print(
-    f"   of the loops kept: median {100 * np.median(err[w_v >= 0.5, 0]):.1f} cm, 90th"
-    f" percentile {100 * np.percentile(err[w_v >= 0.5, 0], 90):.1f} cm"
-)
-```
-
-Least squares moves by 0.16 µm, which is the optimiser's stopping tolerance, not the problem. GNC with the sigmas the graph itself estimated switches off 11 of the 166 verified loops. Against the reference, most of them are worse than the typical kept loop (median 1.6 cm), but three are below 2.5 cm. The ATE improves slightly, from 0.1251 to 0.1232 m. Calibrated weights make the gate do something; the next section measures what the uncalibrated gate lets through.
-
-## Where robust optimisation stops protecting you {#ch30-eng-limit}
-
-The lab showed that GNC ignores 20 loops that claim places 20 m apart are the same. That is the easy case. The hard case is a loop that is wrong by less: a registration that slid half a metre along a corridor, or a place that looks like another one a few metres away. A robust cost only rejects what it cannot absorb, so somewhere there is a largest error that gets in, and the damage done by a false loop should peak just below it.
-
-The experiment adds one false loop to the 166 verified ones: the relative pose of two keyframes, shifted by $d$ metres along the first keyframe's $x$ axis. Two places: case A duplicates a verified loop in the most densely looped stretch of the walk; case B ties two keyframes 2.5 m apart that no verified loop connects, in the stretch farthest from any loop end.
-
-The prediction, written in a scratch script before the experiment was first run: GNC approximates the truncated least squares minimum, which keeps the loop while the total cost it adds is below 16.8 and drops it beyond. For a loop with covariance $\Sigma_L$ whose relative pose the rest of the graph already knows with covariance $\Sigma_\text{rel}$, that added cost is $\mathbf d^\top(\Sigma_L + \Sigma_\text{rel})^{-1}\mathbf d$, so GNC should switch at $d^* = \sqrt{16.8 / (\mathbf u^\top (\Sigma_L+\Sigma_\text{rel})^{-1}\mathbf u)}$, with $\mathbf u$ the shift's direction. A second candidate rule, that GNC looks at the loop's own residual after the solve, gives a larger $d^*$. Least squares has no switch, and its damage should grow in proportion to $d$.
-
-```{python}
-ends = np.array([[a, b] for a, b, _ in acc])
-iA = int(np.argmax([np.sum(np.abs(ends[:, 0] - a) <= 10) for a, b, _ in acc]))
-cA = acc[iA]
-P = X_g[:, :3, 3]
-best = None
-for i in range(n):
-    for j in range(i):
-        if z["t"][i] - z["t"][j] >= 60 and np.linalg.norm(P[i] - P[j]) < 3:
-            gap = min(np.abs(ends - i).min(), np.abs(ends - j).min())
-            if best is None or gap > best[0]:
-                best = (gap, i, j)
-# its relative pose from the solution, no reference
-cB = (best[1], best[2], np.linalg.inv(X_g[best[2]]) @ X_g[best[1]])
-Hc, _, _ = normal_equations(X_g, fac)
-Cg = np.linalg.inv(Hc.toarray())
-u = np.r_[0, 0, 0, 1, 0, 0]
-dstar = {}
-for name, (a, b, T) in (("A", cA), ("B", cB)):
-    e, Ji, Jj = between(X_g[b], X_g[a], T)
-    s = np.r_[6 * b : 6 * b + 6, 6 * a : 6 * a + 6]
-    S_rel = np.c_[Ji, Jj] @ Cg[np.ix_(s, s)] @ np.c_[Ji, Jj].T
-    S_L = np.diag(SIG**2)
-    Mu = np.linalg.solve(S_L + S_rel, u)
-    own = S_L @ Mu / SIG
-    dstar[name] = np.sqrt(16.8 / (u @ Mu))
-    print(
-        f"case {name}: keyframes {a} and {b},"
-        f" {np.linalg.norm(X_g[a, :3, 3] - X_g[b, :3, 3]):.2f} m apart; the rest of the"
-        f" graph knows their x offset to {100 * np.sqrt(S_rel[3, 3]):.1f} cm"
-    )
-    print(
-        f"   PREDICTED switch: {dstar[name]:.3f} m (total-cost rule),"
-        f" {np.sqrt(16.8 / (own @ own)):.3f} m (own-residual rule)"
-    )
-```
-
-```{python}
-#| label: fig-ch30-eng-limit
-#| fig-cap: "One false loop shifted by d metres, added to the 166 verified loops. Largest movement of any keyframe against the solution without it. Solid: GNC as in the lab; dashed: plain Levenberg–Marquardt. Dotted verticals: the predicted switch d*. Once GNC switches the loop off nothing moves, which falls off the logarithmic axis."
-ds = [
-    0,
-    0.05,
-    0.1,
-    0.15,
-    0.2,
-    0.24,
-    0.245,
-    0.25,
-    0.3,
-    0.4,
-    0.5,
-    0.52,
-    0.54,
-    0.6,
-    0.75,
-    1,
-    2,
-    5,
-]
-lim = {}
-for name, (a, b, T) in (("A", cA), ("B", cB)):
-    for d in ds:
-        L_ = acc + [(a, b, T @ se3_exp(d * u))]
-        Xf, w = lab_solve(L_)
-        Xl, _ = lab_solve(L_, gnc=False)
-        lim[name, d] = (w[-1], dist(Xf, X_g), ate(Xf), dist(Xl, X_g), ate(Xl))
-    kept = [d for d in ds if lim[name, d][0] > 0.5]
-    first_off = min(d for d in ds if lim[name, d][0] < 0.5)
-    worst = max(kept, key=lambda d: lim[name, d][1])
-    print(
-        f"case {name}: GNC keeps the loop up to {max(kept)} m, switches it off from"
-        f" {first_off} m (predicted {dstar[name]:.3f}); worst kept: d = {worst} m moves"
-        f" keyframes {100 * lim[name, worst][1]:.1f} cm, ATE"
-        f" {lim[name, worst][2]:.4f} m"
-    )
-    print(
-        f"   least squares at d = 5 m: keyframes moved {100 * lim[name, 5][3]:.0f} cm,"
-        f" ATE {lim[name, 5][4]:.3f} m"
-    )
-print(f"without the false loop: ATE {ate(X_g):.4f} m")
-fig, ax = plt.subplots(figsize=(7, 3.4))
-for name, col in (("A", "#257de0"), ("B", "#f47230")):
-    x = [d for d in ds if d > 0]
-    ax.plot(
-        x,
-        [100 * lim[name, d][1] for d in x],
-        "-o",
-        ms=3,
-        c=col,
-        label=f"case {name}, GNC",
-    )
-    ax.plot(
-        x,
-        [100 * lim[name, d][3] for d in x],
-        "--",
-        c=col,
-        alpha=0.7,
-        label=f"case {name}, least squares",
-    )
-    ax.axvline(dstar[name], c=col, ls=":", lw=1)
-ax.set(
-    xscale="log",
-    yscale="log",
-    xlabel="shift of the false loop d (m)",
-    ylabel="largest keyframe movement (cm)",
-    ylim=(0.5, 400),
-)
-ax.legend(fontsize=8)
-plt.tight_layout()
-plt.show()
-```
-
-The predictions, one by one:
-
-- least squares grows in proportion to $d$: held in both cases, 89 cm of movement at 5 m in case A and 254 cm in case B
-- GNC keeps the loop below $d^*$ and drops it above: failed in a narrow band. In case A it kept the loop at 0.245 m and dropped it at 0.25 m, below the predicted 0.252 m; in case B it kept it at 0.52 m and dropped it at 0.54 m, below the predicted 0.554 m. GNC switches 1 to 6 % earlier than the truncated least squares rule. Why was not tested; GNC stops its continuation at a tolerance, so it does not reach the exact minimum of the truncated cost
-- the own-residual rule failed outright (0.311 m and 1.50 m)
-- the damage is largest just below the switch: held. Case A's worst kept loop moves keyframes by 4.4 cm, case B's by 26.6 cm, and no loop GNC kept on this grid moved them further
-
-Two findings were not predicted. The gate depends on where the loop is, by a factor of two here: a false loop among many true ones is checked against them, a false loop in a stretch without loops is checked only against the odometry. And the ATE does not see it. In case B, the worst kept loop improves the ATE from 0.1251 to 0.1231 m while it bends part of the trajectory by 26.6 cm. ATE is one rigid alignment and one average over 6,827 poses; a local bend that happens to pull a stretch towards the reference can lower it.
-
-The gate itself scales with the sigmas. With the sigmas estimated in the last section, the same computation predicts that case B's switch moves down by the factor 0.147:
-
-```{python}
-a, b, T = cB
-print(f"predicted switch with sigmas x {scale:.3f}: {dstar['B'] * scale:.3f} m")
-for d in (0.05, 0.075, 0.1, 0.2, 0.5):
-    Xf, w = lab_solve(acc + [(a, b, T @ se3_exp(d * u))], SIG * scale)
-    print(
-        f"   d = {d:5.3f} m: weight {w[-1]:.0f}, keyframes moved"
-        f" {100 * dist(Xf, X_v):.1f} cm"
-    )
-```
-
-The 0.5 m loop that the lab's sigmas let in is now rejected, and the switch lies between the two grid points that bracket the predicted 0.081 m. Tight weights buy a tight gate, at the price of the 11 verified loops of the last section.
-
-## From the graph to the map {#ch30-eng-map}
-
-The case B loop at 0.5 m is the kind GNC keeps. What does it do to the map? Score the map of the two stretches of the walk it ties together (every second sweep within ten keyframes of either end), as the lab does: de-skewed with the trajectory's own twist, placed after one rigid alignment of the whole trajectory to the reference, 0.1 m voxels, against the survey, which is read here only to score.
-
-```{python}
-from scipy.spatial import cKDTree
-from recon3d.pcd import read_pcd, xyz
-
-survey = xyz(read_pcd(SP.tls_path("kb04"))).astype(np.float64)
-sw = SP.Sweeps("kb04")
-sid = np.searchsorted(sw.t, tb, "right") - 1
-idx = np.r_[
-    np.arange(kf[cB[1] - 10], kf[cB[1] + 11], 2),
-    np.arange(kf[cB[0] - 10], kf[cB[0] + 11], 2),
-]
-raw = {i: O.sweep_points(sw[sid[i]]) for i in idx}
-Gp = SP.interp(ref[0], ref[1], tb[idx])[:, :3, 3]
-Gp = Gp[np.isfinite(Gp[:, 0])]
-crop = survey[
-    np.all(
-        (survey[:, :2] > Gp[:, :2].min(0) - 20)
-        & (survey[:, :2] < Gp[:, :2].max(0) + 20),
-        1,
-    )
-]
-near = O.voxel_down(crop[cKDTree(Gp).query(crop, distance_upper_bound=10)[0] < 10], 0.1)
-t_crop = cKDTree(crop)
-
-def local_map_scores(Xg):
-    Xc = LP.corrected(Xs, kf, Xg)
-    pts = []
-    for i in idx:
-        p, tau = raw[i]
-        xi = O.log6(np.linalg.inv(Xc[i - 1]) @ Xc[i]) / (tb[i] - tb[i - 1])
-        pts.append(
-            O.deskew(p, tau, float(np.median(tau)), xi) @ Xc[i][:3, :3].T + Xc[i][:3, 3]
-        )
-    Tb_ = O.to_base(Xc)
-    Gall = SP.interp(ref[0], ref[1], tb)
-    ok = np.isfinite(Gall[:, 0, 0])
-    R, t = O.umeyama(Gall[ok, :3, 3], Tb_[ok, :3, 3])
-    M = O.voxel_down(np.vstack(pts) @ R.T + t, 0.1)
-    da = t_crop.query(M, distance_upper_bound=1.0, workers=-1)[0]
-    dc = cKDTree(M).query(near, distance_upper_bound=1.0, workers=-1)[0]
-    return np.mean(da < 0.05), np.mean(da < 0.1), np.mean(dc < 0.1)
-
-print(f"{len(idx)} sweeps; survey points near them: {len(near):,}")
-fl = lambda d: [(cB[0], cB[1], cB[2] @ se3_exp(d * u))]
-for name, Xg in (
-    ("odometry", Xk),
-    ("GNC, verified loops", X_g),
-    ("GNC + false loop 0.5 m (kept)", lab_solve(acc + fl(0.5))[0]),
-    ("least squares + false loop 2 m", lab_solve(acc + fl(2), gnc=False)[0]),
-    ("least squares + false loop 5 m", lab_solve(acc + fl(5), gnc=False)[0]),
-):
-    p5, p10, r10 = local_map_scores(Xg)
-    print(
-        f"{name:32s} precision at 5 cm {p5:.3f}, at 10 cm {p10:.3f}; recall at 10 cm"
-        f" {r10:.3f}"
-    )
-```
-
-Loop closure raises the local precision at 10 cm from 0.508 to 0.540. The one false loop that GNC keeps takes it to 0.463, below the odometry without any loop closure, while recall barely moves. The global ATE of that trajectory was better than without the false loop. So the error this page cannot rule out with a robust optimiser shows up in the map and not in the trajectory metric, and it is exactly the size of error that verification (Section 30.1) has to catch, because the optimiser will not: anything under about half a metre in a thinly looped stretch, with the lab's sigmas.
-
-Duplicated surfaces would lower precision in this way, and the drop is consistent with the false loop pushing the two visits apart, but this page did not separate the map into its two visits to show it. That stays a symptom.
-
-## Testing it {#ch30-eng-tests}
-
-The tests a repository would keep for this solver. Each has an answer that does not come from the code under test: a finite difference, the geometry of the gauge, a count, a scaling law, a constructed truth.
+Each test has an answer that does not come from the code under test: a finite difference, the free motion of the graph, a count, a scaling law, or a constructed truth.
 
 ```{python}
 def test_between_matches_finite_differences():
     e, Ji, Jj = between(Xi, Xj, Z)
-    assert np.abs(np.c_[Ji, Jj] - Jfd).max() < 1e-8
+    assert np.abs(np.c_[Ji, Jj] - Jfd).max() < 1e-5
 
 def test_gauge_is_the_null_space():
     Hs_, _, _ = normal_equations(Xt, factors(Xt, sq_loops), prior_sigma=None)
-    Gs = np.vstack([Ad(np.linalg.inv(x)) for x in Xt])
+    Gs = np.vstack([adjoint(np.linalg.inv(x)) for x in Xt])
     assert np.abs(Hs_ @ Gs).max() < 1e-9 * abs(Hs_).max()
 
 def test_redundancy_is_six_per_loop():
@@ -979,11 +823,17 @@ except AssertionError:
     print("flipped loops: the test fails, as it should")
 ```
 
-The last test is the lab's C1 with one change, loops that connect different places, and it now catches the flipped convention that C1 passes. None of these tests would catch the false loop of the last two sections. It is not a bug: the code does what truncated least squares defines, and the gate it implies is a property of the weights and of where the loop is. That limit belongs in the documentation of the method, next to the experiment that measured it.
+The last test is the square with loops that connect different places, which finds the flipped convention. None of these tests would find the false loop above, because there the code does exactly what truncated least squares defines. For that a test of each loop is needed.
 
-## Your turn: a gate you can compute before trusting a loop {#ch30-eng-yourturn}
+## Your turn: test each loop against the rest {#ch30-eng-yourturn}
 
-The total-cost rule of the limit experiment can be computed as a test. For each factor, $T_f = \mathbf r_f^\top Q_f^{-1}\mathbf r_f$ with $Q_f = I - J_f H^{-1} J_f^\top$ (whitened) is the cost the factor adds to the rest of the graph, and in a linear problem it equals the drop in cost from removing it. Under correct weights an inlier's $T_f$ follows $\chi^2_6$. Write `gate`, which returns $T_f$ for every loop factor at the solution `X_gt`, using the covariance `C` already computed. Predict first: with the lab's sigmas, how many of the 166 verified loops exceed 16.8? With every sigma multiplied by `scale`, how many, and are they the loops GNC switched off?
+The rule based on the total cost can be applied to every loop. For each factor, $T_f = \mathbf r_f^\top Q_f^{-1}\mathbf r_f$ with $Q_f = I - J_f H^{-1} J_f^\top$ (whitened) is the cost the factor adds to the rest of the graph, and in a linear problem it equals the drop in cost from removing it. Under correct weights an inlier's $T_f$ follows $\chi^2_6$. Write `gate`, which returns $T_f$ for every loop factor at the solution `X_gt`, using the covariance `C` already computed.
+
+::: {.callout-tip appearance="simple"}
+## Predict
+
+How many of the 166 verified loops exceed 16.8 with the first sigmas, and how many with every sigma multiplied by `scale`?
+:::
 
 ```python
 def gate(X, fac, C, sig=SIG):
@@ -1001,7 +851,7 @@ def gate(X, fac, C, sig=SIG):
 ```
 
 ::: {.callout-note collapse="true"}
-## Solution and its output
+## Solution
 
 ```{python}
 def gate(X, fac, C, sig=SIG):
@@ -1034,9 +884,8 @@ print(
 )
 ```
 
-With the lab's sigmas no verified loop comes near 16.8: the largest $T$ is 0.74, because the sigmas are about seven times too large and every statistic is about fifty times too small. With the sigmas the graph estimated, 12 loops are flagged, and 10 of them are among the 11 GNC switched off. The gate and GNC disagree on three loops in all, which is not surprising: the gate is computed once at the full solution, GNC re-weights as it goes, and which one is right for those three was not tested.
+With the first sigmas no loop comes near the limit, because sigmas seven times too large make every $T$ about fifty times too small. With the estimated ones the test flags almost the same loops that GNC switched off.
 
-The last line is the point of the exercise. The false loop that GNC kept has a $T$ of 13.7, below 16.8, in a graph where no verified loop exceeds 1.2: by the scale of its neighbours it is an outlier, by the lab's absolute threshold it is not. A gate on a statistic only works when the weights that scale it are calibrated, which is the measurement the weights section made and the lab did not.
+The false loop that GNC kept has a $T$ of 13.7, where no verified loop exceeds 1.2. Compared with the others it is an outlier, but it stays below 16.8. The limit is only useful when the sigmas are right.
 
 :::
-

@@ -8,13 +8,11 @@ subtitle: "Chapter 19 · VDBFusion on Spires"
 exec(open("../_setup.py").read())
 ```
 
-You have written your own fusion. Now take over somebody else's. VDBFusion [@vizzo2022vdbfusion] is short, fast and published with its source, and like every library it comes with settings: a voxel size, a band, a minimum weight, two switches. Each of them can raise the score on your data, and nothing in a score shows that somebody turned them until it did.
-
-So fix the settings by a rule before the first run, and know what each one will do before you see it do it. The first is a matter of discipline. The second takes an hour with the source code, and this page is that hour.
+VDBFusion [@vizzo2022vdbfusion] comes with a voxel size, a band, a minimum weight and two switches. Each of them can raise the score on a given recording, and a published score does not show whether the settings were changed until it rose. We therefore fix them by a rule before the first run, and read in the source what each one does.
 
 ## The rule {#the-rule}
 
-The settings come from one place, the example configuration that the library's repository [@vdbfusion-code] gives for the Newer College dataset [@ramezani2020newer], a handheld lidar walk around an Oxford college like this one (`examples/python/config/newer_college.yaml`):
+The settings are those of the example configuration that the library's repository [@vdbfusion-code] gives for the Newer College dataset [@ramezani2020newer], a handheld LiDAR walk around an Oxford college like this one (`examples/python/config/newer_college.yaml`):
 
 | Setting | Value there | Here |
 |---|---|---|
@@ -26,32 +24,68 @@ The settings come from one place, the example configuration that the library's r
 | weights | not set, so 1 per update | 1 |
 | ranges | 1 to 200 m | 1 to 60 m, as in every chapter since 14 |
 
-Tuned settings are not reported. Tuning them on this walk would mean scoring candidates against the Keble survey, and no tuning step of the course may read the survey. Tuning on another Spires site and scoring once here would be a fair test, which the course does not make.
+We report no tuned settings. Tuning them on this walk would mean scoring candidates against the Keble survey, which no tuning step of the course may read. Tuning on another Spires site and scoring once here would be a fair test, but we have not made it.
 
-## What the band will do {#what-the-band-will-do}
+## The band {#what-the-band-will-do}
 
-[Section 18.3](../18-truncated-signed-distance-fusion/18-03-truncation-and-weighting.qmd#too-wide-walls-grow) derived the thickness that a wall seen from both sides gets, $\max(T, 2\tau - T)$. With voxels of 10 cm the band is $\tau = 30$ cm, and every partition thinner than 30 cm will come out too thick: a door leaf of 5 cm becomes 55 cm. With voxels of 5 cm the limit is 15 cm. Against noise either band is generous, more than ten standard deviations of a reading. So expect the 10 cm map to lose precision on everything thin, and expect it to lose nothing on a facade seen from one side.
+[Section 18.3](../18-truncated-signed-distance-fusion/18-03-truncation-and-weighting.qmd#too-wide-walls-grow) derived the thickness that a wall seen from both sides gets, $\max(T, 2\tau - T)$. With voxels of 10 cm the band is $\tau = 30$ cm, so every partition thinner than 30 cm comes out too thick, and a door leaf of 5 cm becomes 55 cm. With voxels of 5 cm the limit is 15 cm. Either band is more than ten standard deviations of a reading, so noise is no concern. The 10 cm map should therefore lose precision on thin objects and nothing on a façade seen from one side. On the whole walk it loses 0.13 ([the lab](the-lab.qmd#every-setting)), but we did not measure the two kinds of surface separately.
 
-## What a weight of 10 means {#what-a-weight-of-10-means}
+## The minimum weight {#what-a-weight-of-10-means}
 
-A voxel is used for the mesh once its weight is at least 10. With a weight of 1 per update that is ten beams through the voxel. How long does the scanner have to look at a wall for that?
+A voxel is used for the mesh once its weight is at least 10. With a weight of 1 per update that takes ten beams through the voxel, and the time this needs depends on the distance.
 
-The QT64 fires every 0.6° of rotation with 64 lasers that stand 1.45° apart near the horizon [@hesai2024qt64, app. I and II]. At range $r$ neighbouring beams are $r\,\Delta_\alpha$ and $r\,\Delta_\beta$ apart, so one sweep sends $1/(r^2\Delta_\alpha\Delta_\beta)$ beams through a square metre held across them. The face of a voxel, of area $v^2$, turned by $\theta$ away from the beam, receives
+The QT64 fires every 0.6° of rotation with 64 lasers that stand 1.45° apart near the horizon [@hesai2024qt64, app. I and II]. At range $r$ neighbouring beams are $r\,\Delta_\alpha$ and $r\,\Delta_\beta$ apart, so one sweep sends $1/(r^2\Delta_\alpha\Delta_\beta)$ beams through a square metre held across them.
+
+A voxel is updated by every beam that passes through it within the band, whichever face the beam enters by. These are the beams that would fall on its shadow. Let $\mathbf u$ be the unit direction of the beam along the edges of the voxel. A face of area $v^2$ across the first axis covers $v^2|u_x|$ of the shadow, and the beam enters by at most one face per axis, so one sweep sends
 
 $$
-\mu = \frac{v^2\cos\theta}{r^2\,\Delta_\alpha\,\Delta_\beta}
+\mu = \frac{v^2\,(|u_x| + |u_y| + |u_z|)}{r^2\,\Delta_\alpha\,\Delta_\beta}
 $$ {#eq-ch19-rate}
 
-beams per sweep. The weight is a count, but it does not count witnesses. It counts beams, and beams thin out with the square of the range.
+beams through the voxel. The number falls with the square of the range. Along an edge of the voxel the sum in brackets is 1. For a beam at 60° to a wall that follows the grid it is $\cos{60^\circ} + \sin{60^\circ} = 0.50 + 0.87 = 1.37$. The 0.50 enter through the front face and the 0.87 through the side (@fig-ch19-shadow).
+
+::: {#fig-ch19-shadow}
+```{=html}
+<svg class="key" style="max-width: 330px" viewBox="0 0 330 176" role="img" aria-label="A square voxel seen from above and beams that arrive at 60 degrees. Dotted lines along the beams carry its front face and its side face to a line across the beams. The front face covers 0.50 of the edge length there and the side face 0.87."><line class="ref dotted" x1="124.0" y1="137.5" x2="175.0" y2="108.0"/><line class="ref dotted" x1="147.7" y1="178.6" x2="270.0" y2="108.0"/><line class="ref dotted" x1="82.9" y1="66.2" x2="175.0" y2="13.0"/><path d="M175.0 108.0 L270.0 108.0 L270.0 13.0 L175.0 13.0 Z" style="fill: none; stroke: var(--cb-mute); stroke-width: 1.5"/><line class="s1" x1="175.0" y1="108.0" x2="270.0" y2="108.0" style="stroke: var(--c); stroke-width: 5; fill: none"/><line class="s2" x1="175.0" y1="108.0" x2="175.0" y2="13.0" style="stroke: var(--c); stroke-width: 5; fill: none"/><line class="s1" x1="124.0" y1="137.5" x2="147.7" y2="178.6" style="stroke: var(--c); stroke-width: 5; fill: none"/><line class="s2" x1="82.9" y1="66.2" x2="124.0" y2="137.5" style="stroke: var(--c); stroke-width: 5; fill: none"/><line class="x" x1="60.6" y1="126.5" x2="95.2" y2="106.6" style="stroke: var(--cb-ink); stroke-width: 1.5"/><path d="M95.2 106.6 L89.4 114.5 L85.4 107.6 Z" style="fill: var(--cb-ink)"/><text x="54.6" y="134.5" text-anchor="end">beam</text><text x="222.5" y="99.0" text-anchor="middle">front face</text><text x="184.0" y="43.4" text-anchor="start">side face</text><text x="123.9" y="168.0" text-anchor="end">0.50 <tspan font-style="italic">v</tspan></text><text x="77.4" y="83.8" text-anchor="end">0.87 <tspan font-style="italic">v</tspan></text></svg>
+```
+
+A voxel with edge length $v$ seen from above, with beams that make an angle of 60° with the normal of the wall. Seen along the beams its front face is $0.50\,v$ wide and its side face $0.87\,v$.
+:::
+
+::: {.callout-tip appearance="simple"}
+## Predict
+
+A wall is hit by 100 beams for every 25 cm² held across them, first head on and then at 60°. Fewer beams now land on each square metre of the wall. Does a voxel of 5 cm on the wall get more updates or fewer?
+:::
 
 ```{python}
 import numpy as np
+from recon3d.tsdf import fuse
+from recon3d.voxels import unpack
 
-def beams_per_sweep(r, voxel, theta=0.0):
-    """Expected beams of one QT64 sweep through a voxel's face at range r (m),
-    seen at theta degrees from its normal."""
-    step = np.radians(0.6) * np.radians(1.45)
-    return voxel**2 * np.cos(np.radians(theta)) / (r**2 * step)
+g = np.random.default_rng(0)
+print("slant   updates of a voxel   through the front face   through the shadow")
+for slant in (0, 45, 60, 75):
+    a = np.radians(slant)
+    n = int(100 / 0.05**2 * 4 * np.cos(a))  # beams that land on 2 m x 2 m of wall
+    p = np.c_[g.uniform(-1, 1, n), np.full(n, 0.013), g.uniform(-1, 1, n)]
+    key, _, W = fuse(p - [5 * np.sin(a), 5 * np.cos(a), 0], p, kind="line")
+    x, y, z = ((unpack(key) + 0.5) * 0.05).T  # centres of the voxels
+    on = (abs(x) < 0.5) & (abs(z) < 0.5) & (abs(y - 0.013) < 0.025)
+    face, shadow = 100 * np.cos(a), 100 * (np.cos(a) + np.sin(a))
+    print(f"{slant:3d}°  {np.median(W[on]):16.0f}  {face:23.0f}  {shadow:19.0f}")
+```
+
+A voxel on a slanted wall gets more updates, because each beam passes through several voxels next to the wall before it lands. At 75° it falls a little short of the shadow, since the band ends 15 cm behind the end point along the beam, and some voxels beside the beam lie past that end. With a band of 30 cm, which the cell does not print, the count rises to 121, close to the 122 of the formula.
+
+The rate gives the time to reach the threshold:
+
+```{python}
+def beams_per_sweep(r, voxel, slant=0.0):
+    """Expected beams of one QT64 sweep through a voxel at range r (m), for beams in
+    a plane of the grid, `slant` degrees away from an edge of the voxel."""
+    a, step = np.radians(slant), np.radians(0.6) * np.radians(1.45)
+    return voxel**2 * (np.cos(a) + np.sin(a)) / (r**2 * step)
 
 print("range   seconds of looking until the weight is 10, at 10 sweeps per second")
 print("        5 cm head on   5 cm at 60 deg   10 cm head on   10 cm at 60 deg")
@@ -60,11 +94,11 @@ for r in (3, 5, 10, 20, 40):
     print(f"{r:4d} m", *[f"{x:15.1f}" for x in t])
 ```
 
-At 5 cm a wall 3 m away needs a second and a wall 20 m away three quarters of a minute, or a minute and a half if it is seen at a slant. Nobody who walks through a court looks at a gable for that long. With voxels of 10 cm each face catches four times as many beams, and the same setting is four times as lenient. A minimum weight of 10 is not one rule but a different one for every range, voxel size and walking speed. The authors chose it for 10 cm. At 5 cm it is four times as strict, and that is the setting this chapter was going to use for its main map.
+With voxels of 5 cm, a wall 3 m away reaches the weight in a second. A wall 20 m away needs three quarters of a minute head on and half a minute at a slant, and a person walking through a quadrangle does not look at a gable for that long. A voxel of 10 cm catches four times as many beams. The authors chose the value for 10 cm. At 5 cm, the voxel size of our main map, the same value is four times as strict.
 
-## What the source says about holes {#what-the-source-says-about-holes}
+## Hole filling {#what-the-source-says-about-holes}
 
-The two last settings act where the mesh is made. These are the lines of the library that decide whether a cube of eight voxels is meshed (`MarchingCubes.cpp`, version 0.1.6 [@vdbfusion-code]):
+Hole filling and the minimum weight act where the mesh is made. These are the lines of the library that decide whether a cube of eight voxels is meshed (`MarchingCubes.cpp`, version 0.1.6 [@vdbfusion-code]):
 
 ```cpp
 for (int i = 0; i < 8; i++) {
@@ -86,21 +120,21 @@ for (int i = 0; i < 8; i++) {
 }
 ```
 
-Read it with the question that each setting asks. When is a cube left out? Without hole filling, as soon as one of its eight voxels has never been updated. Then the second test: as soon as one of the eight has a weight below the minimum. It is all eight or nothing, which is stricter than the setting's name suggests. The cube needs ten beams in its emptiest voxel, not ten on average.
+Without hole filling, a cube is left out as soon as one of its eight voxels has never been updated. The second test leaves it out as soon as one of the eight has a weight below the minimum. The cube thus needs ten beams in its emptiest voxel, not ten on average.
 
-Now put both settings together. A voxel that was never updated has the weight 0. If the minimum weight is 10, the second test throws its cube out, whatever the first one did. With any minimum weight above 0, `fill_holes` does nothing. The configuration file switches on two settings of which one cannot act.
+A voxel that was never updated has the weight 0, so with any minimum weight above 0 the second test already rejects its cube. `fill_holes` then has no effect, and the example configuration sets both.
 
-And if the minimum is 0? Then the cube with an unseen voxel is meshed, and the unseen voxel needs a value. The grid gives it its background, which the constructor sets to `sdf_trunc`, a full band in front of the surface. The paper says that holes are filled with the algorithm of Curless and Levoy [@vizzo2022vdbfusion, sec. 4.6]. That algorithm gives unseen voxels the value of the far side, behind the surface, and places a filler where unseen space meets space that a beam has crossed [@curless1996volumetric, sec. 4]. Here unseen space counts as crossed. So the filler will not close the hole in front of you. It will appear at the back of the band, where the last updated voxels behind a wall meet the first ones that no beam reached.
+With a minimum of 0, a cube with an unseen voxel is meshed, and that voxel needs a value. It gets the background value of the grid, which the constructor sets to `sdf_trunc`, the value of free space a full band in front of a surface. The paper says that holes are filled with the algorithm of Curless and Levoy [@vizzo2022vdbfusion, sec. 4.6]. That algorithm gives unseen voxels the value of the far side, behind the surface, and places a surface to fill the hole where unseen space meets space that a beam has crossed [@curless1996volumetric, sec. 4]. In the library unseen space counts as crossed. Such a surface can therefore not appear in a hole at the front. It should appear at the back of the band, where the last updated voxels behind a wall meet the first ones that no beam reached.
 
-Three predictions, then, before anything has run:
+From the source we can predict three things:
 
 1. With a minimum weight of 10, `fill_holes` on and off give the same mesh, to the last triangle
 2. With a minimum weight of 0, `fill_holes` adds a second surface one band behind the first
-3. On a facade, a minimum weight removes surface at the far end and along every edge of what was seen, not evenly
+3. On a façade, a minimum weight does not remove surface evenly, but at the far end and along the edges of what was seen
 
-## Run it {#run-it}
+## Two predictions tested on a simulated wall {#run-it}
 
-The last release of the library has wheels for Python 3.6 to 3.10 only, so it runs in an environment of its own (`pip install vdbfusion==0.1.6` with Python 3.10) and is reached through files. The wrapper is the one place that holds the settings.
+The last release of the library has wheels for Python 3.6 to 3.10 only, so it runs in an environment of its own (`pip install vdbfusion==0.1.6` with Python 3.10) and exchanges files with ours.
 
 ```{python}
 import os
@@ -142,9 +176,9 @@ def vdbfusion(o, p, voxel=0.05, min_weight=10, fill=True):
         return z["v"], z["f"]
 ```
 
-`integrate` takes a list of points and one origin for all of them. Here each ray is a call of its own, because on a moving scanner each return has its own origin. [Section 19.4](19-04-runtime-and-memory-per-sweep.qmd) asks what that costs.
+`integrate` takes a list of points and one origin for all of them. Here each ray is a call of its own, because on a moving scanner each return has its own origin. [Section 19.4](19-04-runtime-and-memory-per-sweep.qmd) measures what that costs.
 
-A wall of 2 m by 2 m at $y = 3.01$ m, seen from a sensor that moves 6 m along it. The beams are spread unevenly on purpose, many at the left end and few at the right, so that some voxels pass a threshold of 10 and others are never hit:
+The test wall is 2 m by 2 m at $y = 3.01$ m, seen from a sensor that moves 6 m along it. Many beams hit the left end and few the right, so some voxels pass a threshold of 10 and others are never hit.
 
 ```{python}
 g = np.random.default_rng(0)
@@ -159,14 +193,16 @@ for least in (0, 1, 5, 10):
         print(f"{least:14d}   {fill!s:10s}   {len(f):9,}   {back:6,}")
 ```
 
-Predictions 1 and 2 hold, to the triangle. As soon as the minimum weight is 1 or more, the two values of `fill_holes` give the same mesh. The Newer College configuration, and the ones for KITTI, nuScenes and Apollo beside it, all set a minimum weight of 5 or 10, so in every one of them the switch is idle, whichever way it stands. With a minimum of 0 it more than doubles the mesh, and most of the new triangles are behind the wall.
+As soon as the minimum weight is 1 or more, the two values of `fill_holes` give the same mesh. The configurations for Newer College, KITTI, nuScenes and Apollo all set a minimum weight of 5 or 10, so the switch has no effect in any of them. With a minimum of 0, hole filling more than doubles the mesh, and most of the new triangles are behind the wall.
 
-## Where unseen space becomes a wall {#where-unseen-space-becomes-a-wall}
+## The second surface behind the wall {#where-unseen-space-becomes-a-wall}
+
+A cut through the wall shows where they are.
 
 ```{python}
 #| label: fig-ch19-filling
-#| fig-cap: "Cut through the wall at half its height, seen from above, with the sensor below the picture. Left: only cubes whose eight voxels were all updated. Right: with hole filling and a minimum weight of 0. The dashed lines mark the wall and one band behind it."
-#| fig-alt: "Two cuts through a wall. Left, one blue line along the wall at 3.01 m. Right, the same blue line and an orange line parallel to it at 3.15 m, which bends towards the blue one at the right end."
+#| fig-cap: "Cut through the wall at half its height, seen from above, with the sensor below the picture. First panel, only cubes whose eight voxels were all updated. Second panel, with hole filling and a minimum weight of 0. The dashed lines mark the wall and one band behind it. Depth is drawn several times larger than length."
+#| fig-alt: "Two cuts through a wall. In the first, one line along the wall at 3.01 m. In the second, the same line and a second one parallel to it at 3.15 m, which bends round towards the first at both ends of the wall."
 import matplotlib.pyplot as plt
 
 def cut(v, f, z=0.0):
@@ -190,12 +226,15 @@ for a_, fill in zip(ax, (False, True)):
         a_.plot(s[:, 0], s[:, 1], c="#f47230" if s[:, 1].mean() > 3.06 else "#257de0")
     a_.axhline(3.01, ls="--", lw=0.8, c="#4a4741")
     a_.axhline(3.16, ls="--", lw=0.8, c="#4a4741")
-    a_.set(xlim=(-1.1, 1.1), ylim=(2.9, 3.3), xlabel="along the wall (m)")
+    a_.text(-1.2, 2.995, "wall", va="top")
+    a_.text(-1.2, 3.175, "one band behind the wall", va="bottom")
+    a_.set(xlim=(-1.25, 1.25), ylim=(2.9, 3.3), xlabel="along the wall (m)")
     a_.set_title(f"fill_holes={fill}", fontsize=9, loc="left")
+ax[1].text(0, 3.135, "second surface", va="top", ha="center", c="#d1551a")
 ax[0].set_ylabel("away from the sensor (m)")
 plt.show()
 ```
 
-There is the second surface, 14 cm behind the first, at the back end of the band. At the right end of the wall it bends round and closes up with the front. No hole was filled. The wall was turned into a slab. A whole building meshed with this setting gets an inner skin behind every wall that the scanner saw.
+The second surface lies 14 cm behind the first, at the back end of the band, and bends round to the front at both ends of the wall. The wall has become a slab, and a whole building meshed with this setting would get an inner skin behind every wall.
 
-The stated rule is kept all the same. A rule that is changed when its settings look odd is not a rule. But one more mesh is made to connect this chapter with the last: 5 cm voxels, a minimum weight of 0 and no hole filling, which should be Chapter 18's fusion with the straight-line distance, run by other people's code. The [hands-on page](00-hands-on.qmd) checks whether it is.
+We keep the settings of the example although one of them has no effect and another is strict at 5 cm, since changing them now would break the rule. One more mesh connects this chapter with Chapter 18. It has voxels of 5 cm, a minimum weight of 0 and no hole filling. Its field should equal that of Chapter 18's fusion with the straight-line distance. Its mesh is smaller, because the library leaves out a cube if any of its eight voxels was never updated, while Chapter 18 only asks for the two voxels at the ends of each crossed edge. The [hands-on page](00-hands-on.qmd) compares the two programs with the library's rule in both. Prediction 3 is tested on a real façade in [Section 19.3](19-03-results-at-5-and-10-cm-by-structure-class.qmd#where-it-gains).

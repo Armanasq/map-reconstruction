@@ -5,24 +5,332 @@ subtitle: "Chapter 9 · Calibration and time synchronisation of a sensor rig"
 
 1. Pixels per degree. At the centre of a camera with $f = 698$ px, how many pixels is 0.25°?
 
-   <details><summary>Answer</summary>$698 \times 0.25\pi/180 = 3.0$ px</details>
+   <details><summary>Solution</summary>$698 \times 0.25\pi/180 = 3.0$ px</details>
 
 2. Roll at the edge. A roll of 0.3° about the optical axis. How far does it move a point 600 px from the principal point, and one at the centre?
 
-   <details><summary>Answer</summary>$600 \times 0.3\pi/180 = 3.1$ px; zero</details>
+   <details><summary>Solution</summary>$600 \times 0.3\pi/180 = 3.1$ px; zero</details>
 
 3. The worst case for timing. During a turn of 2 rad/s, what time offset moves the image by one pixel at the centre?
 
-   <details><summary>Answer</summary>$1/(698 \times 2) = 0.7$ ms</details>
+   <details><summary>Solution</summary>$1/(698 \times 2) = 0.7$ ms</details>
 
 4. Telling rotation from translation. A camera's extrinsic has a vertical offset error of 2 cm. What pitch does an edge scan find for returns at 3 m, and at 15 m?
 
-   <details><summary>Answer</summary>$0.02/3 = 6.7$ mrad, 0.38°; $0.02/15$, 0.08°. A rotation error would give the same angle at both</details>
+   <details><summary>Solution</summary>$0.02/3 = 6.7$ mrad, 0.38°; $0.02/15$, 0.08°. A rotation error would give the same angle at both</details>
 
 5. Why the three cameras help. A rotation of the whole rig about its vertical axis by 0.15°. What does each camera's scan show?
 
-   <details><summary>Answer</summary>a yaw of 0.15° in all three, about their own $y$ axes, which all point down. A rotation of the rig about its forward axis would roll the front camera and pitch the side cameras, in opposite directions</details>
+   <details><summary>Solution</summary>a yaw of 0.15° in all three, about their own $y$ axes, which all point down. A rotation of the rig about its forward axis would roll the front camera and pitch the side cameras, in opposite directions</details>
 
-6. The null. Why does a score below the image-wide mean prove little about alignment, and what null would be better than the local one used here?
+6. A fair baseline. Why does a score below the image-wide mean prove little about alignment, and what would be a better baseline than the local one of Section 9.3?
 
-   <details><summary>Answer</summary>returns only land on surfaces, and surfaces have more edges than sky. One better null keeps the texture under the returns but breaks their alignment, for example by sliding each image's returns along their own scan lines by a random amount</details>
+   <details><summary>Solution</summary>returns only land on surfaces, and surfaces have more edges than sky. A better baseline keeps the texture under the returns but breaks their alignment, for example by sliding each image's returns along their own scan lines by a random amount</details>
+
+7. A hand on a robot. Two sensors turn together three times. The first reports turns of 10° about its $x$, 10° about its $y$ and 20° about its $x$ axis, the second 10° about its $y$, 10° about its $-x$ and 20° about its $y$. What is the rotation from the second to the first? Would the first and the third turn alone have been enough?
+
+   <details><summary>Solution</summary>the second's $y$ is the first's $x$ and the second's $-x$ is the first's $y$. So $X$ sends $(0,1,0)$ to $(1,0,0)$ and $(-1,0,0)$ to $(0,1,0)$: a turn by −90° about $z$. The first and third turns share an axis, and any further turn about the first sensor's $x$ would fit as well</details>
+
+8. How good can a clock be? The gyroscope's rate changes by 1.5 rad/s² (RMS, all axes together), you compare 5,000 independent moments, and the two sensors differ by a noise of 5 mrad/s per axis. What standard error has the delay?
+
+   <details><summary>Solution</summary>$\sigma/\sqrt{\sum|\dot{\mathbf b}|^2} = 0.005/(1.5\sqrt{5000}) = 47$ µs. If neighbouring moments are alike the count is smaller, which is why the page uses blocks</details>
+
+## Programming exercises
+
+### 9. When nearly half of the turns are wrong {#robust-rotation}
+
+`fit` in Section 9.1 drops the tenth of the turns that fits worst and solves again. That is enough for COLMAP on this walk. Suppose instead that the poses of two cameras, mounted 20° apart, were mixed in one file. Up to 45 % of the turns then belong to the other camera, and they agree with each other. With 45 % the function's answer is 7.5° away from the right one, a rotation that neither camera has.
+
+Write a version that still finds the rotation of the majority. On clean turns it should lose no more than a tenth of the precision of the plain fit. The size of the noise is not known to the function.
+
+```{.python .starter}
+import numpy as np
+
+def rotation_between(a, b, w=1.0):
+    """The rotation X with a = X b, Section 9.1. w: one weight (n,) per pair, or 1."""
+    U, _, Vt = np.linalg.svd((a.T * w) @ b)
+    return U @ np.diag([1, 1, np.sign(np.linalg.det(U @ Vt))]) @ Vt
+
+def robust_rotation(a, b):
+    """The rotation X (3, 3), a = X b, of the majority of the pairs a, b (n, 3)."""
+    ...
+```
+
+```{.python .test}
+from scipy.spatial.transform import Rotation
+
+def angle_between(X, Y):
+    return np.degrees(Rotation.from_matrix(X.T @ Y).magnitude())
+
+rng = np.random.default_rng(2)
+noise = np.radians(0.05)
+true = Rotation.from_rotvec([0.3, -1.2, 0.8]).as_matrix()
+other = Rotation.from_rotvec([0.17, 0.21, 0.22]).as_matrix() @ true  # 20 deg away
+
+def turns(n, wrong):
+    """n pairs, the share `wrong` of them seen through the other rotation."""
+    b = rng.normal(0, 0.1, (n, 3))
+    a = b @ true.T
+    bad = np.arange(n) < round(wrong * n)
+    a[bad] = b[bad] @ other.T
+    return a + rng.normal(0, noise, a.shape), b, bad
+
+# without noise the answer is exact
+b = rng.normal(0, 0.1, (50, 3))
+assert angle_between(robust_rotation(b @ true.T, b), true) < 1e-5
+print("wrong pairs   plain fit   robust   right pairs only (deg, RMS of 30 draws)")
+for wrong in (0, 0.1, 0.3, 0.45):
+    e = []
+    for _ in range(30):
+        a, b, bad = turns(400, wrong)
+        right_only = rotation_between(a[~bad], b[~bad])
+        fits = rotation_between(a, b), robust_rotation(a, b), right_only
+        e.append([angle_between(X, true) for X in fits])
+    plain, robust, best = np.sqrt(np.mean(np.square(e), axis=0))
+    print(f"{wrong:10.0%} {plain:12.4f} {robust:9.4f} {best:9.4f}")
+    assert robust < 1.1 * best
+```
+
+<details><summary>Hint</summary>
+
+Work in two stages. A sum of distances, instead of squared distances, is minimised by solving again and again with the weight $1/\text{distance}$, and is hard to pull away from a majority. It wastes some precision. From its answer you can read off the size of the noise, and then decide which pairs to keep.
+
+</details>
+
+<details><summary>Solution</summary>
+
+```{.python .solution}
+import numpy as np
+
+def rotation_between(a, b, w=1.0):
+    U, _, Vt = np.linalg.svd((a.T * w) @ b)
+    return U @ np.diag([1, 1, np.sign(np.linalg.det(U @ Vt))]) @ Vt
+
+def robust_rotation(a, b):
+    w = np.ones(len(a))
+    for _ in range(50):
+        off = np.linalg.norm(a - b @ rotation_between(a, b, w).T, axis=1)
+        w = 1 / np.maximum(off, 1e-12)
+    for _ in range(5):
+        scale = np.sort(off)[len(off) // 4] / 1.10
+        X = rotation_between(a, b, (off < 4 * scale + 1e-12).astype(float))
+        off = np.linalg.norm(a - b @ X.T, axis=1)
+    return X
+```
+
+The noise is read from the quarter of the pairs that fits best, because with 45 % wrong pairs the median is nearly spoilt. For the length of a vector with three normal components, the lower quarter lies at 1.10 standard deviations, and hardly any right pair is off by more than four.
+
+Both stages are needed. If the second starts from the plain fit, it usually succeeds with 40 % wrong pairs and fails in three draws out of four with 45 %, since the plain fit is then 9° off and both groups look equally bad from there. If the first stage has the last word, the wrong pairs still pull. The error is then 0.07° in place of 0.03° at 10 %, and 1° at 45 %.
+
+Beyond one half the method finds the other camera, as it should: from the turns alone nobody can say which group is the right one. An answer should therefore come with the share of pairs that it kept.
+
+</details>
+
+### 10. The delay between two unrelated sensors {#any-delay}
+
+The formula of Section 9.2 needs a delay of a few milliseconds and two sensors in the same axes. When a new sensor is bolted to a rig, neither the delay nor the rotation is known, and the delay may be half a second. The rotation can be left out of the problem, since the size of an angular rate is the same in all axes.
+
+Estimate the delay from the sizes of the two rates to a tenth of a sample.
+
+```{.python .starter}
+import numpy as np
+
+def find_delay(a, b, rate, longest):
+    """The delay d (s) with |a(t)| = |b(t + d)|, between -longest and longest.
+
+    a, b (n, 3): angular rates sampled at the same nominal times, `rate` per second,
+    each in its own axes. Work grows no faster than n log n in the number of samples.
+    """
+    ...
+```
+
+```{.python .test}
+import time
+from scipy.ndimage import gaussian_filter1d
+from scipy.spatial.transform import Rotation
+
+rng = np.random.default_rng(3)
+mount = Rotation.from_rotvec([1.0, -0.4, 2.0]).as_matrix()
+
+def recording(seconds, delay, rate=100, fine=2000):
+    """A walk's rates, seen by two sensors; b's clock is `delay` seconds late."""
+    n = round(seconds * fine)
+    w = gaussian_filter1d(rng.normal(size=(n + 2 * fine, 3)), 0.06 * fine, axis=0)
+    w = w / w.std() * 0.3 + [0, 0, 0.5]  # rad/s, turning one way on the whole
+    at = fine + np.arange(0, n, fine // rate)
+    a, b = w[at], w[at - round(delay * fine)] @ mount.T
+    return a + rng.normal(0, 0.01, a.shape), b + rng.normal(0, 0.01, b.shape)
+
+print("true and found delay (ms)")
+for delay in (0.0, 0.0035, -0.2165, 0.443):
+    a, b = recording(60, delay)
+    found = find_delay(a, b, 100, 0.6)
+    print(f"{1000 * delay:8.1f} {1000 * found:8.2f}")
+    assert abs(found - delay) < 0.001
+# five seconds, in which half a second is a good part of the record
+errors = [find_delay(*recording(5, 0.443), 100, 0.6) - 0.443 for _ in range(20)]
+assert np.abs(errors).max() < 0.001, errors
+def seconds(n):
+    """The best of three times for n samples."""
+    a, b = np.tile(recording(20, 0.1), (1, n // 2000, 1))
+    took = []
+    for _ in range(3):
+        start = time.perf_counter()
+        find_delay(a, b, 100, 0.6)
+        took.append(time.perf_counter() - start)
+    return min(took)
+
+# eight times the samples: about 8 times the work, or 64 if every pair is compared
+assert seconds(160_000) < 25 * seconds(20_000)
+```
+
+<details><summary>Hint</summary>
+
+Compare the two series at every whole shift, over the samples that both have at that shift, and with each stretch's own mean and size taken out. The best whole shift and its two neighbours lie on a curve that is close to a parabola at its top.
+
+</details>
+
+<details><summary>Solution</summary>
+
+```{.python .solution}
+import numpy as np
+
+def find_delay(a, b, rate, longest):
+    x, y = np.linalg.norm(a, axis=1), np.linalg.norm(b, axis=1)
+    n, most = len(x), int(np.ceil(longest * rate)) + 1
+    shifts = np.arange(-most, most + 1)
+    score = np.empty(len(shifts))
+    for i, s in enumerate(shifts):
+        p, q = x[max(0, -s) : n - max(0, s)], y[max(0, s) : n - max(0, -s)]
+        p, q = p - p.mean(), q - q.mean()
+        score[i] = p @ q / np.sqrt((p @ p) * (q @ q))
+    i = 1 + np.argmax(score[1:-1])
+    left, top, right = score[i - 1 : i + 2]
+    part = 0.5 * (left - right) / (left - 2 * top + right)
+    return (shifts[i] + part) / rate
+```
+
+The error is 0.06 ms (RMS) on a minute of this motion and 0.2 ms on five seconds, a fiftieth of a sample. Two shortcuts cost more than they save. Filling the ends by wrapping the record round, as an FFT does without padding, compares the start of the walk with its end, and on five seconds the RMS error grows to 2.9 ms. Without the means, and without dividing by the size of each stretch, the sum rewards a long overlap, so the largest score moves towards zero shift, and the error on five seconds is 170 ms.
+
+The loop costs $n$ operations for each of the $2 \times 60$ shifts. If the delay could be minutes, an FFT with padding would be the better choice, with the normalisation computed from running sums. The method needs a rate whose size changes. Once it has given the delay, the pairs of rates at equal times give the rotation by Section 9.1, and from there `small_changes` refines both.
+
+</details>
+
+### 11. What this motion cannot tell {#blind-directions}
+
+`small_changes` of Section 9.2 returns seven numbers for any recording, also for one that does not determine them. `lstsq` then picks the smallest solution and says nothing. Before a calibration walk is used, or while it is being recorded, you want to know which combinations of the seven the motion leaves open.
+
+Whether a direction is open depends on what you need. Let `tolerance` hold the error you accept for each unknown and `sigma` the noise of one measured component. A combination is undetermined when its standard error, counted in tolerances, exceeds 1.
+
+```{.python .starter}
+import numpy as np
+
+def design(b, db):
+    """The matrix (3 n, 7) of Section 9.2: columns e (3), delay (1), c (3)."""
+    J = np.zeros((len(b), 3, 7))
+    x, y, z = b.T
+    J[:, 0, 1], J[:, 0, 2] = z, -y
+    J[:, 1, 0], J[:, 1, 2] = -z, x
+    J[:, 2, 0], J[:, 2, 1] = y, -x
+    J[:, :, 3] = db
+    J[:, [0, 1, 2], [4, 5, 6]] = 1
+    return J.reshape(-1, 7)
+
+def undetermined(b, db, sigma, tolerance):
+    """The combinations of the seven unknowns that the motion leaves open, (k, 7).
+
+    b, db (n, 3): rates (rad/s) and their derivatives; sigma: noise of one component
+    of the rates; tolerance (7,): accepted errors of e (rad), delay (s), c (rad/s).
+    Rows are in units of the tolerances, of length 1 and at right angles. k may be 0.
+    """
+    ...
+```
+
+```{.python .test}
+tolerance = np.r_[[np.radians(0.1)] * 3, 0.001, [0.001] * 3]
+sigma = 0.005
+
+def opened(b, db, n=None):
+    rows = undetermined(b[:n], db[:n], sigma, tolerance)
+    assert rows.shape[1:] == (7,)
+    assert np.allclose(rows @ rows.T, np.eye(len(rows)), atol=1e-9)
+    return rows
+
+def contains(rows, unknowns):
+    """Is this combination (e, delay, c), in rad, s, rad/s, among the open ones?"""
+    v = np.asarray(unknowns) / tolerance
+    v = v / np.linalg.norm(v)
+    return np.linalg.norm(rows @ v) > 0.999
+
+t = np.arange(0, 60, 0.05)
+o = 0 * t
+
+def wave(f, phase):
+    s = 2 * np.pi * f
+    return np.sin(s * t + phase), s * np.cos(s * t + phase)
+
+(x, dx), (y, dy), (z, dz) = wave(0.9, 0), wave(0.7, 1), wave(0.4, 2)
+
+walk = 0.5 * np.c_[x, y, z], 0.5 * np.c_[dx, dy, dz]
+assert len(opened(*walk)) == 0
+# one moment gives three equations for seven unknowns
+assert len(opened(*walk, n=1)) >= 4
+
+level = 0.5 * np.c_[o, o, z], 0.5 * np.c_[o, o, dz]  # about the vertical only
+rows = opened(*level)
+assert len(rows) == 1 and contains(rows, [0, 0, 1, 0, 0, 0, 0])
+
+# steady turning about the vertical: no delay, and c mixes with e
+steady = np.c_[o, o, o + 0.5], np.c_[o, o, o]
+rows = opened(*steady)
+assert len(rows) == 4 and contains(rows, [0, 0, 0, 1, 0, 0, 0])
+assert contains(rows, [1, 0, 0, 0, 0, 0.5, 0])  # e = x gives e x b = (0, -0.5, 0)
+
+# a rate that circles once a second looks the same late or turned about z
+s = 2 * np.pi
+cos, sin = np.cos(s * t), np.sin(s * t)
+circle = np.c_[cos, sin, o], s * np.c_[-sin, cos, o]
+rows = opened(*circle)
+assert len(rows) == 1 and contains(rows, [0, 0, s, -1, 0, 0, 0])
+
+# an axis that sways by 1.7 deg: too little for a minute, enough for an hour
+lean = np.c_[0.03 * x, 0.03 * y, z] / 2, np.c_[0.03 * dx, 0.03 * dy, dz] / 2
+assert len(opened(*lean)) == 1
+assert len(opened(*(np.tile(m, (60, 1)) for m in lean))) == 0
+```
+
+<details><summary>Hint</summary>
+
+Divide the equations by the noise and count each unknown in its tolerance. The matrix of this scaled problem has singular values that are one over the standard errors, along the directions of its right singular vectors. Think of what happens with fewer equations than unknowns.
+
+</details>
+
+<details><summary>Solution</summary>
+
+```{.python .solution}
+import numpy as np
+
+def design(b, db):
+    J = np.zeros((len(b), 3, 7))
+    x, y, z = b.T
+    J[:, 0, 1], J[:, 0, 2] = z, -y
+    J[:, 1, 0], J[:, 1, 2] = -z, x
+    J[:, 2, 0], J[:, 2, 1] = y, -x
+    J[:, :, 3] = db
+    J[:, [0, 1, 2], [4, 5, 6]] = 1
+    return J.reshape(-1, 7)
+
+def undetermined(b, db, sigma, tolerance):
+    A = design(b, db) * tolerance / sigma
+    A = np.vstack([A, np.zeros((7, 7))])
+    _, size, Vt = np.linalg.svd(A, full_matrices=False)
+    return Vt[size < 1]
+```
+
+The seven zero rows change nothing in the equations and make sure that there are always seven singular values, so an unknown that no equation mentions is reported too.
+
+Turning about the vertical alone leaves the angle about the vertical open. Steady turning hides the delay completely, and errors of the bias and of the mounting imitate each other. When the axis of the turn itself circles steadily, at one round per second a sensor that is late by $\delta$ reads exactly what a sensor turned by $2\pi\delta$ about the vertical would read. If either were known, the motion would determine the other. The standard errors of the seven unknowns, looked at one by one, would show two large numbers and not the reason.
+
+The last test shows why the threshold cannot be the precision of the computer. A sway of 1.7° leaves the matrix with full rank, and still a minute of it does not reach 0.1°. An hour does, because standard errors fall with the square root of the time.
+
+</details>

@@ -3,8 +3,294 @@ title: "35.3 Signed-distance-based neural surfaces, and extracting geometry from
 subtitle: "Chapter 35 · Neural radiance fields"
 ---
 
-A radiance field is trained to reproduce images, not to put a surface in the right place. Nothing in the loss of Section 35.1 forbids a cloud of semi-transparent density in front of a wall, as long as the pixels come out right from the training views; with few views, NeRF "can learn wildly inaccurate scene geometries that still accurately render train-views" [@deng2022depth, sec. 1]. The geometry a radiance field implies has to be extracted and measured separately.
+```{python}
+#| include: false
+exec(open("../_setup.py").read())
+```
 
-The lab extracts it as depth maps. For every eighth pixel of every training image it renders the expected depth $\sum_i w_i t_i / \sum_i w_i$ and keeps the pixel if the opacity $\sum_i w_i$ exceeds 0.5, then moves the points into the survey frame. An alternative is to threshold the density on a 3D grid and run marching cubes [@lorensen1987marching]; that needs a density threshold, which the model does not supply and would have to be chosen. The NeuS paper took 25 for its NeRF baseline [@wang2021neus, sec. 4.1].
+In this section a field is fitted to pictures of a world with two dimensions. A camera there takes one row of pixels, and the whole field can be drawn as a map. The world is a wall 8 m long, 4 m ahead of a walker who takes pictures of 64 pixels from a straight path. The left half of the wall has stripes, and the right half has one colour.
 
-Neural surface methods change the representation so that a surface exists by construction. NeuS and VolSDF learn a signed distance $f(\mathbf x)$ and derive the density from it. NeuS builds rendering weights that peak where the ray meets the zero crossing [@wang2021neus, sec. 3.1]; VolSDF uses a density that is constant inside the surface and falls off smoothly across it [@yariv2021volume, eq. 2]. In both the surface can be extracted as the zero level set. The price is training time, 14 to 16 hours per scene in the NeuS paper and about 12 in the VolSDF paper. Both also show failures on surfaces without texture, and both add a second network when the background beyond their bounding sphere has to be modelled, NeuS when it has no object masks and VolSDF for scenes with a complex background [@wang2021neus, sec. 4.1 and appendix E; @yariv2021volume, appendices A and B]. Neither is run in this lab.
+```{python}
+import base64
+import json
+
+import numpy as np
+import matplotlib.pyplot as plt
+from recon3d.render import Adam, composite, composite_back, psnr, reading, squash
+
+WALL = 4.0
+
+def paint(x):
+    """Colour of the wall at x: stripes on the left, one colour on the right."""
+    dark = np.sin(5 * x) + np.sin(11 * x + 1) > 0
+    c = np.where(dark[:, None], [0.8, 0.3, 0.2], [0.95, 0.85, 0.7])
+    return np.where(x[:, None] < 0, c, [0.7, 0.45, 0.35])
+
+def take(places):
+    """Rays (origins, directions), colours and true ranges of pictures of 64 pixels,
+    80 degrees wide, taken at (place, 0) looking at the wall."""
+    u = np.tan(np.radians(40)) * np.linspace(-1, 1, 64)
+    d = np.column_stack([u, np.ones(64)])
+    d = np.tile(d / np.linalg.norm(d, axis=1, keepdims=True), (len(places), 1))
+    o = np.column_stack([np.repeat(places, 64), np.zeros(len(d))])
+    t = WALL / d[:, 1]
+    x = o[:, 0] + t * d[:, 0]
+    on = np.abs(x) < 4
+    return o[on], d[on], paint(x[on]), t[on]
+```
+
+## The field and the fit {#fit}
+
+The field is a grid with cells of 10 cm, without any network, as in Plenoxels [@fridovichkeil2022plenoxels, sec. 3]. Each corner stores four numbers, one for the density and three for the colour. The stored numbers can have any value, so two functions turn what is read into something allowed. A colour goes through `squash`. A density must be positive and has no upper end, so it goes through $\ln(1+e^{y})$, called softplus, whose slope is again `squash`. The field is interpolated first and passed through these functions afterwards, because then a wall can be sharper than a cell [@sun2022direct].
+
+```{python}
+# recon3d/render.py: Field
+class Field:
+    """Density and colour on the corners of a grid over the box lo to hi, linear between
+    them. The stored numbers are free; softplus makes a density of the first, squash
+    colours of the others."""
+
+    def __init__(self, lo, hi, cell, channels=3, sigma=0.1):
+        self.lo, self.cell = np.asarray(lo, float), cell
+        steps = np.round((np.asarray(hi) - self.lo) / cell).astype(int)
+        self.shape = tuple(int(s) + 1 for s in steps)
+        self.hi = self.lo + steps * cell
+        self.raw = np.zeros((int(np.prod(self.shape)), 1 + channels), np.float32)
+        self.raw[:, 0] = np.log(np.expm1(sigma))  # <1>
+
+    def look(self, x):
+        """Density (n,) and colour (n, channels) at points x (n, D), and what `back`
+        needs."""
+        A = reading((x - self.lo) / self.cell, self.shape)
+        raw = A @ self.raw
+        return np.logaddexp(0, raw[:, 0]), squash(raw[:, 1:]), (A, raw)  # <2>
+
+    def back(self, g_sigma, g_colour, memo):
+        """dL/d(stored numbers) from dL/dsigma (n,) and dL/dcolour (n, channels)."""
+        A, raw = memo
+        c = squash(raw[:, 1:])
+        g = np.column_stack([g_sigma * squash(raw[:, 0]), g_colour * c * (1 - c)])
+        return A.T @ g.astype(np.float32)
+```
+1. The inverse of softplus: every place starts with a density of 0.1 per metre. Such a thin fog lets most of the light through, so at first every place on a ray gets a share of the correction
+2. `np.logaddexp(0, y)` is $\ln(e^0+e^y)$ without overflow
+
+A ray crosses the box in 80 bins. In training the edges between the bins are moved at random in every step, so that over many steps the whole ray is sampled.
+
+```{python}
+# recon3d/render.py: span, bins, march, march_back
+def span(o, d, lo, hi):
+    """Where rays o + t d enter and leave the box lo to hi; leave <= enter for a
+    miss."""
+    d = np.where(d == 0, 1e-300, d)
+    a, b = (lo - o) / d, (hi - o) / d  # <1>
+    return np.minimum(a, b).max(1).clip(0), np.maximum(a, b).min(1)
+
+def bins(near, far, n, rng=None):
+    """Edges (rays, n + 1) of n equal bins from near to far; with rng, the inner edges
+    are moved by up to half a bin."""
+    u = np.tile(np.linspace(0, 1, n + 1), (len(near), 1))
+    if rng is not None:
+        u[:, 1:-1] += (rng.random((len(near), n - 1)) - 0.5) / n
+    return near[:, None] + (far - near)[:, None] * u
+
+def march(field, o, d, edges, behind=0.0):
+    """Colour of the rays (o, d), their weights, light and bin middles; and a memo."""
+    middle, delta = (edges[:, 1:] + edges[:, :-1]) / 2, np.diff(edges)
+    x = o[:, None] + middle[..., None] * d[:, None]
+    sigma, colour, memo = field.look(x.reshape(-1, o.shape[1]))
+    sigma, colour = sigma.reshape(middle.shape), colour.reshape(*middle.shape, -1)
+    C, w, T = composite(sigma, colour, delta, behind)
+    return C, w, T, middle, (colour, delta, memo)
+
+def march_back(field, g, w, T, memo, behind=0.0):
+    """dL/d(stored numbers) of the field from dL/d(pixel) g."""
+    colour, delta, inner = memo
+    gs, gc = composite_back(g, colour, delta, w, T, behind)
+    return field.back(gs.ravel(), gc.reshape(-1, gc.shape[-1]), inner)
+
+def fit(places, steps=600, rays=256):
+    """A field fitted to the pictures taken at these places."""
+    o, d, seen, _ = take(places)
+    rng = np.random.default_rng(0)
+    field = Field([-4, 0.3], [4, 5], 0.1)
+    mover = Adam(field.raw, 0.05)
+    near, far = span(o, d, field.lo, field.hi)
+    for _ in range(steps):
+        b = rng.integers(0, len(o), rays)
+        C, w, T, _, memo = march(field, o[b], d[b], bins(near[b], far[b], 80, rng))
+        mover.step(march_back(field, 2 * (C - seen[b]) / C.size, w, T, memo))
+    return field
+```
+1. The ray crosses the two planes of each axis at two values of $t$. It is inside the box once it has entered all pairs of planes and until it leaves the first one
+
+## The depth of a ray {#depth}
+
+A ray in a field stops at many places, and two depths can be made from the weights. The lab uses the mean, $\sum w_i t_i/\sum w_i$, the worse of the two on our wall ([Section 35.7](35-07-when-your-numbers-disagree.qmd#geometry)). If half of the light stops at 2 m and half at 4 m, the mean is 3 m, where there is nothing. The half depth is the range at which half of the light has been stopped, the median of the stopping places. It always lies where some density is, and a little fog in front hardly moves it. Within a bin the light falls exponentially, so the crossing is interpolated on the logarithm of $T$.
+
+```{python}
+# recon3d/render.py: mean_depth, half_depth
+def mean_depth(w, middle):
+    """Mean of the places where the ray stops, NaN where less than half of it does."""
+    stopped = w.sum(1)
+    ok = stopped > 0.5
+    return np.where(ok, (w * middle).sum(1) / np.where(ok, stopped, 1), np.nan)
+
+def half_depth(T, edges):
+    """Where half of the ray has stopped, NaN if that never happens."""
+    k = np.argmax(T < 0.5, axis=1)  # 0 when there is none, because T starts at 1
+    r = np.arange(len(T))
+    a, b = np.log(T[r, k - 1]), np.log(np.maximum(T[r, k], 1e-300))
+    f = np.where(k > 0, (np.log(0.5) - a) / np.where(k > 0, b - a, 1), np.nan)
+    return edges[r, k - 1] + f * (edges[r, k] - edges[r, k - 1])
+
+# by hand: 0.7 per metre of fog all along reaches one half at ln 2 / 0.7 = 0.990 m
+edges = np.linspace(0, 3, 7)[None]
+_, w, T = composite(np.full((1, 6), 0.7), np.zeros((1, 6, 1)), np.diff(edges))
+print("half depth in fog:", half_depth(T, edges).round(3))
+```
+
+## Fewer pictures fit better {#ambiguity}
+
+Four fields are fitted, to 3, 5, 9 and 25 pictures.
+
+::: {.callout-tip appearance="simple"}
+## Predict
+Which field reproduces its own pictures best, and which has the wall in the right place?
+:::
+
+```{python}
+def judge(field, places):
+    """Fit to its own pictures (dB), and at three new places between them, for the
+    striped and the plain half: agreement of the picture and error of the half depth."""
+    o, d, seen, _ = take(places)
+    own = march(field, o, d, bins(*span(o, d, field.lo, field.hi), 160))[0]
+    o, d, seen_new, true = take(np.array([-0.37, 0.13, 0.41]))
+    edges = bins(*span(o, d, field.lo, field.hi), 160)
+    C, w, T, _, _ = march(field, o, d, edges)
+    off = np.abs(half_depth(T, edges) - true)
+    left = o[:, 0] + true * d[:, 0] < 0
+    return psnr(own, seen), *(
+        f(m)
+        for m in (left, ~left)
+        for f in (lambda m: psnr(C[m], seen_new[m]), lambda m: np.nanmedian(off[m]))
+    )
+
+walks = {n: np.linspace(-r, r, n) for n, r in ((3, 1), (5, 2), (9, 2), (25, 3))}
+fields = {n: fit(places) for n, places in walks.items()}
+scores = {n: judge(fields[n], walks[n]) for n in walks}
+print("            own      new pictures (dB)     depth error (m)")
+print("pictures   (dB)      stripes   plain       stripes   plain")
+for n, (own, ps, es, pp, ep) in scores.items():
+    print(f"{n:5d} {own:10.1f} {ps:11.1f} {pp:8.1f} {es:13.2f} {ep:8.2f}")
+```
+
+```{python}
+#| label: fig-ch35-flat
+#| fig-cap: "Fields fitted to 3, 9 and 25 pictures, seen from above. Brightness is the share of light that a cell of 10 cm stops. The walker's path runs along the bottom, the dashed line is the true wall, striped to the left of zero and plain to the right."
+#| fig-alt: "Three maps. With 3 pictures the left half holds a scatter of bright cells at many distances. With 9 there is a line of bright cells on the wall between minus 2.5 and 0 and some scattered ones in front. With 25 the line is complete on the left. In all three the right half holds only an even, faint fog and no wall."
+def stopped(field, cell=0.1):
+    """Share of the light that each corner's cell stops, as a picture (rows,
+    columns)."""
+    sigma = np.logaddexp(0, field.raw[:, 0]).reshape(field.shape)
+    return 1 - np.exp(-sigma.T * cell)
+
+fig, ax = plt.subplots(1, 3, figsize=(10, 2.7), sharey=True)
+for a, n in zip(ax, (3, 9, 25)):
+    im = a.imshow(
+        stopped(fields[n]),
+        origin="lower",
+        extent=[-4, 4, 0.3, 5],
+        cmap="magma",
+        vmin=0,
+        vmax=1,
+    )
+    a.axhline(WALL, color="w", ls="--", lw=0.6)
+    a.set(title=f"{n} pictures", xlabel="along the wall (m)")
+ax[0].set_ylabel("distance (m)")
+fig.colorbar(im, ax=ax, label="share stopped", shrink=0.8)
+plt.show()
+```
+
+The fewer the pictures, the better the field reproduces them, from 48 dB with 3 down to 32 dB with 25. The geometry goes the other way. The depth of the striped wall is wrong by 1.6 m with 3 and with 5 pictures, and by 0.1 m with 25, where new views of the stripes are also 7 dB better. A field that has only three pictures to satisfy can place coloured fog along the rays where it likes. Each further picture sees the same fog from another side and rules some of it out. From 5 to 9 pictures the walk stays 4 m long, so the gain there comes from their number alone. With 25 the walk is 6 m long, and the wider angles may help too.
+
+On the plain half the depth remains wrong by 0.7 m even with 25 pictures, while the new views there score 36 dB. A place in front of the wall with the wall's own colour does not change any picture, because the derivative of [Section 35.1](35-01-the-volume-rendering-equation.qmd#derivative) is zero there.
+
+```{python}
+#| echo: false
+#| output: asis
+_maps = {
+    n: base64.b64encode((255 * stopped(f)).round().astype(np.uint8).tobytes()).decode()
+    for n, f in fields.items()
+}
+_data = dict(w=81, h=48, maps=[dict(
+    n=n, m=_maps[n], own=round(s[0], 1),
+    es=round(float(s[2]), 2), ep=round(float(s[4]), 2),
+    at=np.round(walks[n], 2).tolist()) for n, s in scores.items()])
+_fence = "`" * 3
+print(
+    f'\n{_fence}{{=html}}\n<div class="viz-field"><script type="application/json">'
+    + json.dumps(_data, separators=(",", ":"))
+    + "</script><noscript>This figure needs JavaScript. The table and the figure above"
+    " show the same fields.</noscript></div>\n"
+    '<link rel="stylesheet" href="../assets/bench/bench.css">'
+    f'<script src="../assets/viz/field.js" defer></script>\n{_fence}\n'
+)
+```
+
+## Extracting a surface {#extract}
+
+The lab extracts the surface through depth images. It renders the depth of every eighth pixel of its training views and keeps it if more than half of the ray has stopped. Another way is to call every place solid whose density exceeds some value, and to mesh the boundary with marching cubes [@lorensen1987marching], as [Chapter 18](../18-truncated-signed-distance-fusion/index.qmd) does with a distance field. A signed distance has its surface at zero, but nothing marks the right value of a density. The cell tries several on the field from 25 pictures. For every column of cells on the striped half it finds the first place where the density exceeds the value.
+
+```{python}
+field = fields[25]
+sigma = np.logaddexp(0, field.raw[:, 0]).reshape(field.shape)
+xs = field.lo[0] + field.cell * np.arange(field.shape[0])
+ys = field.lo[1] + field.cell * np.arange(field.shape[1])
+stripes = (xs > -2.5) & (xs < -0.2)
+print("density over   found in   median place   middle half of the places")
+for level in (1, 3, 10):
+    solid = sigma[stripes] > level
+    first = ys[np.argmax(solid, axis=1)][solid.any(1)]
+    low, mid, high = np.percentile(first, [25, 50, 75])
+    print(
+        f"{level:8d} 1/m {solid.any(1).mean():9.0%} {mid:12.2f} m {low:12.2f} to"
+        f" {high:.2f} m"
+    )
+```
+
+At 1 per metre, stray fog in front of the wall is taken for the surface in some columns, and at 10 per metre most of the wall is missing. A value of 3 works here because we know where the wall is. In a real scene the level has to be chosen without that knowledge.
+
+## Density from a signed distance {#neural-surfaces}
+
+The threshold disappears if the grid or network stores a signed distance $f(\mathbf x)$, positive outside, and the density is computed from it. The surface is then at $f=0$, and the density has to be chosen so that light stops near there. VolSDF takes [@yariv2021volume, eq. 2]
+
+$$
+\sigma(\mathbf x) = \frac1\beta\,\Psi_\beta\big(-f(\mathbf x)\big),
+\qquad
+\Psi_\beta(s) = \begin{cases}\tfrac12 e^{s/\beta} & s\le0\\ 1-\tfrac12e^{-s/\beta} & s>0\end{cases}
+$$ {#eq-volsdf}
+
+This is $1/\beta$ deep inside, half of that on the surface, and falls off outside over the length $\beta$. For a ray that meets a wall at 4 m head on, $f=4-t$:
+
+```{python}
+def density_of(f, beta):
+    """Density at signed distance f (positive outside) with softness beta, both in m."""
+    s = -f / beta
+    e = 0.5 * np.exp(-np.abs(s))
+    return np.where(s <= 0, e, 1 - e) / beta
+
+edges = np.linspace(3, 5, 4001)[None]
+t = (edges[:, 1:] + edges[:, :-1]) / 2
+for beta in (0.1, 0.03, 0.01):
+    _, w, T = composite(density_of(4 - t, beta), t[..., None], np.diff(edges))
+    print(
+        f"beta {100 * beta:4.0f} cm: half depth"
+        f" {100 * (half_depth(T, edges)[0] - 4):+.2f} cm from the wall, mean depth"
+        f" {100 * (mean_depth(w, t)[0] - 4):+.2f} cm"
+    )
+```
+
+Half of the light has stopped about a third of $\beta$ behind the wall, for every $\beta$. In front of the wall the density adds up to $\tau=\tfrac12$ whatever $\beta$ is, and the missing $\ln2-\tfrac12$ is reached just inside. So $\beta$ sets how sharp the surface is, and as it shrinks during the fit the half depth moves onto the wall. NeuS starts from the weights and builds them so that they peak at the crossing [@wang2021neus, sec. 3.1]. In both methods $\beta$ or its counterpart is fitted along with everything else.
+
+A signed distance rules out fog, but on the plain half of our wall every surface still explains the pictures. What helps there is that a distance field is smooth and has a slope of 1, so a surface continues from where it is known into where it is not. Both papers show scenes without texture where that was not enough. Both methods are also slow, 14 to 16 hours for a scene in one and about 12 in the other [@wang2021neus, sec. 4.1 and appendix E; @yariv2021volume, appendices A and B].

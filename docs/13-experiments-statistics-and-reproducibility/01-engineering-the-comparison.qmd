@@ -8,11 +8,9 @@ subtitle: "Chapter 13 · Experiments, statistics and reproducibility"
 exec(open("../_setup.py").read())
 ```
 
-Every later chapter of this course ends in a sentence of the form "method X raised precision at 5 cm by so much, with this standard error". That sentence is the output of a small program: build two maps, score them, resample blocks of ground, divide. The hands-on page wrote the program and checked it on one pair of equal maps, and the lab's check N1 passed on that one pair. The lab section itself says the check is weak: one draw, which a bootstrap 30 % too narrow would pass most of the time. This page treats the comparison as an artefact to be engineered and tested like any other part of the pipeline. It builds twenty maps of the walk that should all be equal, uses them as replicates the bootstrap never sees, and finds that the course's error bar is too narrow for one kind of comparison and too wide for another, each by a measured factor, and it tests why the narrow one is narrow.
+Among twenty equal maps of Keble College 04, the lab's block bootstrap calls one pair in six different, where a test at the 5 % level should do so for one in twenty. This page builds the twenty maps and finds the reason. [Section 13.4](13-04-paired-comparisons-of-two-maps.qmd#which-error-bar) has the result for more scores and for shorter recordings.
 
-Scoring a map against the survey is [Chapter 12's engineering page](../12-evaluating-a-3d-reconstruction/01-engineering-the-score.qmd); this page takes the scores as given and is about what can be concluded from them.
-
-Start Python in the repository root, in the environment from [Setup](../setup/index.qmd), with these three lines. Every cell below assumes them.
+Run from the repository root, in the [course environment](../setup/index.qmd):
 
 ```python
 import numpy as np
@@ -22,13 +20,13 @@ from pathlib import Path
 
 ## What a comparison has to deliver {#ch13-eng-req}
 
-A comparison makes a claim about its own error rates. Written as requirements:
+A comparison of two methods has to meet three requirements:
 
-- when two methods are equal, it declares a difference in 5 % of experiments, the rate the 1.96 in its rule promises
-- before anything is built, it says how large an effect it can see (the minimum detectable effect [@bloom2006core], Section 13.3), so a question it cannot answer is not asked
-- it gives the same verdict when rerun from the same commit and data, so any change in a verdict comes from the data or the method
+- If the methods are equal, it finds a difference in 5 % of experiments, as the 1.96 in its rule promises
+- The smallest effect it can detect is known before anything is built (the minimum detectable effect [@bloom2006core], Section 13.3)
+- A second run from the same commit and data gives the same verdict
 
-The size of the effects it has to separate comes from the course's own records. Chapter 20 compared four methods with its baseline on the same sweeps:
+How large the effects are can be seen in Chapter 20, which compared four methods with its baseline on the same sweeps. In the names below, `real` is the baseline, `every` also keeps the copies of single echoes, `keyframes` uses only sweeps half a metre apart, `huber` gives returns far from the surface less weight, and `countfilter` drops voxels seen by fewer than three sweeps:
 
 ```{python}
 import json, itertools
@@ -37,21 +35,21 @@ from scipy.spatial import cKDTree
 from scipy.stats import norm, chi2
 
 ch20 = json.loads(Path("results/ch20/obs/full/pairs.json").read_text())["pairs"]
+print(f"{'precision':20s}{'difference':>11s}{'SE':>9s}{'in SE':>7s}")
 for name in ("every - real", "keyframes - real", "huber - real", "countfilter - real"):
     v = ch20[name]["precision"]
     print(
-        f"{name:20s} precision difference {v['diff']:+.5f}, paired SE {v['se']:.5f}, "
-        f"{abs(v['diff']) / v['se']:5.1f} SE"
+        f"{name:20s}{v['diff']:+11.5f}{v['se']:9.5f}{abs(v['diff']) / v['se']:7.1f}"
     )
 ```
 
-The effects run from three hundred-thousandths to more than a tenth, a factor of four thousand. Two of them are verdicts only because of their standard error: Huber's 0.1 SE is "no difference" and keeping every return's 4.5 SE is "a difference". If the true standard error were twice the reported one, the second would sit near the 1.96 line, and if it were half, effects of half the size would be called real. So the error bar needs a test of its own, against an answer it did not compute.
+The effect of keeping every return (`every`) is tiny and counts as a difference only because it is 4.5 standard errors. With twice that standard error it would be close to the limit of 1.96.
 
 ## Twenty maps that should be equal {#ch13-eng-maps}
 
-The lab builds map A from every 20th sweep with a reference pose and map B from the sweeps 10 later. There are twenty such offsets, and each gives a map of about 340 sweeps from data no other offset uses. Built and scored the same way, the twenty maps differ only by which sweeps went in, so the spread of their scores is the noise a comparison of two of them has to account for. It is measured by replication, not by resampling, and the bootstrap never sees it.
+The lab builds map A from every 20th sweep with a reference pose and map B from the sweeps 10 later. There are twenty such offsets, and each gives a map of about 340 sweeps that no other offset uses. The spread of their scores is the noise of a comparison, measured without a bootstrap.
 
-Scoring is the expensive step: ten million nearest-neighbour queries per map against a survey of 64 million points. It is done once, and each map is reduced to counts in 1 m squares of ground. Every statistical question on this page runs on those counts.
+Scoring takes ten million nearest-neighbour queries per map, against a survey of 64 million points. The cell below does it once and keeps only the counts of hits and points in 1 m squares of ground, which are enough for everything that follows.
 
 ```{python}
 from recon3d import spires as SP
@@ -75,7 +73,6 @@ near = (
 origin = G[near][:, :2].min(0)
 del near  # the lab's block origin
 tree = cKDTree(G)
-lab = json.loads(Path("results/ch13/floor/full/floor.json").read_text())
 
 def cells(M):
     d = tree.query(M, workers=-1, distance_upper_bound=0.12)[0]  # <1>
@@ -100,26 +97,15 @@ for j in range(20):
     M = build(cov[j::20], G)  # the lab's own map builder
     maps.append(cells(M))
     n_points.append(len(M))
-    if j in (0, 10):
-        p_j = maps[-1]["h5"].sum() / len(M)
-        print(
-            f"offset {j:2d}: precision {p_j:.10f}, lab's map {'AB'[j // 10]}:"
-            f" {lab['AB'[j // 10]]['precision']:.10f}, difference"
-            f" {abs(p_j - lab['AB'[j // 10]]['precision']):.1e}"
-        )
-print(
-    f"survey: {len(G):,} points; {len(maps)} maps of {min(n_points):,} to"
-    f" {max(n_points):,} points, {sum(len(m['key']) for m in maps):,} cell records"
-    " in all"
-)
+print(f"survey: {len(G):,} points")
+print(f"{len(maps)} maps of {min(n_points):,} to {max(n_points):,} points")
+print(f"{sum(len(m['key']) for m in maps):,} cell records in all")
 ```
-1. The bound stops the search at 12 cm; every share at a threshold up to 10 cm is unchanged (Chapter 12's engineering page measured that)
-2. The same map moved 1 cm and 2 cm along $x$: a method change whose true effect is known, used in the power section
-3. One integer per 1 m square, counted from the lab's origin, so that squares nest exactly inside the lab's 5, 10 and 20 m blocks
+1. The search stops at 12 cm, which leaves the share at every threshold up to 10 cm unchanged
+2. The same map moved by 1 cm and 2 cm along $x$, which acts as a method with a known effect in the [section on power](#ch13-eng-power)
+3. One integer per 1 m square, counted from the lab's origin, so that the lab's 5, 10 and 20 m blocks consist of whole squares
 
-Offsets 0 and 10 are the lab's maps A and B, and they reproduce its published precisions to every printed digit. That is the first known answer: the map builder and the scorer here are the lab's, not a copy that could drift.
-
-The cut matters for the rest of the page. Two hundred million scored points become about 210,000 cell records, and the 1 m square nests inside every block size used below, so a block's hits and points are exact sums of its cells. The second known answer checks that the cut loses nothing: the lab's paired bootstrap for A − B, rerun from cell sums with the lab's seed, must give the lab's standard error.
+Offsets 0 and 10 are the lab's maps A and B. The hits and points of a block are sums over its cells, so the lab's paired bootstrap for A − B can be run on the cells. `dec` turns the number of a cell back into its column and row, `agg` adds up the cells of each block, and `paired` returns the difference and its standard error. With the same seed it must give the standard error in the lab's record:
 
 ```{python}
 # cell key back to column and row
@@ -151,33 +137,21 @@ def paired(a, b, side, ca="h5", cb="h5", n=2000, seed=13):
     return H[0].sum() / N[0].sum() - H[1].sum() / N[1].sum(), (r[:, 0] - r[:, 1]).std()
 
 d01, se01 = paired(maps[0], maps[10], 10)
-print(
-    f"A - B from cells: {d01:+.6f}, SE {se01:.10f}; the lab's record: SE"
-    f" {lab['by_block']['10']['se_precision_diff']:.10f}, difference"
-    f" {abs(se01 - lab['by_block']['10']['se_precision_diff']):.1e}"
-)
+lab = json.loads(Path("results/ch13/floor/full/floor.json").read_text())
+se_lab = lab["by_block"]["10"]["se_precision_diff"]
+print(f"A - B from cells: {d01:+.6f}, SE {se01:.10f}")
+print(f"the lab's record gives the same SE: {abs(se01 - se_lab) < 1e-12}")
 ```
-
-The standard errors agree exactly, so everything below is the lab's bootstrap applied to more data, not a different estimator.
 
 ## Does the error bar hold on replicates? {#ch13-eng-calib}
 
-Any two of the twenty maps are a null comparison: same method, disjoint sweeps, true difference zero in expectation. There are 190 such pairs, of which 10 (offset $j$ against $j + 10$, as in the lab) share no map and are independent of each other. If the bootstrap's standard error is right, $z = \text{difference} / \text{SE}$ should look like a standard normal: about 5 % of pairs beyond 1.96, standard deviation 1. With ten independent values, a standard deviation of $z$ between the 2.5 % and 97.5 % points of $\sqrt{\chi^2_9 / 9}$ is unremarkable.
+Any two of the twenty maps form a null pair, made by the same method from different sweeps, with no true difference. There are 190 such pairs. Ten of them (offset $j$ against $j + 10$, as in the lab) share no map and are treated as independent of each other. If the bootstrap's standard error is right, $z = \text{difference} / \text{SE}$ follows a standard normal distribution, with a standard deviation of 1 and about 5 % of the pairs beyond 1.96. From ten independent values the estimated standard deviation of $z$ scatters around 1, and 95 % of the time it lies between the 2.5 % and 97.5 % points of $\sqrt{\chi^2_9 / 9}$, which are 0.55 and 1.45.
+
+We set two limits for calling the error bar good. With 10 m blocks, at most one null pair in ten may lie beyond 1.96, and the spread of the scores over the twenty maps may differ from the bootstrap's error by at most 30 %.
 
 ```{python}
 lo, hi = np.sqrt(chi2.ppf([0.025, 0.975], 9) / 9)
-print(
-    "prediction N2: with 10 m blocks at most 10 % of the 190 null pairs have |z| >"
-    f" 1.96, and the sd of z over the 10 independent pairs lies in [{lo:.2f}, {hi:.2f}]"
-)
-print(
-    "prediction N3: treating points as independent, more than half of the null pairs"
-    " have |z| > 1.96"
-)
-print(
-    "prediction R1: sqrt(2) x the sd of precision over the 20 maps is within 30 % of"
-    " the mean 10 m paired SE\n"
-)
+print(f"sd of z from ten pairs, 95 % range if the SE is right: {lo:.2f} to {hi:.2f}")
 
 p = np.array([m["h5"].sum() / m["n"].sum() for m in maps])
 pairs = list(itertools.combinations(range(20), 2))
@@ -196,9 +170,12 @@ def naive_se(a, b):
 
 zn = np.array([(p[a] - p[b]) / naive_se(maps[a], maps[b]) for a, b in pairs])
 print(
-    f"\npoints independent: |z| > 1.96 in {np.mean(np.abs(zn) > 1.96):.0%} of null"
-    f" pairs, sd of z {zn.std():.2f}"
+    f"\nif points were independent: {np.mean(np.abs(zn) > 1.96):.0%} of null pairs"
+    f" beyond 1.96, sd of z {zn.std():.2f}"
 )
+print("\nbootstrap: null pairs beyond 1.96, sd of z over the 10 independent")
+print("pairs, mean paired SE")
+print(f"{'blocks':8s}{'beyond 1.96':>13s}{'sd of z':>9s}{'mean SE':>10s}")
 calib = {}
 for side in (5, 10, 20):
     r = np.array([paired(maps[a], maps[b], side) for a, b in pairs])
@@ -206,9 +183,8 @@ for side in (5, 10, 20):
     zd = np.array([z[pairs.index(q)] for q in disjoint])
     calib[side] = (np.mean(np.abs(z) > 1.96), zd.std(ddof=1), r[:, 1].mean())
     print(
-        f"{side:2d} m blocks: |z| > 1.96 in {calib[side][0]:.1%} of null pairs, sd of z"
-        f" over the 10 independent pairs {calib[side][1]:.2f}, mean paired SE"
-        f" {calib[side][2]:.6f}"
+        f"{side:4d} m  {calib[side][0]:13.1%}{calib[side][1]:9.2f}"
+        f"{calib[side][2]:10.6f}"
     )
 print(
     "\nreplication sd / mean 10 m paired SE:"
@@ -216,25 +192,25 @@ print(
 )
 ```
 
-N3 held, and by a wide margin: the binomial error bar calls more than two thirds of these equal maps different. N2 failed on its first half and R1 failed. With the lab's 10 m blocks, 16.8 % of null pairs cross 1.96 instead of 5 %, and the spread measured by replication is 1.45 times the bootstrap's mean standard error. The second half of N2 passed, narrowly: the ten independent pairs give a standard deviation of $z$ of 1.43 against an upper bound of 1.45. That is the lab section's warning made concrete. Ten pairs could not have caught a standard error that is too small by a factor of 1.45; twenty maps used as a whole, through their spread, could. Larger blocks move every measure the right way: 20 m blocks bring the standard deviation of $z$ to 1.16 and the false alarms to 10.5 %.
+The bootstrap's error bar is too small. With the lab's 10 m blocks, one null pair in six lies beyond 1.96 instead of one in twenty, and the spread of the scores is 1.45 times the bootstrap's error. Both limits are exceeded, so both checks fail. The factor itself is known only roughly. A standard deviation from twenty values has a 95 % range given by the $\chi^2$ distribution with 19 degrees of freedom, and it puts the factor between 1.10 and 2.12. Larger blocks help, but even 20 m blocks leave twice as many false alarms as promised. The binomial error bar is far worse and calls more than two thirds of these equal maps different.
 
-The replicates themselves deserve one check before they are trusted. Offsets $j$ and $j + 1$ use sweeps 0.1 s apart; if neighbouring offsets were more alike than distant ones, the twenty maps would not be twenty independent replicates and the 190 pairs would understate the noise, not overstate it:
+The spread of the scores is a fair measure of the noise only if the twenty maps are independent of each other. Offsets $j$ and $j + 1$ use sweeps only 0.1 s apart, so neighbouring offsets might be more alike than distant ones:
 
 ```{python}
 gap = np.array([min(b - a, 20 - (b - a)) for a, b in pairs])
 dd = np.array([p[a] - p[b] for a, b in pairs])
+print(f"{'offsets apart':13s}{'rms difference':>16s}{'pairs':>7s}")
 for g in (1, 2, 5, 10):
     print(
-        f"offsets {g:2d} apart: rms difference"
-        f" {np.sqrt(np.mean(dd[gap == g] ** 2)):.6f} over {(gap == g).sum()} pairs"
+        f"{g:13d}{np.sqrt(np.mean(dd[gap == g] ** 2)):16.6f}{(gap == g).sum():7d}"
     )
 ```
 
-Maps 0.1 s apart differ as much as maps 1 s apart, so nothing here suggests that the replicates lean on each other. The failure is in the error bar.
+Maps 0.1 s apart differ as much as maps 1 s apart. If the maps did depend on each other, their spread would come out too small, and the true noise would be even larger than the bootstrap says.
 
 ## Why: correlation the correlogram hides {#ch13-eng-why}
 
-The block bootstrap [@kunsch1989jackknife] assumes that what happens in one block is independent of what happens in the next. The natural first look is a correlogram: how alike are the precisions of two squares of ground as a function of their distance? For one map, and for the difference between two maps:
+The block bootstrap [@kunsch1989jackknife] assumes that the blocks are independent of each other. To test this, compute the correlation between the precisions of two squares of ground as a function of their distance, a correlogram, for one map and for the difference between two maps:
 
 ```{python}
 allk = np.unique(np.concatenate([m["key"] for m in maps]))
@@ -284,38 +260,29 @@ for a, b in disjoint:
         )[1]
     )
 r_diff = np.mean(r_diff, 0)
-print("lag (m)       ", " ".join(f"{x:5.0f}" for x in lag[:9]))
-print("one map       ", " ".join(f"{x:5.2f}" for x in r_one[:9]))
-print("A - B, 10 pairs", " ".join(f"{x:5.2f}" for x in r_diff[:9]))
+print(f"{'lag (m)':>7s}{'one map':>10s}{'A - B, 10 pairs':>18s}")
+for x, c_one, c_diff in zip(lag[:9], r_one, r_diff):
+    print(f"{x:7.0f}{c_one:10.2f}{c_diff:18.2f}")
 ```
 1. Pairs of 2 m squares binned by the distance between their centres, 4 m per bin; each pair weighted by the geometric mean of its point counts
-2. Squares with at least 50 points, so that a square's precision is a rate and not a handful of points. The same rule for every curve
+2. Only squares with at least 50 points are used, for every curve
 
-For one map, two squares 10 m apart still have correlated precisions (0.49), and the correlation fades by about 25 m. That is the hands-on page's finding again: the error of one map's score keeps growing with the block. For the difference between two maps the correlation is 0.15 between neighbouring squares, 0.04 at 6 m, 0.02 at 10 m and 0.01 or less beyond. Read naively, 10 m blocks are generous.
+For one map, the precisions of two squares 10 m apart are still correlated (0.49), and the correlation fades by about 25 m. For the difference between two maps it is 0.02 at 10 m and 0.01 or less beyond, so 10 m blocks seem to be large enough.
 
-They are not, and the reason is arithmetic. The variance of a sum of $m$ squares' contributions is the sum of all $m^2$ covariances, and the number of pairs of squares at distance $r$ grows in proportion to $r$. A correlation of 0.01 is invisible in a correlogram, but there are many more pairs at 20 to 40 m than at 2 m. The correlogram is the wrong instrument for the question "how large must a block be". The right one asks the variance directly.
+But small correlations between many squares add up. The variance of a sum over $m$ squares is the sum of all $m^2$ covariances, and the number of pairs at distance $r$ grows in proportion to $r$. There are many more pairs at 20 to 40 m than at 2 m, and a correlation of 0.01 among them can matter although it cannot be seen in a correlogram.
 
-The twenty maps allow that. Write map $j$'s deviation from the mean precision as a sum over 1 m cells,
+With twenty maps the variance can be computed directly. Write map $j$'s deviation from the mean precision as a sum over 1 m cells,
 
 $$p_j - \bar p = \sum_c e_{cj}, \qquad e_{cj} = \frac{h_{cj} - \bar p\, n_{cj}}{N_j},$$
 
-which is exact algebra: the $e_{cj}$ of a map add up to its deviation. Group the cells into blocks of side $s$, and keep only the variance inside each block, dropping every covariance between blocks. That is $V_s$, the variance a block bootstrap with side $s$ can at best see. Its share of the total says how much of the replicate noise lives within $s$.
+which holds exactly. Now group the cells into blocks of side $s$ and drop every covariance between different blocks. What remains is $V_s$, the most that a block bootstrap with side $s$ can measure. The cell compares it with the total variance over the twenty maps. If the noise reached no further than 10 m, $V_{10}$ would be nearly all of it:
 
 ```{python}
-print(
-    "rule for H_long, written before running: if V_10 / V_total <= 0.75 and V_s rises"
-    " towards V_total for larger blocks, the noise is correlated beyond 10 m"
-    " (supported); if V_10 / V_total >= 0.9, refuted"
-)
-print(
-    "control: V_10 per map should match the lab bootstrap's own per-map variance, (10 m"
-    " paired SE)^2 / 2, within 30 %\n"
-)
 P_j = Hc.sum(0) / Nc.sum(0)
 pbar = P_j.mean()
 E = (Hc - pbar * Nc) / Nc.sum(0)
 print(
-    "identity: largest |sum_c e_cj - (p_j - pbar)| ="
+    "cell sums against p_j - pbar, largest difference:"
     f" {np.abs(E.sum(0) - (P_j - pbar)).max():.1e}"
 )
 Et = E - E.mean(1, keepdims=True)
@@ -334,11 +301,12 @@ print(
 )
 ```
 
-H_long is supported. Only half of the replicate variance lies within 10 m blocks; 20 m blocks hold 80 % and 40 m blocks all of it. The control passes, the two per-map values within 3 % of each other: inside its blocks, the lab's bootstrap measures the variance correctly. What it misses is the covariance between blocks, which it assumes to be zero, and $1/\sqrt{0.50} = 1.41$ is close to the 1.45 the replicates found. The test explains the size of the failure as well as its sign. The value above one at 80 m, from 11 blocks, means the most distant blocks covary slightly negatively in these twenty maps; whether that is more than the noise of twenty replicates was not tested.
+Only half of the variance lies within 10 m blocks. Blocks of 20 m hold 80 % of it and blocks of 40 m all of it, so the errors are correlated far beyond 10 m. Inside its blocks the bootstrap is right to 3 %. It misses the covariance between blocks, and that explains the size of the error, because $1/\sqrt{0.50} = 1.41$ is close to the measured 1.45. (At 80 m the share exceeds one, which with only 11 blocks and twenty maps may be noise.)
 
 ```{python}
 #| label: fig-ch13-eng-blocks
-#| fig-cap: "Left: correlation between the precisions of two 2 m squares against their distance, for one map and for the difference between two maps (mean of the ten independent pairs). Right: share of the replicate variance of a map's precision that lies inside blocks of a given side, the most a block bootstrap of that side can see. The lab uses 10 m."
+#| fig-cap: "Correlation between the precisions of two 2 m squares against their distance, and the share of the noise of a map's precision that lies inside blocks of a given side. The correlation of A − B looks negligible from 10 m on, but blocks of 10 m, the lab's size, hold only half of the noise."
+#| fig-alt: "Two plots. In the first, the correlation for one map falls from 0.85 at 2 m to near zero at 26 m, and that of the difference A minus B from 0.15 to near zero at 10 m. In the second, the share of the variance inside blocks rises from 0.17 at 1 m through 0.5 at 10 m to 1 at 40 m."
 fig, (a1, a2) = plt.subplots(1, 2, figsize=(8, 3.2))
 a1.axhline(0, c="#4a4741", lw=0.8)
 a1.plot(lag, r_one, "-o", ms=3, label="one map")
@@ -348,41 +316,38 @@ a1.legend()
 ss = sorted(share)
 a2.plot(ss, [share[s] for s in ss], "-o", ms=4, c="#00b894")
 a2.axvline(10, c="#4a4741", lw=0.8)
-a2.text(11, 0.1, "lab", fontsize=8)
-a2.set(xscale="log", xlabel="block side (m)", ylabel="V_s / V_total", ylim=(0, 1.15))
+a2.text(11, 0.1, "lab: 10 m")
+a2.set(xscale="log", xlabel="block side (m)", ylabel="share of the variance inside blocks", ylim=(0, 1.15))
 a2.set_xticks(ss, [str(s) for s in ss])
 plt.tight_layout()
 plt.show()
 ```
 
-What carries the correlation out to 40 m was not tested. The maps share one trajectory, so a stretch of the walk whose poses are slightly off touches every map along tens of metres, and the sweeps of one offset see a given facade from a particular set of positions; either would do it. Neither was isolated here.
+Two things could cause a correlation over 40 m, and we did not separate them. The maps share one trajectory, so a stretch of the walk with slightly wrong poses affects every map over tens of metres. The sweeps of one offset also see a given facade from their own set of positions.
 
-The cure has a cost. With 40 m blocks Keble College has 25 of them, and each standard error rests on 25 units; how well it does was not measured here, and the Your-turn exercise runs into the question. Larger blocks trade bias for noise. The options this page can support are to report the 20 m standard error with the measured factor beside it, or to estimate the noise by replication as this page did, which needs many disjoint maps and a method cheap enough to run on all of them.
+Blocks of 40 m do not solve this alone, since Keble College has only 25 of them and a standard error from 25 units is itself uncertain. [Section 13.4](13-04-paired-comparisons-of-two-maps.qmd#which-error-bar) says which error to take instead.
 
 ## Two questions, two error bars {#ch13-eng-estimand}
 
-Most comparisons in the course are not between two sweep subsets. They run two methods on the same sweeps, and the paired bootstrap is applied the same way. The shifted maps give such a comparison with a known answer: moving a map by 2 cm changes nothing but the geometry, on exactly the same points.
+Most comparisons in the course run two methods on the same sweeps. The original and the shifted map are such a pair with a known answer. The next cell compares the bootstrap's error for such a pair with the scatter of the effect over the twenty maps:
 
 ```{python}
-print(
-    "prediction S1: for a same-sweep comparison the 10 m paired SE is larger than the"
-    " sd of the effect over the 20 maps, because resampling blocks also counts how the"
-    " effect differs from block to block\n"
-)
+print("effect of a shift, its sd over the 20 maps, and the mean paired SE")
+print("of the 10 m bootstrap")
+print(f"{'shift':6s}{'effect':>11s}{'sd':>10s}{'mean SE':>10s}{'SE / sd':>9s}")
 for col, name in (("s1", "1 cm"), ("s2", "2 cm")):
     eff = np.array([paired(m, m, 10, col, "h5") for m in maps])
     print(
-        f"shift {name}: effect {eff[:, 0].mean():+.6f}, sd over the 20 maps"
-        f" {eff[:, 0].std(ddof=1):.6f}, mean 10 m paired SE {eff[:, 1].mean():.6f}"
-        f" ({eff[:, 1].mean() / eff[:, 0].std(ddof=1):.1f} times larger)"
+        f"{name:6s}{eff[:, 0].mean():+11.6f}{eff[:, 0].std(ddof=1):10.6f}"
+        f"{eff[:, 1].mean():10.6f}{eff[:, 1].mean() / eff[:, 0].std(ddof=1):9.1f}"
     )
 ```
 
-S1 held. For the 2 cm shift the effect varies by 0.00035 between sets of sweeps, and the bootstrap reports 0.0016, almost five times more. Here the bootstrap errs on the safe side, because it answers a different question. Resampling blocks treats the scene as a sample: a shift costs gravel little and a facade a lot, and a different site would have a different mix. The replicates hold the scene fixed and vary only the sweeps. "Would this effect hold on another walk of this college" and "would it hold on another place like it" are both legitimate, and a comparison has to say which one its error bar answers before the number means anything. The course's paired bootstrap answers the second for same-sweep comparisons, and the first, too narrowly, for disjoint-sweep ones.
+For both shifts the bootstrap reports almost five times the scatter between sets of sweeps. The twenty maps show the same scene, so their scatter tells whether the effect would hold with other sweeps of this walk. Resampling blocks treats the scene itself as a sample. A shift costs gravel little and a facade a lot, so the bootstrap also includes how the effect would change at a place with a different mix of surfaces.
 
 ## Power, before building {#ch13-eng-power}
 
-Section 13.3 put the minimum detectable effect on this walk at $2.8\,\sigma_\Delta$. With the bootstrap's $\sigma_\Delta$ and with the replicates':
+The minimum detectable effect is $2.8\,\sigma_\Delta$ (Section 13.3). The next cell computes it for two maps from different sweeps, with the bootstrap's $\sigma_\Delta$ and with that of the replicates, together with the chance of detecting the two shifts:
 
 ```{python}
 mde_boot, mde_rep = 2.8 * calib[10][2], 2.8 * p.std(ddof=1) * np.sqrt(2)
@@ -393,30 +358,35 @@ print(
     f"true effect of a 1 cm shift {eff1:+.5f}, of 2 cm {eff2:+.5f} (mean over the 20"
     " maps)"
 )
+print("\npower to detect the shift between two disjoint maps, with the sigma of")
+print(f"{'shift':6s}{'the bootstrap':>15s}{'the replicates':>16s}")
 for e, name in ((eff1, "1 cm"), (eff2, "2 cm")):
     print(
-        f"power to detect the {name} shift between two disjoint maps:"
-        f" {norm.cdf(abs(e) / calib[10][2] - 1.96):.2f} with the bootstrap's sigma,"
-        f" {norm.cdf(abs(e) / (p.std(ddof=1) * np.sqrt(2)) - 1.96):.2f} with the"
-        " replicates'"
+        f"{name:6s}{norm.cdf(abs(e) / calib[10][2] - 1.96):15.2f}"
+        f"{norm.cdf(abs(e) / (p.std(ddof=1) * np.sqrt(2)) - 1.96):16.2f}"
     )
 ```
 
-Suppose the question is "does a 1 cm systematic offset lower precision at 5 cm?", asked of two maps built from different sweeps, as in the lab's design. The answer is yes, by 0.00067. The MDE says the experiment cannot see it, whichever $\sigma_\Delta$ is used. Here is what happens when the experiment is run anyway, ten times, once per independent pair, with map B shifted:
+A shift of 1 cm does lower the precision, but by less than a third of the MDE from the replicates. (With the range of the spread, that MDE lies between 0.0018 and 0.0034.) The next cell runs the experiment all the same, once for each of the ten independent pairs, with map B shifted:
 
 ```{python}
 #| label: fig-ch13-eng-power
-#| fig-cap: "Ten independent experiments, each comparing map j with map j + 10 moved by 1 cm (left) or 2 cm (right). Dots: the measured difference; bars: ±1.96 paired bootstrap standard errors (10 m blocks). Dashed: the true effect, the mean over the twenty maps of the shift's own effect."
+#| fig-cap: "Ten independent experiments, each comparing map j with map j + 10 moved by 1 cm or by 2 cm: the measured difference with ±1.96 paired bootstrap standard errors (10 m blocks), and the true effect (dashed). All ten bars reach zero for 1 cm and none does for 2 cm."
+#| fig-alt: "Two panels of ten points with error bars. For 1 cm the points scatter on both sides of zero, around a dashed line at minus 0.7 thousandths, and every bar crosses zero. For 2 cm the points lie around the dashed line at minus 5.7 thousandths and every bar stays below zero."
+print("of 10 experiments: effect detected, wrong sign, true effect inside the")
+print("interval; then the mean SE and the true effect in SE")
+print(
+    f"{'shift':6s}{'detected':>9s}{'wrong':>7s}{'inside':>8s}{'mean SE':>9s}"
+    f"{'in SE':>7s}"
+)
 fig, axs = plt.subplots(1, 2, figsize=(8, 3.0), sharey=False)
 for ax, (col, e, name) in zip(axs, (("s1", eff1, "1 cm"), ("s2", eff2, "2 cm"))):
     res = np.array([paired(maps[b], maps[a], 10, col, "h5") for a, b in disjoint])
     sig = res[:, 0] / res[:, 1] < -1.96
+    inside = np.abs(res[:, 0] - e) <= 1.96 * res[:, 1]
     print(
-        f"{name}: detected in {sig.sum()} of 10, wrong sign in {(res[:, 0] > 0).sum()}"
-        " of 10, interval contains the true effect in"
-        f" {(np.abs(res[:, 0] - e) <= 1.96 * res[:, 1]).sum()} of 10; mean SE"
-        f" {res[:, 1].mean():.5f}, true effect / mean SE"
-        f" {abs(e) / res[:, 1].mean():.1f}"
+        f"{name:6s}{sig.sum():9d}{(res[:, 0] > 0).sum():7d}{inside.sum():8d}"
+        f"{res[:, 1].mean():9.5f}{abs(e) / res[:, 1].mean():7.1f}"
     )
     ax.errorbar(
         range(10),
@@ -437,17 +407,13 @@ plt.tight_layout()
 plt.show()
 ```
 
-The 1 cm experiment never reaches significance and gives the wrong sign in half of the runs, with every interval containing the true effect. Every one of them, reported alone, says "no detectable effect", and five of the ten point the wrong way, towards an offset that raises precision. The 2 cm experiment is detected every time. Its bars are wider than the 1 cm ones, because the shift's effect itself varies from block to block (the previous section), but its effect is 3.5 of its own mean standard errors against 0.8 for the 1 cm shift, and the power calculation said as much before the run. Nothing about the code differs between the two.
+The effect of the 1 cm shift is never detected, and in five of the ten experiments the shifted map even scores better. The 2 cm shift is detected every time. Its bars are wider, because the effect of the shift itself varies from block to block, but the effect is 3.5 standard errors.
 
 ## Forking paths {#ch13-eng-forks}
 
-A comparison has choices: the threshold (3, 5 or 10 cm), the block size (5, 10 or 20 m), the metric. Making them after seeing the scores is the garden of forking paths [@gelman2014statistical]: even if only one analysis is run, its stated error rate no longer holds when other data would have led to another analysis. Running several and reporting the one that came out significant is worse. @simmons2011false showed by simulation how far flexibility of this kind inflates false positives in psychology; the null pairs allow the same measurement on this walk, where every "difference" between them is false:
+Whoever compares two maps chooses a threshold (3, 5 or 10 cm), a block size (5, 10 or 20 m) and a metric. If these are chosen after seeing the scores, the stated error rate no longer holds. This is known as the garden of forking paths [@gelman2014statistical]. It is worse to run several analyses and report the one that came out significant. @simmons2011false showed by simulation how far such flexibility inflates false positives in psychology. The null pairs allow the same measurement here, since every "difference" between them is false. `np.divide(*paired(...))` is $z$, the difference over its standard error:
 
 ```{python}
-print(
-    "prediction F1: on the 190 null pairs, 'any of the 9 analyses has |z| > 1.96' is at"
-    " least twice as frequent as the single analysis written in advance (5 cm, 10 m)\n"
-)
 any9, single = [], []
 for a, b in pairs:
     z = {
@@ -458,27 +424,18 @@ for a, b in pairs:
     any9.append(max(abs(v) for v in z.values()) > 1.96)
     single.append(abs(z["h5", 10]) > 1.96)
 print(
-    f"false alarms, the pre-written analysis: {np.mean(single):.1%}; best of nine:"
+    f"false alarms, one fixed analysis (5 cm, 10 m): {np.mean(single):.1%}; best of nine:"
     f" {np.mean(any9):.1%}"
 )
 ```
 
-The prediction held with room to spare: choosing among nine correlated analyses after the fact raises the false-alarm rate from 16.8 % (already too high, for the reason above) to 61.1 %. The nine are strongly correlated, since they share every point, and the rate still more than triples. Writing the threshold and block size into the lab before the first run is what keeps the comparison at the first number. It cannot fix the first number; only the calibration test above could show that it was wrong.
+Choosing among nine analyses after the fact raises the false-alarm rate from 16.8 % to 61.1 %, although the nine are strongly correlated and share every point. This is why the lab fixes the threshold and the block size before the first run.
 
 ## Noise that is not in the data {#ch13-eng-threads}
 
-Two more sources move a verdict without any change in data or method. The bootstrap is random, and some libraries are not deterministic when they run on several threads. Chapter 16's engineering page found that the Poisson solver of Open3D [@zhou2018open3d] gives a different mesh on every eight-thread run, and left the size of the difference unmeasured. Both are measured here against the noise above:
+A result can also change from run to run with the same data and method. The bootstrap draws random numbers, and some libraries are not deterministic when they run on several threads. The Poisson solver of Open3D [@zhou2018open3d], for one, gives a different mesh on every run with eight threads (Chapter 16's engineering page). The next two cells measure how large these changes are, first for the seed of the bootstrap and then for the solver. Each mesh is made in a separate Python process, so that every run starts afresh:
 
 ```{python}
-print(
-    "prediction M1: the bootstrap SE from 2,000 draws varies over seeds by about"
-    " 1/sqrt(2 x 2000) = 1.6 %"
-)
-print(
-    "prediction M2: eight-thread Poisson runs on Chapter 16's square differ in"
-    " precision and recall at 5 cm by an sd under 0.0005, well below the paired SE of a"
-    " comparison; one-thread runs are identical\n"
-)
 se_seeds = [paired(maps[0], maps[10], 10, seed=s)[1] for s in range(20)]
 print(
     f"SE of A - B over 20 seeds: mean {np.mean(se_seeds):.6f}, sd"
@@ -546,49 +503,58 @@ def poisson_score(threads):
 
 one = [poisson_score(1) for _ in range(2)]
 eight = np.array([poisson_score(8) for _ in range(5)])
+print(f"{'':24s}{'precision':>10s}{'recall':>10s}")
+for label, v in (
+    ("one thread, run 1", one[0]),
+    ("one thread, run 2", one[1]),
+    ("eight threads, lowest", eight.min(0)),
+    ("eight threads, highest", eight.max(0)),
+    ("sd of the five runs", eight.std(0, ddof=1)),
+):
+    print(f"{label:24s}{v[0]:10.6f}{v[1]:10.6f}")
 print(
-    f"one thread, twice: precision {one[0][0]:.6f} {one[1][0]:.6f}, recall"
-    f" {one[0][1]:.6f} {one[1][1]:.6f}"
-)
-print(
-    f"eight threads, five runs: precision {eight[:, 0].min():.6f} to"
-    f" {eight[:, 0].max():.6f} (sd {eight[:, 0].std(ddof=1):.6f}), recall"
-    f" {eight[:, 1].min():.6f} to {eight[:, 1].max():.6f} (sd"
-    f" {eight[:, 1].std(ddof=1):.6f})"
-)
-print(
-    "for scale: replication sd of a difference between two maps"
+    "\nfor scale: replication sd of a difference between two maps"
     f" {p.std(ddof=1) * np.sqrt(2):.6f}"
 )
 ```
 1. The child writes the mesh as an `.npz` archive to its standard output; the slice starts at the archive's signature in case the library printed anything first
 
-Both predictions held. The seed moves the standard error by 1.6 %, which changes a verdict only for a difference sitting on the 1.96 line. Eight-thread Poisson moves precision and recall by standard deviations under 0.0001, about a tenth of the replication noise of a comparison or less, so it would not flip a verdict of the kind this page tests. The exact values printed above change every time this page is rendered, which is the finding itself. It breaks something the course relies on: a rerun from a clean clone has to reproduce its records to the digit, and the five runs do not agree with each other. The lab's choice of one thread (Chapter 16) is about that, not about the size.
+The seed changes the standard error by 1.6 %, as the formula $1/\sqrt{2 \times 2000}$ for a standard deviation from 2,000 draws says. Poisson with eight threads changes the precision by a tenth of the replication noise of a comparison, or a little more.
+
+The values with eight threads differ from run to run, so nobody could reproduce them to the digit. The lab of Chapter 16 therefore uses one thread.
 
 ## What a run record holds, checked {#ch13-eng-records}
 
-Section 13.7 lists what `run.json` records: the commit and whether the tree was dirty, the configuration, the hash of every input, the machine. A record is only as good as what is put in it. Two checks, on the records this repository publishes and on the lab of this chapter:
+The next cell checks a run record against the list of [Section 13.7](13-07-provenance.qmd). A record is dirty if the code had uncommitted changes when the lab ran. The function is tried on two made-up records first, one complete and one with two faults, and then on the record of this chapter's lab:
 
 ```{python}
-recs = {
-    p_: json.loads(p_.read_text()) for p_ in sorted(Path("results").glob("**/run.json"))
+def faults(record):
+    """What keeps a run record from saying which code and data gave the numbers."""
+    out = []
+    if not record["code"]["commit"]:
+        out.append("no commit")
+    if record["code"]["dirty"] is not False:  # <1>
+        out.append("dirty")
+    if not record["inputs"]:
+        out.append("no input file")
+    return out
+
+survey = {"path": "survey.pcd", "sha256": "9f2c..."}
+made_up = {
+    "complete": {"code": {"commit": "4be1a07", "dirty": False}, "inputs": [survey]},
+    "faulty": {"code": {"commit": "4be1a07", "dirty": True}, "inputs": []},
 }
-dirty = sorted({p_.parts[1] for p_, r in recs.items() if r["code"]["dirty"]})
-print(
-    f"{len(recs)} published run records; dirty:"
-    f" {sum(r['code']['dirty'] for r in recs.values())}, in {', '.join(dirty)}"
-)
-print(f"records listing no input file: {sum(not r['inputs'] for r in recs.values())}")
-print(
-    "packages recorded:",
-    sorted({k for r in recs.values() for k in r["machine"]["packages"]}),
-)
-print("fields recorded:", sorted({k for r in recs.values() for k in r}))
+record = json.loads(Path("results/ch13/floor/full/run.json").read_text())
+for name, rec in (*made_up.items(), ("this lab", record)):
+    print(f"{name:10s}{', '.join(faults(rec)) or 'no fault found'}")
+print("\npackages recorded:", ", ".join(sorted(record["machine"]["packages"])))
+print("fields recorded:", ", ".join(sorted(record)))
 ```
+1. `None` means that git gave no answer, so nobody knows whether the code was changed. That counts as a fault too
 
-Measured against the rule of Section 13.7, that a dirty record is not published, the first check fails: 31 of the 102 published records say that the working tree had uncommitted changes when they were made, all of them in Chapters 27 to 40. For those, the commit in the record is not proof of the code that produced the numbers. Why those runs were made from a modified tree was not tested here. The package list is fixed at four, so numba, GTSAM, KISS-ICP and pycolmap, which later chapters use, never appear, and nothing records the thread count or the command line.
+The commit of a dirty record does not prove which code produced the numbers. To find the dirty ones among the course's own records, call `faults` on every `run.json` under `results/`. The package list has four fixed entries, so numba, GTSAM, KISS-ICP and pycolmap, which later chapters use, never appear. The thread count and the command line are not recorded either.
 
-The second check asks whether a record names every data file its lab reads. Python's audit hooks report every file a process opens through Python, so the lab's own first steps can be run under one and compared with its record. A C library that opens a file itself would not be seen, which is a limit of this check:
+A record should also name every data file that its lab reads. Python's audit hooks report every file that a process opens through Python (but not a file that a C library opens itself). The next cell runs the first steps of this chapter's lab under such a hook and compares the files with the record:
 
 ```{python}
 probe = r'''
@@ -613,20 +579,17 @@ opened = set(
         ).stdout
     )
 )
-recorded = {
-    Path(i["path"]).name
-    for i in recs[Path("results/ch13/floor/full/run.json")]["inputs"]
-}
+recorded = {Path(i["path"]).name for i in record["inputs"]}
 print("data files the lab opens (without the survey):", sorted(opened))
 print("inputs in its run record:", sorted(recorded))
 print("opened but not recorded:", sorted(opened - recorded))
 ```
 
-The lab of this chapter reads the sweep archive and the reference trajectory and records neither. Its record would not change if the dataset's trajectory were reprocessed, a change that would move every map built from it. The fix is to compute the input list from what the run opens, with a hook like this one, instead of asking each lab to name its inputs. This page does not make it; it is a change to `recon3d/runrec.py` and to every lab.
+The lab reads the sweep archive and the reference trajectory and records neither. If the dataset's trajectory were reprocessed, every map would change and the record would not show why. The list of inputs should be computed from what the run opens, with a hook like this one, instead of being written by hand in each lab. We have not made this change yet.
 
 ## Tests a repository would keep {#ch13-eng-tests}
 
-Each with an answer that does not come from the code under test. The first two are fast and belong in `tests/`. The other three are this page's checks written as tests, with the criteria printed before the runs above; two of them fail today and are shown failing rather than loosened.
+The first two of these tests are fast and belong in `tests/`. The third asks only whether the standard deviation of $z$ over the ten independent pairs lies in the range for ten values. It passes, because ten pairs are too few to show a factor of 1.45. The share of pairs beyond 1.96, which failed above, is not tested again. The last two tests fail:
 
 ```{python}
 def test_bootstrap_matches_the_variance_formula():
@@ -642,13 +605,13 @@ def test_bootstrap_matches_the_variance_formula():
 def test_cell_contributions_add_up():
     assert np.abs(E.sum(0) - (P_j - pbar)).max() < 1e-12
 
-def test_null_pairs_calibrate_the_bootstrap():  # N2, second half
+def test_null_pairs_calibrate_the_bootstrap():  # sd of z, ten independent pairs
     assert lo <= calib[10][1] <= hi, (
         f"sd of z over 10 independent null pairs {calib[10][1]:.2f}, outside [{lo:.2f},"
         f" {hi:.2f}]"
     )
 
-def test_replication_matches_the_bootstrap():  # R1
+def test_replication_matches_the_bootstrap():  # spread of the scores, within 30 %
     ratio = p.std(ddof=1) * np.sqrt(2) / calib[10][2]
     assert abs(ratio - 1) <= 0.3, f"replication sd / bootstrap SE = {ratio:.2f}"
 
@@ -669,11 +632,9 @@ for test in (
         print("FAILED:", test.__name__, "-", err)
 ```
 
-The replication test is the one no unit test replaces. A bootstrap can pass every known-answer test of its arithmetic, as this one does (Section 13.2's two and the formula above), and still be applied to blocks that are not independent. Only replicates of the whole experiment can show that, and they cost twenty maps. The two calibration tests also differ in strength on the same data: the one built on ten independent pairs passes, the one built on the spread of twenty maps fails.
-
 ## Your turn: a second estimator {#ch13-eng-yourturn}
 
-The delete-one-block jackknife is another way to get a standard error from blocks: remove each block in turn, recompute the difference, and scale the spread of those $m$ values by $(m-1)/m$ under the square root. It shares the bootstrap's assumption of independent blocks and none of its random draws. @kunsch1989jackknife treats both for dependent data. Write it for the paired difference and compare it with the bootstrap on the ten independent pairs, at 10 m and at 40 m. Predict first: at 10 m, will the jackknife agree with the bootstrap or with the replicates? At 40 m, with 25 blocks, will the standard deviation of $z$ come close to 1?
+The delete-one-block jackknife also gives a standard error from blocks. Remove each block in turn, recompute the difference, sum the squared deviations of these $m$ values from their mean, multiply by $(m-1)/m$ and take the square root. Like the bootstrap it assumes independent blocks, but it draws no random numbers. @kunsch1989jackknife treats both for dependent data. Write it for the paired difference and compare it with the bootstrap on the ten independent pairs, at 10 m and at 40 m. Predict first whether the jackknife will agree with the bootstrap or with the replicates at 10 m, and whether the standard deviation of $z$ will come close to 1 at 40 m, with 25 blocks.
 
 ```python
 def jackknife(a, b, side):
@@ -695,7 +656,7 @@ for side in (10, 40):
 ```
 
 ::: {.callout-note collapse="true"}
-## Solution and its output
+## Solution
 
 ```{python}
 def jackknife(a, b, side):
@@ -712,21 +673,22 @@ def jackknife(a, b, side):
         (m - 1) / m * np.sum((loo - loo.mean()) ** 2)
     )
 
+print(f"{'':4s}{'mean SE':>22s}{'sd of z, 10 pairs':>22s}")
+print(f"{'':4s}" + f"{'jackknife':>11s}{'bootstrap':>11s}" * 2)
 for side in (10, 40):
     jk = np.array([jackknife(maps[a], maps[b], side) for a, b in disjoint])
     bs = np.array([paired(maps[a], maps[b], side) for a, b in disjoint])
     print(
-        f"{side} m: mean SE jackknife {jk[:, 1].mean():.6f}, bootstrap"
-        f" {bs[:, 1].mean():.6f}; sd of z over the 10 pairs: jackknife"
-        f" {np.std(jk[:, 0] / jk[:, 1], ddof=1):.2f}, bootstrap"
-        f" {np.std(bs[:, 0] / bs[:, 1], ddof=1):.2f}"
+        f"{side} m{jk[:, 1].mean():11.6f}{bs[:, 1].mean():11.6f}"
+        f"{np.std(jk[:, 0] / jk[:, 1], ddof=1):11.2f}"
+        f"{np.std(bs[:, 0] / bs[:, 1], ddof=1):11.2f}"
     )
-print(f"replication sd of a difference: {p.std(ddof=1) * np.sqrt(2):.6f}")
+print(f"\nreplication sd of a difference: {p.std(ddof=1) * np.sqrt(2):.6f}")
 ```
 
-At 10 m the jackknife lands on the bootstrap, to the printed digits, not on the replicates: two estimators that assume independent blocks agree with each other and are wrong together. Agreement between them is consistency, not verification, and it is why the replicate test of this page was needed at all.
+At 10 m the jackknife and the bootstrap give the same standard error to the printed digits, and both are too small. They share the assumption of independent blocks, so their agreement does not show that either is right.
 
-At 40 m both mean standard errors rise to 93 and 97 % of the replication value, so on average the large blocks see the whole variance, as the decomposition said they would. The standard deviation of $z$ stays at 1.37 to 1.38 all the same. That is inside the interval ten pairs allow (up to 1.45), so it does not show that 40 m blocks fail, and it does not show that they work: ten pairs cannot answer the question, which is the lesson of the calibration section again. Why $z$ stays wide while the mean standard error is nearly right was not tested. One candidate is that each pair's standard error now rests on 25 blocks and varies from pair to pair, and a ratio with a noisy denominator spreads wider than a normal. A design that relies on 40 m blocks would have to measure that before trusting a single pair's $z$.
+At 40 m both mean standard errors rise to 93 and 97 % of the replication value, as expected if such blocks contain all of the variance. The standard deviation of $z$ nevertheless stays at 1.37 to 1.38. Ten pairs allow values up to 1.45, so this shows neither that 40 m blocks fail nor that they work. Deciding this would take more replicates.
 
 :::
 

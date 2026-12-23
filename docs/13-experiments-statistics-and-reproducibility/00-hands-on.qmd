@@ -8,7 +8,7 @@ subtitle: "Chapter 13 · Experiments, statistics and reproducibility"
 exec(open("../_setup.py").read())
 ```
 
-Two maps built by the same method from the same walk will not score the same. Before any comparison of methods means anything, you need to know how far apart two equal maps land by chance. This page builds two such maps, measures their difference, and estimates its uncertainty three ways, two of them wrong. You write the block bootstrap that the rest of the course uses for every comparison: `block_key` and `paired_boot`, each first on a case small enough to check by hand. Every output was printed by the cell above it on the course machine. The [engineering page](01-engineering-the-comparison.qmd) tests whether these error bars hold on replicate maps; this page does not repeat it.
+Two maps of the same place, made by the same method from sweeps one second apart, score 0.8790 and 0.8861 in precision at 5 cm. If a new method had produced the second map, the gain would look like progress. On this page you build both maps and estimate in three ways how uncertain their difference is. For this you write the block bootstrap that the rest of the course uses for its comparisons, `block_key` and `paired_boot`, and add it to the scores of Chapter 12.
 
 ```{mermaid}
 flowchart LR
@@ -20,7 +20,7 @@ flowchart LR
   P --> M["minimum detectable<br/>effect"]
 ```
 
-Start Python in the repository root, in the environment from [Setup](../setup/index.qmd), with these three lines. Every cell below assumes them.
+Run from the repository root, in the [course environment](../setup/index.qmd):
 
 ```python
 import numpy as np
@@ -30,7 +30,7 @@ from pathlib import Path
 
 ## Step 1. Two maps that should be equal {#ch13-step-maps}
 
-Map A takes 50 sweeps, every 40th from sweep 2000. Map B takes the sweeps 10 later, one second after each of A's. Same method, same scene, disjoint data. Both get the preprocessing of [Chapter 12's hands-on page](../12-evaluating-a-3d-reconstruction/00-hands-on.qmd#ch12-step-map) (de-skewed sweeps, cropped to the survey's box, 1 cm voxels). This cell is plumbing, and so is the scoring: a point is a hit if it lies within 5 cm of the survey.
+Map A takes 50 sweeps, every 40th from sweep 2000. Map B takes the sweeps 10 later, one second after each of A's, so the two share no data. Both are prepared as in [Chapter 12's hands-on page](../12-evaluating-a-3d-reconstruction/00-hands-on.qmd#ch12-step-map) (de-skewed sweeps, cropped to the survey's box, 1 cm voxels). A point is a hit if it lies within 5 cm of the survey.
 
 ```{python}
 import open3d as o3d
@@ -63,7 +63,7 @@ print(f"difference A - B: {pA - pB:+.4f}")
 
 ## Step 2. The textbook standard error, and why it is wrong {#ch13-step-iid}
 
-If every point were an independent coin flip, the standard error of a share $p$ from $n$ points would be $\sqrt{p(1-p)/n}$:
+If every point were independent of the others, the standard error of a share $p$ from $n$ points would be $\sqrt{p(1-p)/n}$:
 
 ```{python}
 se_iid = np.sqrt(pA * (1 - pA) / len(A))
@@ -75,46 +75,50 @@ print(
 )
 ```
 
-Points are not independent. Neighbouring points on one wall share its survey distance, its pose error and its surface; a badly surveyed corner fails as a block. The real unit of independent evidence is closer to a patch of the scene than a point.
+By this measure the difference is far beyond chance. The formula fails here because neighbouring points are hits or misses together ([Section 13.1](13-01-why-neighbouring-points-are-not-independent-samp.qmd)).
 
 ## Step 3. Write the block bootstrap {#ch13-step-boot}
 
-Cut the ground plane into 10 m squares and treat each square, not each point, as one draw. A bootstrap resample [@efron1979bootstrap] draws as many squares as there are, with replacement; a square drawn twice counts twice. Drawing blocks instead of single points is the idea of @kunsch1989jackknife, who did it for time series. Precision of the resample is a ratio of sums over the drawn squares:
+Cut the ground plane into 10 m squares and draw whole squares instead of points. A bootstrap resample [@efron1979bootstrap] draws as many squares as there are, with replacement, and a square drawn twice counts twice. Precision of the resample is a ratio of sums over the drawn squares:
 
 $$p^* = \frac{\sum_b w_b\, h_b}{\sum_b w_b\, n_b},$$
 
-with $w_b$ the number of times square $b$ was drawn, $h_b$ its hits and $n_b$ its points. Repeat 2,000 times; the spread of $p^*$ estimates the standard error with neighbours kept together. First give every point the key of its square:
+with $w_b$ the number of times square $b$ was drawn, $h_b$ its hits and $n_b$ its points. The standard deviation of $p^*$ over 2,000 such resamples estimates the standard error of the precision. The first function gives every point the key of its square:
+
+```{python}
+# recon3d/metrics.py
+import numpy as np
+
+def block_key(p, side=10.0, origin=(0.0, 0.0)):
+    """For each point the number of the square, `side` metres wide, it lies in."""
+    k = np.floor((np.asarray(p)[:, :2] - np.asarray(origin)) / side)  # <1>
+    k = k.astype(np.int64)
+    return k[:, 0] * 100_000 + k[:, 1]  # <2>
+```
+1. Column and row of the square, counted from the survey's corner, so both maps share one grid
+2. One integer per square. The factor only has to exceed the number of rows; 100,000 squares of 10 m is 1,000 km
 
 ```{python}
 origin = G[:, :2].min(0)
-
-def block_key(p, side=10.0):
-    k = np.floor((p[:, :2] - origin) / side).astype(np.int64)  # <1>
-    return k[:, 0] * 100_000 + k[:, 1]  # <2>
-
 tiny = np.c_[
     origin + np.array([[0.5, 0.5], [9.9, 9.9], [10.0, 0.5], [25.0, 31.0], [-0.1, 0.5]]),
     np.zeros(5),
 ]
 print(
     "tiny keys:",
-    block_key(tiny).tolist(),
+    block_key(tiny, origin=origin).tolist(),
     "(hand answer: 0, 0, 100000, 200003, -100000)",
 )
-kA, kB = block_key(A), block_key(B)
+kA, kB = block_key(A, origin=origin), block_key(B, origin=origin)
 print(
     f"squares holding points of A: {np.unique(kA).size}, of B: {np.unique(kB).size}, of"
     f" either: {np.unique(np.r_[kA, kB]).size}"
 )
 ```
-1. Column and row of the square, counted from the survey's corner, so both maps share one grid
-2. One integer per square. The factor only has to exceed the number of rows; 100,000 squares of 10 m is 1,000 km
 
-The tiny case shows both: a point at 10.0 m sits on the boundary and goes to the next square, and a point 10 cm west of the origin lands in column −1. `floor`, not `astype(int)`, is what puts it there: truncation would send −0.01 to square 0, and squares 0 and −1 would merge into one 20 m wide square.
+In the five test points, the one at 10.0 m lies on a boundary and goes to the next square, and the one 10 cm west of the origin lands in column −1. The latter needs `floor`, because `astype(int)` alone turns −0.01 into 0 and would merge columns 0 and −1 into one strip 20 m wide.
 
-Then the resampling. `paired_boot(keys, hits, n_boot, rng)` takes, for each of several maps, every point's square key (n) and hit flag (n booleans), and returns for each map `n_boot` resampled precisions. To compare A with B, it draws the weights once and applies the same draw to both maps. That is the paired bootstrap: a square that is hard for A is drawn exactly as often for B.
-
-The simplest version takes one draw of weights and loops over squares, with the sums written out as in the equation. Three squares, small enough for a hand answer: square 0 has 2 points with 1 hit, square 1 has 4 points with 2 hits, square 2 has 4 points with 3 hits. Draw square 0 twice, square 1 never and square 2 once, $w = (2, 0, 1)$: $p^* = (2 \cdot 1 + 0 \cdot 2 + 1 \cdot 3) / (2 \cdot 2 + 0 \cdot 4 + 1 \cdot 4) = 5/8$.
+For the resampling, start with a single draw of weights and a loop over the squares, with the sums written as in the equation. An example with three squares can be checked by hand. Square 0 has 2 points with 1 hit, square 1 has 4 points with 2 hits, square 2 has 4 points with 3 hits. Draw square 0 twice, square 1 never and square 2 once, $w = (2, 0, 1)$: $p^* = (2 \cdot 1 + 0 \cdot 2 + 1 \cdot 3) / (2 \cdot 2 + 0 \cdot 4 + 1 \cdot 4) = 5/8$.
 
 ```{python}
 def p_star_loop(keys, hits, w, squares):
@@ -131,16 +135,20 @@ sq3 = np.array([7, 3, 9])  # square 0, 1, 2 of the text
 print(f"p* = {p_star_loop(k3, h3, [2, 0, 1], sq3)} (hand answer {5 / 8})")
 ```
 
-The real version draws all 2,000 weight vectors at once and replaces the loop over squares with `bincount` and a matrix product:
+`paired_boot(keys, values, n_boot, seed)` does the same for several maps and many draws. It takes the square key and the hit flag of every point of each map, and returns `n_boot` resampled precisions per map. Any other value per point works too, and the result is then its resampled mean. The weights are drawn once and applied to all maps, so a square that is difficult for A counts exactly as often for B. This is what makes the bootstrap paired. `bincount` and a matrix product replace the loop over the squares:
 
 ```{python}
-def paired_boot(keys, hits, n_boot, rng):
+# recon3d/metrics.py
+def paired_boot(keys, values, n_boot=2000, seed=0):
+    """The mean of each map's values in n_boot resamples of the squares. Every
+    resample draws the same squares for all maps."""
+    rng = np.random.default_rng(seed)
     u = np.unique(np.concatenate(keys))  # <1>
     W = rng.multinomial(len(u), np.full(len(u), 1 / len(u)), size=n_boot)  # <2>
     out = []
-    for k, h in zip(keys, hits):
+    for k, v in zip(keys, values):
         i = np.searchsorted(u, k)
-        hb = np.bincount(i, h.astype(float), len(u))  # <3>
+        hb = np.bincount(i, np.asarray(v, float), len(u))  # <3>
         nb = np.bincount(i, None, len(u))
         out.append(W @ hb / (W @ nb))  # <4>
     return out
@@ -150,10 +158,10 @@ def paired_boot(keys, hits, n_boot, rng):
 3. Hits per square ($h_b$), and in the next line points per square ($n_b$)
 4. The ratio of sums for every resample at once: `W @ hb` is $\sum_b w_b h_b$ for each row of `W`
 
-Check it on the three squares against the loop. One draw of `paired_boot` with a seeded generator gives its weights; recompute the same generator's first draw and feed it to the loop:
+To compare it with the loop on the three squares, draw the same weights again from a generator with the same seed:
 
 ```{python}
-pb = paired_boot([k3], [h3], 5, np.random.default_rng(1))[0]
+pb = paired_boot([k3], [h3], 5, seed=1)[0]
 u3 = np.unique(k3)
 W3 = np.random.default_rng(1).multinomial(
     len(u3), np.full(len(u3), 1 / len(u3)), size=5
@@ -163,22 +171,20 @@ print("weights of the 5 draws:", W3.tolist())
 print(f"vectorised vs loop: largest difference {np.abs(pb - pl).max():.1e}")
 ```
 
-Run it, and check it against the lab's `boot` with the same random seed. The two draw the same squares, so every resampled value must be the same.
+Now run it on the two maps, next to the lab's `boot`. With the same random seed both draw the same squares, so every resampled value must be the same.
 
 ```{python}
 from labs.ch13.floor import blocks, boot
 
-bA, bB = paired_boot([kA, kB], [hit_A, hit_B], 2000, np.random.default_rng(0))
+bA, bB = paired_boot([kA, kB], [hit_A, hit_B])
 lA, lB = boot(
     [blocks(A, 10.0, origin), blocks(B, 10.0, origin)],
     [hit_A, hit_B],
     2000,
     np.random.default_rng(0),
 )
-print(
-    f"your bootstrap and the lab's agree on {(bA == lA).sum() + (bB == lB).sum()} of"
-    f" {2 * len(bA)} resampled values"
-)
+same = np.array_equal(bA, lA) and np.array_equal(bB, lB)
+print("the lab's bootstrap gives the same resampled values:", same)
 print(
     f"SE of A, block bootstrap: {bA.std():.5f} ({bA.std() / se_iid:.0f} times the"
     " textbook value)"
@@ -189,13 +195,21 @@ print(f"SE of A - B unpaired: {se_unpaired:.5f}; paired: {se_paired:.5f}")
 print(f"observed difference / paired SE: {abs(pA - pB) / se_paired:.2f}")
 ```
 
-The two maps cover the same places. A block that is hard for A is hard for B, so their errors move together, and the paired difference cancels most of what makes each map uncertain on its own. That is why comparisons in this course are always paired by block.
+Pairing makes the standard error of the difference nine times smaller. A square that is difficult for A is difficult for B too, and that part cancels.
 
 ```{python}
 #| label: fig-ch13-hands-boot
-#| fig-cap: "Bootstrap distributions, each centred on its observed value: precision of map A alone (wide) and the paired difference A minus B (narrow). The dashed lines mark plus and minus 1.96 textbook standard errors of A."
-plt.hist(bA - pA, bins=60, alpha=0.6, density=True, label="A alone")
-plt.hist((bA - bB) - (pA - pB), bins=60, alpha=0.8, density=True, label="A - B, paired")
+#| fig-cap: "Bootstrap distributions, each centred on its observed value: precision of map A alone and the paired difference A minus B, which is much narrower. The dashed lines mark plus and minus 1.96 textbook standard errors of A."
+#| fig-alt: "Two histograms centred on zero. The one of map A alone is low and wide, the one of the paired difference is a tall narrow peak. Two dashed lines lie close to zero, inside both."
+plt.hist(bA - pA, bins=60, histtype="step", lw=1.6, density=True, label="A alone")
+plt.hist(
+    (bA - bB) - (pA - pB),
+    bins=60,
+    histtype="step",
+    lw=1.6,
+    density=True,
+    label="A - B, paired",
+)
 for s in (-1.96 * se_iid, 1.96 * se_iid):
     plt.axvline(s, ls="--", c="k", lw=0.8)
 plt.xlabel("deviation from the observed value")
@@ -204,36 +218,41 @@ plt.legend()
 plt.show()
 ```
 
-Pairing shrinks the standard error ninefold, from 0.0126 to 0.0014, because a 10 m square that is hard for map A is hard for map B too. Read the last line, though: the observed difference is 5.0 paired standard errors. The test says these two maps differ by more than block resampling explains. It does not say why. One hypothesis: the 50 sweeps of B, each taken 1 s after one of A's, stand at different places and see partly different surfaces, so A and B are not two samples of the same map. If so, the gap should shrink as more sweeps are added. The lab's full run, with about 340 sweeps per map, found a difference of 1.1 paired standard errors.
+The observed difference is still 5.0 paired standard errors, although no method has changed between A and B. The error bar is too small. Forty equal maps can be made from this stretch, one for each starting sweep. The standard deviation of a difference between two of them is 0.0038 where the bootstrap gives 0.0014. The observed 0.0071 is 1.9 of these, which chance gives in about one pair of sixteen. [Section 13.4](13-04-paired-comparisons-of-two-maps.qmd#which-error-bar) says when a bootstrap over blocks can be used.
 
 ## Step 4. The smallest difference you could detect {#ch13-step-mde}
 
-A paired comparison at a 5 % two-sided level with 80 % power detects a true difference of $(1.96 + 0.84)$ standard errors in four experiments out of five. That is the minimum detectable effect [@bloom2006core]:
+A paired comparison at a 5 % two-sided level detects a true difference of $(1.96 + 0.84)$ standard errors in four experiments out of five. This difference is called the minimum detectable effect (MDE) [@bloom2006core]:
 
 ```{python}
-mde = (1.96 + 0.84) * se_paired
+# recon3d/metrics.py
+def detectable(se):
+    """The smallest true difference found four times in five, for a standard error."""
+    return (1.96 + 0.84) * se
+
+mde = detectable(se_paired)
 print(
     f"MDE of a paired comparison on these 50+50 sweeps: {mde:.4f} in precision at 5 cm"
 )
 ```
 
+The MDE printed above rests on the error bar of Step 3, which is too small. With the spread of the forty maps it is 0.011. If a new method can only be expected to gain less than that, two maps from different sets of 50 sweeps cannot show it.
+
 ::: {.callout-tip appearance="simple"}
-## Predict before you change it
+## Predict
 
-The lab builds A and B from every 20th sweep of the whole walk (about 340 each) instead of 50. Will the paired standard error go up or down, and by roughly what factor? The lab's answer is in [Step 6](#ch13-step-records).
+The lab builds A and B from every 20th sweep of the whole walk (about 340 each) instead of 50. Will the paired standard error go up or down, and by roughly what factor? The answer is [at the end of the page](#ch13-step-full).
 :::
-
-Write the MDE down before building anything. If the effect a new method can plausibly have is smaller, the experiment cannot answer the question and should not be run as designed (Section 13.3).
 
 ## Step 5. Your turn: how large is a block? {#ch13-step-side}
 
-The 10 m square is a choice. If neighbouring points fail together over larger distances than that, 10 m squares still split one failing area into several draws and the standard error comes out too small. Repeat the paired bootstrap with 5, 10 and 20 m squares. Predict first: will the standard error of A alone grow, shrink or stay the same as the squares grow?
+Repeat the paired bootstrap with 5, 10 and 20 m squares. Predict first whether the standard error of A alone will grow, shrink or stay the same as the squares grow.
 
 ```python
 for side in (5.0, 10.0, 20.0):
     # gap 1: the keys of both maps for this side
     kA_s, kB_s = ..., ...
-    bA_s, bB_s = paired_boot(..., ..., 2000, np.random.default_rng(0))  # gap 2
+    bA_s, bB_s = paired_boot(..., ...)  # gap 2
     print(
         f"{side:4.0f} m: {np.unique(np.r_[kA_s, kB_s]).size:4d} squares, SE of A"
         f" {bA_s.std():.5f}, paired SE of A - B {(bA_s - bB_s).std():.5f}"
@@ -241,62 +260,22 @@ for side in (5.0, 10.0, 20.0):
 ```
 
 ::: {.callout-note collapse="true"}
-## Solution and its output
+## Solution
 
 ```{python}
 for side in (5.0, 10.0, 20.0):
-    kA_s, kB_s = block_key(A, side), block_key(B, side)
-    bA_s, bB_s = paired_boot(
-        [kA_s, kB_s], [hit_A, hit_B], 2000, np.random.default_rng(0)
-    )
+    kA_s, kB_s = block_key(A, side, origin), block_key(B, side, origin)
+    bA_s, bB_s = paired_boot([kA_s, kB_s], [hit_A, hit_B])
     print(
         f"{side:4.0f} m: {np.unique(np.r_[kA_s, kB_s]).size:4d} squares, SE of A"
         f" {bA_s.std():.5f}, paired SE of A - B {(bA_s - bB_s).std():.5f}"
     )
 ```
 
-The standard error of A alone grows with the square: 0.00585 with 5 m squares, 0.00920 with 10 m and 0.01323 with 20 m. It has not levelled off at 20 m, so on this map whatever makes points fail together reaches beyond 10 m, and a single map's uncertainty from 10 m blocks is an underestimate by an amount this page cannot bound. The paired standard error of A − B moves much less, from 0.00133 to 0.00157: what the two maps share cancels at every block size. That is a second reason the course compares methods paired. The 20 m column rests on 36 squares, few for a bootstrap; how much that limits it was not tested here.
+The standard error of A alone more than doubles from 5 to 20 m and has not levelled off, so 10 m blocks underestimate the error of a single map. The paired standard error of A − B changes much less. The values at 20 m come from only 36 squares, few for a bootstrap, so take them as rough.
 
 :::
 
-## Step 6. The whole walk {#ch13-step-records}
+## The whole walk {#ch13-step-full}
 
-The lab builds A from every 20th covered sweep of the walk and B from the sweeps 1 s later, and runs the same paired bootstrap with 5, 10 and 20 m blocks. Its records:
-
-```{python}
-import json
-from pathlib import Path
-
-r = json.loads(Path("results/ch13/floor/full/floor.json").read_text())
-print(
-    f"A: {r['points_A']:,} points, B: {r['points_B']:,}; difference A - B: precision"
-    f" {r['diff']['precision']:+.4f}, recall {r['diff']['recall']:+.4f}"
-)
-for side, b in r["by_block"].items():
-    print(
-        f"{side:>2} m: {b['blocks']:3d} blocks, SE of A {b['se_precision_A']:.4f},"
-        f" paired SE {b['se_precision_diff']:.4f}, MDE precision"
-        f" {b['mde_precision']:.4f}, recall {b['mde_recall']:.4f}"
-    )
-n1 = r["N1"]
-print(
-    f"N1 {n1['PASS']}: |A - B| is {n1['z_precision']:.1f} paired SE for precision,"
-    f" {n1['z_recall']:.1f} for recall"
-)
-```
-
-With about 340 sweeps per map, the observed difference is 1.1 paired standard errors for precision and 0.8 for recall, and check N1 passed: the two equal maps differ as chance predicts. With 10 m blocks the paired standard error of precision is 0.0006 against 0.0149 for map A alone, and the MDE is 0.0017 for precision and 0.0016 for recall. The pattern of Step 5 repeats on the whole walk: the single-map standard error grows from 5 to 20 m blocks, the paired one hardly moves.
-
-## Predict before you run
-
-- The full lab's maps take about 340 sweeps each. Will the observed difference A − B, in paired standard errors, be nearer the 5.0 of this page or nearer 1?
-- Will 20 m blocks give a larger MDE than 10 m blocks on the full maps?
-
-## Run the full lab {#ch13-step-full}
-
-```bash
-python -m labs.ch13.floor runs/ch13/floor --smoke
-python -m labs.ch13.floor runs/ch13/floor
-```
-
-Results: `results/ch13/floor/full/floor.json`.
+[]{#ch13-step-records}The lab does the same with about 340 sweeps per map ([commands](run-it-yourself.qmd)). Its two maps differ by 1.1 paired standard errors in precision, and with 10 m blocks that error is 0.0006 instead of the 0.0014 of this page ([the lab's table](the-lab.qmd)).

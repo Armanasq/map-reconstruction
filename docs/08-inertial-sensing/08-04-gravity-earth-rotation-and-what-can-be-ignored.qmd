@@ -3,10 +3,127 @@ title: "8.4 Gravity, Earth rotation, and what can be ignored"
 subtitle: "Chapter 8 · Inertial sensing"
 ---
 
-Earth rotation is $7.29\times10^{-5}$ rad/s [@iers-constants], 15° per hour. At Oxford's latitude, 51.75°, its vertical component is $5.7\times10^{-5}$ rad/s. The gyroscope's bias here is 60 times larger, so Earth rate is lost in it.
+```{python}
+#| include: false
+exec(open("../_setup.py").read())
+```
 
-Coriolis acceleration at walking speed is $2\Omega v = 2 \times 7.29\times10^{-5} \times 1.5 = 2.2\times10^{-4}$ m/s², 1 cm after 10 s. It can be ignored over the seconds an IMU is trusted alone, and @forster2017manifold neglect the Earth's rotation altogether.
+The equations of this chapter assume that the ground does not rotate, that gravity is 9.81 m/s², that the IMU sits at the origin of the rig, and that 400 samples a second catch the whole motion. None of this is exactly true. Each assumption can stay if its error is small against the errors that remain anyway. After [Section 8.2](08-02-error-models.qmd#ch08-axis) these are about 0.1 mrad/s for the gyroscope's bias and a few hundredths of a m/s² for the accelerometer's.
 
-The value of $g$ matters more than either. The lab uses 9.81 m/s². A local value 0.002 m/s² different is 10 cm of vertical error after 10 s, though in the corrected curves it is absorbed into the vertical bias. Gravity models such as GGMplus give $g$ for points about 200 m apart over most of the land [@hirt2013new].
+```{python}
+import numpy as np
+import matplotlib.pyplot as plt
+```
 
-The lever arm of 4 cm between IMU and body adds $\boldsymbol\alpha\times\mathbf r + \boldsymbol\omega\times(\boldsymbol\omega\times\mathbf r)$ to the IMU's acceleration. For a rig pitching or rolling at 2 rad/s that is 0.16 m/s², as large as the biases above. For yaw it is 0.06 m/s², because the offset is mostly along the vertical axis. The lab differentiates the IMU's own position, so the term is included.
+## The Earth's rotation {#ch08-earth}
+
+The Earth turns at $\Omega = 7.29\times10^{-5}$ rad/s [@iers-constants], and a gyroscope bolted to the ground reads it. At Oxford's latitude, 51.75°, the vertical part is $\Omega\sin 51.75° = 5.7\times10^{-5}$ rad/s and the part that points north is $4.5\times10^{-5}$.
+
+The horizontal part acts like a gyroscope bias that tilts the sensor. By [Section 8.3](08-03-integrating-and-why-it-drifts.qmd#ch08-laws) it costs $\tfrac16\,g\,\Omega_h\,t^3 = 7$ cm after ten seconds. The sensor's bias is a hundred times larger. The bias measured on the walk does not contain this part, because north turns through all of the sensor's horizontal axes as the walk goes round the quads, and its mean along each is only 2 % of $\Omega_h$. The 7 cm therefore stay in the integration.
+
+The Coriolis acceleration of a body that moves in the turning frame is at most $2\Omega v = 2.2\times10^{-4}$ m/s² at 1.5 m/s. After ten seconds that is 1 cm.
+
+## The local value of gravity {#ch08-gravity}
+
+Gravity depends on latitude, height and the rock below, and models give it for points about 200 m apart [@hirt2013new]. The largest part is the latitude, which the formula of the reference ellipsoid covers:
+
+```{python}
+s2 = np.sin(np.radians(51.75)) ** 2
+g_here = 9.7803253359 * (1 + 0.00193185265 * s2) / np.sqrt(1 - 0.00669437999 * s2)
+print(f"gravity at Oxford's latitude, sea level: {g_here:.4f} m/s²")
+print(f"error of 9.81 after 10 s: {100 * (g_here - 9.81) * 10**2 / 2:.0f} cm, vertical")
+```
+
+This error does not appear in our integration, because the accelerometer's vertical bias was measured with the same $g = 9.81$ and contains the missing 0.002 m/s². It appears when only one of the two is changed.
+
+## The lever arm {#ch08-lever}
+
+The trajectory describes the base, and the IMU sits 3.9 cm above it. A point at $\mathbf r$ from the origin of a body that turns has the extra acceleration
+
+$$
+\dot{\boldsymbol\omega}\times\mathbf r + \boldsymbol\omega\times(\boldsymbol\omega\times\mathbf r) .
+$$
+
+The second term is the centripetal acceleration, $\omega^2 r$. The first appears when a turn starts or stops. The gyroscope gives the size of both on this walk:
+
+```{python}
+from scipy.ndimage import gaussian_filter1d
+from recon3d import spires as SP
+
+t, acc, gyr = SP.imu("kb04")
+fs = 1 / np.median(np.diff(t))
+w = gaussian_filter1d(gyr, 0.02 * fs, axis=0)  # 20 ms
+r = SP.T_BASE_IMU[:3, :3].T @ SP.T_BASE_IMU[:3, 3]  # base to IMU, IMU's axes
+turn = np.cross(np.gradient(w, 1 / fs, axis=0), r)
+circle = np.cross(w, np.cross(w, r))
+print(f"lever arm {100 * np.linalg.norm(r):.1f} cm")
+for name, a in (("starting to turn", turn), ("circle", circle), ("both", turn + circle)):
+    size = np.linalg.norm(a, axis=1)
+    print(
+        f"{name:17s} median {np.median(size):.3f}, 99 % below"
+        f" {np.percentile(size, 99):.2f} m/s²"
+    )
+```
+
+Half of the time the difference exceeds 0.13 m/s², more than half of the accelerometer's bias of 0.22 m/s². The effect on the position is nevertheless small, because base and IMU are points of one rigid body and can never be further apart than the lever arm of 4 cm. The starting velocity needs more care. At 0.3 rad/s the two points differ by $0.3 \times 4.2 = 1.3$ cm/s, and if the velocity of the base is given to the IMU, that grows to 13 cm in ten seconds. The integration in Section 8.3 therefore starts from the velocity of the IMU.
+
+## The sampling rate {#ch08-rate}
+
+To see what fewer samples cost, the next cell averages every two, four, eight and so on into one, integrates ten seconds from 60 starts, and measures how far the end moves from the one reached with all samples. Biases and starts are the same in every run.
+
+The integration step of [Section 8.3](08-03-integrating-and-why-it-drifts.qmd#ch08-adding) has a weakness that matters here. It turns the mean force of a step into the world with the orientation at the *start* of the step, although the sensor turns on during it. Turning each force by half of its step's rotation first uses the orientation in the middle:
+
+```{python}
+#| label: fig-ch08-rate
+#| fig-cap: "How far the end of ten seconds of integration moves when neighbouring samples are averaged, against the rate that is left. Median over 60 starts, for the orientation at the start and in the middle of each step."
+#| fig-alt: "On logarithmic axes two falling lines. With the orientation at the start, the change halves for every doubling of the rate and is still 1.4 centimetres at 400 samples per second. With the orientation in the middle it falls to a quarter each time and is below 1 centimetre from 100 samples per second."
+from scipy.spatial.transform import Rotation
+from recon3d.imu import add_up  # Section 8.3
+
+ts, T = SP.tum(SP.seq_dir("kb04") / "processed/trajectory/gt-tum.txt")
+bg, ba = np.array([4.36, 1.64, 0.29]) / 1000, np.array([0.13, -0.10, -0.15])  # 8.2
+n = 4096
+first = np.searchsorted(t, np.linspace(ts[0] + 5, ts[-1] - 15, 60))
+at = first[None] + np.arange(n)[:, None]
+R0 = SP.interp(ts, T, t[first])[:, :3, :3] @ SP.T_BASE_IMU[:3, :3]
+force, rate, zero = acc[at] - ba, gyr[at] - bg, np.zeros((60, 3))
+
+def end(size, middle):
+    """Places after n samples when `size` neighbours are averaged into one."""
+    mean = lambda x: x.reshape(n // size, size, 60, 3).mean(1)
+    f, w, h = mean(force), mean(rate), size / fs
+    if middle:
+        half = Rotation.from_rotvec((w * h / 2).reshape(-1, 3))
+        f = half.apply(f.reshape(-1, 3)).reshape(f.shape)
+    return add_up(R0, zero, zero, f, w, np.full(len(f), h))[2][-1]
+
+best = end(1, True)
+sizes = np.array([1, 2, 4, 8, 16, 32, 64])
+for middle, name in ((False, "at the start"), (True, "in the middle")):
+    moved = [
+        100 * np.median(np.linalg.norm(end(m, middle) - best, axis=1)) for m in sizes
+    ]
+    k = 1 if middle else 0  # the first is the reference itself
+    plt.loglog(fs / sizes[k:], moved[k:], "o-", label=name)
+    print(f"{name:14s}", " ".join(f"{x:7.2f}" for x in moved), "cm")
+print("samples per s  ", " ".join(f"{x:7.1f}" for x in fs / sizes))
+plt.xlabel("samples per second")
+plt.ylabel("change after 10 s (cm)")
+plt.legend()
+plt.show()
+```
+
+With the orientation at the start of the step, the error halves when the rate doubles, because each force is turned as if the sensor lagged by half a step. With the orientation in the middle it falls to a quarter, and 100 samples a second come within 1 cm of all 400. The simple step of Section 8.3 costs 1.4 cm in ten seconds at the full rate, which is small against the 1 m that remains there.
+
+## Summary {#ch08-ledger}
+
+| What is left out | Costs after 10 s | Compare |
+|---|---:|---|
+| Coriolis acceleration | 1 cm | less than the noise, 19 cm |
+| orientation at the start of each step | 1.4 cm | less than the noise |
+| Earth's rotation, horizontal part | 7 cm | less than the noise |
+| gravity taken as 9.81 | 11 cm, vertical | inside the measured bias |
+| gyroscope bias, if wrong by 0.1 mrad/s | 16 cm | about the noise |
+| gyroscope bias, if ignored | 7.6 m | has to be estimated |
+
+The error of $g$ is covered by the measured bias only while the calibration and the integration use the same $g$. @forster2017manifold also leave the Earth's rotation out for a sensor of this kind.

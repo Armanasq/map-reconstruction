@@ -29,6 +29,8 @@ G18 a column of numbers is set to the right
 G19 the head of the page on a phone cuts no name
 G20 the navigator lists every bench, and marks no heading that is still below the reader
 G21 a page of more than 10,000 px and three steps has the step bar, a shorter one has not
+G22 every drawing, chart, colour key and flowchart fits a phone: nothing scrolls sideways or is cut, no letters under 11 px, also with each slider at its ends
+G23 the headings of a table's columns stand in one row: none is pushed down over the first rows
 G5 the search opened on a phone or tablet lies inside the window
 R6 with --axe: no WCAG 2.2 A or AA violation that axe-core can find
 Exit status 1 if any check fails.
@@ -58,7 +60,9 @@ LOOK = r"""async () => {
     if (!c || paint === 'none') { if (stroked) out.push(['R1', name + ' has no stroke']); return; }
     if (c[0] + c[1] + c[2] === 0) { out.push(['R1', name + ' default black']); return; }
     if (e.classList.contains('grid') || e.hasAttribute('fill')) return;
-    const need = t === 'text' ? 4.5 : 3, k = cr(c, bg); if (k < need) out.push(['R2', `${name} ${k.toFixed(2)}:1`]);
+    const r = e.getBoundingClientRect(), x = r.left + r.width / 2, y = r.top + r.height / 2;      // a drawing on a dark plate is judged against the plate
+    const plate = [...svg.querySelectorAll('rect[data-plate]')].find(q => { const b = q.getBoundingClientRect(); return x >= b.left && x <= b.right && y >= b.top && y <= b.bottom; });
+    const need = t === 'text' ? 4.5 : 3, k = cr(c, plate ? rgb(getComputedStyle(plate).fill) : bg); if (k < need) out.push(['R2', `${name} ${k.toFixed(2)}:1`]);
   }));
   const imgs = [...document.querySelectorAll('main img')].filter(i => getComputedStyle(i).display !== 'none');
   imgs.forEach(i => { i.loading = 'eager'; });
@@ -82,6 +86,7 @@ LOOK = r"""async () => {
   }
   return out;
 }"""
+SMALL = "async () => (await axe.run(document, {runOnly: {type: 'rule', values: ['target-size']}})).violations.flatMap(v => v.nodes.map(n => n.target.join(' ')))"
 AXE = "async () => (await axe.run(document, {runOnly: {type: 'tag', values: ['wcag2a','wcag2aa','wcag21a','wcag21aa','wcag22aa']}})).violations.map(v => ['R6', v.id + ' x' + v.nodes.length + ': ' + v.nodes[0].html.slice(0, 160)])"
 
 
@@ -150,12 +155,26 @@ READ = r"""frameOnly => {
   const c = Object.keys(looks).sort((a, b) => looks[b].length - looks[a].length); if (c.length > 1) out.push(['G17', `${c.length} colours of links, ${c[1]}: ${name(looks[c[1]][0])}`]);
   all('span.citation').forEach(e => { if (/^[^(]+\([^()]*\)$/.test(e.textContent) && e.firstChild.nodeType === 3 && e.querySelectorAll('a').length === 1) out.push(['G17', 'only the year is linked: ' + e.textContent]); });
   const one = '[-\u2212+±<>≈~≤≥]?\\s*\\d[\\d,. \u00a0]*(?:%|°|cm|mm|m|s|ms|px|GB|MB)?', num = new RegExp(`^${one}(?:\\s*[,/±]\\s*${one})*$`);
+  all('thead > tr').forEach(r => { if (!vis(r) || r.querySelector('[rowspan]')) return; const y = [...r.cells].filter(vis).map(q => Math.round(R(q).top)); if (Math.max(...y) - Math.min(...y) > 2) out.push(['G23', `${Math.max(...y) - Math.min(...y)} px apart, ${name(r)}`]); });
   all('table').forEach(t => { if (!vis(t) || t.closest('.bench') || t.querySelector('[colspan], [rowspan]')) return; const b = [...t.rows].filter(r => r.cells[0] && r.cells[0].tagName === 'TD'); if (!b.length) return; for (let k = 1; k < b[0].cells.length; k++) { const v = b.map(r => r.cells[k]).filter(q => q && !/^[-\u2013\u2014\u2212]?$/.test(q.textContent.trim())); if (v.length && v.every(q => num.test(q.textContent.trim())) && getComputedStyle(v[0]).textAlign !== 'right') out.push(['G18', `column ${k + 1} of ${name(t)}`]); } });
   const nav = document.getElementById('cn'); all('.bench [id].bench-title').forEach(b => { if (!nav.querySelector(`#TOC a[data-scroll-target="#${b.id}"]`)) out.push(['G20', 'not listed: ' + b.textContent.trim()]); });
   all('#TOC a.active, #TOC a[aria-current]', nav).forEach(a => { const h = document.getElementById(decodeURIComponent(a.hash.slice(1))); if (h && scrollY < 2 && R(h).top > 200) out.push(['G20', `at the top of the page "${a.textContent.trim().slice(0, 40)}" is marked, ${Math.round(R(h).top)} px below`]); });
   const s = document.querySelector('.cn-steps'), n = nav.querySelectorAll('#TOC > ul > li').length, tall = m.scrollHeight; if (Math.abs(tall - 10000) > 150 && (tall > 10000 && n > 2) !== !!vis(s)) out.push(['G21', `${tall} px, ${n} headings, step bar: ${!!vis(s)}`]);
   return out;
 }"""
+# G22: a drawing that scrolls hides a part of what it shows, and most readers never find that part
+PHONE = r"""() => {
+  const out = [], vis = e => e.getClientRects().length && getComputedStyle(e).visibility !== 'hidden', W = document.documentElement.clientWidth;
+  const look = at => document.querySelectorAll('main :is(svg.chart, svg.key, svg.flowchart, svg.mermaid-js, .mermaid svg)').forEach(g => {
+    if (!vis(g)) return; const b = g.getBoundingClientRect(), n = (g.getAttribute('class') || 'svg') + ' ' + (g.getAttribute('aria-label') || g.querySelector('title')?.textContent || g.closest('figure')?.querySelector('figcaption')?.textContent || g.textContent).trim().replace(/\s+/g, ' ').slice(0, 60) + at;
+    if (b.left < -1 || b.right > W + 1) out.push(['G22', `from ${Math.round(b.left)} to ${Math.round(b.right)} in ${W} px, ${n}`]);
+    for (let p = g.parentElement; p && p.tagName !== 'MAIN'; p = p.parentElement) if (p.scrollWidth > p.clientWidth + 1 && /auto|scroll|hidden/.test(getComputedStyle(p).overflowX)) { out.push(['G22', `scrolls sideways, ${p.scrollWidth - p.clientWidth} px hidden, ${n}`]); break; }
+    let least = 99, word = ''; g.querySelectorAll('text, tspan, foreignObject :is(span, p, div)').forEach(e => { const t = [...e.childNodes].filter(c => c.nodeType === 3).map(c => c.data).join('').trim(); if (!t || !vis(e)) return;
+      const m = (e.closest('foreignObject') || e.closest('text')).getScreenCTM(), px = parseFloat(getComputedStyle(e).fontSize) * Math.hypot(m.a, m.b), r = e.getBoundingClientRect(); if (px < least) { least = px; word = t; }
+      if (r.left < -1 || r.right > W + 1) out.push(['G22', `"${t.slice(0, 30)}" is cut, ${n}`]); });
+    if (least < 10.95) out.push(['G22', `letters of ${least.toFixed(1)} px ("${word.slice(0, 20)}"), ${n}`]); });
+  look(''); document.querySelectorAll('main .viz-ui input[type=range]').forEach(s => { const was = s.value; for (const v of [s.min, s.max]) { s.value = v; s.dispatchEvent(new Event('input', { bubbles: true })); look(`, ${s.closest('label').textContent.trim().slice(0, 20)} at ${v}`); } s.value = was; s.dispatchEvent(new Event('input', { bubbles: true })); });
+  return out.slice(0, 12); }"""
 SEARCH = """() => { const e = document.querySelector('.aa-DetachedContainer'), q = document.querySelector('.aa-Panel'); if (!e && !q) return [['G5', 'the search did not open']];
   return [e, q].filter(Boolean).map(x => [x.className, x.getBoundingClientRect()]).filter(([n, r]) => r.left < -1 || r.right > innerWidth + 1).map(([n, r]) => ['G5', `${n.split(' ')[0]} from ${Math.round(r.left)} to ${Math.round(r.right)} in ${innerWidth} px`]); }"""
 
@@ -177,8 +196,17 @@ def look(job):
                     if not pg.evaluate("t => document.body.classList.contains('quarto-' + t)", theme):
                         found.append((u, tag, "R0", "theme did not apply")) if pg.query_selector("main") else None
                     found += [(u, tag, *x) for x in pg.evaluate(LOOK) + pg.evaluate(FRAME) + pg.evaluate(READ)]
+                    if w == 390:                                       # flowcharts are drawn after the page has loaded
+                        pg.wait_for_function("() => !document.querySelector('main pre.mermaid-js')", timeout=20000); pg.wait_for_timeout(50)
+                        found += [(u, tag, *x) for x in pg.evaluate(PHONE)]
                     if axe:
-                        pg.evaluate(axe); found += [(u, tag, *x) for x in pg.evaluate(AXE)]
+                        pg.evaluate(axe); bad = [x for x in pg.evaluate(AXE) if not x[1].startswith("target-size")]
+                        # A button half under the bar at the foot of the screen is whole after a scroll: a target fails if it is too small at both places
+                        small = pg.evaluate(SMALL)
+                        if small:
+                            pg.evaluate("() => scrollBy(0, innerHeight / 3)"); pg.wait_for_timeout(150); again = pg.evaluate(SMALL); pg.evaluate("() => scrollTo(0, 0)")
+                            small = [x for x in small if x in again]
+                        found += [(u, tag, *x) for x in bad] + ([(u, tag, "R6", f"target-size x{len(small)}: {small[0][:160]}")] if small else [])
                 except Exception as e:
                     found.append((u, tag, "R0", repr(e)[:200]))
                 if (theme, w) == ("light", 1366):
@@ -235,7 +263,7 @@ if __name__ == "__main__":
     print(f"{len(pages)} pages, {len(VIEWS)} views each")
     for r, what in [("R0", "page and theme load"), ("R1", "drawings are styled"), ("R2", "drawing contrast"), ("R3", "images"), ("R4", "no sideways scroll"), ("R5", "no script error"), ("R7", "late widening"),
                     ("G1", "one frame"), ("G2", "navigator edges"), ("G3", "code fits"), ("G4", "no source markup"), ("G5", "search on small screens"), ("G6", "measure and edge"), ("G7", "size of letters"), ("G8", "vertical spacing"), ("G9", "numbers keep their units"),
-                    ("G10", "numbers in code are seen"), ("G11", "what goes on shows it"), ("G12", "printed lines"), ("G13", "copy button"), ("G14", "room above headings"), ("G15", "arrows between steps"), ("G16", "sizes of letters"), ("G17", "links"), ("G18", "columns of numbers"), ("G19", "head on a phone"), ("G20", "you are here"), ("G21", "step bar")] + ([("R6", "axe-core")] if axe else []):
+                    ("G10", "numbers in code are seen"), ("G11", "what goes on shows it"), ("G12", "printed lines"), ("G13", "copy button"), ("G14", "room above headings"), ("G15", "arrows between steps"), ("G16", "sizes of letters"), ("G17", "links"), ("G18", "columns of numbers"), ("G19", "head on a phone"), ("G20", "you are here"), ("G21", "step bar"), ("G22", "drawings fit a phone"), ("G23", "headings of a table")] + ([("R6", "axe-core")] if axe else []):
         f = [x for x in found if x[2] == r]; print(r, "FAIL" if f else "PASS", what, f"{len(f)} on {len({x[0] for x in f})} pages" if f else "")
         for x in sorted(set((x[0], x[1], x[3]) for x in f))[:12]: print("   ", *x)
     sys.exit(bool(found))

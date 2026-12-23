@@ -8,9 +8,9 @@ subtitle: "Chapter 14 · Motion distortion and de-skewing"
 exec(open("../_setup.py").read())
 ```
 
-The sections wrote the pieces one by one. Here they become a file, `recon3d/deskew.py`, that later chapters import. A file that others build on has to earn it, so most of this page is spent on trying to show that it is wrong: a known answer, code by other people, clouds by other people, and four faults planted on purpose to see which test notices.
+The functions written in this chapter go into one file, `recon3d/deskew.py`, which later chapters import. An error in it would reach every map of the course. The tests on this page therefore compare it with a wall whose position is known, with the de-skewing of KISS-ICP and with the clouds of VILENS, and then plant four faults to see which test finds them.
 
-Start Python in the repository root, in the environment from [Setup](../setup/index.qmd). Create `recon3d/deskew.py` and move into it what you have:
+Run from the repository root, in the [course environment](../setup/index.qmd). If you write the module yourself, move these functions into `recon3d/deskew.py`. The repository already has the file, so keep a copy of it to compare with:
 
 | function | from | what it does |
 |---|---|---|
@@ -20,11 +20,11 @@ Start Python in the repository root, in the environment from [Setup](../setup/in
 | `integrate`, `gyro_poses` | [14.2](14-02-per-return-de-skewing.qmd#ch14-gyro) | poses that turn as the gyroscope did |
 | `bin_centres`, `constant_velocity` | here | the two approximations of 14.3 |
 
-The repository's file holds the same functions. The one it does not hold is the interpolation, because `recon3d/spires.py` has had it since Chapter 11.
+The repository's file holds the same functions. The interpolation is not among them, because it has been in `recon3d/spires.py` since Chapter 11.
 
 ## The pose at any time {#ch14-step-interp}
 
-Everything here rests on one function: the pose of the base at a time between two stored poses. You wrote it as `pose_at` on the [build page of Chapter 4](../04-rotations-and-frames/00-hands-on.qmd), slerp for the rotation and a straight line for the position, and `SP.interp(ts, T, t)` is the same function. Two of its habits matter now. It returns NaN outside the trajectory and across gaps longer than 0.15 s, because interpolating there would invent motion, and a NaN is noticed later where a wrong pose is not. And it takes any number of times at once.
+All methods need the pose of the base at a time between two stored poses. `SP.interp(ts, T, t)` is the function `interp` of the [hands-on page of Chapter 4](../04-rotations-and-frames/00-hands-on.qmd), slerp for the rotation and a straight line for the position, for any number of times at once. It returns NaN outside the trajectory and across gaps longer than 0.15 s. Interpolating there would invent motion, and a NaN is easier to notice than a wrong pose.
 
 ```{python}
 import numpy as np
@@ -40,9 +40,10 @@ print(G.shape, " poses found:", np.isfinite(G[:, 0, 0]))
 
 ## The two approximations {#ch14-step-cv}
 
-A time bin replaces a return's time by the centre of its bin. Constant velocity replaces the trajectory by its poses at two times. Both leave `place` alone and change only what goes into it:
+A time bin replaces a return's time by the centre of its bin. Constant velocity replaces the trajectory by its poses at two times. `place` stays the same, and only the poses change:
 
 ```{python}
+# recon3d/deskew.py
 def bin_centres(t, K):
     """For each time, the centre of its bin when the span of t is cut into K bins."""
     edges = np.linspace(t.min(), t.max(), K + 1)
@@ -62,9 +63,9 @@ By hand: four bins over 0 to 1 have their centres at 0.125, 0.375, 0.625 and 0.8
 
 ## A known answer {#ch14-step-d0}
 
-Build a sweep whose answer you know. A wall 10 m ahead is seen from a base that moves at 1.2 m/s and turns at 45° per second, and each of 5,000 returns is taken at some moment of a 0.1 s sweep. Carry the wall into the sensor's axes at each return's time, then ask the code to put it back. Slerp and the straight line are exact at constant rates, so a pose per return must recover the wall to rounding, and so must constant velocity. One pose must not, and the [displacement formula](14-01-a-sweep-taken-while-walking-is-not-a-snapshot.qmd#ch14-displacement) of Section 14.1 says how large its error is: at most 0.05 s times $1.2 + 0.785 \times 11.2$ m/s, half a metre.
+In a simulated sweep the right answer is known. A wall 10 m ahead is seen from a base that moves at 1.2 m/s and turns at 45° per second, and each of 5,000 returns is taken at some moment of a 0.1 s sweep. Carry the wall into the sensor's axes at each return's time, then ask the code to put it back. Slerp and the straight line are exact at constant rates, so a pose per return must recover the wall to rounding, and so must constant velocity. One pose cannot. By the [displacement formula](14-01-a-sweep-taken-while-walking-is-not-a-snapshot.qmd#ch14-displacement) of Section 14.1 its error is at most 0.05 s times $1.2 + 0.785 \times 11.2$ m/s, half a metre, where 11.2 m is the distance to the ends of the wall.
 
-From here on the functions come from the file. If you wrote your own, these are yours.
+From here on the functions are imported from the file.
 
 ```{python}
 from recon3d.deskew import returns, place, integrate, gyro_poses
@@ -94,9 +95,9 @@ for name, poses in (
     print(f"{name:18s} largest error {error:.1e} m")
 ```
 
-## Somebody else's de-skewing {#ch14-step-outside}
+## Compare with KISS-ICP {#ch14-step-outside}
 
-A known answer made by your own code can share a misunderstanding with it. KISS-ICP [@vizzo2023kiss] carries its own de-skewing, written in C++ by people who never saw this page. It takes the points, their times scaled to 0 to 1, and the motion over the sweep, and returns the points in the sensor's axes at the end of the sweep. Give it the true motion between the two ends of the gateway sweep, and compare with `constant_velocity`:
+The simulated sweep was made with our own functions, so a misunderstanding could be in both. KISS-ICP [@vizzo2023kiss] has a de-skewing of its own, written in C++. It takes the points, their times scaled to 0 to 1, and the motion over the sweep, and returns the points in the sensor's axes at the end of the sweep. Give it the motion between the two ends of the gateway sweep, and compare with `constant_velocity`:
 
 ```{python}
 from kiss_icp.preprocess import Preprocessor
@@ -117,7 +118,7 @@ print(f"{len(p):,} returns: median difference {1000 * np.median(d):.3f} mm, "
       f"largest {1000 * d.max():.2f} mm")
 ```
 
-Close, and not equal. Two programs that do the same thing agree to rounding, so 3 mm has a cause, and it is worth finding before calling it small. KISS-ICP moves the sensor along a screw: rotation and translation advance together, and the path is an arc. `constant_velocity` turns the sensor and moves it in a straight line, the chord of that arc. Between an arc and its chord lies at most $v\,\omega\,\tau^2/8$, which for this sweep is $1.05 \times 2.86 \times 0.0988^2 / 8 = 3.7$ mm. If that is all, a screw of our own must close the gap:
+Two programs that compute the same thing agree to rounding, so a difference of 3 mm needs an explanation. KISS-ICP moves the sensor along a screw, in which rotation and translation advance together and the path is an arc. `constant_velocity` moves the sensor along the chord of that arc. Between an arc and its chord lies at most $v\,\omega\,\tau^2/8$, which for this sweep is $1.05 \times 2.86 \times 0.0988^2 / 8 = 3.7$ mm. If that is the only difference, replacing the chord by a screw must remove it:
 
 ```{python}
 from recon3d.se3 import exp_se3, log_se3
@@ -130,11 +131,11 @@ ours = to_frame(last, place(p[some], screw, mount=np.eye(4)))
 print(f"with a screw: largest {np.linalg.norm(ours - theirs[some], axis=1).max():.1e} m")
 ```
 
-It does. The choice between arc and chord is worth 4 mm at the hardest moment of the walk, and nobody can say from this which is nearer to what the rig did.
+The choice between arc and chord is worth 4 mm on the fastest turn of the walk. This comparison does not show which is nearer to what the rig did.
 
-## On the sweep that turned most {#ch14-step-pick}
+## The sweep that turned most {#ch14-step-pick}
 
-The gateway sweep was not picked by eye. It is the one with the largest turn, found from the trajectory:
+The gateway sweep is the one with the largest turn, found from the trajectory:
 
 ```{python}
 G0, G1 = SP.interp(ts, T, sweeps.t), SP.interp(ts, T, sweeps.t + 0.1)
@@ -146,9 +147,9 @@ print(f"median turn in 0.1 s {np.nanmedian(turn):.2f} deg, "
       f"largest {np.nanmax(turn):.2f} deg in sweep {np.nanargmax(turn)}")
 ```
 
-## Every method, against the lab {#ch14-step-methods}
+## Compare with the lab {#ch14-step-methods}
 
-The published numbers of this chapter come from `labs/ch14/deskew.py`, which was written before this file. The two must do the same to the same returns:
+The tables of Sections [14.3](14-03-cheaper-approximations-and-what-each-costs.qmd) to [14.5](14-05-one-look-at-the-survey.qmd) come from `labs/ch14/deskew.py`, an older program. Both must place the same returns at the same points:
 
 ```{python}
 from labs.ch14 import deskew as lab
@@ -167,9 +168,9 @@ for name, poses in poses_for.items():
     print(f"{name:7s} largest difference from the lab {d:.0e} m")
 ```
 
-## Somebody else's clouds {#ch14-step-judge}
+## Compare with the clouds of VILENS {#ch14-step-judge}
 
-Agreement with the lab says that two programs of this course agree. The dataset also ships clouds that VILENS de-skewed [@wisth2023vilens; @tao2025oxford, sec. 5.1.4] with its own motion estimate ([Section 14.4](14-04-choosing-the-setting-without-the-survey.qmd#ch14-vilens)). Each is one raw sweep, written in the base's axes at the time in its file name. Take 12 of them, spread over the walk, find the raw sweep each was made from, and measure how close each method comes:
+The lab and this file are both ours, so their agreement is weak evidence. The dataset also ships clouds that VILENS de-skewed [@wisth2023vilens; @tao2025oxford, sec. 5.1.4] with its own motion estimate ([Section 14.4](14-04-choosing-the-setting-without-the-survey.qmd#ch14-vilens)). Each is one raw sweep, written in the base's axes at the time in its file name. Take 12 of them, spread over the walk, find the raw sweep each was made from, and measure how close each method comes:
 
 ```{python}
 import io
@@ -210,17 +211,17 @@ print(f"clouds stamped exactly at the start of a sweep: {np.isin(stamp, sweeps.t
 ```
 1. The last sweep that began before the cloud's time or exactly at it
 
-The order is that of the chapter, and the last row is a surprise. A pose per return with slerp stays 4 to 5 mm away from VILENS. With the gyroscope the two clouds coincide to half a millimetre at the median. VILENS removes the motion with the same IMU, by a program we have never seen, and this page arrives at the same cloud. So `gyro_poses` does what its authors do, and the few millimetres that the lab measured between its best method and VILENS (Section 14.4) were slerp's all along. What the agreement does not show is that both are right about the rig, because both believe one gyroscope.
+The methods rank as in Section 14.4. A pose per return with slerp stays about 4 mm away from VILENS, and with the gyroscope the two clouds coincide to half a millimetre at the median. VILENS removes the motion with the same IMU by a program written independently of ours, so `gyro_poses` does what it should, and the 4 mm are the distance between slerp and the gyroscope's motion. Two programs that use the same gyroscope cannot show that the gyroscope is right.
 
-A detail with a lesson in it. The first version of `to_vilens` looked for the last sweep that began strictly before the cloud's time. For 11 of the 12 clouds that is the right one. The twelfth is stamped at exactly the start of its sweep and was compared with the sweep before, and every method came out at 73 mm. A distance that is bad for all methods alike is not about the methods. The lab's program has the same flaw. It compared the 25 clouds counted in the last line with the wrong sweep, 3 % of them all, which moves a median only a little. Its record stands as it was made.
+Our first `to_vilens` looked for the last sweep that began strictly before the cloud's time. One of the 12 clouds is stamped at exactly the start of its sweep, so it was compared with the sweep before, and every method came out at 73 mm. The table of Section 14.4 still contains this mistake for 25 of its 724 clouds, too few to move a median by much.
 
-## Four faults, four tests {#ch14-step-faults}
+## Four planted faults {#ch14-step-faults}
 
-A test you have never seen fail is a hope. Plant the faults that are easiest to make, and see who notices. Each is one changed line:
+These four faults are easy to make, and each changes one line:
 
 - transposed: the point is multiplied by $\mathbf R^\top$, a slip of `"nji"` for `"nij"`
 - mount first: $\mathbf T_{BL}\,\mathbf T_{WB}(t)$, the two transforms in the wrong order
-- wrong clock: the driver is believed to stamp the end of a sweep when it stamps the start, so all times are taken 50 ms late
+- wrong clock: all times are taken 50 ms too late, as if the stamp named the middle of a sweep and were read as its start
 - gyro axes: the gyroscope's rates are used as if the IMU's axes were the base's
 
 ```{python}
@@ -256,13 +257,13 @@ print(f"{'gyro, correct':15s} {'':12s} {against_vilens(place(p_v, G)):17.1f}")
 print(f"{'gyro axes':15s} {'':12s} {against_vilens(place(p_v, G_bad)):17.1f}")
 ```
 
-The three large faults fail the known answer by decimetres to metres, and against VILENS they are just as plain. The wrong clock deserves respect all the same: its cloud looks like a college. Only the numbers beside it say that it is fifteen times further from VILENS than it should be.
+The first three faults fail both tests clearly. The wrong clock is the hardest of them to notice without a reference, because walls still look like walls in its cloud, although it is fifteen times further from VILENS than the correct one.
 
-The fourth fault nearly gets away. The rig is off by 1.1 mm instead of 0.4, still much better than slerp. The IMU is mounted turned by 89° about the vertical, so confusing the axes exchanges roll and pitch and leaves heading alone, and heading is where most of this rig's turning is. A synthetic turn about the vertical would not notice at all. The test in `tests/test_deskew.py` therefore swings the rig about a tilted axis. When you choose a known answer, choose one in which every part of the code has something to do.
+The fourth fault is small. It moves the distance to VILENS from 0.4 to 1.1 mm, still much better than slerp. The IMU is mounted turned by 89° about the vertical, so confusing the axes exchanges roll and pitch and leaves heading alone, and most of this rig's turning is in heading. A synthetic turn about the vertical would not show the fault at all. The test in `tests/test_deskew.py` therefore swings the rig about a tilted axis, so that all three axes matter.
 
 ## Your turn: is the clock right? {#ch14-step-clock}
 
-Everything above believed the time stamps. You can test them with the recording alone. If all stamps are late by the same $\Delta$, every pose is taken at the wrong moment, and two sweeps that look at a wall from different headings no longer agree on it (Section 14.4). So shift the stamps by a few values of $\Delta$, measure how well such pairs agree, and look for the best one.
+The time stamps themselves can be tested with the recording alone. If all stamps are late by the same $\Delta$, every pose is taken at the wrong moment, and two sweeps that look at a wall from different headings no longer agree on it (Section 14.4). Take 16 pairs as in [Section 14.4](14-04-choosing-the-setting-without-the-survey.qmd#ch14-consecutive), with `turned_partner`, and copy `across_surface` from there. Shift the stamps by a few values of $\Delta$, measure how well the pairs agree, and look for the best shift.
 
 Predict first: how far from zero will the best shift be, and what shift would you still be able to see?
 
@@ -276,7 +277,7 @@ def disagreement(pair, shift):
 ```
 
 ::: {.callout-note collapse="true"}
-## One solution, and what it prints
+## Solution
 
 ```{python}
 def across_surface(Q, S, k=8, reach=0.5):  # Section 14.4
@@ -328,16 +329,18 @@ print(f"lowest at {lowest(curve):+.1f} ms, standard error {np.std(again):.1f} ms
       "(pairs drawn again)")
 ```
 
-The best shift is +0.9 ms with a standard error of 0.6. Shifts of 10 ms cost 4 to 6 mm of agreement on walls within 20 m, and shifts of 5 ms can still be told from none. So the LiDAR's stamps and the trajectory's clock agree to about a millisecond, and the recording itself was enough to say so. [Section 9.2](../09-calibration-and-time-synchronisation/09-02-time-offsets.qmd) deals with such offsets between the cameras and the trajectory.
+The best shift is +0.9 ms with a standard error of 0.6, so the LiDAR's stamps and the trajectory's clock agree to about a millisecond. On walls within 20 m, a shift of 10 ms puts the pairs 4 to 6 mm further apart, and a shift of 5 ms still 1 to 2 mm. [Section 9.2](../09-calibration-and-time-synchronisation/09-02-time-offsets.qmd) deals with such offsets between the cameras and the trajectory.
 
 :::
 
-## Keep it {#ch14-step-lab}
+## Save it {#ch14-step-lab}
 
-`tests/test_deskew.py` holds the checks that ran in milliseconds on this page: the wall, turned about the vertical and about a tilted axis, the agreement with the lab, the swinging rig of Section 14.2, the hand case of the displacement formula, and each planted fault, which the test must refuse. Write yours the same way: one function per claim, with an answer that does not come from the file under test.
+`tests/test_deskew.py` holds the fast checks of this page: the wall, turned about the vertical and about a tilted axis, the agreement with the lab, the swinging rig of Section 14.2, the hand case of the displacement formula, and each planted fault, which the test must refuse. In your own tests, write one function per claim, with an answer that does not come from the file under test.
 
 ```bash
 python -m pytest tests/test_deskew.py
 ```
 
-The lab applied all the methods to all 6,825 sweeps with a pose. What it found is in [Sections 14.3](14-03-cheaper-approximations-and-what-each-costs.qmd#ch14-table), [14.4](14-04-choosing-the-setting-without-the-survey.qmd#ch14-decision) and [14.5](14-05-one-look-at-the-survey.qmd#ch14-validation), and [Run it yourself](run-it-yourself.qmd) has the commands.
+## The whole walk {#ch14-step-walk}
+
+The lab applied all the methods to all 6,825 sweeps with a pose. Its results are in [Sections 14.3](14-03-cheaper-approximations-and-what-each-costs.qmd#ch14-table), [14.4](14-04-choosing-the-setting-without-the-survey.qmd#ch14-decision) and [14.5](14-05-one-look-at-the-survey.qmd#ch14-validation), and [Run the lab](run-it-yourself.qmd) has the commands.

@@ -11,9 +11,11 @@ otherwise, seeded. No loop detection: it needs a vocabulary tree, which the lab 
 loops). Nothing from the reference trajectory or the survey enters the reconstruction.
 
 Scoring, afterwards:
- trajectory  for each frame with a registered cam0 image, the base pose T_sfm_base = T_sfm_cam0 T_cam0_base; the
-             positions are aligned to the reference by a similarity transform (Umeyama 1991 with scale, because
-             images give no scale), and the ATE is the RMS of the remaining position errors
+ trajectory  the centres of the registered cam0 images are aligned to the reference's cam0 centres by a similarity
+             transform (Umeyama 1991 with scale, because images give no scale); then the way from the camera to the
+             base is added in metres, and the ATE is the RMS of the remaining position errors. Until 23 Dec 2026 it
+             was added before the fit, in the model's unit, and the records in results/ch33 have that mistake
+             (diag_lever.py)
  rig         for frames with cam0 and cam1 (or cam2) registered in the same model, the relative rotation of the two
              cameras against the calibrated one, and the length of their baseline after scaling, against 77 mm
  points      the sparse 3D points, moved by the same similarity, against the survey: median distance and the share
@@ -66,9 +68,10 @@ def umeyama(src, dst, scale):
     return s, R, md - s * R @ ms
 
 
-def ate(t, P, scale):
-    """RMS position error of base positions P at times t against the reference, after alignment."""
-    ts, T = SP.tum(SP.seq_dir(KEY) / "processed/trajectory/gt-tum.txt"); G = SP.interp(ts, T, t)[:, :3, 3]
+def ate(t, P, scale, body=(0, 0, 0)):
+    """RMS position error of positions P at times t against the reference, after alignment. P are positions of the point
+    `body` of the rig, given in the frame of its base (the base itself by default)."""
+    ts, T = SP.tum(SP.seq_dir(KEY) / "processed/trajectory/gt-tum.txt"); G = SP.interp(ts, T, t); G = G[:, :3, 3] + G[:, :3, :3] @ np.array(body, float)
     ok = np.isfinite(G[:, 0]); s, R, tt = umeyama(P[ok], G[ok], scale); e = G[ok] - (s * P[ok] @ R.T + tt)
     return dict(ate_m=float(np.sqrt((e ** 2).sum(1).mean())), poses=int(ok.sum()), scale=s), (s, R, tt)
 
@@ -123,8 +126,10 @@ def evaluate(models, fr, n_images, survey_tree):
         if im.has_pose:
             k, c = int(im.name[:5]), int(im.name[7]); cf = im.cam_from_world; cf = cf() if callable(cf) else cf; pose[(k, c)] = np.linalg.inv(np.vstack([cf.matrix(), [0, 0, 0, 1]]))
     ks = sorted(k for (k, c) in pose if c == 0)
-    t = np.array([fr[k][0] for k in ks]); Tb = np.array([pose[(k, 0)] @ T_CAM_BASE[0] for k in ks])
-    traj, (s, R, tt) = ate(t, Tb[:, :3, 3], True)
+    t = np.array([fr[k][0] for k in ks]); Tc = np.array([pose[(k, 0)] for k in ks])
+    # cam0's centres are fitted to cam0's centres: the lever arm to the base is in metres and the model is not (diag_lever.py)
+    traj, (s, R, tt) = ate(t, Tc[:, :3, 3], True, np.linalg.inv(T_CAM_BASE[0])[:3, 3])
+    Pb = s * Tc[:, :3, 3] @ R.T + tt + (R @ Tc[:, :3, :3]) @ T_CAM_BASE[0][:3, 3]
     rig = {}
     for c in (1, 2):
         Rc = SP.T_CAM_LIDAR[c][:3, :3] @ SP.T_CAM_LIDAR[0][:3, :3].T              # calibrated cam0 -> camc
@@ -141,7 +146,7 @@ def evaluate(models, fr, n_images, survey_tree):
     X = np.array([p.xyz for p in big.points3D.values()]); Xw = s * X @ R.T + tt; d = survey_tree.query(Xw, k=1, distance_upper_bound=5.0)[0]
     pts = dict(points=int(len(X)), median_m=float(np.median(d)), within_5cm=float(np.mean(d < 0.05)), within_10cm=float(np.mean(d < 0.10)),
                beyond_5m=float(np.mean(~np.isfinite(d))))
-    return res, S2, S3, traj, pts, dict(ks=ks, t=t.tolist(), P_aligned=(s * Tb[:, :3, 3] @ R.T + tt).tolist())
+    return res, S2, S3, traj, pts, dict(ks=ks, t=t.tolist(), P_aligned=Pb.tolist())
 
 
 def main(out, smoke):

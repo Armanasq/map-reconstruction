@@ -8,7 +8,7 @@ subtitle: "Chapter 16 · Surfaces from points"
 exec(open("../_setup.py").read())
 ```
 
-A mesh is useful only if it is at least as accurate as the points it came from. This page builds a 5 cm point map of one courtyard corner, writes three surface methods for it (Poisson, ball pivoting, and a visibility method that uses the sensor's rays), and scores each against the survey with the points themselves as the control. Poisson and ball pivoting are run through Open3D [@zhou2018open3d]: you write the wrapper and set each parameter. The visibility method is the chapter's own, and you write all of it, one function at a time, each checked on a scene whose answer is known before it touches the real map. Every output was printed by the cell above it on the course machine. The [engineering page](01-normals-and-the-solver.qmd) goes deeper into normals, the Poisson solver and the trim; this page does not repeat it.
+On this page three surface methods turn the points of one courtyard corner into meshes, and the survey shows whether a mesh is any better than its points. Poisson and ball pivoting run through Open3D [@zhou2018open3d], where the work is in the normals and the settings. The visibility method is written here in full, one function at a time, and each function is tested on a scene with a known answer before it is used on the map. The [engineering page](01-normals-and-the-solver.qmd) examines the normals, the Poisson solver and the trim in more depth.
 
 ```{mermaid}
 flowchart LR
@@ -21,7 +21,7 @@ flowchart LR
   S --> SC["precision and recall<br/>vs the survey"]
 ```
 
-Start Python in the repository root, in the environment from [Setup](../setup/index.qmd), with these three lines. Every cell below assumes them.
+Run from the repository root, in the [course environment](../setup/index.qmd):
 
 ```python
 import numpy as np
@@ -29,9 +29,9 @@ import matplotlib.pyplot as plt
 from pathlib import Path
 ```
 
-## Step 1. A 5 cm map that remembers where it was seen from {#ch16-step-map}
+## Step 1. A 5 cm map with sensor positions {#ch16-step-map}
 
-Surface methods need to know which side of a surface the sensor was on. So each 5 cm voxel keeps the mean position of its returns, the mean sensor origin of those returns, and their count. Take 20 s of the walk and a 20 m square around its middle. `returns` and `world` are the functions you wrote in [Chapter 14's hands-on page](../14-motion-distortion-and-de-skewing/00-hands-on.qmd) (each return placed with the pose at its own time), and the voxel means are [Chapter 15's](../15-accumulating-a-point-cloud-map/00-hands-on.qmd), applied here to the origins as well. Nothing in this cell is new.
+Surface methods need to know which side of a surface the sensor was on. So each 5 cm voxel keeps the mean position of its returns, the mean sensor origin of those returns, and their count. The cell takes 20 s of the walk and a 20 m square around its middle. `returns` and `world` come from [Chapter 14's hands-on page](../14-motion-distortion-and-de-skewing/00-hands-on.qmd) (each return placed with the pose at its own time), and the voxel means are computed as in [Chapter 15](../15-accumulating-a-point-cloud-map/00-hands-on.qmd), here for the origins as well.
 
 ```{python}
 from recon3d import spires as SP
@@ -61,7 +61,7 @@ O = np.stack([np.bincount(inv, Org[:, j]) for j in range(3)], 1) / n[:, None]
 print(f"{len(W):,} returns in the square -> {len(P):,} voxels of 5 cm")
 ```
 
-## Step 2. Write normals that point at the sensor {#ch16-step-normals}
+## Step 2. Normals that point at the sensor {#ch16-step-normals}
 
 `oriented_normals(P, O, k)` takes the voxel points `P` (n × 3, metres) and their mean sensor origins `O` (n × 3) and returns one unit normal per point (n × 3), turned towards the sensor. It needs at least `k` points.
 
@@ -71,7 +71,7 @@ $$C = \sum_{j=1}^{k} (\mathbf q_j - \bar{\mathbf q})(\mathbf q_j - \bar{\mathbf 
 
 The normal $\mathbf n$ is the eigenvector of its smallest eigenvalue. It has no sign: $\mathbf n$ and $-\mathbf n$ fit equally well. Poisson needs every normal to point out of the solid, and for a scanned surface "out" is towards the sensor that saw it, so flip each normal until $\mathbf n \cdot (\mathbf o - \mathbf p) > 0$, with $\mathbf o$ the voxel's mean sensor origin. In code, $\mathbf q_j$ is a row of `P[nb[i]]`, $C$ is `C`, $\mathbf o - \mathbf p$ is `O - P`.
 
-The simplest version is a loop over points. Try it on a tilted plane, $z = 0.5x$, seen from above, whose normal is known by hand: $(-0.5, 0, 1) / \sqrt{1.25}$.
+The simplest version is a loop over points. The test case is a tilted plane, $z = 0.5x$, seen from above, whose normal can be worked out by hand: $(-0.5, 0, 1) / \sqrt{1.25}$.
 
 ```{python}
 from scipy.spatial import cKDTree
@@ -98,7 +98,7 @@ print(
 )
 ```
 
-The loop is exact on the plane but makes one Python call per point; the map has half a million. The real version does all points at once:
+The loop is exact on the plane but makes one Python call per point, and the map has half a million. This version does all points at once:
 
 ```{python}
 def oriented_normals(P, O, k=20):
@@ -119,43 +119,25 @@ print(
 3. `eigh` returns eigenvalues in ascending order, so column 0 of the eigenvectors belongs to the smallest
 4. The sign flip: a normal pointing away from the sensor is turned round
 
-Now the map. The lab computes its normals with Open3D's `estimate_normals` (20 neighbours) and the same flip, a second implementation to check yours against. The two should point the same way, up to rounding, wherever the smallest eigenvalue is well separated from the next.
+The flip is easy to forget. Without it, the sign of each normal is whatever the eigen-solver returned. On the map:
 
 ```{python}
-from labs.ch16 import surfaces as M
-
 N = oriented_normals(P, O)
-N_lab = np.asarray(M.normals(P, O).normals)
-cos = np.einsum("ij,ij->i", N, N_lab)
-print(
-    f"normals facing their sensor: {np.mean(np.einsum('ij,ij->i', N, O - P) > 0):.4f}"
-)
-print(
-    "your normals and the lab's: within 0.1 deg on"
-    f" {(cos > np.cos(np.radians(0.1))).sum():,} of {len(N):,} voxels; opposite signs"
-    f" on {(cos < 0).sum():,}; smallest cosine {cos.min():.6f}"
-)
-```
-
-Every one of the 506,218 normals agrees with the lab's to within 0.1°, with the same sign, and every one faces its sensor. The smallest cosine prints as 1.000000: on this square the two computations agree everywhere.
-
-The step that is easy to leave out is the flip. Without it, the sign of each normal is whatever the eigen-solver returned:
-
-```{python}
 _, nb = cKDTree(P).query(P, k=20, workers=-1)
 Q = P[nb] - P[nb].mean(1, keepdims=True)
 N_raw = np.linalg.eigh(np.einsum("nki,nkj->nij", Q, Q))[1][:, :, 0]
-print(
-    "unflipped normals facing their sensor:"
-    f" {np.mean(np.einsum('ij,ij->i', N_raw, O - P) > 0):.3f}"
-)
+for name, m in (("flipped", N), ("not flipped", N_raw)):
+    print(
+        f"{name:11s}: {np.mean(np.einsum('ij,ij->i', m, O - P) > 0):.3f} of the normals"
+        " face their sensor"
+    )
 ```
 
-A quarter of the unflipped normals face away from their sensor. Poisson would read each of them as a solid on the wrong side of the wall. The [engineering page](01-normals-and-the-solver.qmd#ch16-eng-mistakes) shows what that does to the mesh.
+A quarter of the unflipped normals face away from their sensor. Poisson would read each of them as a solid on the wrong side of the wall, and the [engineering page](01-normals-and-the-solver.qmd#ch16-eng-mistakes) measures what that does to the mesh.
 
-## Step 3. Write the Poisson wrapper {#ch16-step-poisson}
+## Step 3. Poisson and the trim {#ch16-step-poisson}
 
-Poisson reconstruction [@kazhdan2006poisson, sec. 1] finds an indicator function, 1 inside the solid and 0 outside, whose gradient matches the normals, and returns a level set of it as a triangle mesh. The version used here is the screened one [@kazhdan2013screened]. The course does not reimplement the solver; Open3D wraps the authors' code [@open3d-docs]. What you write is the wrapper, and the wrapper is where every decision sits.
+Poisson reconstruction [@kazhdan2006poisson, sec. 1] finds an indicator function, 1 inside the solid and 0 outside, whose slope at the points runs along the normals, falling towards the outside, and returns a level set of it as a triangle mesh. Section 16.2 uses $+\tfrac12$ and $-\tfrac12$, which differs by a constant. We use the screened version [@kazhdan2013screened] through Open3D, which wraps the authors' code [@open3d-docs]. The function below sets its parameters.
 
 `poisson(P, N, depth)` takes points and oriented normals (n × 3 each) and returns vertices `V` (m × 3) and triangles `F` (t × 3 vertex indices).
 
@@ -181,10 +163,10 @@ def poisson(P, N, depth=10):
 1. Poisson refuses a cloud without normals; it uses them as given and never flips them, which is why Step 2 had to
 2. The octree's finest level: at depth $d$ the reconstruction cube is cut into at most $2^d$ cells along each edge [@open3d-docs]. Depth 10 on this square gives cells of about 3.3 cm (printed below), finer than the 5 cm voxels, so the solver does not blur the input further
 3. The reconstruction cube is 1.1 times the diameter of the points' bounding cube, so the surface is not clipped at its edges
-4. Open3D's default, the lab's choice: iso-vertices placed by the solver's own rule rather than linear interpolation
-5. The lab fixes one thread. Whether more threads change the mesh is not tested on this page
+4. Open3D's default: iso-vertices placed by the solver's own rule rather than linear interpolation
+5. With one thread, a second run gives the same mesh to the last digit. [With more threads it does not](01-normals-and-the-solver.qmd#ch16-eng-depth)
 
-Before the map, a shape whose surface is known: a sphere of radius 1 m, 20,000 points with 2 mm noise and exact outward normals. The mesh vertices should sit at radius 1 m to within a few millimetres.
+First a sphere of radius 1 m, 20,000 points with 2 mm noise and exact outward normals. The mesh vertices should sit at radius 1 m to within a few millimetres.
 
 ```{python}
 u = rng.normal(size=(20000, 3))
@@ -199,7 +181,7 @@ print(
 )
 ```
 
-On the map, the cell size follows from depth 10 and the square's bounding cube. Run your wrapper with your normals, then the lab's `M.poisson`, which recomputes its normals with Open3D:
+On the map, the cell size follows from depth 10 and the square's bounding cube:
 
 ```{python}
 import time
@@ -212,26 +194,10 @@ print(
 t0 = time.perf_counter()
 V_p, F_p = poisson(P, N)
 dt = time.perf_counter() - t0
-V_l, F_l = M.poisson(P, O)
-d = cKDTree(V_l).query(V_p, workers=-1)[0]
-print(
-    f"yours: {len(V_p):,} vertices, {len(F_p):,} triangles ({dt:.0f} s); the lab's:"
-    f" {len(V_l):,}, {len(F_l):,}"
-)
-print(
-    "each of your vertices to the nearest of the lab's: median"
-    f" {np.median(d) * 1000:.3f} mm, largest {d.max() * 1000:.2f} mm"
-)
-V_x, F_x = poisson(P, N_lab)
-print(
-    f"your wrapper fed the lab's normals: same vertices {np.array_equal(V_x, V_l)},"
-    f" same triangles {np.array_equal(F_x, F_l)}"
-)
+print(f"{len(V_p):,} vertices, {len(F_p):,} triangles ({dt:.0f} s)")
 ```
 
-Your mesh and the lab's are not identical: they differ by a few vertices, and one of yours lies 34 mm from any of the lab's, although the median distance is zero. The last line separates the two possible sources. Fed the lab's normals, which Open3D computed and differ from yours only by rounding, your wrapper reproduces the lab's mesh exactly, vertex for vertex and triangle for triangle, so the wrapper is right and the solver turns rounding-level differences in the normals into a few moved vertices. The rest of the page uses your mesh.
-
-Then the trim. Poisson always closes the surface, so it invents surface where there were no points: across the open courtyard and the sky. `trim(V, F, P, d)` removes every triangle with a vertex farther than `d` from every input point. The lab uses `d` = 10 cm, two voxels.
+Poisson always closes the surface, so it also invents surface where there were no points ([the orange parts of this picture](index.qmd)). `trim(V, F, P, d)` removes every triangle with a vertex farther than `d` from every input point. We use 10 cm, two voxels.
 
 ```{python}
 def trim(V, F, P, d=0.10):
@@ -244,17 +210,14 @@ print(
     "tiny case keeps", trim(V3, F3, V3[:3])[1].tolist(), "(hand answer: only [0, 1, 2])"
 )
 F_pt = trim(V_p, F_p, P)[1]
-print(
-    f"real square: {len(F_pt):,} of {len(F_p):,} triangles kept; equal to the lab's"
-    f" trim of your mesh: {np.array_equal(F_pt, M.trim(V_p, F_p, P)[1])}"
-)
+print(f"the square: {len(F_pt):,} of {len(F_p):,} triangles kept")
 ```
 1. One distance per vertex, not per triangle: a vertex is shared by about six triangles, so this is the cheap way round
 2. `far[F]` is a (t × 3) table of booleans, one per corner; a triangle goes if any corner is far
 
-## Step 4. Write the ball-pivoting wrapper {#ch16-step-bpa}
+## Step 4. Ball pivoting {#ch16-step-bpa}
 
-Ball pivoting [@bernardini1999ball, sec. III] rolls a ball of radius $\rho$ over the points and adds a triangle wherever the ball rests on three of them without containing another. It invents nothing and leaves a hole wherever the ball falls through. The normals decide on which side of the points the ball rolls.
+Ball pivoting [@bernardini1999ball, sec. III] rolls a ball of radius $\rho$ over the points and adds a triangle wherever the ball rests on three of them without containing another. Where the points are too far apart the ball falls through and leaves a hole. The normals decide on which side of the points the ball rolls.
 
 ```{python}
 def bpa(P, N, radii=(0.05, 0.10, 0.20)):
@@ -265,7 +228,7 @@ def bpa(P, N, radii=(0.05, 0.10, 0.20)):
 ```
 1. The radii are rolled in turn, smallest first; each larger ball fills holes the smaller one fell through. 5 cm is one voxel, so the smallest ball can rest on neighbouring voxels; 10 and 20 cm bridge gaps of two and four voxels
 
-On the sphere, every vertex is an input point, so the known answer is coverage: how much of a reference sampling of the sphere lies within 5 mm of the mesh. Then the map, checked against the lab's `M.bpa`:
+In this mesh every vertex is an input point, so on the sphere the thing to test is coverage: how much of a reference sampling of the sphere lies within 5 mm of the mesh. The cell also needs a function that samples a mesh, `sample_mesh`, which Step 6 explains.
 
 ```{python}
 Vb, Fb = bpa(Ps, u)
@@ -287,27 +250,15 @@ print(f"sphere: {len(Fb):,} triangles, covering {cover:.1%} of the sphere within
 t0 = time.perf_counter()
 V_b, F_b = bpa(P, N)
 dt = time.perf_counter() - t0
-V_bl, F_bl = M.bpa(P, O)
-
-def same_triangles(F1, F2):
-    return len(F1) == len(F2) and np.array_equal(
-        np.unique(np.sort(F1, 1), axis=0), np.unique(np.sort(F2, 1), axis=0)
-    )
-
-print(
-    f"real square: yours {len(F_b):,} triangles ({dt:.0f} s), the lab's {len(F_bl):,}; "
-    f"same set of triangles: {same_triangles(F_b, F_bl)}"
-)
+print(f"the square: {len(F_b):,} triangles ({dt:.0f} s)")
 ```
 1. Half the length of the cross product of two edges
 2. The triangle index of every sample: triangle `i` repeated `n[i]` times
 3. A pair with $r_1 + r_2 > 1$ lies in the other half of the parallelogram the two edges span; reflecting it lands it in the triangle with the same uniform density
 
-The cell also wrote the mesh sampler, `sample_mesh`, needed to measure coverage; Step 6 explains and checks it. `same_triangles` compares two meshes as sets: each triangle's corners sorted, then the rows sorted. Ball pivoting builds its triangles in an order that depends on where it starts each front, so a different set from the lab's would not by itself mean a mistake; the cell prints whether the sets are equal.
+## Step 5. The visibility method {#ch16-step-visibility}
 
-## Step 5. Write the visibility method {#ch16-step-visibility}
-
-The third method uses the one fact the other two ignore: a beam from the sensor to a point crossed empty space ([Section 16.4](16-04-visibility-from-delaunay-tetrahedra.qmd)). The points are joined into Delaunay tetrahedra; each tetrahedron is labelled outside (empty) or inside (full) by a minimum cut; the surface is the set of faces between an outside and an inside tetrahedron. The scheme is that of @labatut2009robust [sec. 2]. You write it in five functions:
+The third method uses the empty space that a beam crossed between the sensor and its point ([Section 16.4](16-04-visibility-from-delaunay-tetrahedra.qmd)). The points are joined into Delaunay tetrahedra. A minimum cut labels each tetrahedron outside (empty) or inside (full), and the surface is the set of faces between an outside and an inside tetrahedron. The scheme is that of @labatut2009robust [sec. 2], in five functions:
 
 ```{mermaid}
 flowchart LR
@@ -320,7 +271,7 @@ flowchart LR
 
 ### 5a. Points on a box around the scene
 
-A Delaunay triangulation only fills the convex hull of its points. Behind the outermost wall of a square there is no hull, so no tetrahedron could be labelled inside there, and the cut would have nowhere to put a surface. The lab adds points on the faces of a box 1 m larger than the points, 1 m apart, and drops every face touching them at the end.
+A Delaunay triangulation only fills the convex hull of its points. Behind the outermost wall of a square there would be no tetrahedron to label inside, and the cut would have nowhere to put a surface. So add points on the faces of a box 1 m larger than the points, 1 m apart, and drop every face touching them at the end.
 
 `box_points(lo, hi, pad, step)` returns the grid points on the surface of the box `[lo - pad, hi + pad]`.
 
@@ -344,7 +295,7 @@ print(
 
 ### 5b. Delaunay tetrahedra, and how neighbours are stored
 
-`scipy.spatial.Delaunay` [@scipy-docs] returns `simplices` (m × 4 point indices) and `neighbors` (m × 4): `neighbors[i, j]` is the tetrahedron that shares the face of `i` opposite its vertex `j`, or −1 on the hull. Both later steps depend on that convention, so check it, and check the volumes on a shape whose answer you know: the eight corners of a unit cube, slightly jittered, fill a volume of 1.
+`scipy.spatial.Delaunay` [@scipy-docs] returns `simplices` (m × 4 point indices) and `neighbors` (m × 4): `neighbors[i, j]` is the tetrahedron that shares the face of `i` opposite its vertex `j`, or −1 on the hull. Both later steps depend on that convention. The next cell checks it on the eight corners of a unit cube, slightly jittered, whose tetrahedra must also fill a volume of 1.
 
 ```{python}
 from scipy.spatial import Delaunay
@@ -366,7 +317,7 @@ print(
 
 ### 5c. Evidence from the rays
 
-Each voxel casts one ray, from its mean sensor origin $\mathbf o$ to its point $\mathbf p$, weighted by its return count $w$: a voxel seen in many sweeps carries many beams. The ray is sampled every `step` metres over the last metre before the point, $\mathbf q_s = \mathbf p - s\,\mathbf u$ with $\mathbf u = (\mathbf p - \mathbf o) / \lVert \mathbf p - \mathbf o \rVert$ and $s = \text{step}, 2\,\text{step}, \ldots, 1\ \text{m}$. Three kinds of evidence are collected:
+Each voxel casts one ray, from its mean sensor origin $\mathbf o$ to its point $\mathbf p$, weighted by its return count $w$: a voxel seen in many sweeps carries many beams. The ray is sampled every `step` metres over the last metre before the point, which takes 100 samples at 1 cm where a whole beam of 30 m would take 3,000. The samples are $\mathbf q_s = \mathbf p - s\,\mathbf u$ with $\mathbf u = (\mathbf p - \mathbf o) / \lVert \mathbf p - \mathbf o \rVert$ and $s = \text{step}, 2\,\text{step}, \ldots, 1\ \text{m}$. Three kinds of evidence are collected:
 
 | evidence | where | added weight | meaning |
 |---|---|---|---|
@@ -374,7 +325,43 @@ Each voxel casts one ray, from its mean sensor origin $\mathbf o$ to its point $
 | `snk[t]` | the tetrahedron containing $\mathbf p + 0.05\,\mathbf u$ | $w$ | just behind the point: full |
 | facet $(a, b)$ | consecutive samples in neighbouring tetrahedra $a \ne b$ | $w$ | the beam crossed this face, so the surface should not |
 
-The step must be finer than the tetrahedra, or a ray jumps over some it crossed; the free-space support of @jancosek2014exploiting [eq. 1] counts every one. The lab uses a fifth of the voxel size, 1 cm.
+In the plane, with triangles for the tetrahedra and their sides for the facets, one ray leaves this evidence:
+
+```{python}
+#| label: fig-ch16-hands-ray
+#| fig-cap: "One ray and the triangles of a small wall. It votes empty for the blue triangles and full for the orange one behind its point, and it adds its weight to the green sides, which the surface should not use."
+#| fig-alt: "A triangulated strip with a wall of dots near its right side. An arrow from the left ends at one dot. The six triangles it crosses are blue, the five sides between them are thick green lines, and the triangle behind the dot is orange."
+g = np.random.default_rng(4)
+y = np.arange(0, 1, 0.12)
+# a wall at x = 1 m, a few returns from twigs before it, helper points behind it
+wall = np.c_[1 + g.normal(0, 0.01, len(y)), y]
+twigs = np.array([[0, 0], [0, 0.96], [0.3, 0.2], [0.35, 0.72], [0.62, 0.3], [0.68, 0.7]])
+box = np.array([[1.35, 0], [1.35, 0.35], [1.35, 0.7], [1.35, 0.96]])
+flat = Delaunay(np.r_[wall, twigs, box])
+corners = lambda ids: flat.points[ids].T
+
+o, p = np.array([0.03, 0.42]), wall[5]
+u = (p - o) / np.linalg.norm(p - o)
+on_ray = flat.find_simplex(p - np.arange(0.005, 0.97, 0.005)[:, None] * u)
+behind = flat.find_simplex(p + 0.05 * u)
+
+fig, ax = plt.subplots(figsize=(7, 4.4))
+ax.triplot(*flat.points.T, flat.simplices, c="#8a867e", lw=0.7)
+for t in np.unique(on_ray):
+    ax.fill(*corners(flat.simplices[t]), c="#257de0", alpha=0.3, lw=0)
+ax.fill(*corners(flat.simplices[behind]), c="#f47230", alpha=0.6, lw=0)
+for a, b in zip(on_ray[:-1], on_ray[1:]):
+    if a != b:
+        side = np.intersect1d(flat.simplices[a], flat.simplices[b])
+        ax.plot(*corners(side), c="#00b894", lw=3)
+ax.plot(*wall.T, "k.", ms=9)
+ax.annotate("", p, o, arrowprops={"arrowstyle": "->", "color": "k", "lw": 1.5})
+ax.set(aspect="equal", xlabel="x (m)", ylabel="y (m)")
+ax.grid(False)
+plt.show()
+```
+
+The step must be finer than the tetrahedra, or a ray jumps over some it crossed; the free-space support of @jancosek2014exploiting [eq. 1] counts every one. A fifth of the voxel size, 1 cm, is fine enough.
 
 The simplest version loops over rays and keeps the facet weights in a dictionary:
 
@@ -403,7 +390,7 @@ def ray_evidence_loop(D, P, O, w, step):
     return src, snk, facet
 ```
 
-The real version does the same for 20,000 rays at a time. Every facet is identified by one integer key, `min(a, b) * m + max(a, b)`, so that summing weights per facet is a sort, not a dictionary:
+The fast version does the same for 20,000 rays at a time. Every facet is identified by one integer key, `min(a, b) * m + max(a, b)`, so that the weights per facet can be summed by sorting:
 
 ```{python}
 def sum_by_key(k, w):
@@ -449,11 +436,11 @@ def ray_evidence(D, P, O, w, step, chunk=20000):
 3. One call to `find_simplex` for all samples of the chunk; −1 means outside the triangulation
 4. One key per (ray, tetrahedron) pair; `np.unique` makes each tetrahedron count once per ray, as the loop's `set` did
 5. Two consecutive samples can land in tetrahedra that only touch at an edge or a corner when the step skips a thin one; only pairs that share a face are a facet crossing
-6. The cast to 64 bits comes before the product (see the mistake below)
+6. The cast to 64 bits comes before the product (the reason is shown below)
 7. Summing per chunk keeps `fk` the size of the distinct facets crossed, not of all crossings
 8. `np.add.at`, not `snk[tb] += w`: two rays may end behind the same tetrahedron, and fancy-index `+=` would count it once
 
-Test the two on a scene whose surface is known: a 1 m × 1 m wall at $x = 0$, points 2 cm apart with 2 mm noise, each seen once from a random point 2 m in front of it.
+Test the two on a scene whose surface is known: a 1 m × 1 m wall at $x = 0$, points 2 cm apart with 2 mm noise, each seen once from a random point 2 m in front of it. The step is again a fifth of the spacing, 4 mm.
 
 ```{python}
 g1 = np.arange(0, 1.0001, 0.02)
@@ -470,14 +457,14 @@ fk_l = np.array([a * len(Dw.simplices) + b for a, b in sorted(fac_l)])
 fw_l = np.array([fac_l[k] for k in sorted(fac_l)])
 print(f"{len(Pw):,} wall points, {len(Dw.simplices):,} tetrahedra")
 print(
-    f"loop vs vectorised: source equal {np.array_equal(src_l, src_v)}, sink equal"
-    f" {np.array_equal(snk_l, snk_v)}, facets equal"
+    f"loop and vectorised give the same sources: {np.array_equal(src_l, src_v)}, sinks:"
+    f" {np.array_equal(snk_l, snk_v)}, facet weights:"
     f" {np.array_equal(fk_l, fk_v) and np.array_equal(fw_l, fw_v)} ({len(fk_v):,}"
     " facets crossed)"
 )
 ```
 
-The mistake the lab once made is in note 6. `D.simplices` holds 32-bit integers, and a key built from them before the cast is computed in 32 bits, where it wraps round without a warning once it passes $2^{31}$. The square's triangulation is large enough for that:
+Integer keys can overflow without a warning. `D.simplices` holds 32-bit integers, and a key built from them before the cast is computed in 32 bits, where it wraps round once it passes $2^{31}$. The square's triangulation is large enough for that:
 
 ```{python}
 a32 = np.array([400_000, 2_500_000], np.int32)
@@ -487,13 +474,13 @@ print("32-bit keys:", (a32 * m_big + b32).tolist())
 print("64-bit keys:", (a32.astype(np.int64) * m_big + b32).tolist())
 ```
 
-With 32-bit keys, different facets share a key and their weights are summed together. The lab's first chunked version did this and gave a different mesh; with 64-bit keys it matched the original code exactly (the lab's docstring records it).
+With 32-bit keys, different facets share a key and their weights are summed together. We made this mistake once, and the mesh came out different without any warning.
 
 ### 5d. The minimum cut
 
 The tetrahedra become the nodes of a graph, with two extra nodes: a source S (outside) and a sink T (inside). Edges from S carry `src`, edges to T carry `snk`, and each pair of neighbouring tetrahedra is joined both ways with the facet's ray weight plus a constant 1, the smoothness cost that keeps the surface from fraying. A minimum s-t cut splits the nodes into an S side and a T side with the least total capacity on the cut edges. By the max-flow min-cut theorem [@ford1956maximal, thm. 1], after the maximum flow is pushed, the S side is the set of nodes still reachable from S along edges with capacity left.
 
-Write that on a graph small enough to cut by hand. S→a 3, S→b 2, a→T 2, b→T 3, a→b 1: cutting {S} costs 5, cutting {S, a} costs 2 + 2 + 1 = 5, cutting {S, b} costs 3 + 3 = 6, cutting everything into T costs 5. The minimum is 5.
+The function below does this. The test graph is small enough to cut by hand: S→a 3, S→b 2, a→T 2, b→T 3, a→b 1. Name each cut by the nodes on the side of S. {S} costs 3 + 2 = 5, {S, a} costs 2 + 2 + 1 = 5, {S, b} costs 3 + 3 = 6, and {S, a, b} costs 2 + 3 = 5. The minimum is 5.
 
 ```{python}
 from scipy.sparse import coo_matrix
@@ -524,7 +511,9 @@ print(
 1. The residual capacity of every edge: what is left forwards, and on reverse edges the flow that could be pushed back
 2. Every node reachable from S in the residual graph is on the S side, here outside
 
-Three cuts tie at 5 here, {S}, {S, a} and {S, a, b}; the residual search returns the smallest S side. Now the same on tetrahedra. Every facet appears twice in `neighbors` (once from each side), so it is taken once, as `a < b`, and looked up in the sorted keys of 5c:
+Three cuts tie at 5 here, {S}, {S, a} and {S, a, b}, and the search returns the smallest S side.
+
+On tetrahedra the graph is built from the evidence. Every facet appears twice in `neighbors` (once from each side), so it is taken once, as `a < b`, and looked up in the sorted keys of 5c:
 
 ```{python}
 SMOOTH = 1
@@ -574,11 +563,11 @@ def visibility(P, O, w=None, step=0.01):
     outside = outside_labels(D.neighbors, src, snk, fk, fw)
     return P, boundary_faces(D.simplices, D.neighbors, outside, n0)
 ```
-1. Row `j` lists the three vertex slots other than `j`, in the order the lab uses
+1. Row `j` lists the three vertex slots other than `j`
 2. Each surface face is found once, from its inside tetrahedron
 3. Box points have indices from `n0` on
 
-On the wall the answer is known: one sheet of 1 m², lying on $x = 0$ to within the noise.
+On the simulated wall the mesh should be one sheet of 1 m², lying on $x = 0$ to within the noise.
 
 ```{python}
 def mesh_area(V, F):
@@ -591,14 +580,9 @@ print(
     f" 1.000), largest |x| of a vertex {np.abs(Vw[np.unique(Fw), 0]).max() * 1000:.1f}"
     f" mm; uses {len(np.unique(Fw)):,} of {len(Pw):,} points"
 )
-Fw_lab = M.visibility(Pw, Ow, ww, spacing=0.02)[1]
-print(
-    "the lab's visibility on the wall: same triangles in the same order"
-    f" {np.array_equal(Fw, Fw_lab)}"
-)
 ```
 
-The area is right and the sheet lies within 9 mm of the wall, but it uses only 516 of the 2,601 points: the cut passes through large triangles that skip most of them. A cut that pays 1 per facet is cheaper through few large facets than many small ones. That is a hypothesis, and the cell below tests it by setting the smoothness cost to zero, so that only ray evidence decides:
+The area is right and the sheet lies within 9 mm of the wall, but it uses only 516 of the 2,601 points. The cut passes through large triangles that skip most of them. A possible reason is the constant price of 1 per facet, which makes few large facets cheaper than many small ones. To test this, set the constant to zero, so that only the evidence of the rays decides:
 
 ```{python}
 SMOOTH = 0
@@ -610,25 +594,20 @@ print(
 SMOOTH = 1
 ```
 
-Without the smoothness cost the cut uses 1,589 points, three times as many, so the hypothesis holds this far. But the surface is no longer one sheet: its area grows to 1.77 m² for a 1 m² wall, because the cut now also follows the noise, folding between points that lie a few millimetres in front of or behind each other. The constant 1 trades detail for a single clean sheet. The lab keeps it.
+Without the constant the cut uses three times as many points, which supports the explanation. But its area grows to 1.77 m² for a 1 m² wall, because the surface now also follows the noise and folds between points that lie a few millimetres in front of or behind each other. The constant 1 gives up detail for a single clean sheet, and we keep it.
 
-Now the map. Each voxel's ray carries its return count `n` from Step 1, and the step is 1 cm. Run yours, then the lab's on the same input:
+On the map, each voxel's ray carries its return count `n` from Step 1, and the step is 1 cm:
 
 ```{python}
 t0 = time.perf_counter()
 V_v, F_v = visibility(P, O, n, step=0.01)
 dt = time.perf_counter() - t0
-F_vl = M.visibility(P, O, n)[1]
-same = np.array_equal(F_v, F_vl)
-print(
-    f"yours: {len(F_v):,} triangles ({dt:.0f} s); the lab's: {len(F_vl):,}; same"
-    f" triangles in the same order: {same}"
-)
+print(f"{len(F_v):,} triangles ({dt:.0f} s)")
 ```
 
 ## Step 6. Sample each mesh, then score {#ch16-step-score}
 
-A mesh is scored like a point set once it is turned into one: points spread evenly over its triangles, about one per 2 cm × 2 cm of area. `sample_mesh` (written in Step 4) gives a triangle of area $A$ exactly $\lfloor A / s^2 + u \rfloor$ points with $u$ uniform in $[0, 1)$, which is $A / s^2$ on average (stochastic rounding). A uniform point in the triangle $(\mathbf a, \mathbf b, \mathbf c)$ is $\mathbf a + r_1(\mathbf b - \mathbf a) + r_2(\mathbf c - \mathbf a)$ with $r_1, r_2$ uniform, folded back when $r_1 + r_2 > 1$. Check it on one triangle whose area you know, then against the lab's sampler with the same seed:
+To score a mesh like a point set, spread points evenly over its triangles, about one per 2 cm × 2 cm of area. `sample_mesh` (written in Step 4) gives a triangle of area $A$ exactly $\lfloor A / s^2 + u \rfloor$ points with $u$ uniform in $[0, 1)$, which is $A / s^2$ on average (stochastic rounding). A uniform point in the triangle $(\mathbf a, \mathbf b, \mathbf c)$ is $\mathbf a + r_1(\mathbf b - \mathbf a) + r_2(\mathbf c - \mathbf a)$ with $r_1, r_2$ uniform, folded back when $r_1 + r_2 > 1$. One triangle of known area checks it:
 
 ```{python}
 Vt = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0]], float)
@@ -639,16 +618,9 @@ print(
     " all inside:"
     f" {bool(np.all((X[:, 0] >= 0) & (X[:, 1] >= 0) & (X[:, :2].sum(1) <= 1)))}"
 )
-mine, lab = sample_mesh(V_p, F_pt, np.random.default_rng(16)), M.sample(
-    V_p, F_pt, np.random.default_rng(16)
-)
-print(
-    f"your sampler and the lab's: {len(mine):,} and {len(lab):,} samples, identical:"
-    f" {np.array_equal(mine, lab)}"
-)
 ```
 
-Then score each set: precision against the survey at 5 cm, recall against the survey in the square. The survey is read here, to score, and nowhere above. The control is the 5 cm points themselves. A surface that does not beat its own input has added nothing but shape:
+The scores are precision against the survey at 5 cm, and recall against the survey in the square. The survey is used only here, for scoring. The control is the 5 cm points themselves:
 
 ```{python}
 from recon3d.pcd import read_pcd, xyz
@@ -680,24 +652,27 @@ for k, X in sets.items():
 
 ```{python}
 #| label: fig-ch16-hands-slice
-#| fig-cap: "A horizontal slice 1.0 to 1.3 m above the lowest point of the square: survey (grey) and each surface's samples (colour). Poisson closes gaps the others leave open."
-fig, axs = plt.subplots(1, 4, figsize=(12, 3.4), sharex=True, sharey=True)
+#| fig-cap: "A horizontal slice 1.0 to 1.3 m above the lowest point of the square: survey (orange) under the points and each surface's samples (blue). Where orange shows, the surface is missing, as at several places under ball pivoting and visibility. The visibility mesh also bridges the gap at the left."
+#| fig-alt: "Four plans of the same slice, 20 m wide: the points, Poisson, ball pivoting and visibility. Blue covers the orange survey almost everywhere. Ball pivoting and visibility show orange patches, and the visibility mesh has blue strips across the gap at the left."
+fig, axs = plt.subplots(2, 2, figsize=(8.4, 8.4), sharex=True, sharey=True)
 z0 = P[:, 2].min()
 band = lambda X: (X[:, 2] > z0 + 1.0) & (X[:, 2] < z0 + 1.3)
-for ax, k in zip(axs, ("points (control)", "poisson", "bpa", "visibility")):
+shown = {"points (control)": "points", "poisson": "Poisson, not trimmed",
+         "bpa": "ball pivoting", "visibility": "visibility"}
+for ax, (k, title) in zip(axs.flat, shown.items()):
     X = sets[k]
-    ax.scatter(*(Gs[band(Gs)][::5, :2] - c[:2]).T, s=0.1, c="#bbb")
+    ax.scatter(*(Gs[band(Gs)][::5, :2] - c[:2]).T, s=0.6, c="#f47230")
     ax.scatter(*(X[band(X), :2] - c[:2]).T, s=0.2, c="#257de0")
-    ax.set(aspect="equal", title=k, xlim=(-10, 10), ylim=(-10, 10))
+    ax.set(aspect="equal", title=title, xlim=(-10, 10), ylim=(-10, 10), xlabel="x (m)", ylabel="y (m)")
 plt.tight_layout()
 plt.show()
 ```
 
-Untrimmed Poisson scores 0.409 in precision: it closes the surface across open courtyard and sky, and every invented triangle is sampled. Trimmed at 10 cm from the points, the same mesh reaches 0.866 against the control's 0.847, with recall unchanged at 0.830. Ball pivoting (0.815, 0.776) and the visibility method (0.678, 0.772) lose both precision and recall on this corner. This is one square; Section 16.5 gives the paired differences over the whole walk.
+Untrimmed Poisson scores 0.409 in precision, because it closes the surface where nothing was scanned and that part is sampled too. The trim removed only 3 % of the triangles, but these are large and held 58 % of the samples. The slice above crosses hardly any of it, so its panel looks as good as the others. Trimmed at 10 cm from the points, the same mesh reaches 0.866 against the control's 0.847, with recall unchanged at 0.830. Ball pivoting and the visibility method lose both precision and recall on this corner. Section 16.5 compares the methods over the whole walk, where the winner depends on whether the points are counted by voxel or by area.
 
 ## Step 7. Your turn: how far to trim Poisson {#ch16-step-trim}
 
-The lab trims Poisson's triangles with a vertex more than 10 cm from any voxel. That distance is a choice. Try 5, 10, 20 and 40 cm with your `trim`. Predict first: as the distance grows, which moves more, precision or recall?
+How far from the points may a triangle of Poisson lie? Try 5, 10, 20 and 40 cm with your `trim`. Predict first: as the distance grows, which moves more, precision or recall?
 
 ```python
 V, F = meshes["poisson"]
@@ -714,7 +689,7 @@ for d in (0.05, 0.10, 0.20, 0.40):
 ```
 
 ::: {.callout-note collapse="true"}
-## Solution and its output
+## Solution
 
 ```{python}
 V, F = meshes["poisson"]
@@ -729,17 +704,12 @@ for d in (0.05, 0.10, 0.20, 0.40):
     )
 ```
 
-Precision moves more: from 0.897 at 5 cm to 0.801 at 40 cm, while recall rises only from 0.805 to 0.840, and most of that rise comes before 20 cm. Each step outwards adds triangles that Poisson placed farther from any return, so the trim distance is a direct trade of invented surface for coverage. On this square the 10 cm the lab uses is the last distance at which the mesh is more precise than its points (0.865 against 0.847). How the lab chose 10 cm is not tested on this page; the [engineering page](01-normals-and-the-solver.qmd#ch16-eng-trim) chooses a trim without the survey.
+Precision moves more. It falls from 0.897 at 5 cm to 0.801 at 40 cm, while recall rises only from 0.805 to 0.840, and most of that rise comes before 20 cm. Each step outwards adds triangles that Poisson placed farther from any return. Of the four distances, 10 cm is the largest at which the mesh is more precise than its points on this square (0.865 against 0.847; Step 6 gave 0.866 for the same mesh with other random samples). The survey must not be used to choose this distance for a method, so the [engineering page](01-normals-and-the-solver.qmd#ch16-eng-trim) chooses a trim without it.
 
 :::
 
-::: {.callout-tip appearance="simple"}
-## Predict before you read the lab's numbers
 
-On the whole walk the control's precision drops (0.553) when each voxel counts once, because voxels touched by a passer-by or a branch weigh as much as wall voxels seen by hundreds of sweeps. Will the surfaces suffer from that as much as the points?
-:::
-
-## Run the full lab {#ch16-step-full}
+## The whole walk {#ch16-step-full}
 
 ```bash
 python -m labs.ch16.surfaces runs/ch16/surfaces --smoke
@@ -747,5 +717,13 @@ python -m labs.ch16.surfaces runs/ch16/surfaces          # 25 m tiles, scheduled
 python -m labs.ch16.diag_points runs/ch16/diag/diag_points.json
 ```
 
-The full run meshes every tile of the walk with the same functions; its largest worker process peaked at 14.2 GB (the run record's `peak_largest_child_bytes`), so the lab schedules tiles against a memory budget. Section 16.5 gives each surface's paired difference from the control, and the lab's docstring the history of its check M3.
+The lab meshes all 52 squares of the walk. On the square of this page its visibility method gives the mesh you built:
+
+```{python}
+from labs.ch16 import surfaces as M
+
+print("same triangles:", np.array_equal(F_v, M.visibility(P, O, n)[1]))
+```
+
+On the whole walk its largest process needs 14 GB. There the points themselves are much less precise than on this corner, 0.553 against 0.847, and [Section 16.5](16-05-scores-against-the-survey.qmd) looks for the reason.
 

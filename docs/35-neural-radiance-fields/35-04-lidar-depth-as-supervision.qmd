@@ -3,8 +3,218 @@ title: "35.4 LiDAR depth as supervision"
 subtitle: "Chapter 35 · Neural radiance fields"
 ---
 
-The weakness of Section 35.3 has an obvious remedy on this dataset: the LiDAR measures the depth along many of the camera's rays. Projecting each de-skewed sweep into the image taken at the same time gives a sparse depth target, and a loss on the rendered depth, or better on the rendering weights, pulls the density towards the measured surface. Depth-supervised NeRF does this with the sparse points of structure from motion [@deng2022depth, sec. 3.2], and Urban Radiance Fields with LiDAR sweeps [@rematas2022urban, sec. 4.2].
+```{python}
+#| include: false
+exec(open("../_setup.py").read())
+```
 
-Three details decide whether it helps. The LiDAR and the camera do not see from the same point, so a return can lie behind an occluder in the image; it must be tested against the camera's view before it is used. The weight of the depth loss trades photometric fit against geometric fit and has no natural value. And the LiDAR covers only part of each image, mostly the lower half, so the sky and upper façades remain unsupervised.
+The plain half of the wall in [Section 35.3](35-03-neural-surfaces-and-extracting-geometry.qmd) was not found by any number of photographs. A LiDAR return gives the missing range, and this rig carries a LiDAR beside its cameras.
 
-The lab does not train a depth-supervised field. It measures the geometry of the photometric field alone (Section 35.6), which is the baseline such a comparison would need, and Exercise 4 sets the experiment up.
+## The sensor's own ray {#own-ray}
+
+Depth-supervised NeRF projects known points into a photograph and compares the depth of the pixel there, using the points of structure from motion [@deng2022depth, sec. 3.2]. LiDAR returns are not measured from the camera's place. The sensor sits about 10 cm from it, so near the rim of an object it can see past the rim to the wall while the camera looks at the object. The return then lands on a pixel that shows something else. The next cell projects one sweep into the photograph of its moment, and counts a return as doubtful if another one, at least 30 cm nearer, lands within 2 pixels of it.
+
+```{python}
+import numpy as np
+import matplotlib.pyplot as plt
+from scipy.spatial import cKDTree
+from recon3d import render as R
+
+wall = R.Facade()
+image, K = wall.photo(R.HELD)
+o, p = wall.returns(R.HELD)
+uv = (p @ K.T)[:, :2] / p[:, 2:]
+h, w = image.shape[:2]
+inside = ((uv > -0.5) & (uv < [w - 0.5, h - 0.5])).all(1)
+uv, z = uv[inside], p[inside, 2]
+near = cKDTree(uv).query_ball_point(uv, 2.0)
+nearest = np.array([z[i].min() for i in near])
+print(f"camera to LiDAR: {np.linalg.norm(o.mean(0)):.2f} m, mean over the sweep")
+print(f"{len(z):,} returns in the picture, {np.mean(z - nearest > 0.3):.1%} doubtful")
+```
+
+The renderer can follow any ray, so it can follow the LiDAR's own, from where the sensor stood to where the return came from. No projection is needed, and the doubtful cases disappear. Urban Radiance Fields trains on the LiDAR's rays in this way [@rematas2022urban, sec. 4.2].
+
+## The likelihood of a return {#return-likelihood}
+
+A return at range $r$ means that the beam was not stopped before $r$ and was stopped at $r$. A field gives a probability to both. The return is allowed a window from $r-\epsilon$ to $r+\epsilon$ for the noise of the sensor and the size of a cell, and the chance that a ray of the field stops inside the window is
+
+$$
+P = \underbrace{e^{-\tau_\text{before}}}_{\text{gets there}}\;\underbrace{\big(1-e^{-\tau_\text{in}}\big)}_{\text{stops there}},
+$$
+
+with $\tau_\text{before}$ and $\tau_\text{in}$ the sums of $\sigma\delta$ over the bins before the window and inside it. The field that makes the observed returns most likely has the smallest sum of $-\ln P$:
+
+$$
+-\ln P = \tau_\text{before} - \ln\!\big(1-e^{-\tau_\text{in}}\big),
+\qquad
+\frac{\partial(-\ln P)}{\partial\tau_k} =
+\begin{cases}
+\;1 & \text{before} \\
+-\dfrac{1}{e^{\tau_\text{in}}-1} & \text{in the window} \\
+\;0 & \text{behind.}
+\end{cases}
+$$ {#eq-return}
+
+All density in front of the return is pushed down with the same force, wherever it sits. Density in the window is pushed up, strongly while most of the ray still gets through and hardly at all once it is stopped. Behind the window the derivative is zero, because the beam never got there. [Chapter 17](../17-occupancy-and-free-space/index.qmd) used the same model of a beam to vote for free and occupied cells.
+
+```{python}
+# recon3d/render.py: return_loss
+def return_loss(sigma, delta, middle, r, half):
+    """Minus the log of the chance that a ray stops within `half` of the measured range
+    r, averaged over the rays, and its derivative with respect to sigma."""
+    inside = np.abs(middle - r[:, None]) <= half
+    before = (middle < r[:, None]) & ~inside
+    tau = sigma * delta
+    t_in = np.maximum((tau * inside).sum(1), 1e-6)  # <1>
+    loss = (tau * before).sum(1) - np.log(-np.expm1(-t_in))
+    g = before - inside / np.expm1(t_in)[:, None]
+    return loss.mean(), g * delta / len(r)
+
+rng = np.random.default_rng(0)
+sigma, delta = 2 * rng.random((3, 12)), np.full((3, 12), 0.25)
+middle, r = np.cumsum(delta, 1) - 0.125, np.array([1.0, 0.8, 2.5])
+loss, g = return_loss(sigma, delta, middle, r, 0.3)
+there = R.by_differences(lambda s: return_loss(s, delta, middle, r, 0.3)[0], sigma)
+print(f"loss {loss:.3f}, disagreement with differences {np.abs(g - there).max():.1e}")
+```
+1. An empty window would give the logarithm of zero. `expm1` is $e^x-1$, computed without losing digits for small $x$
+
+## The mean depth as a loss {#mean-trap}
+
+A simpler loss would render the mean depth and square its difference from $r$. The cell compares the two on a ray whose return came from 3 m, for three fields: a wall at 3 m, an even fog, and two half-walls at 2 and 4 m.
+
+```{python}
+edges = np.linspace(0, 6, 121)
+middle, delta = (edges[1:] + edges[:-1]) / 2, np.diff(edges)
+at = lambda a, b, tau: np.where((middle > a) & (middle < b), tau / (b - a), 0.0)
+cases = {
+    "wall at 3 m": at(2.95, 3.05, 8.0),
+    "even fog": np.full(120, 0.2),
+    "half at 2 m, half at 4 m": at(1.95, 2.05, np.log(2)) + at(3.95, 4.05, 8.0),
+}
+for name, s in cases.items():
+    w, T = R.weights(s[None], delta[None])
+    mean = (w[0] * middle).sum() / w.sum()
+    loss, _ = return_loss(s[None], delta[None], middle[None], np.array([3.0]), 0.1)
+    print(f"{name:25s} mean depth {mean:.2f} m   minus log P {loss:5.2f}")
+```
+
+The mean depth of the two half-walls is 2.99 m, as good as that of the wall itself, although the return comes from a place that is empty. The likelihood gives this field the worst value of the three, because half of the ray is stopped too early and nothing stops it in the window. Without the floor of $10^{-6}$ in `return_loss` the value would be infinite.
+
+## The flat wall with a LiDAR {#flat-lidar}
+
+The walker of Section 35.3 now gets one sweep of 25 beams over 120 degrees, taken from 20 cm beside the middle of the path. Of these, 18 hit the wall. The field is fitted to the pictures as before, only that the wall is cut at 3.95 m and not at 4 m, so the row with nine pictures differs slightly from Section 35.3. In each step the derivative of the return loss is added, multiplied by a weight $\lambda$. The two losses have different units, squared colour and the logarithm of a probability, so $\lambda$ has to be chosen. The first table uses 0.3, the second tries other values.
+
+```{python}
+from types import SimpleNamespace
+
+WALL = 4.0
+
+def paint(x):
+    dark = np.sin(5 * x) + np.sin(11 * x + 1) > 0
+    c = np.where(dark[:, None], [0.8, 0.3, 0.2], [0.95, 0.85, 0.7])
+    return np.where(x[:, None] < 0, c, [0.7, 0.45, 0.35])
+
+def rays_to_wall(places, angles):
+    """Rays from (place, 0) at angles from straight ahead, their ranges and wall x."""
+    d = np.tile(np.column_stack([np.sin(angles), np.cos(angles)]), (len(places), 1))
+    o = np.column_stack([np.repeat(places, len(angles)), np.zeros(len(d))])
+    t = WALL / d[:, 1]
+    x = o[:, 0] + t * d[:, 0]
+    on = np.abs(x) < 3.95
+    return SimpleNamespace(o=o[on], d=d[on], t=t[on], x=x[on])
+
+pixels = np.arctan(np.tan(np.radians(40)) * np.linspace(-1, 1, 64))
+beams = rays_to_wall([0.2], np.radians(np.linspace(-60, 60, 25)))
+print(f"{len(beams.t)} returns")
+
+def fit(places, weight, steps=600):
+    """A field fitted to pictures from these places, and with a weight > 0 to the
+    returns."""
+    see, rng = rays_to_wall(places, pixels), np.random.default_rng(0)
+    colour = paint(see.x)
+    field = R.Field([-4, 0.3], [4, 5], 0.1)
+    mover = R.Adam(field.raw, 0.05)
+    near, far = R.span(see.o, see.d, field.lo, field.hi)
+    near_l, far_l = R.span(beams.o, beams.d, field.lo, field.hi)
+    for _ in range(steps):
+        b = rng.integers(0, len(see.t), 256)
+        edges = R.bins(near[b], far[b], 80, rng)
+        C, w, T, _, memo = R.march(field, see.o[b], see.d[b], edges)
+        g = R.march_back(field, 2 * (C - colour[b]) / C.size, w, T, memo)
+        if weight:
+            edges = R.bins(near_l, far_l, 80, rng)
+            middle = (edges[:, 1:] + edges[:, :-1]) / 2
+            x = beams.o[:, None] + middle[..., None] * beams.d[:, None]
+            sigma, c, memo = field.look(x.reshape(-1, 2))
+            _, g_s = return_loss(
+                sigma.reshape(middle.shape), np.diff(edges), middle, beams.t, field.cell
+            )
+            g = g + weight * field.back(g_s.ravel(), np.zeros_like(c), memo)  # <1>
+        mover.step(g)
+    return field
+
+def judge(field, places):
+    own = rays_to_wall(places, pixels)
+    C = R.march(
+        field, own.o, own.d, R.bins(*R.span(own.o, own.d, field.lo, field.hi), 160)
+    )
+    new = rays_to_wall([-0.37, 0.13, 0.41], pixels)
+    edges = R.bins(*R.span(new.o, new.d, field.lo, field.hi), 160)
+    N = R.march(field, new.o, new.d, edges)
+    off = np.abs(R.half_depth(N[2], edges) - new.t)
+    return (
+        R.psnr(C[0], paint(own.x)),
+        R.psnr(N[0], paint(new.x)),
+        np.nanmedian(off[new.x < 0]),
+        np.nanmedian(off[new.x > 0]),
+    )
+
+print("pictures  returns   own dB   new dB   depth error (m): stripes, plain")
+fields = {}
+for n, reach in ((3, 1), (9, 2)):
+    for weight in (0, 0.3):
+        places = np.linspace(-reach, reach, n)
+        f = fields[n, weight] = fit(places, weight)
+        own, new, stripes, plain = judge(f, places)
+        print(
+            f"{n:5d} {len(beams.t) if weight else 0:10d} {own:10.1f} {new:8.1f}"
+            f" {stripes:16.2f} {plain:9.2f}"
+        )
+```
+1. The LiDAR knows no colours, so their derivative is zero here
+
+```{python}
+print("weight   own dB   new dB   depth error (m): stripes, plain")
+for weight in (0.03, 0.3, 3.0):
+    places = np.linspace(-1, 1, 3)
+    own, new, stripes, plain = judge(fit(places, weight), places)
+    print(f"{weight:6.2f} {own:8.1f} {new:8.1f} {stripes:16.2f} {plain:9.2f}")
+```
+
+The choice matters little here. While $\lambda$ grows a hundredfold, the depth error stays between 3 and 6 cm and the pictures from new places gain 0.4 dB. The field's own pictures lose 6 dB.
+
+```{python}
+#| label: fig-ch35-flat-lidar
+#| fig-cap: "The field from three pictures, without and with 18 LiDAR returns. Brightness is the share of light that a cell stops, thin lines are the beams, the dashed line is the true wall."
+#| fig-alt: "Two maps from above. Without returns there is a scatter of bright cells on the left and faint fog on the right. With returns the wall is a line of bright spots at 4 metres over its whole length, one where each beam ends, with weak streaks between them."
+fig, ax = plt.subplots(1, 2, figsize=(9, 3.2), sharey=True)
+for a, weight, name in zip(ax, (0, 0.3), ("3 pictures", "3 pictures and 18 returns")):
+    f = fields[3, weight]
+    s = 1 - np.exp(-0.1 * np.logaddexp(0, f.raw[:, 0]).reshape(f.shape).T)
+    im = a.imshow(
+        s, origin="lower", extent=[-4, 4, 0.3, 5], cmap="magma", vmin=0, vmax=1
+    )
+    if weight:
+        end = beams.o + beams.t[:, None] * beams.d
+        for start, stop in zip(beams.o, end):
+            a.plot(*zip(start, stop), color="w", lw=0.4, alpha=0.5)
+    a.axhline(WALL, color="w", ls="--", lw=0.6)
+    a.set(title=name, xlabel="along the wall (m)", xlim=(-4, 4), ylim=(0.3, 5))
+ax[0].set_ylabel("distance (m)")
+fig.colorbar(im, ax=ax, label="share stopped", shrink=0.8)
+plt.show()
+```
+
+With 18 returns the wall is within 5 cm of its place on both halves, where the pictures alone were wrong by more than half a metre. The fields reproduce their own pictures 3 dB worse and new views better, by 4 dB for the field from three pictures. The figure also shows the limit of the method. The density is at the right place where a beam ends, and between the beams it is still weak and scattered.

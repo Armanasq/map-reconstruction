@@ -3,10 +3,121 @@ title: "22.9 Assumptions, stated as tests"
 subtitle: "Chapter 22 · The physical firing model"
 ---
 
-The model rests on three assumptions about the receiver.
+```{python}
+#| include: false
+exec(open("../_setup.py").read())
+```
 
-Echo order is preserved: the earlier-stamped echo of a pair is the nearer. If this failed, the event would not say which echo came from the first surface. The lab counts the pairs that differ by more than 10 cm and requires the earlier one to be the nearer in at least 99.9 %.
+The model makes four assumptions about the receiver. The first three can be tested on the recording, and the third fails.
 
-A coinciding pair is one echo: when the two ranges of a slot are identical, the sensor reported one echo twice, not two surfaces that happen to be at the same range. One echo reported twice has the same intensity in both copies. Two surfaces would almost never match in both range and intensity. The merge model adds a second prediction: there should be no pairs a few centimetres apart, because two returns that close merge. The lab requires at least 99 % of identical-range pairs to have identical intensity, and fewer than one pair in 100,000 to be between 0.1 mm and 25 cm apart.
+- of two echoes in one firing, the one with the earlier time stamp is the nearer
+- two points of one firing at the same range are one echo, stored twice
+- detections of different returns are independent, given their signals
+- each return is detected or missed on its own, and the detected ones then form the waveform
 
-Detections are independent given their signals. This cannot be tested on the walk. Testing it needs repeated firings at the same signal, from a static sensor looking at a static scene, and the walk never stands still for more than 2.8 s (Chapter 21). The model therefore uses it as an assumption. It has a consequence that a fit to the walk would have to check: if neighbouring firings' detections are correlated beyond what the map explains, the fitted existence values of small surfaces will be overconfident. Chapter 25, where that was planned, is not built.
+## Order and duplicates {#ch22-pairs}
+
+The next cell collects the firings with two points in every hundredth sweep and compares range, time stamp and intensity within each pair.
+
+```{python}
+import numpy as np
+from recon3d import spires as SP
+from recon3d.pcd import xyz
+
+def pairs(a):
+    """The two points of every firing with two: range, time and intensity (n, 2)."""
+    r = np.linalg.norm(xyz(a), axis=1)
+    p = xyz(a)
+    turn = np.degrees(np.arctan2(p[:, 1], p[:, 0])) % 360 / 0.6
+    slot = np.empty(len(a), int)
+    for ring in np.unique(a["ring"]):
+        m = a["ring"] == ring
+        offset = np.angle(np.exp(2j * np.pi * turn[m]).mean()) / (2 * np.pi)
+        slot[m] = ring * 600 + np.round(turn[m] - offset).astype(int) % 600
+    order = np.lexsort((a["timestamp"], slot))  # by firing, then by time
+    s = slot[order]
+    count = np.bincount(s, minlength=64 * 600)
+    first = np.flatnonzero(np.r_[True, s[1:] != s[:-1]] & (count[s] == 2))
+    i = order[np.c_[first, first + 1]]
+    return r[i], a["timestamp"][i], a["intensity"][i]
+
+sweeps = SP.Sweeps("kb04")
+R, I = [], []
+for k in range(0, 6820, 100):
+    r, _, intensity = pairs(sweeps[k])
+    R.append(r)
+    I.append(intensity)
+R, I = np.concatenate(R), np.concatenate(I)
+gap = R[:, 1] - R[:, 0]  # later stamp minus earlier
+same = np.abs(gap) < 1e-4
+print(f"{len(gap):,} pairs in {len(range(0, 6820, 100))} sweeps")
+print(f"more than 10 cm apart {np.sum(np.abs(gap) > 0.1):,},", end=" ")
+print(f"earlier stamp farther in {np.sum(gap < -0.1)}")
+print(f"same range {same.sum():,}, of them with different intensity", end=" ")
+print(np.sum(same & (I[:, 0] != I[:, 1])))
+print(f"0.1 mm to 25 cm apart: {np.sum(~same & (np.abs(gap) < 0.25))}")
+```
+
+In all 6,828 sweeps the order is reversed in 6 of 8.5 million pairs, and every pair with the same range also has the same intensity, which two different surfaces would hardly ever have. Pairs a few centimetres apart are rare. The whole recording has 39 of them among 198 million, described in [the lab](the-lab.qmd#ch22-close).
+
+## Independent detections {#ch22-independent}
+
+If detections are independent and a firing on a surface of given brightness is missed with probability $p$, two adjacent firings are both missed with probability $p^2$. The next cell takes adjacent firings whose two neighbours on either side agree within 10 cm and are similar in intensity, again without the rig.
+
+Brightness alone is not enough for the comparison. If one channel loses more echoes than another, a mixture of both has more double misses than $p^2$ although every firing is independent. The expected number is therefore also formed within each channel and range band, and then added up.
+
+::: {.callout-tip appearance="simple"}
+## Predict
+
+At an intensity of 22 to 30 about 0.2 % of the firings are missed. How many of 84,000 adjacent pairs should be missed together?
+:::
+
+```{python}
+from recon3d.firing import firings
+
+def shifted(x, k):
+    return np.roll(x, -k, axis=1)
+
+edges = np.array([10, 12, 15, 18, 22, 30, 50, 100])
+rows = []
+for i in range(0, 6820, 20):
+    near, far, near_i, _ = firings(sweeps[i])
+    one = far - near < 0.02
+    around = np.stack([shifted(near, j) for j in (-2, -1, 2, 3)])
+    light = np.stack([shifted(near_i, j) for j in (-2, -1, 2, 3)])
+    use = np.logical_and.reduce([shifted(one, j) for j in (-2, -1, 2, 3)])
+    around, light = around[:, use], light[:, use]
+    level = light.mean(0)
+    ok = (np.ptp(around, axis=0) < 0.1) & (np.ptp(light, axis=0) < 0.5 * level)
+    a, b = np.isnan(near)[use][ok], shifted(np.isnan(near), 1)[use][ok]
+    ring, away = np.nonzero(use)[0][ok], around.mean(0)[ok]
+    rows.append(np.c_[level[ok], a, b, ring, away][away > 1])
+level, a, b, ring, away = np.concatenate(rows).T
+channel = (4 * ring + np.digitize(away, [5, 10, 20])).astype(int)  # and range band
+
+total = np.zeros(2)
+print("                                both     expected by chance")
+print("intensity     pairs   missed  missed   in the bin  in channel, range")
+for lo, hi in zip(edges[:-1], edges[1:]):
+    m = (level >= lo) & (level < hi)
+    n = np.bincount(channel[m])
+    ka, kb = np.bincount(channel[m], a[m]), np.bincount(channel[m], b[m])
+    chance = np.sum(ka * kb / np.maximum(n, 1))
+    both = np.sum(a[m] * b[m])
+    total += both, chance
+    print(f"{lo:3d} to {hi:3d} {m.sum():9,d} {(a + b)[m].mean() / 2:8.2%}", end=" ")
+    print(f"{both:7.0f} {a[m].sum() * b[m].sum() / m.sum():12.1f} {chance:18.1f}")
+print(f"together {total[0]:.0f}, by chance {total[1]:.0f}")
+```
+
+At that brightness two pairs would be missed together by chance, and 33 are. Over all intensities 197 double misses stand against 55, 3.6 times as many. The comparison within channels matters: at 15 to 18 the bin as a whole suggests a factor of six, and within channels it is less than two.
+
+The share of missed firings at 22 to 30 is 0.19 % here and 0.07 % in [Section 22.5](22-05-detection-and-range-noise.qmd#ch22-missing). That section counts an empty firing only if both its direct neighbours returned, which leaves out every double miss. Without the double misses the share here would be about 0.15 %. The two pages also compare the intensities of the neighbours differently, and we have not traced the rest of the difference.
+
+Either neighbouring firings fail together, or the chance of a loss varies in a way that brightness, channel and range do not describe. A dark or glossy spot, which takes several beams at once, does both. The test cannot separate the two.
+
+This changes what a fit may conclude. If neighbouring firings are treated as independent, one dark spot counts as several proofs that nothing is there, and the existence of small or dark surfaces is estimated too low and with too much certainty.
+
+## Detection before the sum {#ch22-order}
+
+The fourth assumption is about the order of two steps. In the model each return passes the threshold by itself, and only the detected returns are added up. A real receiver sees the sum of all light, so two weak returns at nearly the same range could be detected together when neither would be alone. The model's order makes the enumeration of Section 22.7 possible. Where surfaces are both dim and close, such as leaves, it gives too few echoes.

@@ -3,15 +3,101 @@ title: "36.4 Cost: GPU time and memory against the CPU methods of Parts E and F"
 subtitle: "Chapter 36 · Gaussian splatting"
 ---
 
-The methods of this part need a GPU, and their costs differ by orders of magnitude. The numbers below come from the lab runs on one RTX 5070 with 12 GB, and from the records of earlier chapters on the CPU.
+```{python}
+#| include: false
+exec(open("../_setup.py").read())
+```
 
-| Method | Chapter | Hardware | Training or fusion | Whole run | Peak host memory |
-|---|---|---|---|---|---|
-| radiance field, 5,000 steps | 35 | GPU | 734 s | 4,202 s | 7.9 GB |
-| Gaussian splatting, 5,000 steps | 36 | GPU | 71 s | 437 s | 8.0 GB |
-| TSDF fusion [@curless1996volumetric], two variants, all 6,825 sweeps | 18 | CPU | | 1,971 s | 11.3 GB |
-| VDBFusion [@vizzo2022vdbfusion], several voxel sizes and return choices, all sweeps | 19 | CPU | | 7,261 s | 11.3 GB |
+On the same photographs, for the same number of steps and on the same graphics card, the radiance field of Chapter 35 took 734 s to fit and the splatting model 71 s.
 
-The whole-run times include evaluation: for Chapters 35 and 36, rendering and scoring 381 test images and extracting depth from the 626 training images, which for the radiance field took longer than its training. Host memory is the peak resident size of the Python process. What fills it was not measured; the 1,007 images take 1.6 GB as 8-bit RGB, and the runs hold them on the GPU, whose memory was not recorded. The two GPU methods differ by a factor of 10 in training time for the same images and number of steps, though not the same work per step: a step of the field is 4,096 rays with 64 density evaluations each in the first pass and 128 evaluations of density and colour in the second, about 786,000 in all, and a step of splatting is one whole image of about 534,000 pixels, drawn from up to 555,756 Gaussians. The lab did not measure where each spends its time.
+## Work per pixel {#work}
 
-The CPU methods of Part E build geometry, not images, from the LiDAR; at a median 29 to 30 cm from the survey, neither image method's depth is competitive with them as a map (Sections 35.6 and 36.5).
+A field reads its density at every sample of a ray, in empty space too. The lab of Chapter 35 takes 64 samples in the first pass and 128 in the second. That is 192 readings per pixel, each through 16 levels of a table and a small network. A splatting model has one exponential, one product and one sum per fragment. The next cell counts the fragments per pixel for a wall with 8,000 clouds on LiDAR returns, and times both kinds of rendering with the course's code. Both draw the same pixels, a rectangle of photograph 820 in which every ray ends inside the box.
+
+```{python}
+import time
+
+import numpy as np
+from recon3d import render as R
+
+wall = R.Facade()
+image, K = wall.photo(R.HELD)
+o, d, _, mask = wall.rays(R.HELD)
+part = np.zeros(mask.shape, bool)
+part[20:108, 50:150] = True
+assert mask[part].all()  # every ray of the rectangle ends inside the box
+o, d = o[part[mask]], d[part[mask]]
+K[:2, 2] -= 50, 20  # the camera of the rectangle: only its principal point moves
+size, pixels = (88, 100), 8800
+returns = np.concatenate([wall.returns(i)[1] for i in R.TRAIN])
+rng = np.random.default_rng(0)
+mean = returns[rng.choice(len(returns), 8000, replace=False)]
+n = len(mean)
+clouds = (
+    mean,
+    0.04 * np.tile(np.eye(3), (n, 1, 1)),
+    np.full(n, 0.5),
+    np.full((n, 3), 0.5),
+)
+field = R.Field(R.LO, R.HI, 0.1)
+
+def best_of(f, times=20):
+    """Shortest of a few runs: the others were disturbed by something else."""
+    out = []
+    for _ in range(times):
+        start = time.perf_counter()
+        result = f()
+        out.append(time.perf_counter() - start)
+    return min(out), result
+
+t_splat, (_, _, memo) = best_of(lambda: R.splat(*clouds, np.eye(4), K, size))
+fragments = len(memo[4])
+edges = R.bins(*R.span(o, d, field.lo, field.hi), 64)
+t_field, _ = best_of(lambda: R.march(field, o, d, edges))
+print(f"field: 64 readings per pixel, {1e6 * t_field / pixels:.1f} microseconds")
+print(
+    f"splat: {fragments / pixels:.1f} fragments per pixel,"
+    f" {1e6 * t_splat / pixels:.1f} microseconds"
+)
+print(
+    f"per reading {1e9 * t_field / pixels / 64:.0f} ns,"
+    f" per fragment {1e9 * t_splat / fragments:.0f} ns"
+)
+print(f"the field takes {t_field / t_splat:.1f} times as long")
+```
+
+A pixel of this wall needs 12 fragments where the field needs 64 readings. These two counts are the same in every run. The times are not, because they depend on what else the computer is doing. In the run above a fragment took longer than a reading, and the field needed 3.4 times as long for the same pixels. In 14 repeats it was 3 to 9 times, with a median of 5.
+
+On the graphics card the gap is wider. A step of the lab's splats draws 130 times as many pixels as a step of its field and takes a tenth of the time. We did not measure how the card divides this time.
+
+The number of fragments depends on the size of the clouds. A cloud that covers the whole picture adds one fragment to every pixel.
+
+## Memory {#memory}
+
+A cloud of the lab has 59 numbers: 3 for the mean, 4 for a rotation, 3 lengths, 1 opacity, and 48 for a colour that depends on the direction. During the fit each number needs three companions, its derivative and the two running means of Adam, all with 4 bytes. For the model at its largest:
+
+```{python}
+numbers = 3 + 4 + 3 + 1 + 3 * 16
+print(
+    f"{555_756 * numbers * 4 * 4 / 1e6:.0f} MB for {555_756:,} clouds in training,"
+    f" {555_756 * numbers * 4 / 1e6:.0f} MB once it is finished"
+)
+print(f"{1007 * 1000 * 534 * 3 / 1e9:.1f} GB for the 1,007 photographs as bytes")
+table = 16 * 2**19 * 2  # levels, entries, numbers per entry
+print(f"{table * 4 * 4 / 1e6:.0f} MB for the hash tables of Chapter 35 in training")
+```
+
+This is a small part of the card's 12 GB. The photographs take more, and the lists of fragments come on top. The labs did not record the memory of the card, so these are calculated values.
+
+## Comparison with the methods that build a map {#table}
+
+| Method | On | Fit or fusion | Whole run | Host memory |
+|:---|:---|---:|---:|---:|
+| Radiance field (Chapter 35), 5,000 steps | GPU | 734 s | 4,202 s | 7.9 GB |
+| Gaussian splatting (Chapter 36), 5,000 steps | GPU | 71 s | 437 s | 8.0 GB |
+| TSDF fusion (Chapter 18), two variants, all 6,825 sweeps [@curless1996volumetric] | CPU | | 1,971 s | 11.3 GB |
+| VDBFusion (Chapter 19), several voxel sizes, all sweeps [@vizzo2022vdbfusion] | CPU | | 7,261 s | 11.3 GB |
+
+: Times and largest memory use, from the records of the labs. The GPU is one RTX 5070 with 12 GB. {.striped}
+
+The rows are not directly comparable. A whole run of Chapters 35 and 36 includes drawing and scoring 381 test photographs and turning 626 training views into depth, which took the field longer than its fit. One step is 4,096 rays for the field and a whole photograph of 534,000 pixels for the clouds. The outputs differ as well. The CPU methods make a surface from LiDAR and no picture, and the image methods make pictures whose depth lies a median of 29 to 30 cm from the survey (Sections [35.6](../35-neural-radiance-fields/35-06-the-lab.qmd#results) and [36.5](36-05-the-lab.qmd#results)).

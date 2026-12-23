@@ -1,0 +1,30 @@
+"""Mistakes that the tests of Chapter 42's programming exercises have to catch (docs/tools/check_exercises.py)."""
+MUTANTS = {
+    "walks-or-blocks": {
+        "blocks taken as independent": [("t * np.sqrt((walk_var + block_var / B) / W)", "t * np.sqrt((walk_var + block_var) / (W * B))")],
+        "variance of the walks forgotten": [("    walk_var = max(walk_var, 0.0)\n", "    walk_var = 0.0\n")],
+        "part of the blocks left in the variance of the walks": [(" - block_var / pilot.shape[1]", "")],
+        "negative variance kept": [("    walk_var = max(walk_var, 0.0)\n", "")],
+        "variance over all blocks at once": [("pilot.var(axis=1, ddof=1).mean()", "pilot.var(ddof=1)")],
+        "variance divided by n": [("pilot.var(axis=1, ddof=1)", "pilot.var(axis=1)")],
+        "2.8 whatever the number of walks": [("student.ppf(0.975, W - 1) + student.ppf(0.80, W - 1)", "2.8")],
+        "power left out": [(" + student.ppf(0.80, W - 1)", "")],
+        "most sensitive design, not the cheapest": [("np.argmin(cost)", "np.argmin(effect)")],
+        "refusal without looking at the budget": [("    effect = np.where(cost <= budget, effect, np.inf)\n", "")],
+        "best design returned although it is too weak": [("        return None, None, float(effect.min())\n", "        cost, hoped = effect, np.inf\n")],
+        "cost of the blocks forgotten": [("W * (walk_cost + B * block_cost)", "W * (walk_cost + 0 * B)")],
+    },
+    "survives-the-search": {
+        "the best one tested alone": [(".max(1)\n", "[:, np.argmax(found)]\n")],
+        "Bonferroni": [(".max(1)\n", "[:, np.argmax(found)]\n"), ("float((1 + reached) / (1 + rounds))", "float(min(1, k * (1 + reached) / (1 + rounds)))")],
+        "signs drawn for every setting on its own": [("t(signs @ gains.T / b)", "t(np.stack([np.random.default_rng(seed + 1 + j).choice([-1.0, 1.0], (rounds, b)) @ gains[j] for j in range(k)], 1) / b)")],
+        "largest mean in place of the largest t": [("np.where(moving, mean / np.sqrt(np.where(moving, variance, 1)), 0)", "mean")],
+        "p can be zero": [("(1 + reached) / (1 + rounds)", "reached / rounds")],
+        "size of t without its sign": [("    return int(np.argmax(found))", "    found, largest = np.abs(found), np.abs(t(signs @ gains.T / b)).max(1)\n    reached = np.sum(largest >= found.max() - 1e-9)\n    return int(np.argmax(found))")],
+        "other tail": [("largest >= found.max() - 1e-9", "largest <= found.max() + 1e-9")],
+        "one sign for the whole round": [("(rounds, b))", "(rounds, 1)) * np.ones(b)")],
+        "blocks drawn again without centring": [("t(signs @ gains.T / b)", "t(np.random.default_rng(seed).multinomial(b, np.ones(b) / b, rounds) @ gains.T / b)")],
+        "setting equal to the baseline divides by zero": [("    found = t(", "    t = lambda mean: mean / np.sqrt((squares - b * mean**2) / (b - 1) / b)\n    found = t(")],
+        "mean of the settings in place of the best": [(".max(1)\n", ".mean(1)\n")],
+    },
+}

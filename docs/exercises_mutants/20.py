@@ -1,0 +1,32 @@
+MUTANTS = {
+    "noise-pose-memory": {
+        "noise over all sweeps together": [("np.mean(np.var(r, axis=1, ddof=1))", "np.var(r, ddof=1)")],
+        "noise divided by m instead of m - 1": [("ddof=1", "ddof=0")],
+        "noise not taken out of the differences": [("/ 2 - noise2 / m", "/ 2")],
+        "noise of one reading, not of the mean": [("- noise2 / m", "- noise2")],
+        "factor one half forgotten": [("** 2) / 2 -", "** 2) -")],
+        "memory in units of the lag": [("-lag / np.log(kept)", "-1 / np.log(kept)")],
+        "pose error of the near sweeps only": [("np.sqrt(near / (1 - kept))", "np.sqrt(near)")],
+        "never says that it does not know": [("if kept >= 1:", "kept = min(kept, 0.999)\n    if False:")],
+        "pose error is the spread of the sweep means": [("np.sqrt(near / (1 - kept))", "np.std(mean)")],
+    },
+    "best-weights": {
+        "plain inverse": [("np.linalg.pinv(C, rcond=1e-12, hermitian=True)", "np.linalg.inv(C)")],
+        "inverse of the sums of the rows": [("np.linalg.pinv(C, rcond=1e-12, hermitian=True).sum(1)", "1 / C.sum(1)")],
+        "noise shared by all sweeps": [("C[np.diag_indices(len(x))] += noise**2", "C += noise**2")],
+        "noise forgotten": [("    C[np.diag_indices(len(x))] += noise**2\n", "")],
+        "pose not squared": [("C = pose**2", "C = pose")],
+        "variance instead of standard deviation": [("1 / np.sqrt(w.sum())", "1 / w.sum()")],
+        "weights do not add up to 1": [("return w / w.sum()", "return w")],
+    },
+    "lasting": {
+        "from the first to the last return": [(" | (np.diff(s) > gap)", "")],
+        "not sorted by time": [("np.lexsort((t, voxel))", "np.argsort(voxel, kind=\"stable\")")],
+        "a piece can run into the next cell": [("(np.diff(v) != 0) | (np.diff(s) > gap)", "np.abs(np.diff(s)) > gap")],
+        "adds up the pieces": [("np.maximum.at", "np.add.at"), ],
+        "the last piece of a cell decides": [("np.maximum.at(longest, v[first], s[last] - s[first])", "longest[v[first]] = s[last] - s[first]")],
+        "answer in the sorted order": [("longest[voxel] >= least", "longest[v] >= least")],
+        "rounds towards zero": [("np.floor(p / cell).astype(np.int64)", "(p / cell).astype(np.int64)")],
+        "counts returns": [("s[last] - s[first]", "0.4 * (last - first)")],
+    },
+}

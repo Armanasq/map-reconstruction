@@ -8,7 +8,7 @@ subtitle: "Chapter 32 · Multi-view geometry"
 exec(open("../_setup.py").read())
 ```
 
-So far the matches came from a function we had not opened, and most of them were right. This section opens it, sees how many are wrong without its two tests, and then estimates the motion with the wrong ones left in.
+Matching the features of images 1 and 2 by their nearest descriptor alone gives 11,218 pairs, and nearly half of them are wrong. This section writes the tests that remove most wrong matches, and then an estimate of the motion that works even without the tests.
 
 ```{python}
 import numpy as np
@@ -36,9 +36,9 @@ print(f"{len(d1):,} and {len(d2):,} features, each with {d1.shape[1]} numbers")
 
 ## Where wrong matches come from {#wrong-matches}
 
-A SIFT descriptor holds 128 numbers that describe the brightness gradients around the feature [@lowe2004distinctive]. Two features that look alike have descriptors close to each other, so the partner of a feature is the nearest descriptor in the other image. This rule always finds one, also for a feature that is not in the other image at all.
+A SIFT descriptor holds 128 numbers that describe the brightness gradients around the feature [@lowe2004distinctive]. Features that look alike have descriptors close to each other, so the partner of a feature is taken to be the nearest descriptor in the other image. There is always one, even if the feature is not in the other image.
 
-Two tests catch many of those. The *ratio test* [@lowe2004distinctive, sec. 7.1] asks whether the nearest is much nearer than the second nearest. If a wall has thirty identical windows, thirty descriptors are about equally near, and the winner won by chance. The *mutual test* asks the partner the same question back. On five lines you can follow both by hand:
+Two tests find many of the wrong pairs. The *ratio test* [@lowe2004distinctive, sec. 7.1] asks whether the nearest descriptor is much nearer than the second nearest. If a wall has thirty identical windows, thirty descriptors are about equally near, and which one is nearest is chance. The *mutual test* asks whether the feature is also the nearest one to its partner. The cell applies both to five lines whose descriptors are directions in a plane.
 
 ```{python}
 def match(d1, d2, ratio=0.8):
@@ -56,13 +56,13 @@ deg = lambda *a: np.c_[np.cos(np.radians(a)), np.sin(np.radians(a))]
 one, two = deg(0, 40, 80, 170), deg(2, 43, 78, 83, 300)  # unit vectors by their angle
 print(match(one, two).tolist())
 ```
-1. All dot products at once, 11,000 by 11,000. For unit vectors $\lVert\mathbf a-\mathbf b\rVert^2 = 2-2\,\mathbf a\cdot\mathbf b$, so no distance has to be computed to find the nearest
-2. Cross the winner out, and the largest number left in each row is the runner-up. No sorting, and no second table of 100 million numbers
-3. `back` is the nearest row for every column. Read at `first`, it is the partner's own favourite
+1. All dot products at once, 11,000 by 11,000. For unit vectors $\lVert\mathbf a-\mathbf b\rVert^2 = 2-2\,\mathbf a\cdot\mathbf b$, so the largest product marks the nearest descriptor
+2. With the winner crossed out, the largest number left in each row is the runner-up. This avoids sorting and a second table of 100 million numbers
+3. `back` is the nearest row for every column. Read at `first`, it is the nearest one to the partner
 
-By hand: 0° goes to 2°, whose next rival is 43°. 40° goes to 43°. 80° has 78° at 2 degrees and 83° at 3, a ratio of 0.67 that passes. 170° finds nothing near. Its nearest, 83°, is hardly nearer than 78°, so the ratio test drops it, and 83° itself prefers 80°, so the mutual test would have dropped it too.
+By hand: 0° goes to 2°, whose next rival is 43°. 40° goes to 43°. 80° has 78° at 2 degrees and 83° at 3, a ratio of 0.67 that passes. 170° has 83° as its nearest, hardly nearer than 78°, so the ratio test drops it. The mutual test would have dropped it too, because 83° itself is nearer to 80°.
 
-Which matches are really wrong? Section 32.3 showed that the images' own motion can be trusted to a fraction of a pixel, so let it be the judge, with 2 px as the limit.
+To count the wrong matches we use the images' own motion, which fits the good matches to 0.16 px (Section 32.2), with 2 px as the limit.
 
 ```{python}
 pairs = module_match(d1, d2)
@@ -89,15 +89,15 @@ for name, k in (
 print("same pairs as the module's:", np.array_equal(match(d1, d2), pairs))
 ```
 
-Nearly half of the nearest neighbours are wrong. The two tests together keep less than half of the pairs, and of those 1.5 % are wrong. "Right" is generous here. A wrong match that happens to fall near its epipolar curve counts as right, and the last line shows how often that can happen at most.
+The two tests together keep less than half of the pairs, and of those 1.5 % are wrong. A wrong match that happens to fall near its epipolar curve counts as right here. Among the pairs that the ratio test dropped, 13.3 % count as right, which bounds how often this happens.
 
 ## Why a handful at a time {#handful}
 
-Least squares cannot be used on data like that. A single match that misses its epipolar plane by 5° weighs, squared, as much as ninety thousand that miss it by 0.2 px. The trouble is circular: with the motion we could find the wrong matches, and without them we could find the motion.
+Least squares cannot be used on such data. A match that misses its epipolar plane by 5° weighs, squared, as much as ninety thousand that miss it by 0.2 px.
 
-RANSAC [@fischler1981random] breaks the circle by gambling. Draw a few matches at random, as few as the model needs. If they all happen to be right, the model computed from them is roughly right, and all other right matches will agree with it. If one is wrong, the model is nonsense and hardly anything agrees. So count the agreement, and repeat until a good draw is nearly certain.
+RANSAC [@fischler1981random] draws a few matches at random, as few as the model needs. If they all happen to be right, the model computed from them is roughly right, and all other right matches agree with it. If one is wrong, hardly any match agrees. The matches that agree are counted, and the draw is repeated until a good one is nearly certain.
 
-How long is that? If a share $w$ of the matches is right, a draw of $s$ of them is clean with probability $w^s$. All of $N$ draws are spoilt with probability $(1-w^s)^N$. Ask that this be at most $1-p$ and solve for $N$ [@fischler1981random, sec. II.B]:
+If a share $w$ of the matches is right, a draw of $s$ of them contains no wrong match with probability $w^s$. All of $N$ draws contain a wrong one with probability $(1-w^s)^N$. Requiring that this be at most $1-p$ and solving for $N$ gives [@fischler1981random, sec. II.B]:
 
 $$
 N = \frac{\log(1 - p)}{\log(1 - w^s)} .
@@ -118,11 +118,11 @@ for w in (0.98, 0.8, right.mean(), 0.3):
     print(f"{w:9.0%} " + " ".join(f"{draws_needed(w, s):10,}" for s in (3, 5, 8)))
 ```
 
-The sample size sits in the exponent. At 98 % it does not matter which solver runs. At 30 % the eight-point method needs seventy thousand draws where three points need 169. This is the reason why people went to great lengths to solve the relative pose from five matches [@nister2004efficient] and the absolute pose from three.
+The sample size $s$ is in the exponent. At 98 % of right matches it does not matter which solver runs. At 30 % the eight-point method needs seventy thousand draws where three points need 169. Solvers for the relative pose from five matches [@nister2004efficient] and for the absolute pose from three were developed for this reason.
 
 ## Clean is not the same as good {#clean-is-not-good}
 
-The formula promises a draw without a wrong match. Does such a draw find the right matches? Take all nearest neighbours, the ones that are half wrong, and look at the draws one by one.
+@eq-ransac-n promises a draw without a wrong match. To see how good the model of such a draw is, we take all nearest neighbours, of which nearly half are wrong, and count the right matches that agree with it.
 
 ```{python}
 rng = np.random.default_rng(5)
@@ -151,15 +151,15 @@ for limit in (0.5, 0.9):
         f"   more than {limit:.0%} of them: {np.mean(votes > limit):.0%} of clean draws"
     )
 ```
-1. 200 draws with eight right matches each. The rest of the experiment needs no knowledge of right and wrong
+1. 200 draws with eight right matches each. The rest of the experiment does not use the knowledge of right and wrong
 
-Half of the clean draws find less than 41 % of what they should. Eight right matches still carry their noise, and when they sit close together in the image, or nearly on one plane, that noise is blown up over the rest of the picture. The number of draws in @eq-ransac-n is therefore a lower limit. Fewer than one clean draw in five finds nine tenths of the right matches, so whoever wants such a draw needs more than five times as many.
+Half of these draws find less than 41 % of the right matches. Eight right matches still carry noise, and when they lie close together in the image, or nearly on one plane, the noise is magnified over the rest of the picture. So the number of draws in @eq-ransac-n is a lower limit. Fewer than one clean draw in five finds nine tenths of the right matches, so finding such a draw takes more than five times as many.
 
-There are two ways to answer that, and both are in use. Draw more than the formula says. Or improve each promising model on the matches that agree with it before it is compared with the others, which is LO-RANSAC [@chum2003locally], the variant that COLMAP runs [@colmap-docs, `pose.cc`]. `pose_from_sample` in Section 32.4 is a small relative of the second.
+One remedy is to draw more often than the formula says. Another is to improve each promising model on the matches that agree with it before it is compared with the others. This is LO-RANSAC [@chum2003locally], the variant that COLMAP runs [@colmap-docs, `pose.cc`]. Section 32.4 improves each six-point pose too, but on its own six points only.
 
-## Write it once {#write-it}
+## One loop for every model {#write-it}
 
-The loop does not care what the model is. It needs a function that makes a model from some rows and one that gives the error of every row. The share $w$ is unknown at the start, so the loop estimates it from the best model so far and stops when that many draws have been made.
+The loop needs a function that makes a model from some rows and one that gives the error of every row. The share $w$ is unknown at the start, so the loop estimates it from the best model so far and stops when @eq-ransac-n asks for no more draws. The confidence is 0.9999 here, for which the formula asks for twice as many draws as for 0.99. `least` and `most` are the smallest and the largest number of draws allowed, whatever the formula says.
 
 ```{python}
 def ransac(n, size, fit, error, threshold, rng, confidence=0.9999, most=2000, least=50):
@@ -213,13 +213,13 @@ for name, i, j in (("tested matches", a, b), ("all neighbours", A, B)):
         f" {turn:.3f} deg and direction {way:.2f} deg from the best estimate"
     )
 ```
-1. The refit uses everything that agrees, not only the eight. Without it, thousands of good matches would have voted and then been ignored
+1. The refit uses all matches that agree, not only the eight of the draw
 
-With nearly half of the matches wrong this seed comes within 0.03° of the best estimate, after 1,300 draws instead of 50. Other seeds do less well, as the next figure shows. A matcher does not have to be perfect, only good enough that the draws remain affordable. Below a third of right matches, eight points at a time would no longer be.
+With nearly half of the matches wrong, this seed comes within 0.03° of the best estimate after 1,309 draws. With the tested matches the formula asks for fewer than ten, and the loop stopped at its minimum of 50. Other seeds do less well, as @fig-ch32-threshold shows.
 
-## The threshold has a unit {#threshold}
+## The threshold {#threshold}
 
-What counts as agreement? The threshold is an angle here, 2 px divided by the focal length, and means the same in the middle of the fisheye image and at its edge. Vary it over two orders of magnitude, on all neighbours again, with three seeds each:
+The threshold is an angle here, 2 px divided by the focal length, and means the same in the middle of the fisheye image and at its edge. We vary it over two orders of magnitude, on all neighbours again, with three seeds each.
 
 ```{python}
 #| label: fig-ch32-threshold
@@ -241,17 +241,17 @@ for k, name, mark in ((1, "rotation", "o"), (2, "direction of travel", "s")):
 plt.xticks(limits, [str(v) for v in limits])
 plt.xlabel("threshold (px)")
 plt.ylabel("error (deg)")
-plt.legend()
+plt.legend(loc="upper left", ncols=2)
 plt.show()
 for limit in limits:
     r, w = np.median(err[err[:, 0] == limit], 0)[1:]
     print(f"{limit:5} px: rotation {r:6.3f} deg, direction {w:6.2f} deg (medians)")
 ```
 
-Look at the spread before the trend. Up to 4 px the three seeds of one threshold lie further apart than the thresholds do, so this plot cannot say whether 0.3 or 2 px is better. Above 4 px it can: both errors grow, for every seed, because wrong matches near the curve are taken in and pull. Too loose is the worse side.
+Up to 4 px the three seeds of one threshold lie further apart than the thresholds do, so this plot cannot say whether 0.3 or 2 px is better. Above 4 px both errors grow for every seed, because wrong matches near the curve are included.
 
-The spread is a finding of its own. At 2 px one seed in three lands 3° away in the direction of travel, although thousands of matches agree with each result. The refit starts from whichever set the best sample had gathered, and a poor sample gathers a one-sided set. This is where improving the model on its own supporters, more than once, would pay. The truth in the plot was itself estimated at 2 px, from the tested matches.
+At 2 px one seed in three is 3° off in the direction of travel, although thousands of matches agree with each result. The refit starts from the set that the best sample had gathered, and a poor sample gathers a one-sided set. The truth in the plot was itself estimated at 2 px, from the tested matches.
 
-A threshold of several times the noise is a sensible first guess, and running a few seeds is the way to see how far one result can be trusted.
+We use 2 px, about ten times the noise, and run a few seeds to see how far one result can be trusted.
 
-One failure no threshold prevents. The count says how many matches fit the model, not that the model is right. Matches that all lie on one plane fit a homography as well as an essential matrix, and the motion taken from them can be wrong [@schonberger2016structure, sec. 2.1]. When the camera hardly moved, all directions of travel fit equally well [@szeliski2022computer, sec. 11.3.2]. The count is high in both cases. This is why the lab judges by an instrument that took no part, and not by the number of inliers.
+A wrong model can have many agreeing matches. Matches that all lie on one plane fit a homography as well as an essential matrix, and the motion taken from them can be wrong [@schonberger2016structure, sec. 2.1]. When the camera hardly moved, all directions of travel fit equally well [@szeliski2022computer, sec. 11.3.2]. The count is high in both cases, so the lab judges by the reference trajectory and the LiDAR.

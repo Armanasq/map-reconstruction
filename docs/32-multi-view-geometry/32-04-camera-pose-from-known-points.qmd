@@ -8,7 +8,7 @@ subtitle: "Chapter 32 · Multi-view geometry"
 exec(open("../_setup.py").read())
 ```
 
-The first two images gave a few thousand points. A third image, a second after the first, shows some of them again. Where was the camera? This is the question behind every image that a reconstruction adds ([Chapter 33](../33-structure-from-motion/index.qmd)), and behind a phone that finds its place in a map. It is called the perspective-n-point problem, PnP for short.
+The first two images gave a few thousand points. A third image, a second after the first, shows some of them again, and from these the position of the camera can be computed. A reconstruction does this for every image it adds ([Chapter 33](../33-structure-from-motion/index.qmd)). The problem is called perspective-n-point, PnP for short.
 
 ```{python}
 import numpy as np
@@ -51,18 +51,18 @@ print(f"{wide.sum():,} points seen under more than 2 deg, {len(X)} found in imag
 print(f"they lie {np.percentile(np.linalg.norm(X, axis=1), [5, 95]).round(1)} m away")
 ```
 1. The estimate of Section 32.2 made safe against wrong matches. Section 32.5 writes it
-2. Images give no metres. One number from the reference, the length of the first step, sets the scale of everything after it
-3. A point has no descriptor of its own. It borrows the one of the feature it came from in image 1
+2. Images give no metres. The length of the first step, taken from the reference, sets the scale of everything after it
+3. A point has no descriptor of its own. It takes the one of the feature it came from in image 1
 
 ## Linear again {#pnp-linear}
 
-Each pair says that the point, seen from the unknown camera, lies along the bearing. It is the equation of triangulation with the roles of point and pose exchanged:
+Each pair says that the point, seen from the unknown camera, lies along the bearing. This is the equation of triangulation with the roles of point and pose exchanged:
 
 $$
 \mathbf b \times (R\mathbf X + \mathbf t) = \mathbf 0 .
 $$ {#eq-pnp}
 
-Write $P = [R\mid\mathbf t]$ and forget for a moment that $R$ is a rotation. Then @eq-pnp is linear in the twelve entries of $P$. Row $i$ of $[\mathbf b]_\times$ times $P\tilde{\mathbf X}$ is $\sum_{j,k}\,([\mathbf b]_\times)_{ij}\,\tilde X_k\,P_{jk}$, so the coefficient of $P_{jk}$ is the product of an entry of $[\mathbf b]_\times$ and an entry of $\tilde{\mathbf X}$. Each pair brings two independent equations. Twelve unknowns up to scale make eleven, so six pairs are needed [@szeliski2022computer, sec. 11.2.1].
+Write $P = [R\mid\mathbf t]$ and ignore at first that $R$ is a rotation. Then @eq-pnp is linear in the twelve entries of $P$. With $\tilde{\mathbf X} = (\mathbf X, 1)$, row $i$ of $[\mathbf b]_\times$ times $P\tilde{\mathbf X}$ is $\sum_{j,k}\,([\mathbf b]_\times)_{ij}\,\tilde X_k\,P_{jk}$, so the coefficient of $P_{jk}$ is the product of an entry of $[\mathbf b]_\times$ and an entry of $\tilde{\mathbf X}$. Each pair brings two independent equations. Twelve unknowns up to scale make eleven, so six pairs are needed [@szeliski2022computer, sec. 11.2.1].
 
 ```{python}
 def pose_linear(X, b):
@@ -102,36 +102,36 @@ print("points on the ground:", zero.sum(), "singular values of 12 are zero")
 3. Undo the shift and the scale: $P_{:3}\,s(\mathbf X-\mathbf m)+\mathbf p_4$
 4. The nearest rotation to the left block is $UV^\top$, and the mean singular value is the scale that $P$ was free to have
 
-A warning in the docstring deserves its line. With all points on a flat ground four singular values vanish instead of one, and the last singular vector is an arbitrary mixture of four solutions. Any plane does this to the twelve-number version of the problem, although the pose itself is still determined. A camera that looks down at a courtyard, or at a poster, needs another solver. @lepetit2009epnp give one that handles planes.
+The method fails when all points lie on one plane, such as flat ground. Four singular values then vanish instead of one, and the last singular vector is an arbitrary mixture of four solutions, although the pose itself is still determined. @lepetit2009epnp give a solver that handles planes.
 
 ## Then on the right error {#pnp-refine}
 
-The linear solution minimises a cross product with nine numbers standing in for three angles. Refine it on the quantity that the camera measured. For a point in the camera's frame, $\mathbf y = R\mathbf X+\mathbf t$, the predicted bearing is $\hat{\mathbf y} = \mathbf y/\lVert\mathbf y\rVert$ and the residual is
+The linear solution minimises a cross product and treats the nine entries of $R$ as independent. The next step refines it on the angle that the camera measured. For a point in the camera's frame, $\mathbf y = R\mathbf X+\mathbf t$, the predicted bearing is $\hat{\mathbf y} = \mathbf y/\lVert\mathbf y\rVert$ and the residual is
 
 $$
 \mathbf r = \hat{\mathbf y} - \mathbf b ,
 $$
 
-whose length is the angle between the two, for small angles. Gauss–Newton needs its derivative. Two steps lead there. If $\mathbf y$ moves by $d\mathbf y$, the part along $\hat{\mathbf y}$ changes only the length. The part across it turns the direction, by the angle $\lvert d\mathbf y\rvert/\lVert\mathbf y\rVert$:
+whose length is the angle between the two, for small angles. Gauss–Newton needs its derivative. If $\mathbf y$ moves by $d\mathbf y$, the part along $\hat{\mathbf y}$ changes only the length, and the part across it turns the direction by the angle $\lvert d\mathbf y\rvert/\lVert\mathbf y\rVert$:
 
 $$
 d\hat{\mathbf y} = \frac{1}{\lVert\mathbf y\rVert}\left(I-\hat{\mathbf y}\hat{\mathbf y}^\top\right)d\mathbf y .
 $$
 
-And a small motion of the pose, applied on the left as in [Section 27.2](../27-point-cloud-registration/27-02-iterating-icp-and-its-variants.qmd), moves $\mathbf y$ by $d\mathbf y = \boldsymbol\omega\times\mathbf y+\mathbf v = -[\mathbf y]_\times\boldsymbol\omega+\mathbf v$. A motion of the point itself moves it by $d\mathbf y = R\,d\mathbf X$. We return that derivative too. This section does not need it. Bundle adjustment will.
+A small motion of the pose, applied on the left as in [Section 27.2](../27-point-cloud-registration/27-02-iterating-icp-and-its-variants.qmd), moves $\mathbf y$ by $d\mathbf y = \boldsymbol\omega\times\mathbf y+\mathbf v = -[\mathbf y]_\times\boldsymbol\omega+\mathbf v$. A motion of the point itself moves it by $d\mathbf y = R\,d\mathbf X$. The function returns that derivative as well, because the bundle adjustment of Section 33.2 needs it. At the end of the cell the derivative is compared with finite differences.
 
 ```{python}
 def bearing_system(T, X, b):
     """Residuals (n, 3) of unit(R X + t) - b, and their derivatives with respect to a
     small motion on the left of T (n, 3, 6) and to the point (n, 3, 3)."""
     Y = transform(T, X) if T.ndim == 2 else np.einsum("nij,nj->ni", T[:, :3, :3], X)
-    if T.ndim == 3:  # one pose per row, for Chapter 33
+    if T.ndim == 3:  # <1>
         Y = Y + T[:, :3, 3]
     d = np.linalg.norm(Y, axis=1)
     y = Y / d[:, None]
-    across = (np.eye(3) - y[:, :, None] * y[:, None, :]) / d[:, None, None]
+    across = (np.eye(3) - y[:, :, None] * y[:, None, :]) / d[:, None, None]  # <2>
     Jpose = np.concatenate([-across @ skew(Y), across], 2)
-    return y - b, Jpose, across @ T[..., :3, :3]
+    return y - b, Jpose, across @ T[..., :3, :3]  # <3>
 
 def pose_refine(T, X, b, iterations=20, tolerance=1e-10):
     """Gauss-Newton on the angle between each bearing and its point. Returns T and the
@@ -157,18 +157,20 @@ print(
 )
 ```
 
-A derivative that was not compared with differences is a guess. This one agrees to the size of the step.
+1. `T` is one pose for all points, as in this chapter, or one pose per point, shape `(n, 4, 4)`, which Section 33.2 needs
+2. $\frac{1}{\lVert\mathbf y\rVert}(I-\hat{\mathbf y}\hat{\mathbf y}^\top)$ for every point, shape `(n, 3, 3)`
+3. The derivative by the point is that matrix times $R$. For the pose, the line before multiplies it by $-[\mathbf y]_\times$ and by $I$
 
 ## The six points that are not enough {#six}
 
 []{#pnp-error}
 
-Some of the matches with image 3 are wrong, so the pose has to come from small samples, as Section 32.5 explains in full: draw six pairs, compute a pose, count the pairs that agree with it, repeat, keep the best. How well does a pose from six real pairs find those that agree with it?
+Some of the matches with image 3 are wrong, so the pose has to come from small samples, as Section 32.5 explains: draw six pairs, compute a pose, count the pairs that agree with it, repeat, and keep the best. How many pairs agree with a pose from six right ones?
 
 ::: {.callout-tip appearance="simple"}
-## Predict before you run
+## Predict
 
-98 of 100 pairs are right, so nearly 9 samples in 10 hold six right pairs. Of 500 samples, how many will give a pose that at least half of all pairs agree with to 2 px? Write a number down.
+To 6 px, 98 of 100 pairs agree with the pose that the last cell of this page finds, so nearly 9 samples in 10 hold six right pairs. Of 500 samples, how many will give a pose that at least half of all pairs agree with to 2 px?
 :::
 
 ```{python}
@@ -195,13 +197,13 @@ for name, poses in (("linear", linear), ("linear, then refined", refined)):
         f"{votes[0]:9.0%} at 2 px {votes[1]:6.0%} at 12 px"
     )
 ```
-1. Five steps on the same six pairs. No new information enters
+1. Five steps on the same six pairs, so no new information enters
 
-The linear pose from six right pairs is metres off, and hardly any other pair agrees with it. The same six pairs, refined on the right error for five steps, are good to centimetres. The linear solver spends its six points on eleven unknowns. Five of them only exist because we forgot that $R$ is a rotation, and the noise goes into them freely. The refined pose has six unknowns and twelve equations.
+None of the linear poses reaches half of the pairs at 2 px, and their median position error is 1.58 m. Five steps of refinement on the same six pairs bring it to 0.05 m, and 76 % of the samples reach half of the pairs. The linear solver spreads the noise of six points over eleven unknowns, five of which exist only because the constraint that $R$ is a rotation was ignored. The refined pose has six unknowns and twelve equations.
 
-So the sample must be refined before it votes. `find_pose` in the module does that. Leaving it out has a price that is easy to misread. The lab of this chapter counts votes for the linear pose. It lost pictures that had over a thousand good points, and its author first took the threshold for the cause. [Section 32.7](32-07-when-your-numbers-disagree.qmd#pnp-fails) has the story.
+So the sample has to be refined before the votes are counted, which `find_pose` in the module does. Without it, even an image with over a thousand matched points can be lost ([Section 32.7](32-07-when-your-numbers-disagree.qmd#pnp-fails)).
 
-Three pairs are the least that determine six unknowns, and there are closed solutions for them, with up to four answers [@kneip2011novel]. COLMAP uses one inside its RANSAC [@colmap-docs, `pose.h`]. A geometric solver of that kind has no spare unknowns either.
+Three pairs are the least that determine six unknowns, and there are closed solutions for them, with up to four answers [@kneip2011novel]. COLMAP uses one inside its RANSAC [@colmap-docs, `pose.h`].
 
 ## The third camera {#third}
 
@@ -215,6 +217,7 @@ def pose_gap(A, B):
 
 T3, agreed, draws = find_pose(X, b3, 2 * px, np.random.default_rng(1))
 print(f"{agreed.sum()} of {len(X)} pairs agree to 2 px, after {draws} draws")
+print(f"{agree(T3, 6)} agree to 6 px")
 print("from the reference: %.3f m and %.2f deg" % pose_gap(T31, T3))
 _, H = pose_refine(T3, X[agreed], b3[agreed])
 left = angle(transform(T3, X[agreed]), b3[agreed])
@@ -226,7 +229,7 @@ print(
     f"{np.degrees(np.sqrt(np.trace(C[:3, :3]))):.3f} deg"
 )
 ```
-1. `difference(A, B)` measures $A^{-1}B$. For camera-from-world poses that is a motion of the *world*, and its translation says how far the world's origin moves. With the origin 40 m away, a quarter of a degree would turn into 17 cm that no camera moved. The inverses are the poses of the cameras in the world, and between those it gives what we want
+1. `difference(A, B)` measures $A^{-1}B$. For camera-from-world poses that is a motion of the *world*, and its translation says how far the world's origin moves. With the origin 40 m away, a quarter of a degree would give 17 cm although no camera moved. The inverses are the poses of the cameras in the world, and their difference is the wanted one
 2. A direction has two degrees of freedom, so the squared angle is the sum of two variances
 
-The pose is one centimetre and an eighth of a degree from the reference. The error bars computed from the residuals are about ten times smaller. Section 32.3 found that the reference's rotation over half a second is off by a tenth of a degree or more, so part of the difference is not ours. Another part is not in the error bar at all: it treats the points as exact, and they are not. They came from two images, and an error in the motion between those two bends all points together, in a way that no residual shows. The way out is to let the points move as well and to solve for everything at once. That is bundle adjustment, in Chapter 33.
+The pose is 1.1 cm and 0.13° from the reference, about ten times the error bars computed from the residuals. Section 32.3 found the reference's rotation over half a second off by a tenth of a degree or more, so part of the difference is the reference's. The error bars also treat the points as exact. The points came from two images, and an error in the motion between those two bends all points together without raising any residual. Bundle adjustment ([Section 33.2](../33-structure-from-motion/33-02-incremental-reconstruction-and-bundle-adjustment.qmd)) removes this error by solving for the points and all poses at once.

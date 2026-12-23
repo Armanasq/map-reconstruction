@@ -56,6 +56,30 @@ def test_how_low_median_centring_and_the_mad_read():
         x = rng.normal(size=(200_000 // m, m)); assert abs(robust_sd((x - np.median(x, 1, keepdims=True)).ravel()) - factor) < 0.015
 
 
+def test_copies_make_the_correction_too_small():
+    """Seven measurements written twice read as seven, not as fourteen, and one copy each is corrected right."""
+    from labs.ch06.noise_copies import centre, groups, robust_sd
+    rng = np.random.default_rng(8); n = 20_000
+    read = lambda z: robust_sd(centre(z.ravel(), groups(np.repeat(np.arange(n), z.shape[1]))))
+    seven, fourteen = read(rng.normal(size=(n, 7))), read(rng.normal(size=(n, 14))); z = rng.normal(size=(n, 7)); twice = read(np.repeat(z, 2, 1))
+    assert abs(twice / fourteen - 0.90) < 0.015                      # what the old correction made of a noise of 1
+    assert abs(read(z) / seven - 1) < 0.015
+
+
+def test_median_of_even_and_odd_patches():
+    from labs.ch06.noise_copies import centre, groups
+    v, patch = np.array([1.0, 5, 2, 9, 4, 3]), np.array([7, 7, 3, 7, 3, 7])
+    assert np.allclose(centre(v, groups(patch)), [-3, 1, -1, 5, 1, -1])      # medians 4 and 3
+
+
+def test_smear_and_roughness_are_one_curve_at_one_range():
+    from labs.ch06.noise_copies import model
+    ci, zero = np.cos(np.radians(np.arange(2, 88, 5))), np.zeros(18, int)
+    a = model("smear", np.array([1.2, 0, 0, 0, 0.05]), zero, ci, np.full(18, 8.0))
+    b = model("rough", np.array([np.sqrt(1.2 ** 2 - 0.4 ** 2), 0, 0, 0, 0.4]), zero, ci, np.full(18, 8.0))
+    assert np.allclose(a, b)
+
+
 if __name__ == "__main__":
     for k, fn in list(globals().items()):
         if k.startswith("test_"):

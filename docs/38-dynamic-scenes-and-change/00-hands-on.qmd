@@ -1,5 +1,5 @@
 ---
-title: "Hands-on: seeing through a point"
+title: "Hands-on: take a walker out of a map"
 subtitle: "Chapter 38 · Dynamic scenes and change"
 ---
 
@@ -8,426 +8,288 @@ subtitle: "Chapter 38 · Dynamic scenes and change"
 exec(open("../_setup.py").read())
 ```
 
-This page builds the chapter's one instrument from a single sweep, tests it on one sweep 20 s later, puts a synthetic walker into the first sweep to see what the test makes of it, and ends with the lab's numbers for the whole walk. You write the sweep loader, the range image, the test, and the walker; each is checked on an input whose answer is known by construction, and then against the lab's version in `labs/ch38/change.py`. Every output below was printed by the cell above it on the course machine.
+One minute of the recording becomes a map, with a synthetic walker crossing the lawn. The task is to remove the walker and keep the lawn. Every return of the walker is known, and the survey shows which other returns lie on a real surface, so both kinds of error can be counted.
+
+Run from the repository root, in the [course environment](../setup/index.qmd). `recon3d/change.py` should hold the functions of Sections [38.1](38-01-transient-objects-within-a-session.qmd) and [38.2](38-02-comparing-sessions-of-the-same-site.qmd).
 
 ```{mermaid}
 flowchart LR
-  A["sweep A<br/>(time t)"] --> P["its points,<br/>in the world"]
-  B["sweep B<br/>(time t + 20 s)"] --> I["range image of B<br/>(ring x 0.6 deg)"]
-  P --> T{"compare the range of each point<br/>with B's nearest return<br/>in the same direction"}
-  I --> T
-  T --> C["through / consistent /<br/>occluded / untested"]
+  S["60 s of sweeps,<br/>walker put in"] --> M["map"]
+  M --> Q["ask the sweeps<br/>10 s and more away"]
+  Q --> D{"seen through<br/>at least twice, and<br/>as often as confirmed?"}
+  D -->|yes| G["gone"]
+  D -->|no| K["kept"]
 ```
 
-Start Python in the repository root, in the environment from [Setup](../setup/index.qmd), with these three lines. Every cell below assumes them.
+## Step 1. A room with known answers {#ch38-step-known}
 
-```python
+Open3D [@zhou2018open3d] casts the rays of a sensor with 64 rings in a corner of a box of 12 by 9 by 4 m with a pillar in it. Points halfway along each ray must be seen through, points at the hits must be confirmed, and points half a metre behind them must be hidden.
+
+```{python}
 import numpy as np
+import open3d as o3d
 import matplotlib.pyplot as plt
-from pathlib import Path
-```
+from recon3d import change as H, spires as SP
 
-## Predict before you run
+scene = o3d.t.geometry.RaycastingScene()
+for size, corner in (((12, 9, 4), (0, 0, 0)), ((0.5, 0.5, 4), (6, 5, 0))):
+    box = o3d.geometry.TriangleMesh.create_box(*size).translate(corner)
+    scene.add_triangles(o3d.t.geometry.TriangleMesh.from_legacy(box))
 
-- Sweep B stands some metres from sweep A. Will most of A's points be "through", "consistent" or "untested"?
-- The walker blocks a few hundred rays of sweep A. After it has gone, how many of its returns can sweep B test?
-
-## Step 1. Load two sweeps {#ch38-step-load}
-
-Plumbing first: read the reference trajectory, pick a sweep 200 s into the walk (A) and one 20 s later (B), and de-skew both into the site frame with the per-return poses of the [Chapter 14 page](../14-motion-distortion-and-de-skewing/00-hands-on.qmd) (`SP.deskew`, ranges up to 30 m). The second copy of an identical dual-return pair is dropped as on the [Chapter 11 page](../11-reading-the-data-correctly/00-hands-on.qmd). What this chapter adds is one pose per sweep: the sensor's position `o_mid` and orientation `R` at the sweep's median time, which define the sweep's range image in the next step.
-
-```{python}
-from labs.ch38 import change as C
-from recon3d import spires as SP
-
-ts, T = SP.tum(SP.seq_dir("kb04") / "processed/trajectory/gt-tum.txt")
-S = SP.Sweeps("kb04")
-
-def sweep(i):
-    a = S[int(i)]
-    d = SP.deskew(a, ts, T, rmax=30.0)  # <1>
-    keep = ~SP.dual_duplicate_mask(a)[d["keep"]]  # <2>
-    p, o, t, ring = d["p"][keep], d["o"][keep], d["t"][keep], d["ring"][keep]
-    tm = float(np.median(t))
-    Gm = SP.interp(ts, T, [tm])[0] @ SP.T_BASE_LIDAR  # <3>
-    return dict(p=p, o=o, t=t, ring=ring, tm=tm, o_mid=Gm[:3, 3], R=Gm[:3, :3])
-
-C._G.update(S={"kb04": S}, traj={"kb04": (ts, T)}, t0={"kb04": float(S.t[0])})
-ia = int(np.searchsorted(S.t, S.t[0] + 200))
-ib = int(np.searchsorted(S.t, S.t[ia] + 20))
-A, B = sweep(ia), sweep(ib)
-lab = C.sweep("kb04", ia)
-print(
-    f"your sweep vs the lab's: points identical {np.array_equal(A['p'], lab['p'])},"
-    f" pose identical {np.array_equal(A['R'], lab['R'])}"
+ring_el = np.radians(np.linspace(-52, 52, H.RINGS))
+az = -np.pi + (np.arange(H.CELLS) + 0.5) * 2 * np.pi / H.CELLS
+ring, column = (x.ravel() for x in np.meshgrid(np.arange(H.RINGS), az, indexing="ij"))
+el = ring_el[ring]
+d = np.column_stack(
+    [np.cos(el) * np.cos(column), np.cos(el) * np.sin(column), np.sin(el)]
 )
-print(
-    f"sweep A: {len(A['p']):,} points; sweep B: {len(B['p']):,} points; B's sensor at"
-    f" {np.round(B['o_mid'], 1)} m"
-)
-```
-1. Each return placed in the world with the pose at its own time stamp; `d["keep"]` says which rows of the raw sweep survived the range cut
-2. The duplicate mask is computed on the raw sweep, so it is indexed with `d["keep"]` to line it up with the de-skewed rows
-3. World from LiDAR at the median time. The median, not the mean, so that a sweep with a gap in its time stamps still gets a time inside the sweep
+eye = np.array([3.0, 3.0, 1.5])
+rays = np.column_stack([np.tile(eye, (len(d), 1)), d]).astype(np.float32)
+t = scene.cast_rays(o3d.core.Tensor(rays))["t_hit"].numpy().astype(float)
+image = H.range_image(eye + t[:, None] * d, ring, eye, np.eye(3))
 
-## Step 2. Write the range image {#ch38-step-image}
-
-The test asks one question of every point $\mathbf q$ of sweep A: what did sweep B measure in the direction of $\mathbf q$? To answer it fast, B is stored as an image. Each return becomes a direction and a range in B's sensor frame:
-
-$$\mathbf v = R^\top(\mathbf q - \mathbf o), \quad r = \lVert\mathbf v\rVert, \quad \text{az} = \operatorname{atan2}(v_y, v_x), \quad \text{el} = \arcsin(v_z / r).$$
-
-Write that first. It is used for B's returns and, later, for A's points.
-
-```{python}
-NAZ = 600  # azimuth cells, 0.6 deg each
-
-def to_sensor(q, o, R):
-    v = (q - o) @ R  # <1>
-    r = np.linalg.norm(v, axis=1)
-    az = np.arctan2(v[:, 1], v[:, 0])
-    el = np.arcsin(np.clip(v[:, 2] / np.maximum(r, 1e-9), -1, 1))  # <2>
-    return az, el, r
-
-def az_cell(az):
-    return np.floor((az + np.pi) / (2 * np.pi / NAZ)).astype(np.int64) % NAZ  # <3>
-```
-1. `(q - o) @ R` is $R^\top(\mathbf q - \mathbf o)$ for each row: rows of `q` are points, so the transpose sits on the other side
-2. The clip guards against rounding pushing $v_z / r$ just past ±1, which would give NaN
-3. Azimuth from −π..π becomes a cell 0..599. The `% NAZ` folds the single value exactly at +π back to cell 0
-
-A point straight along the sensor's $y$ axis, 2 m away, is a known answer: azimuth 90°, elevation 0, range 2 m, and its azimuth cell is $\lfloor(\pi/2 + \pi)/(2\pi/600)\rfloor = 450$.
-
-```{python}
-az, el, r = to_sensor(np.array([[0.0, 2.0, 0.0]]), np.zeros(3), np.eye(3))
-print(
-    f"az {np.degrees(az[0]):.1f} deg, el {np.degrees(el[0]):.1f} deg, r {r[0]:.1f} m,"
-    f" cell {az_cell(az)[0]}; az = +pi goes to cell {az_cell(np.array([np.pi]))[0]}, az"
-    f" = -pi to cell {az_cell(np.array([-np.pi]))[0]}"
-)
-```
-
-Each image cell is a (ring, azimuth cell) pair and keeps the nearest return that falls in it: a farther return in the same cell is behind something and says nothing about the space in front. Sorting by cell and then by range puts each cell's nearest return first.
-
-```{python}
-def build_image(p, ring, o, R):
-    az, el, r = to_sensor(p, o, R)
-    cell = ring.astype(np.int64) * NAZ + az_cell(az)
-    order = np.lexsort((r, cell))  # <1>
-    cs = cell[order]
-    first = np.r_[True, cs[1:] != cs[:-1]]  # <2>
-    return dict(cell=cs[first], r=r[order][first], el=el[order][first])
-
-toy = build_image(
-    np.array([[5.0, 0, 0], [3.0, 0.01, 0], [8.0, 0, 0.0]]),
-    np.array([7, 7, 7]),
-    np.zeros(3),
-    np.eye(3),
-)
-print(
-    "tiny input, three returns in one cell at 5, 3 and 8 m: the cell keeps"
-    f" {toy['r'][0]:.7f} m"
-)
-im = build_image(B["p"], B["ring"], B["o_mid"], B["R"])
-print(
-    f"{len(im['cell']):,} of {64 * NAZ:,} cells hold a return"
-    f" ({len(im['cell']) / (64 * NAZ):.0%})"
-)
-```
-1. `np.lexsort` sorts by the last key first: by cell, then by range within a cell
-2. `first` marks the first entry of each run of equal cells, which after the sort is the nearest return
-
-The tiny input puts three returns in one cell, at (5, 0, 0), (3, 0.01, 0) and (8, 0, 0); the cell keeps 3.0000167 m, the range of the second.
-
-```{python}
-#| label: fig-ch38-hands-image
-#| fig-cap: "Sweep B as a range image: 64 rings by 600 azimuth cells, each the nearest return of its cell. White cells hold no return."
-Rimg = np.full(64 * NAZ, np.nan)
-Rimg[im["cell"]] = im["r"]
-plt.imshow(
-    Rimg.reshape(64, NAZ), origin="lower", aspect="auto", cmap="viridis_r", vmax=30
-)
-plt.colorbar(label="range (m)")
-plt.xlabel("azimuth cell (0.6 deg)")
-plt.ylabel("ring")
-plt.show()
-```
-
-The lower rings look down and see the ground a few metres away; the upper rings see the buildings or nothing. Only 62 % of the cells hold a return: the sky and two patches of the lowest rings stay empty. An empty cell gives no information, which is why the test reports "untested" rather than "through" for points in those directions.
-
-## Step 3. Write the test {#ch38-step-test}
-
-A point $\mathbf q$ of A is looked up in B's image in two moves. Its azimuth gives the column. Its row is the ring whose elevation is closest to the point's, because the rings are not equally spaced and a point rarely lies exactly on one. Each ring's elevation is taken as the median elevation of its returns. A point that is further than the tolerance from every ring, or lands in an empty cell, is untested.
-
-Then the ranges are compared, with a margin $\tau = \max(0.15\ \text{m},\ 0.02\, r)$:
-
-| B measured, in that direction | meaning | code |
-|---|---|---|
-| farther than $r + \tau$ | B's ray passed through where $\mathbf q$ is | 1 through |
-| within $\tau$ of $r$ | B saw the same surface | 2 consistent |
-| nearer than $r - \tau$ | something in front hid $\mathbf q$ from B | 3 occluded |
-
-```{python}
-VOX, RMAX, ELTOL0 = 0.10, 30.0, np.radians(0.1)
-
-def classify(im, q, o, R):
-    ring_of = im["cell"] // NAZ
-    ring_el = np.full(64, np.nan)
-    for k in np.unique(ring_of):
-        ring_el[k] = np.median(im["el"][ring_of == k])  # <1>
-    az, el, r = to_sensor(q, o, R)
-    a = az_cell(az)
-    tol = np.arctan(VOX / 2 / np.maximum(r, 1e-9)) + ELTOL0  # <2>
-    best = np.full(len(q), np.inf)
-    j_best = np.full(len(q), -1)
-    for k in np.nonzero(np.isfinite(ring_el))[0]:  # <3>
-        idx = np.nonzero(np.abs(ring_el[k] - el) < np.radians(3.0))[0]
-        if len(idx) == 0:
-            continue
-        c = k * NAZ + a[idx]
-        j = np.minimum(np.searchsorted(im["cell"], c), len(im["cell"]) - 1)
-        d = np.abs(im["el"][j] - el[idx])
-        better = (im["cell"][j] == c) & (d < best[idx])  # <4>
-        best[idx[better]] = d[better]
-        j_best[idx[better]] = j[better]
-    ok = (j_best >= 0) & (best <= tol) & (r <= RMAX) & (r > 0.5)
-    tau = np.maximum(0.15, 0.02 * r)
-    rB = np.where(ok, im["r"][np.maximum(j_best, 0)], np.nan)
-    code = np.zeros(len(q), np.int8)
-    code[ok & (rB > r + tau)] = 1
-    code[ok & (np.abs(rB - r) <= tau)] = 2
-    code[ok & (rB < r - tau)] = 3
-    return code
-```
-1. A ring's elevation, measured from its own returns: no calibration file is needed
-2. The tolerance: half a 10 cm voxel seen from range $r$, plus 0.1°. A far point must sit closer to a ring, in angle, than a near one
-3. Only rings within 3° of a point are candidates; the loop runs over at most 64 rings, each step vectorised over the points
-4. `searchsorted` finds where the cell would sit in the sorted list; `im["cell"][j] == c` says whether it is really there, that is, whether the cell holds a return
-
-A known answer by construction: take returns that B itself kept as the nearest of their cell, and place query points along the same rays, 1 m short of the return, at the return, and 1 m beyond it. From B's point of view the first must be "through" (B's ray went past it), the second "consistent" and the third "occluded". The margin $\tau$ is at most 0.6 m within 30 m, so 1 m clears it.
-
-```{python}
-azB, _, rB = to_sensor(B["p"], B["o_mid"], B["R"])
-key = B["ring"].astype(np.int64) * NAZ + az_cell(azB)
-nearest = (
-    rB == im["r"][np.searchsorted(im["cell"], key).clip(0, len(im["cell"]) - 1)]
-)  # <1>
-pick = np.nonzero(nearest & (rB > 3) & (rB < 25))[0][::50]
-u = (B["p"][pick] - B["o_mid"]) / rB[pick, None]
-for name, dr, want in (
-    ("1 m short", -1.0, 1),
-    ("at the return", 0.0, 2),
-    ("1 m beyond", 1.0, 3),
+pick = np.random.default_rng(0).choice(len(d), 2000, replace=False)
+for name, at, want in (
+    ("halfway", 0.5 * t, H.THROUGH),
+    ("at the hit", t, H.CONFIRMED),
+    ("behind", t + 0.5, H.HIDDEN),
 ):
-    c_ = classify(im, B["o_mid"] + u * (rB[pick, None] + dr), B["o_mid"], B["R"])
+    a = H.ask(image, eye + at[pick, None] * d[pick])
+    answered = a != H.NONE
     print(
-        f"{name:14s}: {(c_ == want).sum()} of {(c_ > 0).sum()} tested points get code"
-        f" {want}; {(c_ == 0).sum()} untested"
+        f"{name:10s} {answered.mean():4.0%} answered,"
+        f" {np.mean(a[answered] == want):7.2%} as expected"
     )
 ```
-1. A return is the nearest of its cell when its range equals the range the image stored for that cell
 
-All 430 sampled rays get the expected code at each of the three distances, and none is left untested: every one of these returns lies within the elevation tolerance of its own ring.
+All answers are as expected. One per cent of the points halfway get no answer. All of them belong to the top and the bottom ring, which have no ring on their other side.
 
-Now run your test, and check it against the lab's version of the same function. They should agree on every point. If they don't, the difference is in your cell.
+## Step 2. A minute with a walker {#ch38-step-walker}
 
 ```{python}
-code = classify(im, A["p"], B["o_mid"], B["R"])
-lab = C.classify(
-    C.range_image(B["p"], B["o_mid"], B["R"]), B["ring"], A["p"], B["o_mid"], B["R"]
-)
+ts, T = SP.tum(SP.seq_dir("kb04") / "processed/trajectory/gt-tum.txt")
+sweeps = SP.Sweeps("kb04")
+start = np.searchsorted(sweeps.t, sweeps.t[0] + 200)
+numbers = start + np.arange(0, 600, 12)  # one sweep every 1.2 s, for 60 s
+
+def load(i):
+    raw = sweeps[int(i)]
+    x = SP.deskew(raw, ts, T, rmax=30.0)
+    keep = ~SP.dual_duplicate_mask(raw)[x["keep"]]
+    G = SP.interp(ts, T, [np.median(x["t"][keep])])[0] @ SP.T_BASE_LIDAR
+    return dict(
+        p=x["p"][keep],
+        origin=x["o"][keep],
+        ring=x["ring"][keep],
+        o=G[:3, 3],
+        R=G[:3, :3],
+        t=sweeps.t[i] - sweeps.t[start],
+    )
+
+minute = [load(i) for i in numbers]
+middle = minute[25]
+side = middle["R"][:2, 1] / np.linalg.norm(middle["R"][:2, 1])
+ahead = middle["R"][:2, 0] / np.linalg.norm(middle["R"][:2, 0])
+for s in minute:  # crosses 5 m ahead of where the sensor is after 30 s, at 1.2 m/s
+    s["walker"] = np.zeros(len(s["p"]), bool)
+    if 20 <= s["t"] <= 40:
+        centre = middle["o"][:2] + 5 * ahead + 1.2 * (s["t"] - 30) * side
+        s["p"], s["walker"] = H.add_walker(s["p"], s["origin"], centre)
+
+points = np.concatenate([s["p"] for s in minute])
+walker = np.concatenate([s["walker"] for s in minute])
+source = np.repeat(np.arange(len(minute)), [len(s["p"]) for s in minute])
 print(
-    f"your classify and the lab's agree on {(code == lab).sum():,} of {len(code):,}"
-    " points"
-)
-names = ["untested", "through", "consistent", "occluded"]
-for k, n in enumerate(names):
-    print(f"{n:10s} {(code == k).sum():6d}  ({(code == k).mean():.1%})")
-print(
-    f"sensor moved {np.linalg.norm(A['o_mid'] - B['o_mid']):.1f} m between the two"
-    " sweeps"
+    f"{len(points):,} returns in {len(minute)} sweeps, {walker.sum():,} on the walker"
 )
 ```
 
-Most of sweep A's points (73.7 %) are untested by B: B stood 16.4 m away, so many of A's points fall between B's rings or outside 30 m. Of the tested points, most are consistent (4,101) or hidden behind something nearer (2,838). 274 points, 1.0 % of A, are "through".
+## Step 3. Ask the other sweeps {#ch38-step-ask}
+
+Each return is tested by every sweep of the minute that is at least 10 s away from its own. By then the walker has moved on by 12 m.
 
 ```{python}
-#| label: fig-ch38-hands-through
-#| fig-cap: "Sweep A's points seen from above, coloured by the test against sweep B. The crosses are the two sensor positions."
-col = {0: "#d9d9d9", 2: "#4c78a8", 3: "#b0b0b0", 1: "#e45756"}
-for k in (0, 3, 2, 1):
-    m = code == k
-    plt.scatter(
-        A["p"][m, 0], A["p"][m, 1], s=0.3 if k != 1 else 2, c=col[k], label=names[k]
+images = [H.range_image(s["p"], s["ring"], s["o"], s["R"]) for s in minute]
+times = np.array([s["t"] for s in minute])
+
+def tally(gap=10.0, **how):
+    """Answers 'through' and 'confirmed' for every return, from sweeps at least gap
+    seconds away from the one it came from."""
+    through, confirmed = np.zeros(len(points), int), np.zeros(len(points), int)
+    for k in range(len(minute)):
+        far = [
+            images[j] for j in np.flatnonzero(np.abs(times - times[k]) >= gap) if j != k
+        ]
+        mine = source == k
+        through[mine], confirmed[mine] = H.count(far, points[mine], **how)
+    return through, confirmed
+
+tallies = {
+    "one beam": tally(both=False),
+    "both sides": tally(),
+    "four beams": tally(asking=H.ask_four),
+}
+```
+
+## Step 4. Count the errors {#ch38-step-judge}
+
+Returns within 5 cm of the survey should have stayed. The survey is used here for evaluation only. For comparison there is the count filter, which drops a return if fewer than three sweeps have hit its voxel of 10 cm.
+
+::: {.callout-tip appearance="simple"}
+## Predict
+How many of the walker's returns and how many of the static ones does each rule remove?
+:::
+
+```{python}
+from scipy.spatial import cKDTree
+from recon3d.observations import survey_square
+
+low = middle["o"][:2] - 20
+inside = ((points[:, :2] > low) & (points[:, :2] < low + 40)).all(1)
+survey = cKDTree(survey_square("kb04", low, 40.0))
+stayed = np.zeros(len(points), bool)
+stayed[inside] = survey.query(points[inside], distance_upper_bound=0.05)[0] < 0.05
+stayed &= ~walker
+
+cells = np.floor(points / 0.1).astype(int)
+voxel = np.unique(cells, axis=0, return_inverse=True)[1].ravel()
+visits = np.unique(np.column_stack([voxel, source]), axis=0)[:, 0]
+few = np.bincount(visits, minlength=voxel.max() + 1)[voxel] < 3
+
+verdicts = {f"seen through, {name}": H.gone(*x) for name, x in tallies.items()}
+verdicts["fewer than 3 sweeps"] = few
+answered = {name: sum(x) > 0 for name, x in tallies.items()}
+print(
+    f"answered: {answered['both sides'][walker].mean():.0%} of the walker,"
+    f" {answered['both sides'][stayed].mean():.0%} of the {stayed.sum():,} that stayed"
+)
+for name, gone in verdicts.items():
+    print(
+        f"{name:26s} finds {gone[walker].mean():6.1%} of the walker,"
+        f" accuses {gone[stayed].mean():6.2%} of what stayed"
     )
-plt.scatter(*A["o_mid"][:2], marker="x", c="k")
-plt.scatter(*B["o_mid"][:2], marker="x", c="k")
-plt.gca().set_aspect("equal")
-plt.legend(markerscale=8, fontsize=8)
-plt.xlabel("x (m)")
-plt.ylabel("y (m)")
+```
+
+```{python}
+#| label: fig-ch38-hands-clean
+#| fig-cap: "The minute seen from above, and the returns that the rule with both sides calls gone. Blue: those on the walker. Orange: the others."
+#| fig-alt: "Two plans of the quadrangle. In the first the walker's returns form a row of short arcs across the lawn, among walls and ground. In the second only the accused returns are drawn: the row of the walker is complete, and other accused returns are scattered along walls and plants."
+fig, ax = plt.subplots(1, 2, figsize=(9.4, 4.6), sharex=True, sharey=True)
+gone = verdicts["seen through, both sides"]
+ax[0].plot(*points[::20, :2].T, ".", ms=0.6, color="#8a8780", alpha=0.5)
+ax[0].plot(*points[walker, :2].T, ".", ms=1.5, color="#257de0")
+ax[1].plot(*points[gone & ~walker, :2].T, ".", ms=1, color="#f47230", label="others")
+ax[1].plot(*points[gone & walker, :2].T, ".", ms=1.5, color="#257de0", label="walker")
+ax[1].legend(markerscale=6)
+for a, name in zip(ax, ("the map", "called gone")):
+    a.set(
+        aspect="equal",
+        title=name,
+        xlabel="x (m)",
+        xlim=(low[0], low[0] + 40),
+        ylim=(low[1], low[1] + 40),
+    )
+ax[0].set_ylabel("y (m)")
 plt.show()
 ```
 
-The red points are not where a person could have been. Most lie on the ground, along A's rings, and some on the wall to the north. The ground did not move, so these are false alarms of the test itself. This page does not test why they happen there; the lab measures how often they happen on surfaces the survey confirms.
+With one beam the rule accuses 7 % of what stayed. With both sides it accuses 0.3 % and still finds 92 % of the walker. The count filter removes one static return in five, because one minute leaves many voxels of the lawn with fewer than three sweeps.
 
-## Step 4. A walker in sweep A {#ch38-step-walker}
+With four beams it accuses less than half as many as with both sides, 0.12 %, and finds almost as much of the walker.
 
-Put a synthetic walker, an upright cylinder of radius 0.3 m, 4 m in front of the sensor in sweep A only, and shorten every ray that meets it. In the horizontal plane a ray from $\mathbf o$ to the return $\mathbf p$ is $\mathbf o + s\,\mathbf d$, $\mathbf d = \mathbf p - \mathbf o$, $0 < s < 1$; it meets the cylinder's circle of centre $\mathbf c$ and radius $\rho$ where $\lVert \mathbf o + s\mathbf d - \mathbf c \rVert^2 = \rho^2$, a quadratic $a s^2 + b s + c = 0$. The smaller root is where the ray enters. The hit counts only if the height there lies on the walker: between 2.0 m and 0.2 m below the sensor, a person of about 1.8 m seen from a sensor carried at head height (the lab's rule).
+The returns still wrongly accused lie mostly along the wall, on the plants in front of it and on a straight edge between path and lawn. There a beam can pass close beside a thing and hit another behind it.
 
-```{python}
-def walker_hit(P, O, centre, radius=0.3):
-    d = P - O
-    oc = O[:, :2] - centre
-    dd = d[:, :2]
-    a = (dd**2).sum(1)
-    b = 2 * (oc * dd).sum(1)
-    c = (oc**2).sum(1) - radius**2
-    disc = b * b - 4 * a * c  # <1>
-    s = np.where(
-        disc >= 0, (-b - np.sqrt(np.maximum(disc, 0))) / (2 * np.maximum(a, 1e-12)), 2.0
-    )  # <2>
-    z = O[:, 2] + s * d[:, 2]
-    hit = (
-        (disc >= 0) & (s > 0) & (s < 1) & (z <= O[:, 2] - 0.2) & (z >= O[:, 2] - 2.0)
-    )  # <3>
-    Pw = P.copy()
-    Pw[hit] = O[hit] + s[hit, None] * d[hit]
-    return Pw, hit
+## Step 5. Judge the rule on other minutes {#ch38-step-others}
 
-Pt, ht = walker_hit(
-    np.array([[8.0, 0, -1], [8.0, 3, -1], [8.0, 0, 3]]),
-    np.zeros((3, 3)),
-    np.array([4.0, 0]),
-)
-print(
-    f"tiny input: hits {ht.tolist()}; the first ray now ends at"
-    f" {np.round(Pt[0], 4).tolist()}"
-)
-```
-1. A negative discriminant: the ray's line misses the circle
-2. The entry point, the smaller root. Where there is no hit, `s = 2` puts it outside $(0, 1)$ so the test below rejects it; `np.maximum(a, 1e-12)` guards a ray with no horizontal extent
-3. The hit must lie between sensor and return, and at a height the walker occupies
+The version with both sides was written while we looked at two sweeps of this same minute. A rule fits the data it was made on better than other data, so its errors have to be counted elsewhere. Change the recording and the `200` in Step 2 and run the page again. We did this for nine other minutes, two of them at another site. The table gives the rule with one beam, with both sides and with four beams. The minute of this page starts at 200 s of Keble 04.
 
-By hand: the first ray, from the origin to (8, 0, −1), enters the circle of radius 0.3 around (4, 0) at $x = 3.7$, where $z = -1 \times 3.7/8 = -0.4625$, inside the walker's band, so it ends at (3.7, 0, −0.4625). The second passes 1.4 m from the walker's axis, and the third climbs over the walker's head.
-
-```{python}
-import labs.ch20.obs as O20
-
-fwd = A["R"][:, 0].copy()
-fwd[2] = 0
-fwd /= np.linalg.norm(fwd)
-centre = A["o_mid"][:2] + 4 * fwd[:2]
-Pw, hit = walker_hit(A["p"], A["o"], centre)
-# the lab's version, for the check
-O20.G["walkers"] = [dict(t0=float(np.median(A["t"]) - S.t[0]), c=centre, v=np.zeros(2))]
-Pw_lab, hit_lab = O20.walkers_hit(A["p"], A["o"], A["t"] - S.t[0], A["o"][:, 2])
-print(
-    f"yours vs the lab's walker: same hits {np.array_equal(hit, hit_lab)}, same points"
-    f" {np.array_equal(Pw, Pw_lab)}"
-)
-cw = classify(im, Pw[hit], B["o_mid"], B["R"])
-print(f"returns that hit the walker: {hit.sum()}")
-for k, n in enumerate(names):
-    print(f"  {n:10s} {(cw == k).sum():5d}")
+```{=html}
+<table>
+<thead>
+<tr><th rowspan="2">Start (s)</th><th colspan="3">Walker found (%)</th><th colspan="3">Static accused (%)</th></tr>
+<tr><th>one</th><th>both</th><th>four</th><th>one</th><th>both</th><th>four</th></tr>
+</thead>
+<tbody>
+<tr><th colspan="7" scope="rowgroup">Keble 04</th></tr>
+<tr><td>80</td><td>82</td><td>74</td><td>64</td><td>8.40</td><td>1.20</td><td>0.47</td></tr>
+<tr><td>200</td><td>97</td><td>92</td><td>92</td><td>6.68</td><td>0.27</td><td>0.12</td></tr>
+<tr><td>350</td><td>19</td><td>12</td><td>9</td><td>3.97</td><td>0.37</td><td>0.08</td></tr>
+<tr><td>500</td><td>78</td><td>65</td><td>52</td><td>6.40</td><td>1.48</td><td>0.15</td></tr>
+<tr><td>600</td><td>87</td><td>72</td><td>61</td><td>10.67</td><td>1.14</td><td>0.57</td></tr>
+<tr><th colspan="7" scope="rowgroup">Keble 03</th></tr>
+<tr><td>60</td><td>98</td><td>95</td><td>95</td><td>1.52</td><td>0.38</td><td>0.08</td></tr>
+<tr><td>140</td><td>43</td><td>31</td><td>28</td><td>5.24</td><td>0.67</td><td>0.08</td></tr>
+<tr><td>220</td><td>91</td><td>79</td><td>73</td><td>5.78</td><td>0.80</td><td>0.24</td></tr>
+<tr><th colspan="7" scope="rowgroup">Observatory 01</th></tr>
+<tr><td>100</td><td>13</td><td>2</td><td>0</td><td>2.75</td><td>0.88</td><td>0.24</td></tr>
+<tr><td>200</td><td>94</td><td>89</td><td>86</td><td>3.72</td><td>0.91</td><td>0.26</td></tr>
+</tbody>
+</table>
 ```
 
-The lab's walkers move, and stand in the scene for 60 s around their time; this one stands still for the whole of sweep A, so the two agree only when the lab's walker is given zero velocity and the sweep's own time, as here.
+On this page both sides accuse 0.27 % of what stayed, less than in any other minute. All nine others together give 0.80 %. One beam accuses 4.9 % there and four beams 0.23 %, for which they lose more of the walker: a median of 3 percentage points against both sides, and 10 to 13 in three of the nine minutes.
 
-The walker blocks 213 of A's rays. Seen from B, 69 of those returns are through, because B's rays in their directions pass the place where the walker stood and end on the ground or the wall behind it. None is consistent. The other 144 are untested by this one sweep, so finding them takes more sweeps, which the lab's rule supplies: it flags a point once at least two sweeps see through it and at least as many see through it as confirm it.
+Four beams could also be better only because more of them have to agree. As a control we asked the next column on the wrong side, so that the point does not lie among the four. This finds as much of the walker and accuses 0.43 %, twice as many as with the point among them.
 
-## Step 5. Your turn: from tests to a flag {#ch38-step-flag}
+In three of the minutes even one beam finds less than half of the walker. The other sweeps had seldom looked through the places where he had been, and with both sides only 36 to 70 % of his returns got an answer. The count filter finds about 90 % of him or more in every minute and accuses 4 to 36 % of what stayed.
 
-One sweep's "through" is weak evidence: Step 3 showed it firing on the ground, which did not move. The lab flags a point only when several sweeps agree. Test sweep A's points against five sweeps taken at least 10 s from A, count per point how often each answer came up, and flag a point when
+## Step 6. Without the wait {#ch38-step-soon}
 
-$$n_\text{through} \ge 2 \quad\text{and}\quad n_\text{through} \ge n_\text{consistent}.$$
+This cell shortens the waiting time from 10 s down to 1.2 s, the time to the next sweep of the map.
 
-Fill in the two gaps, then run it. Predict first: will more or fewer of A's points be flagged than the 274 that one sweep called "through"?
+```{python}
+soon = H.gone(*tally(gap=0.0))
+print(
+    f"without the wait: finds {soon[walker].mean():.1%} of the walker,"
+    f" accuses {soon[stayed].mean():.2%} of what stayed"
+)
+```
+
+Without the wait the result is a little better on both counts. This walker moves 1.4 m between two sweeps of the map, so the next sweep already looks through the place, and sweeps from nearby confirm the static points well. The wait is needed for people who stand still for a while, and there are none in this test.
+
+## Step 7. Your turn: the number of answers {#ch38-step-yours}
+
+The rule needs two answers "through". Use the tallies of both sides and try 1, 2, 3, 5 and 8. Which number would you choose if a hole in the lawn is ten times as bad as a remaining point of the walker? There are far more returns on what stayed than on the walker, so guess first which error will dominate.
 
 ```python
-others = [ib, ib + 50, ib + 100, ib + 150, ib + 200]  # sweeps 20 s to 40 s after A
-n_through = np.zeros(len(A["p"]), int)
-n_consistent = np.zeros(len(A["p"]), int)
-for i in others:
-    X = sweep(i)
-    code_i = classify(
-        build_image(X["p"], X["ring"], X["o_mid"], X["R"]), A["p"], X["o_mid"], X["R"]
-    )
-    n_through += ...  # gap 1
-    n_consistent += ...
-flag = ...  # gap 2
-print(f"{flag.sum()} of {len(flag):,} points flagged")
+for least in (1, 2, 3, 5, 8):
+    gone = ...  # gap 1
+    cost = ...  # gap 2: 10 for each wrongly accused return, 1 for each missed one
+    print(least, cost)
 ```
 
 ::: {.callout-note collapse="true"}
-## Solution and its output
+## Solution
 
 ```{python}
-others = [ib, ib + 50, ib + 100, ib + 150, ib + 200]
-print("seconds after A:", [round(float(S.t[i] - S.t[ia]), 1) for i in others])
-n_through = np.zeros(len(A["p"]), int)
-n_consistent = np.zeros(len(A["p"]), int)
-for i in others:
-    X = sweep(i)
-    code_i = classify(
-        build_image(X["p"], X["ring"], X["o_mid"], X["R"]), A["p"], X["o_mid"], X["R"]
+for least in (1, 2, 3, 5, 8):
+    gone = H.gone(*tallies["both sides"], least=least)
+    lost, missed = np.sum(gone & stayed), np.sum(~gone & walker)
+    print(
+        f"at least {least}: accuses {lost:5,} that stayed, misses {missed:4,} of the"
+        f" walker, cost {10 * lost + missed:7,}"
     )
-    n_through += code_i == 1
-    n_consistent += code_i == 2
-flag = (n_through >= 2) & (n_through >= n_consistent)
-print(
-    f"{flag.sum()} of {len(flag):,} points flagged; one sweep alone called"
-    f" {(code == 1).sum()} through"
-)
-print(
-    f"points tested by at least one sweep: {((n_through + n_consistent) > 0).sum():,}"
-)
 ```
 
-The rule flags 387 points, more than the 274 that sweep B alone called "through", although it asks for two sweeps to agree. The reason is coverage: at least one of the five sweeps sees through or confirms 12,174 of A's points, against 4,375 for B alone (274 through and 4,101 consistent). Requiring agreement makes each flag harder to earn; testing from more places gives more points the chance.
+Of these numbers, 8 costs the least, although it leaves 402 returns of the walker in the map. It is also the largest we tried, so an even larger one may cost less. The static returns outnumber the walker's by 600 to 1, so even a small rate of false alarms dominates the cost. On a longer recording, where each point gets more answers, the best number may be another.
 
 :::
 
+## The whole walk {#ch38-step-records}
 
-## Step 6. The whole walk {#ch38-step-records}
+The lab applies the version with one beam to a square of 50 m and all 12 minutes, with ten walkers ([Section 38.4](38-04-the-lab.qmd)). It finds 99.0 % of the walkers' voxels that it could ask about and accuses 5.5 % of the voxels that the survey confirms. The count filter finds 98.6 %. It costs less than in our single minute, 11.0 % of the survey's voxels, because over the whole walk most places are seen many times.
 
-The lab (`labs/ch38/change.py`) runs the same test over a 50 m square of the site for the whole walk: the points of every second sweep against every fifth sweep at least 10 s away (38.1, with ten walkers inserted), and sessions against each other (38.2).
+## Save it {#ch38-step-save}
 
-```{python}
-import json
+`recon3d/change.py` holds what this chapter wrote:
 
-r = json.loads(Path("results/ch38/full/change.json").read_text())
-w1 = r["38.1"]
-print(
-    f"checks: K1 {r['K1']['PASS']}, K2 {r['K2']['PASS']}"
-    f" ({r['K2']['flagged_of_tested']:.1%} of the cube flagged), K3 {w1['K3']['PASS']}"
-)
-print(
-    f"walker voxels {w1['walker_voxels']}, tested {w1['walker_tested']}; surveyed"
-    f" non-walker voxels {w1['surveyed_nonwalker']}"
-)
-for d in ("V", "C"):
-    print(
-        f"detector {d}: finds {w1[d]['recall_tested']:.1%} of tested walker voxels,"
-        f" flags {w1[d]['flag_rate_surveyed']:.1%} of surveyed voxels"
-    )
-for k in ("03|04", "04|03", "04a|04b", "04b|04a"):
-    x = r["38.2"][k]
-    print(
-        f"{k:8s} flagged {x['flagged_share']:.2%} of {x['compared']} compared voxels;"
-        f" of those flagged, {x['flagged_within_5cm_of_survey']:.0%} lie on the survey"
-    )
-d = r["38.2"]["cross_minus_control"]
-print(
-    f"cross minus control: {100 * d['diff']:+.2f} +- {100 * d['se']:.2f} percentage"
-    f" points over {d['blocks']} blocks"
-)
-```
+| From | Functions |
+|:-----|:---------|
+| [Section 38.1](38-01-transient-objects-within-a-session.qmd) | `to_sensor`, `cell_of`, `range_image`, `beams_around`, `margin`, `ask`, `ask_four`, `add_walker` |
+| [Section 38.2](38-02-comparing-sessions-of-the-same-site.qmd) | `count`, `gone`, `by_block`, `difference` |
 
-Over the whole walk the test finds 99.0 % of the walker voxels it can test, and the count filter 98.6 %. The difference is in what else they remove: the test flags 5.5 % of the voxels the survey confirms, the count filter twice as many. Between sessions, every direction flags between 7.5 % and 10.8 % of the voxels it compares, and the control, two halves of one session, falls in the same range. The difference between the two, zero to within 0.72 percentage points, is no evidence of change between 03 and 04, nor of its absence: Section 38.4 explains why the lab could not have detected a difference of 1 point. One thing does differ: of the voxels in 03 that 04 flags, only 7 % lie on the survey, against 21 to 25 % in the other three comparisons.
-
-## Run the full lab {#ch38-step-full}
+The tests need no dataset. They contain a room like that of Step 1, planes that four beams must never see through, a walker, and a comparison of the single beam with the lab's program:
 
 ```bash
-python -W error -m labs.ch38.change runs/ch38 --smoke     # every 20th sweep, about 7 minutes
-python -W error -m labs.ch38.change runs/ch38             # every 2nd sweep for maps, every 5th for tests
+python -m pytest tests/test_change.py
 ```

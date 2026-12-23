@@ -3,14 +3,290 @@ title: "Exercises"
 subtitle: "Chapter 30 · Loop closure and pose-graph optimisation"
 ---
 
-1. A loop factor has sigmas of 5 cm and 0.5°, and a false loop claims that two keyframes 30 m apart coincide. What is its squared whitened error, and how many correct loop factors at 1σ would it outweigh in a least-squares cost?
+1. A loop factor has sigmas of 5 cm and 0.5°, and a false loop claims that two keyframes 30 m apart coincide. What is its squared whitened error, and how many correct loop factors would it outweigh in a least-squares cost?
 
-   <details><summary>Answer</summary>$(30 / 0.05)^2 = 360{,}000$ from translation alone; each correct factor at 1σ contributes about 1 per component, 6 in all, so one false loop outweighs some 60,000 correct ones. Truncated least squares caps each factor's contribution, which is why GNC survives the 20 false loops and plain LM does not (Section 30.5).</details>
+   <details><summary>Answer</summary>$(30 / 0.05)^2 = 360{,}000$ from translation alone. A correct factor with honest sigmas contributes about 1 per component, 6 in all, so one false loop outweighs some 60,000 correct ones. The truncated cost counts it as 16.8 at most.</details>
 
-2. Scan Context compares descriptors under every column shift. Why does that make it invariant to the walker's heading but not to a 2 m sideways offset? What does the 20 × 60 grid to 40 m imply about the offset at which two descriptors of the same place stop matching?
+2. Cut the descriptor of Section 30.1 into 120 sectors instead of 60. Predict first whether places less than 1 m apart will look more alike or less, and the same for places 2 to 4 m apart. Then run it.
 
-3. Run `loops.py` on Chapter 28's KISS-ICP trajectory (`results/ch28/full/kiss-tum.txt`). Before you run it, write down whether C2 should pass, given the median per-sweep blur of KISS-ICP against cv, and the ATE you expect after loop closure.
+   <details><summary>Answer</summary>A sector is now 3° wide, so a step of 1 m moves everything closer than about 19 m into another sector, twice as far out as before, and the descriptor becomes stricter about position. On the walk the median distance changes from 0.16 to 0.17 within 1 m, from 0.23 to 0.27 at 1 to 2 m, from 0.35 to 0.40 at 2 to 4 m, and from 0.57 to 0.58 beyond 10 m. With 30 sectors the values are 0.15, 0.21, 0.30 and 0.53. Neither change widens the gap between near and far by much.</details>
 
-4. Rewrite S1 so that it measures the alignment rather than the trajectories: compare $T_{43}$ with the reference transform computed from each session's reference poses at the loop keyframes only. Use `results/ch30/sessions/full/lio/sessions.npz`. Why can this new check not be adopted for the run already made?
+3. A corridor has 100 steps, each good to 10 cm. An exact loop ties the end to the start. A second exact loop ties step 50 to the start. How uncertain is the worst position with no loop, with the first, and with both, and where is it? Compute it by hand from the formula of Section 30.2, then check with `least_squares` of Chapter 26.
 
-5. With known-inlier odometry, GNC can no longer reject a bad odometry factor. Construct a case where that matters: add a 1 m jump to one odometry factor of C1's square and compare GNC with and without known inliers.
+   <details><summary>Answer</summary>Without a loop, $\sqrt{100}\cdot 0.1 = 1$ m at the end. With the first loop, $0.1\sqrt{50\cdot 50/100} = 0.5$ m at step 50. The second loop cuts the corridor into two of 50 steps, each with its worst place in its own middle: $0.1\sqrt{25\cdot 25/50} = 0.354$ m at steps 25 and 75. Halving the length between loops lowers the uncertainty by a factor $\sqrt 2$.</details>
+
+4. In Section 30.4 all 94 loops between the walks are used. How many would have been enough? Solve the joint graph with 1, 3, 10 and 30 loops drawn at random, ten draws each, and compare the error of both walks together. Does the number of loops matter more, or the choice of which?
+
+   <details><summary>Answer</summary>Median over ten draws, with the range: 1 loop 0.60 m (0.40 to 0.69), 3 loops 0.28 m (0.17 to 0.61), 10 loops 0.19 m (0.13 to 0.33), 30 loops 0.12 m (0.11 to 0.19). All 94 give 0.12 m. The best draw of three is better than the median draw of ten, so with few loops the choice matters more. From about thirty on neither matters.</details>
+
+5. Section 30.3 never switches off a step of the odometry. Test the alternative. Take a square walked five times, 100 poses, exact steps and loops, and put a jump of 1 m into step 50. Solve it with `solve_robust` twice, once as it is and once with every step marked `loop=True`, so that steps may be switched off too. By the truncated cost, dropping the one bad step costs 16.8 and explains everything. Does the solver find that?
+
+   <details><summary>Answer</summary>No. With ties between poses 18 steps apart, one every 4 steps, both runs drop 4 of the 21 loops, keep the jump, and end up to 1 m off. The four loops are those that span the jump. Dropping them costs $4 \times 16.8 = 67$ and dropping the step 16.8, so the solver stopped at a minimum that is not the best. It starts from the odometry, where every step fits perfectly and only the loops disagree, so the first weights already count against the loops. Graduated non-convexity depends less on its start than plain descent, but it still depends on it.</details>
+
+## Programming {#programming}
+
+Paste a test under your function in one file and run it. No dataset is needed, but `recon3d` has to be importable.
+
+### 6. All places against all places {#ch30-all-pairs}
+
+[Section 30.1](30-01-place-recognition-for-lidar.qmd#ch30-compare) compares two descriptors at 60 shifts with one table of cosines. That is too slow for every pair of an 800-place walk, so `loop_candidates` first picks ten old places by their ring keys, and may lose the right one. Write a comparison that is fast enough to need no preselection.
+
+For a shift $s$ the total over the columns is $\sum_c \mathbf a_c\cdot\mathbf b_{c-s}$, with columns of length one. This is a circular correlation, and a Fourier transform along the sectors turns it into a product.
+
+```{.python .starter}
+import numpy as np
+
+def compare_all(places):
+    """places (n, rings, sectors), heights as describe_place makes them.
+    Returns D (n, n) and S (n, n): D[a, b], S[a, b] is what
+    place_distance(places[a], places[b]) returns."""
+    ...
+```
+
+```{.python .test}
+import time
+from recon3d.graph import place_distance
+
+rng = np.random.default_rng(30)
+places = rng.uniform(0, 8, (200, 20, 60)) * (rng.random((200, 20, 60)) < 0.3)
+places *= rng.random((200, 1, 60)) < 0.7  # empty columns, other ones in each place
+places[1] = np.roll(places[0], 7, axis=1)
+places[2, :, 2:] = 0  # two columns left, too few to compare
+places[3] = 0
+
+D, S = compare_all(places)
+assert D.shape == S.shape == (200, 200)
+assert abs(D[1, 0]) < 1e-9 and S[1, 0] == 7 and S[0, 1] == 53, (D[1, 0], S[1, 0])
+assert np.allclose(D[2], 2) and np.allclose(D[:, 3], 2), "too few columns"
+
+pairs = rng.integers(0, 200, (1000, 2))
+a = time.perf_counter()
+slow = np.array([place_distance(places[i], places[j]) for i, j in pairs])
+b = time.perf_counter()
+compare_all(places)
+c = time.perf_counter()
+i, j = pairs.T
+assert np.allclose(D[i, j], slow[:, 0], atol=1e-9), abs(D[i, j] - slow[:, 0]).max()
+clear = slow[:, 0] < 2  # without a common column every shift is as good
+assert np.array_equal(S[i, j][clear], slow[clear, 1])
+before, now = (b - a) / 1000, (c - b) / 40_000
+print(f"per pair: {before * 1e6:.0f} us before, {now * 1e6:.1f} us now")
+assert now < before / 3, "not even three times faster"
+```
+
+<details><summary>Hint</summary>The number of columns that are filled in both places also depends on the shift. It is a correlation too, of zeros and ones.</details>
+
+<details><summary>Solution</summary>
+
+```{.python .solution}
+import numpy as np
+
+def compare_all(places):
+    n, _, sectors = places.shape
+    length = np.linalg.norm(places, axis=1)  # (n, sectors)
+    unit = places / np.where(length > 0, length, 1)[:, None]
+    F = np.fft.rfft(unit, axis=2)  # (n, rings, frequencies)
+    M = np.fft.rfft((length > 0).astype(float), axis=1)
+    D, S = np.zeros((n, n)), np.zeros((n, n), int)
+    for a in range(n):
+        total = np.einsum("rf,brf->bf", F[a], F.conj())
+        total = np.fft.irfft(total, sectors, axis=1)  # (n, sectors), one per shift
+        count = np.rint(np.fft.irfft(M[a] * M.conj(), sectors, axis=1))
+        mean = np.where(count >= 3, total / np.maximum(count, 1), -1.0)
+        S[a] = mean.argmax(axis=1)
+        D[a] = 1 - mean[np.arange(n), S[a]]
+    return D, S
+```
+
+The rings are summed before the way back, so a pair needs one inverse transform for its cosines and one for its counts. The counts come out as 11.9999… and must be rounded, or a shift with exactly three common columns would sometimes be refused.
+
+The loop over `a` keeps the memory small. For 800 places the totals of one row take 0.4 MB, those of all pairs together 300 MB.
+
+Each place is transformed once. A pair then costs 620 complex products and two short inverse transforms, where the table of cosines needs 72,000 products. The work still grows with $n^2$. At ten thousand places it takes minutes again, and the ring keys in a k-d tree are worth their risk.
+</details>
+
+### 7. Judging the first loop {#ch30-first-loop}
+
+[Section 30.3](30-03-robust-optimisation-against-false-loop-closures.qmd#ch30-aliasing) showed that before the first loop nothing but the odometry can contradict a claim. How far the odometry can be trusted over a stretch follows from its sigmas. Compute it without building a graph, so that a running system can test each claim as it comes.
+
+Every step $X_k^{-1}X_{k+1}$ carries an error $\operatorname{Exp}(\boldsymbol\epsilon_k)$ on its right. Move each error to the end of the chain with the adjoint and add the covariances. That gives $\Sigma$ of the pose of $j$ seen from $i$. The loop's own variances are added, and the misfit $\mathbf e = \operatorname{Log}(Z^{-1}X_i^{-1}X_j)$ is judged by $\mathbf e^\top(\Sigma + \Sigma_\text{loop})^{-1}\mathbf e$. For an honest claim that number is 6 on average, and 1 % of honest claims exceed 16.8.
+
+```{.python .starter}
+import numpy as np
+
+def surprise(X, sigma, i, j, Z, loop_sigma):
+    """X (n, 4, 4), poses of an odometry; sigma (6,), standard deviations of each
+    step (m, m, m, rad, rad, rad); Z (4, 4), the claimed pose of j seen from i, i < j;
+    loop_sigma (6,). Returns e^T (Sigma + Sigma_loop)^-1 e, a number."""
+    ...
+```
+
+```{.python .test}
+from recon3d.graph import exp, odometry_edges, solve
+
+def walk(steps):
+    X = [np.eye(4)]
+    for s in steps:
+        X.append(X[-1] @ exp(s))
+    return np.array(X)
+
+# straight ahead for 100 steps of 1 m; each step may turn by 0.01 rad, nothing else.
+# Turning at step k moves the end by 0.01 (100 - k) to the side, k = 1 .. 100
+line = walk(np.tile([1.0, 0, 0, 0, 0, 0], (100, 1)))
+only_yaw = np.array([0, 0, 0, 0, 0, 0.01])
+loose = np.array([0.1, 0.1, 0.1, 10, 10, 10])  # the claim says nothing about turning
+aside = np.linalg.inv(line[0]) @ line[100]
+aside[1, 3] += 5.0
+by_hand = 25 / (1e-4 * np.sum(np.arange(100.0) ** 2) + 0.01)
+got = surprise(line, only_yaw, 0, 100, aside, loose)
+assert abs(got / by_hand - 1) < 1e-3, (got, by_hand)
+
+# a winding walk: the same covariance as from the whole graph
+rng = np.random.default_rng(7)
+sigma = np.r_[[0.05] * 3, np.radians([0.5] * 3)]
+X = walk(np.c_[np.ones(60), rng.normal(0, 0.15, (60, 5))])
+C = solve(odometry_edges(X, sigma), X).relative_covariance(20, 55)
+for wrong in 0.3 * np.eye(6):
+    e = -wrong  # log(exp(-wrong))
+    Z = np.linalg.inv(X[20]) @ X[55] @ exp(wrong)
+    want = e @ np.linalg.solve(C + np.diag(sigma**2), e)
+    assert abs(surprise(X, sigma, 20, 55, Z, sigma) / want - 1) < 1e-6
+
+# 500 honest walks and claims: 6 on average, 1 % beyond 16.8
+s = []
+for _ in range(500):
+    drifted = [np.linalg.inv(a) @ b for a, b in zip(X, X[1:])]
+    drifted = np.array(drifted) @ exp(rng.normal(0, sigma / 3, (60, 6)))
+    Y = [np.eye(4)]
+    for step in drifted:
+        Y.append(Y[-1] @ step)
+    claim = np.linalg.inv(X[5]) @ X[55] @ exp(rng.normal(0, sigma / 3))
+    s.append(surprise(np.array(Y), sigma / 3, 5, 55, claim, sigma / 3))
+s = np.array(s)
+print(f"honest claims: mean {s.mean():.2f}, beyond 16.8: {np.mean(s > 16.8):.1%}")
+assert abs(s.mean() - 6) < 0.8 and np.mean(s > 16.8) < 0.03
+```
+
+<details><summary>Hint</summary>Go through the steps one at a time. If the covariance up to step $k$ is known, the next step $D$ turns an earlier error $\operatorname{Exp}(\boldsymbol\epsilon)D$ into $D\operatorname{Exp}(\mathrm{Ad}_{D^{-1}}\boldsymbol\epsilon)$.</details>
+
+<details><summary>Solution</summary>
+
+```{.python .solution}
+import numpy as np
+from recon3d.graph import adjoint, log
+
+def surprise(X, sigma, i, j, Z, loop_sigma):
+    invert = np.linalg.inv
+    C = np.zeros((6, 6))
+    for k in range(i, j):
+        A = adjoint(invert(X[k + 1]) @ X[k])
+        C = A @ C @ A.T + np.diag(np.square(sigma))
+    e = log(invert(Z) @ invert(X[i]) @ X[j])
+    return float(e @ np.linalg.solve(C + np.diag(np.square(loop_sigma)), e))
+```
+
+After 100 steps with 0.01 rad of turning in each, the end is uncertain by 5.7 m to the side. The variance is a sum of squares of distances and grows with the third power of the length of the walk, while the variance of independent shifts grows with its first power. Over a long walk the heading decides.
+
+The number is only as good as the sigmas. Those of Section 30.2 are nearly seven times too large, so every surprise computed with them is up to forty-six times too small, and false loops get through. The covariance is also a first-order one. When the heading has become uncertain by tens of degrees, the possible places of the walker lie on an arc and no ellipse describes them.
+</details>
+
+### 8. Loops that agree with each other {#ch30-agreeing}
+
+`solve_robust` starts from the odometry and believes the loops that are near it. After a long first round the odometry is metres away from every true loop, and that start is worth little. Loops can also be tested against each other. Take two loops $a$ and $b$ that join the same two passages. Go from $i_a$ to $j_a$ by loop $a$, along the odometry to $j_b$, back to $i_b$ by loop $b$, and along the odometry to $i_a$. The result should be the identity. The odometry is used only for the two short pieces, so its drift between the passages does not enter. @mangelson2018pairwise build a robust method on this test: keep the largest set of loops in which every pair agrees.
+
+```{.python .starter}
+import numpy as np
+
+def agreeing(X, loops, metres=0.5, degrees=5.0):
+    """X (n, 4, 4), poses of an odometry. loops: list of (i, j, Z), Z (4, 4) the pose
+    of j seen from i. Two loops agree if the round trip misses the identity by less
+    than `metres` and `degrees`. Returns the largest set of loops that all agree
+    with each other, as a sorted list of their numbers."""
+    ...
+```
+
+```{.python .test}
+from recon3d.graph import exp
+
+def claims(X, pairs, shift):
+    """Loops whose Z is right for the poses X, but for a shift along x."""
+    move = lambda s: exp(np.array([s, 0, 0, 0, 0, 0]))
+    seen = lambda i, j, s: np.linalg.inv(X[i]) @ move(s) @ X[j]
+    return [(i, j, seen(i, j, s)) for (i, j), s in zip(pairs, shift)]
+
+# standing still, eight claims about how far the second visit is from the first:
+# number 3 agrees with all others, but they do not agree with each other
+still = np.tile(np.eye(4), (20, 1, 1))
+pairs = [(k, k + 10) for k in range(8)]
+offsets = [0, 0, 0, 0.45, 0.9, 0.9, 0.9, 0.9]
+assert agreeing(still, claims(still, pairs, offsets)) == [3, 4, 5, 6, 7]
+
+# the same place every time, but four of the claims turn the walker by 20 degrees
+turns = np.radians([0, 0, 0, 20, 20, 20, 20])
+turned = [(k, k + 10, exp(np.array([0, 0, 0, 0, 0, a]))) for k, a in enumerate(turns)]
+assert agreeing(still, turned) == [3, 4, 5, 6]
+
+# two rounds of a square with sides of 20 m; the odometry climbs 5 cm at every step,
+# is 4 m too high after one round, and has some noise besides
+corner = np.arange(1, 161) % 20 == 0
+steps = np.c_[np.ones(160), np.zeros((160, 4)), corner * np.pi / 2]
+def walk(steps):
+    X = [np.eye(4)]
+    for s in steps:
+        X.append(X[-1] @ exp(s))
+    return np.array(X)
+truth = walk(steps)
+rng = np.random.default_rng(8)
+noise = rng.normal(0, [0.01, 0.01, 0.01, 0.001, 0.001, 0.001], (160, 6))
+X = walk(steps + noise + [0, 0, 0.05, 0, 0, 0])
+good = [(int(i), int(i) + 80 + d) for i, d in zip(range(2, 80, 8), [3, -2] * 5)]
+loops = claims(truth, good, rng.normal(0, 0.03, 10))
+off = np.linalg.inv(loops[0][2]) @ np.linalg.inv(X[2]) @ X[loops[0][1]]
+assert np.linalg.norm(off[:3, 3]) > 3, "the odometry alone cannot check a loop"
+story = [(i, i + 80) for i in (3, 6, 9, 12)]
+loops += claims(truth, story, [6.0] * 4)  # four lies that support each other
+for _ in range(12):  # and twelve at random
+    i, j = np.sort(rng.integers(0, 160, 2))
+    loops.append((int(i), int(j), exp(rng.normal(0, [3, 3, 0.1, 0.1, 0.1, 1.5]))))
+order = rng.permutation(len(loops))
+found = agreeing(X, [loops[k] for k in order], metres=1.0)
+assert sorted(order[found]) == list(range(10)), sorted(order[found])
+```
+
+<details><summary>Hint</summary>First make the table of which pair agrees. Then grow sets: take a loop, keep only the later ones that agree with it, and go on with those. A branch that cannot beat the best set found so far can be left.</details>
+
+<details><summary>Solution</summary>
+
+```{.python .solution}
+import numpy as np
+from recon3d.graph import log
+
+def agreeing(X, loops, metres=0.5, degrees=5.0):
+    invert, n = np.linalg.inv, len(loops)
+    ok = np.zeros((n, n), bool)
+    for a, (i, j, Z) in enumerate(loops):
+        for b, (p, q, Y) in enumerate(loops[:a]):
+            trip = Z @ (invert(X[j]) @ X[q]) @ invert(Y) @ (invert(X[p]) @ X[i])
+            e = log(trip)
+            near = np.linalg.norm(trip[:3, 3]) < metres
+            ok[a, b] = ok[b, a] = near and np.linalg.norm(e[3:]) < np.radians(degrees)
+    best = []
+
+    def grow(chosen, left):
+        nonlocal best
+        if len(chosen) > len(best):
+            best = chosen
+        while left and len(chosen) + len(left) > len(best):
+            k = left.pop(0)
+            grow(chosen + [k], [m for m in left if ok[k, m]])
+
+    grow([], list(range(n)))
+    return best
+```
+
+Finding the largest agreeing set is the maximum clique problem, and its cost can double with every loop added. It stays fast here because false loops rarely agree with anything. If many pairs agree but not all, it can take very long, and then a set that is large but not proven largest has to do.
+
+The tolerance has to cover the drift between the two loops of a pair, which is why the test on the square allows 1 m: some of its loops lie 72 steps apart. The steady climb cancels, because one of the two pieces is walked forwards and the other backwards. A better version computes it for each pair from the sigmas, as in the previous exercise.
+
+Four lies that support each other lose against ten true loops. Against three they would win. The set with the most members is an assumption about the world, like the limit in Section 30.3, and a building with four equal sides can break it.
+</details>

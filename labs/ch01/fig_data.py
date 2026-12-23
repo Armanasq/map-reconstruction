@@ -5,7 +5,7 @@
 site   Figure 1.1: survey (true colour) and fused map cropped to the walked area plus a margin, the walked path, and one
        camera shared by both panels. Writes RUN_DIR/fig/site_*.npz and site_{tls,fused}.json (Blender scene specs).
 
-sweep  Figure 1.3: the sweep whose rotation over its 0.1 s is closest to the 95th percentile of the sequence, placed with
+sweep  Figure 1.5: the sweep whose rotation over its 0.1 s is closest to the 95th percentile of the sequence, placed with
        one pose (the sweep's median time) and with per-point poses, coloured by distance to the survey (0-20 cm), and the
        median distance per range band, pooled over the 20 sweeps of build_data's S3, for both placements.
 

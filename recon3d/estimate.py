@@ -25,6 +25,22 @@ def least_squares(factors, n):
     return x, C, r
 
 
+def believable(factors, C, groups):
+    """Each kind of measurement tested by itself. C: the covariance least_squares returned; groups: one label per factor.
+
+    A solution bends towards its measurements, so a normalised residual varies by less than 1, by 1 - share, where the share
+    a C a / sigma^2 is how far the measurement decided its own prediction. For each label: the number of factors, what their
+    squared residuals should add up to, and the standard deviation of that sum (Section 26.2, hands-on Step 4)."""
+    A = np.zeros((len(factors), len(C)))
+    for row, (index, coef, _, sigma) in zip(A, factors):
+        np.add.at(row, index, np.asarray(coef, float) / sigma)
+    groups, out = np.asarray(groups), {}
+    for g in dict.fromkeys(groups.tolist()):
+        B = A[groups == g]; M = np.eye(len(B)) - B @ C @ B.T           # covariance of these residuals
+        out[g] = len(B), np.trace(M), np.sqrt(2 * np.sum(M ** 2))
+    return out
+
+
 def predict(m, P, F, u, Q):
     """The belief (m, P) after a motion x -> F x + u with noise covariance Q."""
     return F @ m + u, F @ P @ F.T + Q

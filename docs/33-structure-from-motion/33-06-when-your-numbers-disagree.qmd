@@ -3,24 +3,65 @@ title: "33.6 When your numbers disagree"
 subtitle: "Chapter 33 · Structure from motion"
 ---
 
-## Your scoring code against a published number {#scoring-code}
+## A path that is wrong everywhere by the same amount {#ate}
 
-Before the lab scored its own reconstruction, check S1 scored the dataset's COLMAP trajectory [@schonberger2016structure] and got 0.0703 m where the paper reports 0.07 m [@tao2025oxford, Table 3]. It is the cheapest test in the chapter and the one that makes the others readable: had it come out at 0.3 m, the time stamps, the frame of the reference or the alignment would have been wrong, and every ATE after it meaningless. Find a published number for your data and reproduce it with your code before you trust the code with anything new.
+[]{#scoring-code}
 
-## The trajectory error is eight times the published one {#ate}
+The first score of the full run was an ATE of 0.603 m, almost nine times the 0.07 m of the dataset's own COLMAP trajectory [@tao2025oxford, Table 3]. The small run, 60 s long, had 0.080 m. We tested three explanations, and none of them held:
 
-The full run's ATE was 0.603 m, the dataset's own COLMAP run's 0.07 m, and the smoke run's 0.080 m over its 60 s. Three explanations were tested, each with its rule or prediction written first.
+| Explanation | Test | ATE |
+|---|---|---|
+| The path bends slowly and is right locally | align each 60 s window on its own | median 0.25 m, up to 0.55 m |
+| Images 2 s apart are too far apart | the small run again with every fourth frame | 0.069 m |
+| The pairing leaves out matches within a camera | the full run again with linear pairing | 0.610 m |
 
-1. Accumulated drift. If the reconstruction were locally right and slowly bent, aligning each 60 s window on its own would remove most of the error. `labs/ch33/diag_ate.py` did that for eleven windows: their ATEs were 0.10 to 0.55 m, median 0.25 m, so most of the error is local. Refuted
-2. Frame spacing. The full run takes a frame every 2 s, the smoke run every 0.5 s. `labs/ch33/diag_spacing.py` reconstructed the smoke run's 60 s again from every fourth frame and got 0.069 m. Refuted
-3. Pairing. The lab's `quadratic_overlap` never matches a camera with itself across time ([engineering page](01-building-the-reconstruction.qmd#ch33-eng-pairing)). A full run with linear pairing, prediction written first (ATE below 0.30 m), registered all 1,005 images and gave 0.610 m. Refuted (`results/ch33/diag_pairing_full.json`)
+The second reconstruction of the whole walk shares the images and features with the first but not the matches, and its error is the same to a centimetre. An error that does not react when the method changes may not come from the method.
 
-The cause is open. What the first two tests do say is that the same stretch of walk, 30 to 90 s from the start, gives a 7 to 8 cm trajectory when reconstructed alone and a 23 cm one, after its own alignment, inside the reconstruction of the whole walk. A next test would cut that stretch out of the full run's model and compare its poses with the separate reconstruction pose by pose.
+The error along the walk does not grow and never vanishes:
 
-## The rig rotates right and stretches wrong {#rig}
+<figure class="plate">
+<a class="cn-full" href="../assets/ch33/error.webp" title="Open at full size"><picture class="light-content"><source media="(max-width: 44em)" srcset="../assets/ch33/error-narrow.webp" width="354" height="251"><img class="light-content" src="../assets/ch33/error.webp" width="710" height="303" style="background: none" loading="lazy" alt="Two curves over 680 seconds of walk. The first score lies between 40 and 88 centimetres from the first second to the last. The corrected one stays below 9 centimetres."></picture></a>
+<a class="cn-full" href="../assets/ch33/error-dark.webp" title="Open at full size"><picture class="dark-content"><source media="(max-width: 44em)" srcset="../assets/ch33/error-narrow-dark.webp" width="354" height="251"><img class="dark-content" src="../assets/ch33/error-dark.webp" width="710" height="303" style="background: none" loading="lazy" alt="Two curves over 680 seconds of walk. The first score lies between 40 and 88 centimetres from the first second to the last. The corrected one stays below 9 centimetres."></picture></a>
+<figcaption>Distance of the full run's path from the reference, as first scored and after the repair below.</figcaption>
+</figure>
 
-The relative rotation between simultaneous cameras matched the calibration to 0.07° and 0.13°, yet the cam0-cam1 baseline came out 86.4 mm against 77.2 mm and the cam0-cam2 baseline 71.2 mm against 76.7 mm in the full run, and in the 2 s test 130.8 mm against 77.2 mm. The cause was not tested. [Section 32.3](../32-multi-view-geometry/32-03-triangulation-and-its-uncertainty.qmd#how-large) gives the scale of the problem: two centres 77 mm apart observing points several metres away form rays that differ by about 1° or less, so the baseline is weakly constrained by the images in a way the rotation is not. A side step of 9 mm moves a point 7 m away by 0.9 px, and a slow common shift of that size can hide in the poses. A rig-aware bundle adjustment, which takes the baseline from the calibration, would remove that freedom; COLMAP 4 supports rigs [@colmap-docs, page on rigs], and the lab does not use them.
+No pose is nearer than 0.40 m to the reference. Most of the error points against the direction of travel, on average 0.56 m, as if every pose were half a second late or the scored point sat half a metre behind the camera.
 
-## Where this stops {#where-this-stops}
+The scored point was the mistake. The lab computed the base of the rig from each camera pose and then fitted the similarity:
 
-The lab's reconstruction has no loop closure, fixed intrinsics, independent cameras and 2 s between frames, and its trajectory is eight times worse than the dataset's own COLMAP result. Chapter 34 therefore does not build on it: its dense reconstruction uses the dataset's benchmark poses, which come from its authors' own COLMAP run, with loop closure detection and images about 1 m apart [@tao2025oxford, pp. 846 and 849], and which align to the reference to 1.7 cm (Chapter 35, check N3).
+$$
+\mathbf p = s\,R\,(\mathbf c + R_c\,\mathbf l) + \mathbf t
+  = \underbrace{s\,R\,\mathbf c + \mathbf t}_{\text{camera}} + s\,R\,R_c\,\mathbf l
+$$
+
+Here $\mathbf c$ and $R_c$ are the camera's centre and orientation in the model, and $\mathbf l$ is the way from the camera to the base, 6.9 cm long. The calibration gives $\mathbf l$ in metres, and the model is not in metres. Images give no unit of length, and the one that COLMAP happened to use is 11.7 m long in the full run. The fit multiplies $\mathbf l$ by $s$ along with everything else, and the scored point lies 81 cm from the camera. A small shift, turn and stretch of the path hides part of this offset, and the rest is left as the ATE: 60 cm over the whole walk for a path without any error. In the small run $s$ is 4.8 and the point is 33 cm away. Over one minute the fit hides most of it, and an error-free path scores 7.9 cm.
+
+The repair is to fit the camera centres to the camera centres of the reference and to add $\mathbf l$ once, after the fit. The models themselves were right and did not have to be computed again. For the run with linear pairing only the path was kept, so its value is a correction of that path, good to 2 mm on the other two runs:
+
+| | as first scored | scored correctly |
+|---|---|---|
+| Full run | 60.3 cm | 3.7 cm |
+| Small run | 8.0 cm | 2.1 cm |
+| Full run with linear pairing | 61.0 cm | 6.1 cm |
+| 60 s windows of the full run, median | 25 cm | 1.1 cm |
+| Points of the full run, median distance to the survey | 8.8 cm | 3.8 cm |
+
+The path with linear pairing is right locally, 0.6 to 2.9 cm in each minute aligned on its own, and bends slowly over the walk. It is furthest off in the first 10 s and after about 510 s, by up to 14 cm.
+
+## Why the known answer did not catch it {#known-answer}
+
+The scoring code had passed a test before its first use: it gave 0.0703 m for the dataset's trajectory, where the paper has 0.07 m. That trajectory is in metres and already gives the base, so the test went past the line with the mistake.
+
+A better test builds camera poses from the reference trajectory, writes them in another unit, and expects an error of zero. With a unit of 11.73 m, the lab's scoring gave 0.60 m for this perfect reconstruction. The [engineering page](01-building-the-reconstruction.qmd#ch33-eng-mistakes) writes this test.
+
+Lengths from a calibration enter such a pipeline in several places: the way from the camera to the base, the baselines of the rig, thresholds in metres. Each is right only after the scale is applied.
+
+## The rig's rotations fit and its distances do not {#rig}
+
+The rotation between simultaneous cameras matched the calibration to 0.07° and 0.13° in the full run. The distance between cam0 and cam1 came out at 86.5 mm instead of 77.2, and between cam0 and cam2 at 71.2 mm instead of 76.7. The scoring mistake has no part in this. These distances are measured between camera centres, and it changed them by less than 0.1 mm.
+
+[Section 32.3](../32-multi-view-geometry/32-03-triangulation-and-its-uncertainty.qmd#how-large) shows why a baseline is less certain than a rotation. Two centres 77 mm apart that observe points several metres away form rays that differ by about 1° or less. A side step of 9 mm moves a point 7 m away by 0.9 px, and a slow common shift of that size can hide in the poses. A bundle adjustment that takes the baseline from the calibration would remove that freedom. COLMAP 4 supports rigs [@colmap-docs, page on rigs], and the lab does not use them.
+
+## Limits {#where-this-stops}
+
+The path of the lab's model fits the reference, but the model has no loop closure, no knowledge of the rig, and 2 s between frames. Chapter 34 uses other poses: the undistorted images of the dataset's benchmark come with poses from its authors' own COLMAP run, with loop closure detection and images about 1 m apart [@tao2025oxford, pp. 846 and 849]. They align to the reference to 1.7 cm (Chapter 35).

@@ -8,39 +8,42 @@ subtitle: "Chapter 18 · Truncated signed distance fusion"
 exec(open("../_setup.py").read())
 ```
 
-Averaging was a guess that worked. Here is what it is the answer to.
-
 ## One voxel {#one-voxel}
 
-A voxel has heard the distances $d_1, \dots, d_n$. They disagree. Ask for the single value $D$ that disagrees with them least, where each disagreement is squared and counts with a weight $w_i$:
+A voxel has received the distances $d_1, \dots, d_n$, which disagree. Its value $D$ should disagree with them as little as possible, where each disagreement is squared and counts with a weight $w_i$:
 
 $$E(D) = \sum_i w_i\,(D - d_i)^2 .$$
 
-At the smallest value the slope is zero, $E'(D) = 2\sum_i w_i (D - d_i) = 0$, which gives $D\sum_i w_i = \sum_i w_i d_i$. The answer is the weighted mean. The second derivative is $2\sum_i w_i > 0$, so there is no other.
+At the smallest value the slope is zero, $E'(D) = 2\sum_i w_i (D - d_i) = 0$, which gives $D\sum_i w_i = \sum_i w_i d_i$. The weighted mean is the only minimum, since the second derivative is $2\sum_i w_i > 0$.
 
-Which weights? Suppose $d_i$ is the truth plus Gaussian noise of standard deviation $\sigma_i$. The probability of all the readings together is a product of terms $e^{-(D-d_i)^2/2\sigma_i^2}$. Making it as large as possible is the same as making $\sum_i (D-d_i)^2/2\sigma_i^2$ as small as possible, and that is $E$ with $w_i = 1/\sigma_i^2$. A reading twice as uncertain counts a quarter.
+The weights follow from the noise. Suppose $d_i$ is the truth plus Gaussian noise of standard deviation $\sigma_i$. The probability of all the readings together is a product of terms $e^{-(D-d_i)^2/2\sigma_i^2}$. Making it as large as possible is the same as making $\sum_i (D-d_i)^2/2\sigma_i^2$ as small as possible, and that is $E$ with $w_i = 1/\sigma_i^2$. A reading twice as uncertain counts a quarter.
 
-The mean does not need the old readings. Split off the last one: with $W = \sum_{i<n} w_i$ and $D$ the mean so far,
+The mean can be updated without the old readings. Splitting off the last one, with $W = \sum_{i<n} w_i$ and $D$ the mean so far,
 
-$$D_\text{new} = \frac{\sum_{i<n} w_i d_i + w_n d_n}{W + w_n} = \frac{W D + w_n d_n}{W + w_n},$$
+$$
+\begin{aligned}
+D_\text{new} &= \frac{\sum_{i<n} w_i d_i + w_n d_n}{W + w_n} \\
+&= \frac{W D + w_n d_n}{W + w_n},
+\end{aligned}
+$$
 
-which is the line you wrote in `add`, and equations 3 and 4 of @curless1996volumetric. It is exact. A map updated one sweep at a time is the same map as one computed from all sweeps at once.
+which is the line in `add`, and equations 3 and 4 of @curless1996volumetric. The formula is exact, so a map updated one sweep at a time equals a map computed from all sweeps at once.
 
 ## From the voxels to the surface {#from-the-voxels-to-the-surface}
 
-Nobody wants the $D$ of a voxel. The surface is what counts, and it was found between two voxels. Near the wall no value is clipped, and reading $i$ gives the voxel at depth $x$ the distance $d_i(x) = r_i - x$. The mean is
+The surface is found between two voxels. Near the wall no value is clipped, and if the beams meet the wall head on, reading $i$ gives the voxel at depth $x$ the distance $d_i(x) = r_i - x$. The mean is
 
 $$D(x) = \frac{\sum w_i (r_i - x)}{\sum w_i} = \bar r - x,$$
 
-a straight ramp again, with its zero at the weighted mean $\bar r$ of the readings [@curless1996volumetric, eq. 5]. Interpolating between two voxels is exact for a straight line. That is why voxels of 5 cm gave 0.620 m in the bench. If the readings are independent, the variance of $\bar r$ with equal weights is $\sigma^2/n$, so
+a straight ramp again, with its zero at the weighted mean $\bar r$ of the readings [@curless1996volumetric, eq. 5]. Interpolating between two voxels is exact for a straight line, which is why voxels of 5 cm gave 0.620 m in Section 18.1. Beams at different slants are treated [further down](#what-a-return-should-count). If the readings are independent, the variance of $\bar r$ with equal weights is $\sigma^2/n$, so
 
 $$\sigma_\text{surface} = \frac{\sigma}{\sqrt n} .$$
 
-Independent is the word to distrust. Test the formula first where it holds, and then where it does not:
+The next cell tests the formula with independent readings and with readings that share an error in groups of 100, as the returns of one sweep share its pose error:
 
 ```{python}
 import numpy as np
-from recon3d.tsdf import ramp, add, crossing
+from recon3d.tsdf import ramp, add, crossing, fuse, mesh
 
 depth = (np.arange(40) + 0.5) * 0.05
 
@@ -72,13 +75,13 @@ for n in (10, 100, 1000):
     )
 ```
 
-Independent readings follow the formula to 0.01 mm. Readings that share an error in groups do not. A hundred of them are hardly better than ten, because a hundred readings from one sweep carry one pose error, and all hundred carry the same one. What counts is the number of independent errors: with 1,000 readings in ten groups the pose part is $10/\sqrt{10} = 3.2$ mm, and the last line shows just that.
+Independent readings follow the formula to 0.01 mm. With shared errors, a hundred readings are hardly better than ten, because all hundred carry the same pose error. The number of independent errors decides: 1,000 readings in ten groups have a pose part of $10/\sqrt{10} = 3.2$ mm, as in the last line.
 
-This is the reason to be careful with millions of returns. A wall in this map has thousands of them, and the formula would promise a surface good to a tenth of a millimetre. Chapter 20 fuses 198 to 6,345 sweeps of the real walk and finds an error that stops falling at about 14 mm.
+A wall in the map of the walk has thousands of returns, for which the formula gives an error of a tenth of a millimetre. Chapter 20 fuses 198 to 6,345 sweeps of the walk, and the error stops falling at about 14 mm.
 
-## The mean has no judgement {#the-mean-has-no-judgement}
+## Wrong readings {#the-mean-has-no-judgement}
 
-Squares punish large disagreements most, so one wild reading pulls hard. Put 10 % wrong readings into the wall, once 40 cm too short, as from someone walking through the beam, and once 40 cm too long, as through a window:
+Because disagreements are squared, a single wild reading pulls hard on a mean. The next cell makes 10 % of the readings wrong, once 40 cm too short, as from someone walking through the beam, and once 40 cm too long, as through a window:
 
 ```{python}
 n = 1000
@@ -92,14 +95,229 @@ for name, shift in (("none", 0.0), ("too short", -0.4), ("too long", 0.4)):
     )
 ```
 
-The mean of the readings is ruined by either, by 40 mm. The fused surface is not, and the two cases differ. Look at them from the voxel at the wall.
+Either kind moves the mean of the readings by 40 mm. The fused surface moves less, because the band limits what a reading can contribute.
 
-A reading 40 cm short ends in front of the wall, and the wall is more than a band behind it. So it says nothing there, and the surface does not move at all. Where the person stood, the other 900 readings say free, and outvote the 100.
+A reading 40 cm short ends more than a band in front of the wall and does not update the voxels at the wall, so the surface does not move. Where the person stood, the other 900 readings see free space and outvote the 100.
 
-A reading 40 cm too long has a clear opinion about the voxel at the wall: free, by at least the full band, $+\tau$. With a share $q$ of such readings the mean at depth $x$ is $(1-q)(r - x) + q\tau$, and its zero moves by
+A reading 40 cm too long gives the voxel at the wall the clipped value $+\tau$. With a share $q$ of such readings the mean at depth $x$ is $(1-q)(r - x) + q\tau$, and its zero moves by
 
 $$\frac{q\,\tau}{1-q} = \frac{0.1 \times 150}{0.9} = 16.7 \text{ mm},$$
 
-which the program confirms. It also finds a second surface 40 cm behind, where nobody contradicts the long readings. The band is a kind of robust estimator after all, on one side only.
+as printed. A second surface appears 40 cm behind the wall, where no other reading reaches.
 
-One warning about carrying this over to the map. The `ramp` of the bench speaks for all the space in front of the reading, so passers-by get outvoted. Many fusion programs, the lab of this chapter among them, update only the voxels within the band, to save time. There nobody votes against the person, and the person stays. That choice is the next section.
+The passer-by is outvoted here because `ramp` updates all the space in front of the reading. Many fusion programs, including the lab of this chapter, save time by updating only the voxels within the band. In their maps the passer-by stays ([Section 18.5](18-05-space-carving-inside-the-fusion.qmd)).
+
+## What a return should count {#what-a-return-should-count}
+
+When return $i$ comes at the slant $\theta_i$, is off by $\delta_i$ along the normal and has the weight $w_i$ on its updates, the surface lies at ([Section 18.2](18-02-projective-and-non-projective-distance-along-a-r.qmd#mixed-slants))
+
+$$
+\hat s = \frac{\sum_i v_i\,\delta_i}{\sum_i v_i}, \qquad v_i = \frac{w_i}{\cos\theta_i} .
+$$
+
+The weight $w_i$ multiplies one update. The vote $v_i$ is how strongly return $i$ pulls the surface, and at a slant it is larger. By the first part of this page the best vote is $1/\sigma_i^2$, where $\sigma_i$ is now the standard deviation of $\delta_i$, the error along the normal. This gives the weight
+
+$$
+w_i = \frac{\cos\theta_i}{\sigma_i^2} .
+$$ {#eq-ch18-weight}
+
+How $\sigma_i$ depends on the slant differs from one source of error to the next.
+
+An error $\epsilon$ in the range moves the end point by $\epsilon\cos\theta$ along the normal. Grazing returns are then the more accurate ones, with $\sigma_i \propto \cos\theta_i$, and the weight is $1/\cos\theta_i$. Equal weights give them slightly too little.
+
+If the pose is shifted by a few millimetres in an unknown direction, every return of the sweep is off by the same amount along the normal, whatever its slant. The best vote is then the same for all and the weight is $\cos\theta_i$. Equal weights give grazing returns too much.
+
+If the pose is turned by a small angle $\alpha$, the end point at the range $r$ moves by $r\alpha$ across the beam, of which $r\alpha\sin\theta$ is along the normal. On a floor $r\sin\theta$ is the horizontal distance. The best vote falls with its square, and the weight is $\cos\theta_i/(r_i\sin\theta_i)^2$. Equal weights are furthest from this one.
+
+If the three are independent, their variances add:
+
+$$
+\begin{aligned}
+\sigma_i^2 = {}& (\sigma_r\cos\theta_i)^2 + \sigma_t^2 \\
+&+ (\sigma_\alpha\, r_i\sin\theta_i)^2 .
+\end{aligned}
+$$ {#eq-ch18-normal-error}
+
+The next cell compares these weights on simulated errors. A sensor 1.7 m above a floor walks away from a point on it and sees it once from each of 60 distances up to 15 m. The error of the fused height is measured over 4,000 such walks.
+
+```{python}
+away = np.linspace(0, 15, 60)
+r = np.hypot(away, 1.7)
+c = 1.7 / r
+print(f"slants from 0 to {np.degrees(np.arccos(c[-1])):.0f} degrees")
+S_R, S_T, S_A = 0.012, 0.010, np.radians(0.1)
+draw = lambda sigma: g.normal(0, sigma, (4000, 60))
+errors = {
+    "range, 1.2 cm": draw(S_R) * c,
+    "shift, 1 cm": draw(S_T),
+    "turn, 0.1 deg": draw(S_A) * away,
+}
+errors["all three"] = sum(errors.values())
+rules = {
+    "1/cos": 1 / c,
+    "equal": np.ones(60),
+    "cos": c,
+    "cos^2": c**2,
+    "formula": c / ((S_R * c) ** 2 + S_T**2 + (S_A * away) ** 2),
+}
+print("error of the height (mm)" + "".join(f"{name:>9s}" for name in rules))
+for source, delta in errors.items():
+    line = f"{source:24s}"
+    for w in rules.values():
+        vote = w / c
+        line += f"{1000 * np.std(delta @ vote / vote.sum()):9.2f}"
+    print(line)
+```
+
+With errors in range only, equal weights are close to the best and a cosine makes the surface worse. With a turned pose only, equal weights are nearly three times worse than $\cos^2\theta$. With all three sources the formula is best, $\cos\theta$ and $\cos^2\theta$ are close to it, and the error with equal weights is half as large again. In the rows with one source the formula is not the best, because it still expects all three.
+
+The formula assumes errors that are independent from return to return, while a pose error is shared by all returns of its sweep. It also leaves out that a slanted beam cuts more voxels. Both make distant, slanted returns count more in a real map than in this table, which argues for a somewhat higher power of the cosine than the formula gives.
+
+## On the walk {#on-the-walk}
+
+The test on real data uses the 10 m square of the [hands-on page](00-hands-on.qmd#ch18-step-real) and its 100 sweeps. The weight needs a normal for every return. Each 5 cm voxel that holds returns gets one from its 20 nearest neighbours, as in [Chapter 16](../16-surfaces-from-points/00-hands-on.qmd#ch16-step-normals), and all returns inside share it. The slant is then one line. The sign of a normal is arbitrary, hence the absolute value:
+
+```{python}
+# recon3d/tsdf.py
+import numpy as np
+
+def facing(o, p, normal):
+    """Cosine of the slant of each ray o -> p: 1 head on, 0 along the surface."""
+    u = p - o
+    return np.abs(np.einsum("ij,ij->i", u, normal)) / np.linalg.norm(u, axis=1)
+
+up = np.tile([0.0, 0, 1], (2, 1))
+print(facing(np.zeros((2, 3)), np.array([[0, 0, -2.0], [2, 0, -2]]), up).round(3))
+```
+
+Straight down gives 1 and a beam at 45° gives 0.707.
+
+The fusion in three dimensions uses `updates` from the [hands-on page](00-hands-on.qmd#ch18-step-ray). Unlike `ramp`, which gives a distance to every voxel in front of a reading, it returns only the voxels within the band. The next cell loads the 100 sweeps, computes the slant of each return, and adds up the votes. `reached` counts the voxels that a return updates, so with equal weights its vote is `reached / cos`, and with the weight $\cos^2\theta$ it is that times `cos**2`:
+
+```{python}
+from recon3d import spires as SP
+from recon3d.register import normals
+from recon3d.tsdf import updates
+
+# 100 sweeps, every return placed with the pose at its own time (Chapter 14)
+ts, T = SP.tum(SP.seq_dir("kb04") / "processed/trajectory/gt-tum.txt")
+sweeps, parts = SP.Sweeps("kb04"), []
+for i in range(3000, 3100):
+    a = sweeps[i]
+    q = SP.deskew(a[~SP.dual_duplicate_mask(a)], ts, T)
+    parts.append(np.c_[q["o"], q["p"]])
+rays = np.concatenate(parts)
+middle = SP.interp(ts, T, [sweeps.t[3050]])[0][:3, 3]
+lo = np.floor((middle[:2] - 5) / 0.05).astype(np.int64)
+hi = lo + 200
+near = np.all((rays[:, 3:5] >= lo * 0.05 - 0.4) & (rays[:, 3:5] < hi * 0.05 + 0.4), 1)
+O, P = rays[near, :3], rays[near, 3:]
+del rays, parts
+
+cell, inv, count = np.unique(
+    np.floor(P / 0.05).astype(np.int64), axis=0, return_inverse=True, return_counts=True
+)
+inv = inv.ravel()
+centre = np.stack([np.bincount(inv, P[:, j]) for j in range(3)], 1) / count[:, None]
+cos = facing(O, P, normals(centre)[inv])
+far = np.linalg.norm(P - O, axis=1)
+
+# the vote of each return, summed over all voxels it updates
+_, d, ray = updates(O, P)
+reached = np.bincount(ray, minlength=len(P))
+slant = np.digitize(np.degrees(np.arccos(np.clip(cos, 0, 1))), [30, 60, 75, 80])
+print(f"{len(P):,} returns, median slant {np.degrees(np.arccos(np.median(cos))):.0f} deg")
+print("slant       share of returns   share of the vote, equal weights   with cos^2")
+vote = reached / np.maximum(cos, 0.01)
+for b, name in enumerate(("0 to 30", "30 to 60", "60 to 75", "75 to 80", "80 to 90")):
+    s = slant == b
+    tame = vote * cos**2
+    print(
+        f"{name:9s} {np.mean(s):14.0%} {vote[s].sum() / vote.sum():23.0%}"
+        f" {tame[s].sum() / tame.sum():24.0%}"
+    )
+```
+
+With equal weights, the 6 % of returns that arrive at more than 75° have 24 % of the vote.
+
+::: {.callout-tip appearance="simple"}
+## Predict
+
+The weight moves a surface only where the returns disagree, and these 100 sweeps last ten seconds. Will it move the surface by centimetres, by millimetres or by less?
+:::
+
+The square is fused with each weight and its vertices are compared with the survey, which is used for nothing else. The error of a vertex is its distance to the plane through the survey points near it, positive on the side of the sensor.
+
+```{python}
+from scipy.spatial import cKDTree
+from recon3d.pcd import read_pcd, xyz
+
+survey = read_pcd(SP.tls_path("kb04"))
+keep = np.ones(len(survey), bool)
+for axis, low in zip("xy", lo * 0.05):
+    keep &= (survey[axis] > low - 0.5) & (survey[axis] < low + 10.5)
+survey = xyz(survey[keep]).astype(float)
+tree = cKDTree(survey)
+
+def height_error(v, front):
+    """Signed distance (m) of points v from the survey's local plane, NaN without one."""
+    near, i = tree.query(v, k=16, distance_upper_bound=0.10, workers=2)
+    ok = np.isfinite(near).all(1)
+    X = survey[i[ok]]
+    X0 = X.mean(1, keepdims=True)
+    n = np.linalg.eigh(np.einsum("nki,nkj->nij", X - X0, X - X0))[1][:, :, 0]
+    n *= np.sign(np.sum(n * (front[ok] - v[ok]), 1))[:, None]
+    out = np.full(len(v), np.nan)
+    out[ok] = np.sum(n * (v[ok] - X0[:, 0]), 1)
+    return out
+
+across2 = far**2 * (1 - cos**2)
+weights = {
+    "equal": dict(),
+    "cos": dict(weight=cos),
+    "cos^2": dict(weight=cos**2),
+    "formula": dict(weight=cos / ((S_R * cos) ** 2 + S_T**2 + S_A**2 * across2)),
+    "equal, fading": dict(shelf=0.05),
+    "cos^2, fading": dict(weight=cos**2, shelf=0.05),
+}
+probe, first = cKDTree(P), None
+print("weight           triangles   median error   median |error|   moved, median (90 %)")
+for name, how in weights.items():
+    key, D, W = fuse(O, P, **how)
+    v, f = mesh(key, D, W, lo, hi)
+    e = height_error(v, O[probe.query(v, workers=2)[1]])
+    e = 1000 * e[np.isfinite(e)]
+    if first is None:
+        first = v
+    moved = 1000 * np.abs(cKDTree(first).query(v, workers=2)[0])
+    print(
+        f"{name:14s} {len(f):11,} {np.median(e):11.1f} {np.median(np.abs(e)):15.1f} mm"
+        f" {np.median(moved):10.1f} ({np.quantile(moved, 0.9):.1f}) mm"
+    )
+```
+
+The median movement of a vertex is 2 to 6 mm, depending on the weight, and one vertex in ten moves by 12 to 20 mm or more. The movement is in the wrong direction. With equal weights the surface lies 16 mm behind the survey, and every weight that reduces the grazing returns puts it further behind. The formula, best in the simulation, is 2 mm worse here. Fading behind the surface also moves it back.
+
+The same happens along the rest of the walk. At ten places, 600 sweeps apart, all three weights give a larger median error than equal weights, by 1 to 4 mm. The ground lies below the survey at every place, by 7 to 18 mm with equal weights and by more with the others. The three errors in the formula have mean zero and cannot cause an offset with the same sign everywhere. There must also be an error with a mean of its own, a bias, which the formula does not contain.
+
+## The bias by slant {#which-error}
+
+A constant shift would move the end points of all slants by the same amount along the normal. A range that is always too long by $b$ would move them by $b\cos\theta$, so dividing by the cosine would give the same $b$ at every slant. The next cell measures the error of the returns themselves, before any fusion, in both ways:
+
+```{python}
+pick = np.random.default_rng(6).choice(len(P), 200_000, replace=False)
+off = 1000 * height_error(P[pick], O[pick])
+print("slant      returns   median error along the normal   the same divided by cos")
+for b, name in enumerate(("0 to 30", "30 to 60", "60 to 75", "75 to 80", "80 to 90")):
+    s = (slant[pick] == b) & np.isfinite(off)
+    print(
+        f"{name:9s} {s.sum():8,} {np.median(off[s]):19.1f} mm"
+        f" {np.median(off[s] / np.maximum(cos[pick][s], 0.01)):25.1f} mm"
+    )
+```
+
+Neither column is constant, so neither explanation holds on its own. The table does explain why the weights failed. Returns below 60° put the ground two to three centimetres below the survey, and those between 75° and 80° put it where the survey has it. Less weight for grazing returns therefore moves the surface away. At the ten places the ground returns below 60° lie 10 to 28 mm low and those beyond 80° lie 3 to 13 mm high.
+
+On level ground a grazing return also comes from far away, so a range error that changes with distance could cause this pattern. [Section 6.6](../06-lidar-as-a-measuring-instrument/06-06-systematic-effects.qmd) measured such an error: returns from 2 to 4 m land 2 cm behind the surveyed surface, and those from far away in front of it. Grass could cause it too, if a steep beam gets deeper into it than a flat one, and so could an error in the height of the trajectory.
+
+On an area 25 times as large, $\cos^2\theta$ lowers the precision of the mesh by 0.006 and raises its recall by 0.006, and $\cos\theta$ changes the precision by 0.0006 ([the lab](the-lab.qmd#what-weights-and-band-change)). For other places the loss of precision is not significant. The course therefore keeps equal weights.

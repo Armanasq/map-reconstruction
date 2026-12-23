@@ -3,12 +3,77 @@ title: "24.1 What separates the parameters"
 subtitle: "Chapter 24 · Range error and identifiability"
 ---
 
-A parameter is identifiable from an experiment when different values of it predict different data. A practical version asks whether they predict sufficiently different data given the noise. The tool for that question is the Fisher information: under weak regularity conditions, parameters are locally identifiable exactly when their information matrix is not singular [@rothenberg1971identification]. For a linear model $y = X\beta + \varepsilon$ with noise variance $\sigma^2$ it is $X^\top X / \sigma^2$, and its inverse is the covariance of the least-squares estimate. If a column of $X$ is a combination of the others, the information is singular, and the data cannot separate the corresponding parameters at any sample size. If a column is only nearly a combination, the information is ill-conditioned and the estimates have large, strongly correlated errors.
+```{python}
+#| include: false
+exec(open("../_setup.py").read())
+```
 
-For range error the columns come from geometry:
+The walls of Keble stand 2 cm too near the sensor in the map of [Chapter 20](../20-error-against-the-number-of-observations/20-04-where-the-off-survey-returns-come-from.qmd#the-error-on-the-building). An error of the measured range could cause this. [Section 22.8](../22-the-physical-firing-model/22-08-systematic-range-error.qmd) writes such an error with three terms, a scale $\kappa$, an offset $b$ and an incidence term $c$:
 
-- the scale $\kappa$ multiplies the range, so it can be separated from the offset only if each surface is seen from a spread of ranges
-- the incidence term multiplies $1/\cos\alpha - 1$, so it needs a spread of incidence angles on each surface
-- backscatter and transmittance (Chapter 22) trade off for weak echoes: a faint return from a surface behind another can mean a dim back surface or a dense front one
+$$
+\Delta\rho = \kappa\,\rho + b + c\left(\frac{1}{\cos\alpha} - 1\right) .
+$$ {#eq-ch24-error}
 
-These conditions are necessary. Whether they are sufficient depends on how the surfaces enter the model, as the next section shows.
+The survey may not be used to fit them, because it has to judge the result. What remains is that returns from one flat surface should agree with each other, whatever the range and angle they were measured from. Whether that is enough can be calculated before any data are fitted.
+
+## Fisher information {#ch24-fisher}
+
+Write the measurements as $\mathbf y = X\boldsymbol\beta + \boldsymbol\varepsilon$, with one row of $X$ per return, one column per unknown and independent noise of standard deviation $\sigma$. The log-likelihood is $-\lVert\mathbf y - X\boldsymbol\beta\rVert^2/2\sigma^2$ plus a constant, and its second derivative with the sign reversed is the Fisher information
+
+$$
+F = \frac{X^\top X}{\sigma^2} .
+$$ {#eq-ch24-fisher}
+
+It measures how sharply the likelihood falls when the parameters leave their best values. The covariance of the least-squares estimate is $F^{-1}$. If some combination of the parameters does not change $X\boldsymbol\beta$, the likelihood is flat in that direction, $F$ has a zero eigenvalue and no inverse, and the parameters cannot be told apart by any amount of data of this kind. For this type of model a nonsingular information matrix is the condition for identifiability [@rothenberg1971identification].
+
+$F$ depends on where the measurements are taken and on the noise, and not on what is measured. It can therefore be computed for a planned recording.
+
+## One wall {#ch24-one-wall}
+
+A scanner measures a wall whose position $h$ is unknown as well. The quantity that agrees or disagrees is the distance of a return from the wall along its normal $\mathbf n$. With $\nu = \mathbf n\cdot\mathbf u$ for the beam direction $\mathbf u$, a range error $\Delta\rho$ moves the return by $\nu\,\Delta\rho$ along the normal. A row of $X$ for the unknowns $(\kappa, b, h)$ is $(\nu\rho,\ \nu,\ 1)$. The incidence term follows in Section 24.2.
+
+::: {.callout-tip appearance="simple"}
+## Predict
+
+The scanner is carried from 2 to 10 m from the wall and always points straight at it. Which of $\kappa$ and $b$ can be found? What changes if it stands at 5 m and looks along the wall at many angles?
+:::
+
+```{python}
+import numpy as np
+
+def information(X, sigma):
+    """Fisher information (k, k) of k parameters from the rows of X (n, k)."""
+    return X.T @ X / sigma**2
+
+def report(name, distance, angle, sigma=0.012):
+    """What n returns at these distances (m) from a wall and angles (rad) can tell."""
+    distance, angle = np.broadcast_arrays(distance, angle)
+    nu, rho = -np.cos(angle), distance / np.cos(angle)
+    X = np.c_[nu * rho, nu, np.ones(len(nu))]
+    F = information(X, sigma)
+    size = np.sqrt(np.diag(F))
+    value, vector = np.linalg.eigh(F / np.outer(size, size))  # <1>
+    print(f"{name}: smallest eigenvalue {value[0]:.0e}", end="")
+    if value[0] < 1e-12:
+        flat = vector[:, 0] / size
+        flat = flat / flat[np.abs(vector[:, 0]).argmax()]
+        print("; cannot tell apart: (kappa, b, h) +", flat.round(2))
+    else:
+        se = np.sqrt(np.diag(np.linalg.inv(F)))
+        print(f"; standard errors: kappa {se[0]:.5f}, b {1000 * se[1]:.2f} mm")
+
+n = 1000
+away = np.linspace(2, 10, n)
+turned = np.radians(np.linspace(0, 70, n))
+report("walk away, straight on", away, 0.0)
+report("stand still, turn     ", 5.0, turned)
+mixed = np.random.default_rng(24).permutation(turned)
+report("walk and turn         ", away, mixed)
+```
+1. The unknowns have different units. Dividing by the diagonal makes the eigenvalues comparable
+
+Straight on, an offset of the range and a shift of the wall do the same to every return, so only their difference is measured, and the scale can still be found. From a fixed distance the scale is lost, because $\nu\rho = -5$ m for every beam, which again looks like a shift of the wall. Only a recording with both kinds of variation separates the three.
+
+## The smallest error that can be found {#ch24-mde}
+
+Before a fit it is worth knowing which errors it could reveal. A true value of 2.8 standard errors is found in four of five recordings, if "found" means a difference from zero at the 5 % level ([Section 13.3](../13-experiments-statistics-and-reproducibility/13-03-the-minimum-detectable-effect-computed-before-bu.qmd)). For the walk-and-turn recording above that is an offset of 5 mm from only 1,000 returns. This assumes that the noise is independent from return to return. Returns from one wall also share its unevenness and the error of the pose, so the real limit is larger. [Section 24.2](24-02-surfaces-from-the-data-and-the-residual-along-th.qmd#ch24-estimate) estimates it by resampling whole surfaces.

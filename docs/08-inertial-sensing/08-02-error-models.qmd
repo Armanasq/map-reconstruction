@@ -3,20 +3,90 @@ title: "8.2 Error models"
 subtitle: "Chapter 8 · Inertial sensing"
 ---
 
-Each axis of each sensor is modelled as [@kalibr-wiki; @forster2017manifold, eq. 27]
+```{python}
+#| include: false
+exec(open("../_setup.py").read())
+```
 
-$$\tilde{\omega} = \omega + b_g + n_g, \qquad \dot b_g = n_{b_g},$$
+The calibration file of the rig's IMU has two numbers for how much the readings scatter from sample to sample and two for how fast their zero wanders. They were measured in eight hours with the sensor lying still [@tao2025oxford, under "IMU calibration"]. The recording of the walk has eleven minutes and not one quiet second, and it can confirm only part of the file.
 
-and the same for specific force. Here $b$ is a *bias* that wanders slowly as a random walk, and $n$ is white noise. The white noise has a density $N$ in units per $\sqrt{\text{Hz}}$, so a sample at rate $f_s$ has standard deviation $N\sqrt{f_s}$ [@kalibr-wiki]. The dataset's `imu.yaml` for this rig, whose authors measured the noise parameters with the Allan variance on 8 hours of data [@tao2025oxford, under "IMU calibration"], gives $N_g = 2.26\times10^{-4}$ rad/s/√Hz and $N_a = 1.10\times10^{-3}$ m/s²/√Hz, with random walks of $8.3\times10^{-6}$ and $3.4\times10^{-5}$ in the corresponding units. Scale-factor errors and misalignment between the axes come on top [@woodman2007introduction, secs. 3.2.5 and 4.2.5]. They are not separated here.
+```{python}
+import numpy as np
+import matplotlib.pyplot as plt
+from recon3d import spires as SP
+```
 
-Allan variance [@ieee1998gyros; @elsheimy2008analysis] separates these terms on a still sensor. Average the signal over windows of length $\tau$, and take half the mean squared difference between consecutive windows. White noise falls as $\tau^{-1/2}$, a random-walk bias rises as $\tau^{1/2}$ [@kalibr-wiki], and the flat floor between them is the bias instability [@woodman2007introduction, sec. 5.1]. These are the slopes of its square root, the Allan deviation.
+## Bias and noise {#ch08-model}
+
+Each axis of each sensor is modelled as the truth plus two errors [@kalibr-wiki; @forster2017manifold, eq. 27]:
+
+$$
+\tilde\omega = \omega + b + n, \qquad \dot b = n_b .
+$$ {#eq-ch08-model}
+
+$b$ is the *bias*, the reading of a sensor that does not turn. It changes slowly, driven by a second noise $n_b$. $n$ is the fast scatter. The same holds for the accelerometer. Real sensors also have scale errors and axes that are not quite at right angles [@woodman2007introduction, secs. 3.2.5 and 4.2.5]. The model leaves them out, and [the end of this section](#ch08-axis) shows one of them on this sensor.
+
+The scatter is assumed *white*, which means that its values at different times are independent. An average over twice the time then has half the variance, so the variance of an average over a time $h$ is $N^2/h$ with a constant $N$. A sample taken at the rate $f_s$ collects $1/f_s$ seconds, and
+
+$$
+\sigma_{\text{sample}} = N\sqrt{f_s} .
+$$ {#eq-ch08-density}
+
+$N$ is the *noise density*, in rad/s/√Hz for a gyroscope. It does not depend on the sampling rate. The rig's `imu.yaml` has $N_g = 2.26\times10^{-4}$ rad/s/√Hz and $N_a = 1.10\times10^{-3}$ m/s²/√Hz. At 400 samples a second that is 4.5 mrad/s and 2.2 cm/s² per sample.
+
+## The Allan deviation {#ch08-allan}
+
+Averaging reduces the noise but not the drift, which separates the two. Cut the record of a still sensor into windows of $\tau$ seconds and take the mean of each. Half the mean square of the steps between neighbouring means is the *Allan variance* [@ieee1998gyros; @elsheimy2008analysis; @woodman2007introduction, sec. 5.1].
+
+For white noise each mean has variance $N^2/\tau$. The difference of two has twice that, and the half takes it back: the Allan *deviation* is $N/\sqrt\tau$. For a bias that walks at random, with $n_b$ of density $B$ (in rad/s²/√Hz for a gyroscope), write the difference of the means as a weighted sum of the bias's steps. The weight rises from 0 to 1 over the first window and falls back to 0 over the second, so the variance is $2B^2\int_0^\tau (s/\tau)^2\,ds = \tfrac23B^2\tau$, and the deviation is $B\sqrt{\tau/3}$. On logarithmic axes these are lines of slope $-\tfrac12$ and $+\tfrac12$, and both numbers can be read off.
+
+```{python}
+# recon3d/imu.py
+def allan(x, rate, sizes):
+    """Allan deviation of the columns of x (n, c) for windows of m samples, m in sizes."""
+    total = np.vstack([np.zeros(x.shape[1]), np.cumsum(x, axis=0)])
+    out = []
+    for m in sizes:
+        mean = (total[m:] - total[:-m]) / m  # of every window of m samples
+        step = mean[m:] - mean[:-m]
+        out.append(np.sqrt(np.mean(step**2, axis=0) / 2))
+    return np.asarray(sizes) / rate, np.array(out)
+```
+
+```{python}
+#| label: fig-ch08-allan
+#| fig-cap: "Allan deviation of a made-up gyroscope, noise and bias walk of the densities in imu.yaml. Dots: from eight hours of samples at 10 Hz. Lines: the two laws."
+#| fig-alt: "On logarithmic axes the dots fall along the noise line with slope minus one half from 0.1 seconds to 20 seconds, bottom out near 50 seconds, and rise towards the walk line with slope plus one half beyond 200 seconds. They scatter at the right end."
+import yaml
+
+file = yaml.safe_load((SP.ROOT / "calibration/imu.yaml").read_text())
+N, B = file["gyroscope_noise_density"], file["gyroscope_random_walk"]
+rng = np.random.default_rng(1)
+rate, n = 10, 8 * 3600 * 10
+made_up = rng.normal(0, N * np.sqrt(rate), n)
+made_up += np.cumsum(rng.normal(0, B / np.sqrt(rate), n))
+sizes = np.unique(np.logspace(0, 4.6, 24).astype(int))
+tau, dev = allan(made_up[:, None], rate, sizes)
+plt.loglog(tau, dev, "o", ms=4, label="made-up sensor")
+plt.loglog(tau, N / np.sqrt(tau), label="noise, N/√τ")
+plt.loglog(tau, B * np.sqrt(tau / 3), label="bias walk, B√(τ/3)")
+plt.xlabel("window τ (s)")
+plt.ylabel("Allan deviation (rad/s)")
+plt.ylim(3e-5, 2e-3)
+plt.legend()
+plt.show()
+lowest = np.sqrt(3) * N / B
+print(f"the two laws cross at {lowest:.0f} s, at {N / np.sqrt(lowest):.1e} rad/s")
+```
+
+Averaging for longer than about a minute does not improve the mean any further. The bias walk only becomes visible in windows of several minutes, and since it takes many of them, the recording has to last for hours.
 
 ## Noise without a still sensor {#noise-without-a-still-sensor}
 
-White noise is fast, and walking is not. The second difference of 400 Hz samples, $x_{k+1} - 2x_k + x_{k-1}$, cancels any motion that is smooth over 5 ms and leaves $\sqrt6$ times the per-sample noise. A robust spread (1.4826 × MAD) of those differences ignores the rare large ones from impacts. Check N1, written before the run, required the densities measured this way to be within a factor of 3 of `imu.yaml`, above and below:
+On the walk, the readings change by hundreds of times the noise, but they change slowly. The second difference of neighbouring samples, $x_{k+1} - 2x_k + x_{k-1}$, removes anything that is a straight line over 5 ms, and for white noise it has the variance $(1 + 4 + 1)\,\sigma^2$. Its spread divided by $\sqrt{6f_s}$ is therefore a density. The spread is taken as the median distance from the median, times 1.4826, which the shocks of the footsteps hardly affect. The table compares the result with the file:
 
 <!-- generated:noise-table -->
-| Axis | measured density | `imu.yaml` | ratio |
+| Axis | measured density | density in the file | ratio |
 |---|---:|---:|---:|
 | gyroscope x | 0.000119 | 0.000226 | 0.53 |
 | gyroscope y | 0.000135 | 0.000226 | 0.60 |
@@ -26,14 +96,141 @@ White noise is fast, and walking is not. The second difference of 400 Hz samples
 | accelerometer z | 0.0013 | 0.0011 | 1.18 |
 <!-- /generated:noise-table -->
 
-N1 passed. The gyroscope and the horizontal accelerometer axes are quieter than the file says, by a factor of about 1.7. The file may hold values increased on purpose, which Kalibr's documentation advises for low-cost sensors to keep an estimator from trusting the IMU too much [@kalibr-wiki]; neither the file nor the paper says. The vertical accelerometer is noisier than the file. Footsteps strike vertically, and their impacts are not smooth over 5 ms. That explanation was not tested.
+Five of the six ratios lie between 0.53 and 0.64. If the sensor were quieter than the file says, it would be quieter at every frequency, and that can be tested.
+
+The *power spectral density* $S(f)$ is the variance per hertz. White noise of density $N$ has the same $S = N^2$ at every frequency, counting negative ones too. To estimate it, cut the record into pieces, take the squared Fourier transform of each, and take the median over the pieces, which a few irregular steps do not affect.
+
+```{python}
+# recon3d/imu.py
+def spectrum(x, rate, length=4096):
+    """Variance per Hz of x (n, c), split over positive and negative frequencies."""
+    w = np.hanning(length)
+    starts = range(0, len(x) - length + 1, length // 2)
+    piece = np.stack([x[i : i + length] for i in starts])
+    piece = (piece - piece.mean(1, keepdims=True)) * w[:, None]
+    S = np.abs(np.fft.rfft(piece, axis=1)) ** 2 / (rate * np.sum(w**2))
+    # the median of such powers is ln 2 times their mean
+    return np.fft.rfftfreq(length, 1 / rate), np.median(S, axis=0) / np.log(2)
+```
+
+```{python}
+#| label: fig-ch08-spectrum
+#| fig-cap: "Noise density of the samples against frequency, for one horizontal axis of each sensor, with the value from imu.yaml (dashed)."
+#| fig-alt: "Two panels with logarithmic axes. In both, the density falls by a factor of several hundred from 1 hertz, where the walking is, to about 40 hertz. From there to about 130 hertz it runs flat on the dashed line of the file. Beyond that it drops, to less than a hundredth of the dashed line at 200 hertz."
+t, acc, gyr = SP.imu("kb04")
+fs = 1 / np.median(np.diff(t))
+files = file["gyroscope_noise_density"], file["accelerometer_noise_density"]
+fig, ax = plt.subplots(1, 2, figsize=(7, 3.3))
+spectra = {}
+for a, name, x, N_file in zip(ax, ("gyroscope", "accelerometer"), (gyr, acc), files):
+    f, S = spectrum(x, fs)
+    spectra[name] = f, S
+    a.loglog(f[2:], np.sqrt(S[2:, 0]))
+    a.axhline(N_file, ls="--", color="#4a4741")
+    a.set_title(f"{name}, x")
+    a.set_xlabel("frequency (Hz)")
+ax[0].set_ylabel("density (rad/s/√Hz)")
+ax[1].set_ylabel("density (m/s²/√Hz)")
+plt.tight_layout()
+plt.show()
+```
+
+Up to 40 Hz the spectrum shows the walk. Between 50 and 90 Hz it is flat, as for white noise, and lies on the file's value. Above about 130 Hz it falls steeply, which white noise does not do. The likely cause is a low-pass filter inside the device.
+
+The second difference weights the frequency $f$ with $(2 - 2\cos 2\pi f/f_s)^2$, which is 16 at 200 Hz and 0.3 at 50 Hz, so it mostly measures the band in which the filter works. If this explains the ratios in the table, then the measured spectrum, put through the same weights, must give them back, and the flat stretch must give the file's values:
+
+```{python}
+print("                     x      y      z    (ratios to imu.yaml)")
+for (name, (f, S)), x, N_file in zip(spectra.items(), (gyr, acc), files):
+    weight = (2 - 2 * np.cos(2 * np.pi * f / fs)) ** 2
+    through = np.sqrt(2 * np.sum(weight[:, None] * S, axis=0) * f[1] / (6 * fs))
+    d2 = np.diff(x, 2, axis=0)
+    spread = 1.4826 * np.median(np.abs(d2 - np.median(d2, axis=0)), axis=0)
+    flat = np.sqrt(np.median(S[(f > 50) & (f < 90)], axis=0))
+    print(name)
+    for label, v in (
+        ("second difference", spread / np.sqrt(6 * fs)),
+        ("spectrum, weighted", through),
+        ("flat stretch", flat),
+    ):
+        print(f"  {label:18s}", "  ".join(f"{q:.2f}" for q in v / N_file))
+```
+
+Weighted in this way, the spectrum gives back the second differences to within 7 %, and between 50 and 90 Hz five of the six axes agree with the file to 20 %. The sensor is as noisy as the file says. The vertical accelerometer has twice the file's value in that band, probably because the shocks of the footsteps reach into it.
+
+An integrator adds up the slow part of the noise, where the filter has no effect, so the file's densities are the right ones to use in it.
 
 ## Bias against the reference {#bias-against-the-reference}
 
-The trajectory gives the body's angular velocity, from consecutive rotations on a 20 Hz grid. Both it and the gyroscope were low-passed with the same Gaussian (0.1 s standard deviation) and compared. The two agree almost perfectly in shape: cross-correlating their magnitudes peaks at 0.99987, at an offset of −1 ms between the IMU clock and the trajectory. That is the resolution of the search.
+To see a bias you have to know what the sensor should have read. The reference trajectory gives the motion of the rig, and `perfect_readings` of [Section 8.1](08-01-what-an-accelerometer-and-a-gyroscope-measure.qmd#ch08-mean-force) turns it into ideal readings. The mean difference between the two is the bias.
 
-Check X1 fitted the rotation between them by least squares, with the method of @kabsch1976solution, and required it within 1° of the calibration chain. It came out 0.91° away, and passed by little.
+The differences at neighbouring moments are related, so the standard error of the mean cannot be taken from their number. The cell cuts the walk into 11 blocks of a minute and uses the spread of the block means ([Section 13.4](../13-experiments-statistics-and-reproducibility/13-04-paired-comparisons-of-two-maps.qmd#which-error-bar)).
 
-The gyroscope's bias is the mean residual: 4.4, 1.6 and 0.3 mrad/s on its three axes. Over 60 s windows it moved by 0.05, 0.27 and 0.02 mrad/s, so it is nearly constant over the 11 minutes. The Allan deviation of the residual falls from $1.9\times10^{-3}$ rad/s at 0.1 s to $6\times10^{-5}$ at 100 s without reaching a floor. The bias instability is below that, and the reference itself limits the measurement.
+```{python}
+# recon3d/imu.py
+def block_error(x, blocks):
+    """Standard error of the mean of x (n, ...), from the means of consecutive blocks."""
+    m = np.array([b.mean(axis=0) for b in np.array_split(x, blocks)])
+    return m.std(axis=0, ddof=1) / np.sqrt(blocks)
+```
 
-The accelerometer's mean residual is 0.13, −0.10 and −0.15 m/s². Its horizontal part, 0.16 m/s², is what a 0.93° tilt of gravity produces, $g\sin 0.93°$. That is about the misalignment X1 measured between the fitted and the calibrated rotation. So part of what looks like accelerometer bias may be a calibration error of the frames. With one sequence the two cannot be separated, and the lab removes both together as one bias.
+```{python}
+from scipy.ndimage import gaussian_filter1d
+from recon3d.imu import perfect_readings, smooth_at  # Section 8.1
+
+ts, T = SP.tum(SP.seq_dir("kb04") / "processed/trajectory/gt-tum.txt")
+step = 0.05
+grid = np.arange(max(t[0], ts[0]) + 1, min(t[-1], ts[-1]) - 1, step)
+P = SP.interp(ts, T, grid)
+R_BI = SP.T_BASE_IMU[:3, :3]
+R_WI = P[:, :3, :3] @ R_BI
+p_I = P[:, :3, 3] + P[:, :3, :3] @ SP.T_BASE_IMU[:3, 3]
+p_I = gaussian_filter1d(p_I, 2, axis=0)
+(tf, force), (tw, rate) = perfect_readings(grid, R_WI, p_I, step)
+rate = gaussian_filter1d(rate, 2, axis=0)
+gyro_left = smooth_at(t, gyr, 0.1, tw) - rate
+acc_left = (smooth_at(t, acc, 0.1, tf) - force)[10:-10]  # ends of the smoothing
+
+for name, left, unit, k in (
+    ("gyroscope", gyro_left, "mrad/s", 1000),
+    ("accelerometer", acc_left, "m/s²", 1),
+):
+    print(
+        f"{name}: bias {(k * left.mean(0)).round(3)} ±"
+        f" {(k * block_error(left, 11)).round(3)} {unit}"
+    )
+```
+
+The gyroscope's bias is 4.7 mrad/s and the accelerometer's 0.22 m/s², counting all three axes. The three axes of the gyroscope are not equally steady. From one minute to the next, $y$ varies by 0.29 mrad/s and has a much larger standard error than the others.
+
+## A wandering bias, or a tilted axis {#ch08-axis}
+
+A bias that wanders does this. So does an axis that points slightly the wrong way. If the sensor is turned by a small angle $\epsilon_x$ about its $x$ axis against the axes we read it in, its $y$ axis picks up a share $\epsilon_x\,\omega_z$ of every turn about the vertical. The error then changes from minute to minute because the *turning* does. To tell the two apart, plot the error against the turning rate:
+
+```{python}
+#| label: fig-ch08-axis
+#| fig-cap: "What is left on the gyroscope's y axis against the turning rate about the vertical. Dots: means over a minute. Line: least squares."
+#| fig-alt: "Eleven dots lie close to a falling straight line, from 2.2 milliradians per second at the left to 1.2 at the right."
+yaw = np.array([b.mean() for b in np.array_split(rate[:, 2], 11)])
+left = np.array([b.mean() for b in np.array_split(gyro_left[:, 1], 11)])
+tilt, rest = np.polyfit(yaw, left, 1)
+after = left - tilt * yaw - rest
+print(f"slope {np.degrees(tilt):.2f} deg, correlation {np.corrcoef(yaw, left)[0, 1]:.2f}")
+print(f"spread of the minutes: {1000 * left.std(ddof=1):.2f} mrad/s,"
+      f" around the line {1000 * after.std(ddof=1):.2f} mrad/s")
+plt.figure(figsize=(6, 3.8))
+plt.plot(yaw, 1000 * left, "o", color="#257de0")
+ends = np.array([yaw.min(), yaw.max()])
+plt.plot(ends, 1000 * (tilt * ends + rest), color="#4a4741")
+plt.xlabel("mean turning rate about z (rad/s)")
+plt.ylabel("left on y (mrad/s)")
+plt.show()
+```
+
+The error follows the turning rate. Most of the apparent wandering of the bias is an axis that is off by a quarter of a degree, and what the bias itself may do is below 0.1 mrad/s. The two halves of the walk, each fitted alone, give the same slope within their errors. [Section 9.2](../09-calibration-and-time-synchronisation/09-02-time-offsets.qmd#ch09-imu-trajectory) fits the rotation between the two sensors about all three axes and finds a similar tilt, 0.22° about $x$ and 0.09° about $y$.
+
+This cannot say whose axis is wrong, the gyroscope's or the trajectory's. A scale error of the sensor would be confused with a bias in the same way, on an axis that turns mostly to one side.
+
+The same tilt cannot explain the accelerometer. Its horizontal bias of 0.16 m/s² would need the sensor to lean by 0.9°. The two tilts of Section 9.2 together are $\sqrt{0.22^2 + 0.09^2} = 0.24°$, which is only 0.04 m/s².
+
+Eleven minutes of walking cannot confirm the two random-walk numbers of the file or the lowest point of the Allan curve. The reference trajectory has slow errors of its own, and only eleven independent minutes are available to see a drift. For these numbers the course uses the file.

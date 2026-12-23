@@ -13,12 +13,14 @@
     b.addEventListener("keydown", function (e) { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); b.click(); } });
   });
 
-  // a wide drawing keeps its size on a phone and scrolls inside its own box
-  main.querySelectorAll("svg.chart").forEach(function (g) { var b = document.createElement("div"); b.className = "chart-scroll"; g.before(b); b.appendChild(g); });
-  // the same for diagrams: labels stay at 12 px or more; they are drawn late, so each one is met when it appears
+  // a flowchart on a phone runs downwards, with narrow boxes; Quarto draws it after this script
+  var small = matchMedia("(max-width: 44em)").matches; if (small) main.querySelectorAll("pre.mermaid-js").forEach(function (p) {
+    p.textContent = '%%{init: {"flowchart": {"nodeSpacing": 6, "rankSpacing": 28, "padding": 6, "wrappingWidth": 130}}}%%\n' + p.textContent.replace(/^(\s*(?:flowchart|graph)\s+)(?:LR|RL)\b/m, "$1TB").replace(/^(\s*direction\s+)(?:LR|RL)\b/gm, "$1TB");
+  });
+  // the labels of a diagram stay at 12 px or more, on a phone at 11; it is drawn late, so each one is met when it appears
   function diagrams() {
     main.querySelectorAll(".mermaid svg, svg.flowchart, svg.mermaid-js").forEach(function (g) {
-      var v = g.viewBox && g.viewBox.baseVal; if (!v || !v.width || g.dataset.kept) return; g.dataset.kept = 1; g.style.minWidth = Math.round(v.width * .75) + "px";
+      var v = g.viewBox && g.viewBox.baseVal; if (!v || !v.width || g.dataset.kept) return; g.dataset.kept = 1; g.style.minWidth = Math.floor(v.width * (small ? .69 : .75)) + "px";
       var b = document.createElement("div"); b.className = "cn-scroll"; g.before(b); b.appendChild(g); if (seenBy) seenBy.observe(b); reach();
     });
   }
@@ -36,19 +38,20 @@
   }
   // whatever scrolls sideways can be reached by keyboard; measured again when fonts, contents or the window change its width
   function reach() {
-    main.querySelectorAll("table, pre, div.sourceCode, .chart-scroll, .cn-scroll").forEach(function (x) {
+    main.querySelectorAll("table, pre, div.sourceCode, .cn-scroll").forEach(function (x) {
       if (x.closest(".bench")) return;                              // a bench sees to its own boxes, and tells nav.js when they change
       var table = x.tagName === "TABLE"; if (table) { x.classList.remove("cn-wide"); if (x.getBoundingClientRect().right > main.getBoundingClientRect().right + 1) x.classList.add("cn-wide"); }
       var s = getComputedStyle(x), can = /auto|scroll/, side = x.scrollWidth > x.clientWidth && can.test(s.overflowX), down = x.scrollHeight > x.clientHeight && can.test(s.overflowY);
       if (table) stay(x); edges(x);
       if ((side || down) === x.hasAttribute("tabindex")) return;
       if (side || down) { x.tabIndex = 0; x.dataset.reach = 1; if (!table) x.setAttribute("role", "group");
-        if (!(table && x.caption)) x.setAttribute("aria-label", (table ? "Table" : x.classList.contains("cn-scroll") ? "Diagram" : x.classList.contains("chart-scroll") ? "Chart" : x.closest(".cell-output") ? "Printed output" : "Code") + (side ? ", scrolls sideways" : ", scrolls")); }
+        if (!(table && x.caption)) x.setAttribute("aria-label", (table ? "Table" : x.classList.contains("cn-scroll") ? "Diagram" : x.closest(".cell-output") ? "Printed output" : "Code") + (side ? ", scrolls sideways" : ", scrolls")); }
       else if (x.dataset.reach) { delete x.dataset.reach; x.removeAttribute("tabindex"); x.removeAttribute("aria-label"); x.removeAttribute("role"); }
     });
   }
-  window.cnEdges = edges; reach(); addEventListener("load", reach); addEventListener("resize", reach); if (document.fonts) { document.fonts.ready.then(reach); document.fonts.addEventListener("loadingdone", reach); }
-  var seenBy; if ("ResizeObserver" in window) { seenBy = new ResizeObserver(reach); main.querySelectorAll("table, .chart-scroll").forEach(function (x) { seenBy.observe(x.tBodies && x.tBodies[0] || x); }); }
+  // "shown.bs.collapse": what stands in a folded callout has no width until it opens
+  window.cnEdges = edges; reach(); addEventListener("load", reach); main.addEventListener("shown.bs.collapse", reach); addEventListener("resize", reach); if (document.fonts) { document.fonts.ready.then(reach); document.fonts.addEventListener("loadingdone", reach); }
+  var seenBy; if ("ResizeObserver" in window) { seenBy = new ResizeObserver(reach); main.querySelectorAll("table").forEach(function (x) { seenBy.observe(x.tBodies && x.tBodies[0] || x); }); }
 
   diagrams(); addEventListener("load", diagrams);
   new MutationObserver(diagrams).observe(main, { childList: true, subtree: true });
@@ -86,7 +89,7 @@
   var end = document.querySelector(".page-navigation");
   if (inChapter && end && counts) {
     var box = document.createElement("p"), b = document.createElement("button"); box.className = "cn-done"; b.type = "button"; box.appendChild(b);
-    var say = function () { b.setAttribute("aria-pressed", !!done[here]); b.textContent = done[here] ? "\u2713 Done" : "Mark this page as done"; b.title = done[here] ? "Take the mark away" : "Kept in this browser only"; }; say();
+    var say = function () { b.setAttribute("aria-pressed", !!done[here]); b.textContent = done[here] ? "\u2713 Done" : "Mark as done"; b.title = done[here] ? "Undo" : "Saved in this browser"; }; say();
     b.addEventListener("click", function () { done = get("done") || {}; if (done[here]) delete done[here]; else done[here] = 1; set("done", done); say(); marks(); });
     main.appendChild(box);
   }
@@ -116,7 +119,7 @@
   // a page of more than 10,000 px: a bar with the step reached, the ones before and after, and the way back to where the reader stopped.
   // Steps are the headings that call themselves so ("Step 4. Fuse"), or else all headings of the page
   var numbered = links.map(function (a, i) { return i; }).filter(function (i) { return /^Step \d/.test(links[i].textContent); }), steps = (numbered.length > 2 ? numbered : links.map(function (a, i) { return i; }).filter(function (i) { return !links[i].closest("#TOC ul ul"); })).filter(function (i) { return spots[i]; });
-  var word = numbered.length > 2 ? "Step" : "Part", bar = null, saved = get("steps") || {}, was = saved[here];
+  var word = numbered.length > 2 ? "Step" : links.some(function (l) { return /^Part [A-Z]\b/.test(l.textContent); }) ? "Section" : "Part", bar = null, saved = get("steps") || {}, was = saved[here];
   function names(i) { return links[steps[i]].textContent.replace(/^Step \d+[.:]?\s*/, "").replace(/^(\d+)[.:]\s+/, ""); }
   function goStep(i) { asked = steps[i]; var e = spots[steps[i]], h = /^H\d$/.test(e.tagName) ? e : e.querySelector("h2, h3") || e; e.scrollIntoView(); h.tabIndex = -1; h.focus({ preventScroll: true }); }
   function stepbar() {

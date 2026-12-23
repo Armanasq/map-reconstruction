@@ -8,9 +8,9 @@ subtitle: "Chapter 29 · LiDAR–inertial odometry"
 exec(open("../_setup.py").read())
 ```
 
-The summary of Section 29.1 moves a state forward, once there is a state. This section finds the first one, although the walker never stands still, and then keeps it: the filter of [Section 26.3](../26-state-estimation/26-03-one-measurement-at-a-time.qmd), adapted to a state that contains a rotation.
+A `Summary` of the samples from Section 29.1 moves a state forward, so a first state is needed, and the person carrying the sensor never stands still to provide one. Once it is found, the filter of [Section 26.3](../26-state-estimation/26-03-one-measurement-at-a-time.qmd) keeps it up to date, after a change that lets the state contain a rotation.
 
-Start Python in the repository root, in the environment from [Setup](../setup/index.qmd), with these three lines. Every cell below assumes them.
+Run from the repository root, in the [course environment](../setup/index.qmd):
 
 ```python
 import numpy as np
@@ -18,23 +18,24 @@ import matplotlib.pyplot as plt
 from pathlib import Path
 ```
 
-## Which way is up, for someone walking {#ch29-start}
+## Finding gravity while walking {#ch29-start}
 
-The usual recipe is to let the sensor stand still for a moment. Then the accelerometer reads gravity and nothing else, and its direction is up. This recording has no such moment ([Chapter 8](../08-inertial-sensing/index.qmd)). Averaging half a second and hoping that the steps cancel is what the lab does. How wrong is that? If the mean acceleration over the window is $\bar a$ sideways, the mean specific force leans by $\bar a/g$, and $\bar a$ is the change of velocity divided by the length of the window. Someone who changes speed by 0.25 m/s within half a second makes a tilt of 3°.
+A sensor at rest reads gravity and nothing else, so its reading points up. This recording has no moment of rest ([Chapter 8](../08-inertial-sensing/index.qmd)). The lab averages half a second of readings, in which the steps should cancel. If the mean acceleration over that window is $\bar a$ sideways, the mean specific force leans by $\bar a/g$, and $\bar a$ is the change of velocity divided by the length of the window. Someone who changes speed by 0.25 m/s within half a second causes a tilt of 3°.
 
-There is something better at hand. [Chapter 28](../28-lidar-odometry/index.qmd) gives the poses of the first second or two, in the frame of the first sweep. Put them into the position line of [the motion equations](29-01-imu-preintegration.qmd#eq-ch29-relate), always counting from the first sweep:
+A better way uses the poses that [Chapter 28](../28-lidar-odometry/index.qmd) finds for the first second or two, in the frame of the first sweep. In the position line of [the motion equations](29-01-imu-preintegration.qmd#eq-ch29-relate), counted from the first sweep, they give
 
 $$
 \mathbf p_k - R_0\,\Delta\mathbf p_{0k} = \mathbf p_0 + \mathbf v_0\,t_k + \tfrac12\,\mathbf g\,t_k^2 .
 $$ {#eq-ch29-start}
 
-Everything on the left is known. On the right stands a parabola in time. What the positions do beyond the doubly integrated specific force has the unknown velocity as its slope and gravity as its curvature. No assumption about how the person walks is left, and both come out of one straight least-squares fit with nine unknowns. @qin2018vins [sec. V.B] start their visual-inertial odometry from the same equations, with an unknown scale in addition.
+Everything on the left is known, and the right side is a parabola in time, with the unknown velocity as its slope and gravity as its curvature. Both come from one linear least-squares fit with nine unknowns. @qin2018vins [sec. V.B] start their visual-inertial odometry from the same equations, with an unknown scale in addition.
 
-Notice in which frame gravity comes out. It is the frame of the poses, that is, of the first sweep, and in that frame "down" can point anywhere. One could now turn the world so that $z$ is up and forget about it. This chapter does not. The world stays the IMU's frame at the first sweep, which is exact by definition, and gravity joins the state as three more numbers that the filter may correct. FAST-LIO does the same [@xu2021fast, sec. III.B]. The [hands-on page](00-hands-on.qmd#ch29-step-known) shows what goes wrong otherwise.
+Gravity comes out in the frame of the first sweep, where "down" can point anywhere. The world could now be turned so that $z$ is up, but an error of the fit would then be built into the world for good, and the [hands-on page](00-hands-on.qmd#ch29-step-known) shows the damage. So the world stays the IMU's frame at the first sweep, which is exact by definition, and gravity joins the state as three more numbers that the filter may correct. FAST-LIO does the same [@xu2021fast, sec. III.B].
 
-How sure is the fit? An accelerometer bias $\mathbf b_a$ that nobody has removed yet adds the same parabola as gravity does. The fit cannot tell them apart and returns $\mathbf g - R_0\mathbf b_a$, as far as the sensor did not turn. So what has to be added to the fitted gravity is the bias, turned into the world, and the two errors must enter the covariance together. Only one combination is known at once: the size of gravity, 9.81 m/s². The function ends by using it, with `update` from [Section 26.3](../26-state-estimation/26-03-one-measurement-at-a-time.qmd#ch26-update).
+An accelerometer bias $\mathbf b_a$ that has not been removed yet adds the same kind of parabola as gravity. As long as the sensor does not turn, the fit returns $\mathbf g - R_0\mathbf b_a$ and cannot separate the two. So their errors must enter the covariance together. Only the size of gravity is known in advance, 9.81 m/s², and the function ends by using it, with `update` from [Section 26.3](../26-state-estimation/26-03-one-measurement-at-a-time.qmd#ch26-update).
 
 ```{python}
+# recon3d/inertial.py
 from dataclasses import dataclass, field
 from recon3d import spires as SP
 from recon3d.estimate import update  # Section 26.3
@@ -98,10 +99,10 @@ def start(times, poses, imu, acc_bias=0.2):
 ```
 1. One row per sweep, three unknown vectors. `lstsq` solves for the three coordinates at once when the right side has three columns
 2. The first pose is exact, because it defines the world. The velocity is good to about 0.1 m/s; the biases may be as large as Chapter 8 found them
-3. The covariance of $\mathbf b_a$ with $R\,\mathbf b_a$ is $\sigma^2 R^\top$. The wrong sign here was in the first version of this page, and no residual complained. It showed when the bias found for the vertical axis was compared with Chapter 8's and had the opposite sign
-4. How the length of a vector changes with the vector: along its own direction, one to one
+3. The covariance of $\mathbf b_a$ with $R\,\mathbf b_a$ is $\sigma^2 R^\top$. With the wrong sign here all residuals stay normal, but the bias found for the vertical axis has the opposite sign of Chapter 8's
+4. The derivative of the length of a vector is the unit vector along it
 
-`plus` and `minus` are explained below. First, try the start on many places of the walk. The reference trajectory plays two parts here. It lends its poses, with 1 cm of noise added to make them as rough as an odometry's, and its own $z$ axis is the judge of what is up.
+`plus` and `minus` are explained in the next section. How good is such a start? Here it is tried every 15 s along the walk. The reference trajectory supplies the poses, with 1 cm of noise added to make them as rough as an odometry's, and its $z$ axis shows which way is really up.
 
 ```{python}
 imu = SP.imu("kb04")
@@ -127,26 +128,24 @@ for name, y in (("mean of half a second", rows[:, 0]), ("parabola, 1.4 s", rows[
     print(f"  {name:22s} {np.median(y):.2f} and {np.percentile(y, 90):.2f} deg")
 lean = np.degrees(np.sqrt((np.trace(P[15:, 15:]) - 0.01**2) / 2) / 9.81)
 print(f"what the covariance expects: about {lean:.1f} deg per axis")
-print(
-    "accelerometer bias found at once (m/s^2), median:",
-    np.median(biases, axis=0).round(3),
-)
+print("accelerometer bias found at once, median (m/s^2):")
+print(" ", np.median(biases, axis=0).round(3))
 ```
 1. The third row of $R$ is the world's $z$ axis seen in the sensor's axes
 
-Half a second of walking gives a direction that is wrong by 3° in the median and by more than 5° one time in ten. The parabola is wrong by 1.1°, and what is remarkable is how constant that is: its worst tenth begins at 1.25°. A fit that failed because of the walking would scatter. This is a systematic lean, and its size is what [Section 8.2](../08-inertial-sensing/08-02-error-models.qmd#bias-against-the-reference) would predict: the horizontal part of the accelerometer's residual there was worth 0.93° of tilt, either from the bias or from the calibration of the axes. The covariance announces it, with about 1.2° per axis.
+The mean of half a second is wrong by 3° in the median and by more than 5° one time in ten. The parabola is wrong by 1.1°, and by nearly the same amount everywhere: its 90th percentile is 1.25°. Such a constant error does not come from the walking. [Section 8.2](../08-inertial-sensing/08-02-error-models.qmd#bias-against-the-reference) found that the horizontal part of the accelerometer's residual is worth 0.93° of tilt, either from the bias or from the calibration of the axes. The covariance allows for it, with about 1.2° per axis.
 
-One component of the bias is found at once. The parabola's gravity came out as 9.66 m/s² and not as 9.81, and since the sensor is held roughly upright, the difference can only be the bias of the axis that points up: −0.15 m/s², the value of Chapter 8. The other two have to wait until the sensor turns.
+The third component of the bias, −0.14 m/s², is already close to the −0.15 of Chapter 8. It is found at once because the length of gravity is known: the fit gave 9.66 m/s² instead of 9.81, and with the sensor held roughly upright the difference must be the bias of the axis that points up. The other two components have to wait until the sensor turns.
 
 ## An error for a rotation {#ch29-error-state}
 
-The filter of Chapter 26 keeps a mean and a covariance and adds a correction to the mean. A rotation matrix cannot be added to. The error-state filter [@sola2017quaternion, ch. 5 and 6] gets round that by keeping two things: the state itself, with a proper rotation in it, and a covariance that is not about the state but about its error, 18 numbers of which three are a small rotation vector. The error is small, so it can be treated as a vector. After each correction it is folded into the state and is zero again.
+The filter of Chapter 26 adds a correction to its mean, which is not possible for a rotation matrix. The error-state filter [@sola2017quaternion, ch. 5 and 6] keeps the state itself, with a proper rotation in it, and a covariance of the state's error. The error has 18 numbers, three of which are a small rotation vector. It is small enough to be treated as a vector, and after each correction it is folded into the state and starts again at zero.
 
-That is what `plus` does: it moves a state by an error. `minus` is the way back and says which error lies between two states. All later code touches the rotation only through these two.
+`plus` moves a state by an error, and `minus` gives the error that lies between two states. All later code changes or compares rotations only through these two.
 
-## Moving forward by a summary {#ch29-predict}
+## The prediction {#ch29-predict}
 
-Most descriptions of this filter step through every IMU sample. With the summary, one step per sweep is enough. The state moves by [the motion equations](29-01-imu-preintegration.qmd#eq-ch29-relate). For the covariance, ask how an error at sweep $i$ arrives at sweep $j$. Perturb $R_i$ by $\operatorname{Exp}(\delta\boldsymbol\theta)$ and $\mathbf g$ by $\delta\mathbf g$ in the three lines and use the same two rules as before: swap a cross product, carry a rotation error through a rotation.
+Most descriptions of this filter step through every IMU sample. With the preintegrated sums, one step per sweep is enough. The state moves by [the motion equations](29-01-imu-preintegration.qmd#eq-ch29-relate). For the covariance, replace $R_i$ by $R_i\operatorname{Exp}(\delta\boldsymbol\theta)$ and $\mathbf g$ by $\mathbf g + \delta\mathbf g$ in the three lines, and use the two rules of Section 29.1: swapping a cross product changes its sign, and a rotation error is moved behind a rotation by turning it. An error at sweep $i$ then arrives at sweep $j$ as
 
 $$
 \begin{aligned}
@@ -156,9 +155,10 @@ $$
 \end{aligned}
 $$ {#eq-ch29-predict}
 
-A bias error changes the summary by its Jacobian $J$, and the summary's own noise $C$ comes in at the end. Both speak about $\Delta\mathbf v$ and $\Delta\mathbf p$ in the first IMU frame, so they are turned into the world by $R_i$. The biases themselves stay, and are allowed to wander by their random walk.
+A bias error changes the sums by their Jacobian $J$, and the noise of the sums adds its covariance $C$. Both are expressed in the first IMU frame, so they are turned into the world by $R_i$. The biases themselves stay as they are, and their variance grows by the random walk.
 
 ```{python}
+# recon3d/inertial.py
 def carry(x, s):
     """The 18 x 18 matrix that takes the errors at state x to the errors after the
     motion of the Summary s."""
@@ -192,7 +192,7 @@ def predict(x, P, s, noise=Noise()):
     return y, F @ P @ F.T + Q
 ```
 
-Eighteen columns by hand are eighteen chances for a wrong sign. Push the state a little in each direction, predict, and see where it ends:
+Any of the eighteen columns may have a wrong sign. To check them, push the state a little in each direction, predict, and compare where it ends:
 
 ```{python}
 t0 = imu[0][0] + 100
@@ -221,9 +221,10 @@ print(f"largest difference in 324 entries: {np.abs(F - derived).max():.0e}")
 
 ## Correcting with a pose {#ch29-correct}
 
-Now a sweep arrives and somebody registers it: a rotation and a position, with standard deviations. In terms of the error this measurement is as simple as it can be. The surprise is the error between the predicted and the measured pose, and it sees the rotation error and the position error directly, so $H$ is made of ones and zeros. The rest is Chapter 26's `update`, unchanged:
+When a sweep has been registered, its pose is a measurement of the state: a rotation and a position, with standard deviations. The surprise is the difference between the predicted and the measured pose, which is just the rotation error and the position error, so $H$ contains only ones and zeros. The rest is Chapter 26's `update`, unchanged:
 
 ```{python}
+# recon3d/inertial.py
 def correct_with_pose(x, P, R, p, sd_turn, sd_place):
     H = np.zeros((6, 18))
     H[:3, :3] = H[3:, 6:9] = np.eye(3)
@@ -234,20 +235,49 @@ def correct_with_pose(x, P, R, p, sd_turn, sd_place):
 ```
 1. The mean of the error before the measurement is zero, because everything known has already been folded into the state
 
-Velocity, biases and gravity are nowhere in $H$. They are corrected all the same, by the off-diagonal entries of $P$, which `predict` has filled: a position ahead of the forecast says that the velocity was too small. It is the pedometer of Chapter 26's bench again.
+Velocity, biases and gravity do not appear in $H$. They are corrected through the off-diagonal entries of $P$, which `predict` has filled. If the measured position lies ahead of the forecast, the velocity was probably too small, as with the pedometer of Chapter 26.
 
-## Is it as sure as it should be? {#ch29-nees}
+## Testing the covariance {#ch29-nees}
 
-A filter always returns a covariance. Whether it is true cannot be seen on real data without a better sensor, so make up a walk in which everything is known. `made_up_walk` lets a sensor sway and accelerate like a person, computes what an ideal IMU would read, and adds the noise of the calibration file and a random pair of biases.
+To test the covariance, take a made-up walk in which everything is known, because no reference for real data is accurate enough. `made_up_walk` lets a sensor sway and accelerate like a person, computes what an ideal IMU would read, and adds the noise of the calibration file and a random pair of biases. `sway` scales all rotation, and 0 walks without turning.
 
 ```{python}
-from recon3d.inertial import made_up_walk
+# recon3d/inertial.py: made_up_walk
+def made_up_walk(seconds, seed=0, sway=1.0, noise=Noise()):
+    """The IMU stream (t, a, w) at 400 Hz, and the true State every tenth of a
+    second."""
+    rng = np.random.default_rng(seed)
+    h = 1 / 400
+    t = np.arange(int(round(seconds * 400)) + 41) * h
+    phase = rng.uniform(0, 2 * np.pi, (2, 3))
+    f = 2 * np.pi * np.array([0.9, 1.1, 0.3])
+    w = sway * np.array([0.35, 0.3, 0.6]) * np.sin(f * t[:, None] + phase[0])
+    f = 2 * np.pi * np.array([0.8, 1.0, 1.8])
+    push = np.array([1.0, 0.8, 2.0]) * np.sin(f * t[:, None] + phase[1])  # <1>
+    bg, ba = rng.normal(0, 0.005, 3), rng.normal(0, 0.1, 3)
+    level = exp_so3(np.r_[rng.normal(0, 0.1, 2), 0])
+    x = State(level, np.array([1.2, 0, 0]), np.zeros(3), bg, ba)
+    truth, a = [], np.zeros_like(push)
+    for k in range(len(t)):
+        if k % 40 == 0:
+            truth.append(x)
+        a[k] = x.R.T @ (push[k] - GRAVITY)  # <2>
+        p = x.p + x.v * h + push[k] * h * h / 2
+        x = State(x.R @ exp_so3(w[k] * h), x.v + push[k] * h, p, bg, ba)
+    size = 1 / np.sqrt(h)  # <3>
+    a = a + ba + rng.normal(size=a.shape) * noise.acc * size
+    w = w + bg + rng.normal(size=w.shape) * noise.gyro * size
+    return (t, a, w), truth[: int(round(seconds * 10)) + 1]
+```
+1. The acceleration in the world, strongest up and down at a walker's 1.8 steps a second
+2. An accelerometer measures acceleration minus gravity, in its own axes
+3. The noise is given per square root of hertz ([Section 8.2](../08-inertial-sensing/08-02-error-models.qmd))
 
+```{python}
 (t, a, w), truth = made_up_walk(10.0, seed=1)
-print(
-    f"{len(t):,} samples, {len(truth)} true states;"
-    f" biases {truth[0].bg.round(4)} rad/s, {truth[0].ba.round(3)} m/s^2"
-)
+print(f"{len(t):,} samples, {len(truth)} true states")
+print("true biases", truth[0].bg.round(4), "rad/s")
+print("           ", truth[0].ba.round(3), "m/s^2")
 
 def filter_walk(seconds, seed, forward=predict, sway=1.0):
     """States, covariances and errors of the filter on a made-up walk."""
@@ -270,7 +300,7 @@ def filter_walk(seconds, seed, forward=predict, sway=1.0):
 ```
 1. The start is wrong by a random amount of exactly the size that $P$ admits. Biases start at zero, and their true values were drawn with the same spread
 
-If $P$ is right, the squared error weighted by its inverse, $\mathbf e^\top P^{-1}\mathbf e$, has the mean 18, one for each number. It is called the normalised estimation error squared, NEES, and it is the standard test of whether an estimator is consistent [@forster2017manifold, sec. VIII.A]. Compare the right filter with one that has a single sign wrong in $F$:
+If $P$ is right, the squared error weighted by its inverse, $\mathbf e^\top P^{-1}\mathbf e$, has the mean 18, one for each number. This is the normalised estimation error squared, NEES, the standard test of whether an estimator is consistent [@forster2017manifold, sec. VIII.A]. Here it is for the filter above and for one with a single wrong sign in $F$:
 
 ```{python}
 def one_wrong_sign(x, P, s):
@@ -280,24 +310,25 @@ def one_wrong_sign(x, P, s):
     lean[3:6, :3] = 2 * x.R @ skew(s.v)
     return y, predict(x, lean @ P @ lean.T, s)[1]
 
+print(f"{'':14s} NEES (should be 18)    off at the end")
+print(f"{'':14s} {'1 s':>7} {'10 s':>8} {'position':>12} {'tilt':>9}")
 for name, forward in (("as derived", predict), ("one wrong sign", one_wrong_sign)):
     runs = [filter_walk(10.0, seed, forward) for seed in range(20)]
     nees = np.array([[e @ np.linalg.solve(P, e) for e, P in r] for r in runs])
     last = np.array([r[-1][0] for r in runs])
     print(
-        f"{name:15s} NEES after 1 s {nees[:, 9].mean():6.1f},"
-        f" after 10 s {nees[:, -1].mean():6.1f} (should be 18);"
-        f" position off by {np.sqrt(np.mean(last[:, 6:9] ** 2)) * 1000:.0f} mm,"
-        f" tilt by {np.degrees(np.sqrt(np.mean(last[:, :2] ** 2))):.2f} deg"
+        f"{name:14s} {nees[:, 9].mean():7.1f} {nees[:, -1].mean():8.1f}"
+        f" {np.sqrt(np.mean(last[:, 6:9] ** 2)) * 1000:9.0f} mm"
+        f" {np.degrees(np.sqrt(np.mean(last[:, :2] ** 2))):5.2f} deg"
     )
 ```
 
-The filter as derived is as sure as it should be, after one second and after ten. With one wrong sign it is still 19 mm from the truth in position, which nobody would notice, and its NEES is a hundred times too large: it is wrong by ten times what it claims. A test of the covariance finds a mistake that a test of the position misses.
+The filter as derived passes, after one second and after ten. With the wrong sign the position is still within 19 mm of the truth, which would not look suspicious, but the NEES is a hundred times too large, so the errors are about ten times what the filter claims.
 
 ```{python}
 #| label: fig-ch29-learning
-#| fig-cap: "One made-up walk: the error of one component of the velocity, the tilt and the two biases (orange) and what the filter thinks it is, plus or minus two standard deviations (blue)."
-#| fig-alt: "The bands for velocity and tilt narrow within a second, the gyroscope bias within several seconds, the accelerometer bias slowest. The errors stay inside the bands almost everywhere."
+#| fig-cap: "One made-up walk: the error of one component of the velocity, the tilt and the two biases (orange) and the error the filter expects, plus or minus two standard deviations (blue)."
+#| fig-alt: "The band of the velocity halves within a second and is a tenth as wide after five. The tilt starts narrow and halves slowly. The gyroscope bias narrows within several seconds, the accelerometer bias slowest. The errors stay inside the bands almost everywhere."
 r = filter_walk(10.0, 5)
 seconds = 0.1 * np.arange(1, len(r) + 1)
 e = np.array([e for e, _ in r])
@@ -329,8 +360,10 @@ plt.tight_layout()
 plt.show()
 ```
 
-Nobody measured any of these four quantities. Velocity and tilt are found within a second. The gyroscope bias takes a few seconds, the accelerometer bias longest, because it has to be told apart from gravity first. [Section 29.5](29-05-observability-and-failure-modes.qmd#what-the-biases-need) shows what decides how long.
+The velocity and the biases were never measured. The filter knows the velocity to ±0.1 m/s after one second and to ±0.02 m/s after five, and the gyroscope bias to ±0.06° per second after four. The accelerometer bias takes longest, because it has to be separated from gravity first.
 
-## Loose or tight {#ch29-coupling}
+The tilt is known to a fraction of a degree from the start, because here every measurement contains the full rotation. A LiDAR that only gives the motion between sweeps finds the tilt as slowly as the accelerometer bias ([Section 29.5](29-05-observability-and-failure-modes.qmd#what-the-biases-need)).
 
-What was just built is a loosely coupled filter [@xu2021fast, sec. II]. The LiDAR is registered first, the result enters as a pose with a standard deviation that somebody has to invent, and the registration gets nothing from the IMU but its starting guess. If the registration slides along a corridor, the filter is told a confident lie. The alternative is to give the filter the points themselves, one residual each. [Section 29.3](29-03-factor-graph-formulations.qmd) shows that this needs less code, not more.
+## Loose and tight coupling {#ch29-coupling}
+
+This is a loosely coupled filter [@xu2021fast, sec. II]. The LiDAR is registered first, and the result enters as a pose with a standard deviation that has to be chosen by hand. The registration gets only its starting guess from the IMU. If it slides along a corridor, the filter receives a wrong pose with a small standard deviation. A tightly coupled filter takes the points themselves, one residual each, and [Section 29.3](29-03-factor-graph-formulations.qmd) shows that this takes less code.

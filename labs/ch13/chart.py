@@ -2,7 +2,7 @@
 
     python labs/ch13/chart.py RUNS_CH13
 
-RUNS_CH13 holds floor/full/floor.json. Figure 13.1: bootstrap standard error of precision at 5 cm against block side,
+RUNS_CH13 holds floor/full/floor.json and replicates/full/replicates.json. Figure 13.3: bootstrap standard error of precision at 5 cm against block side,
 for map A alone (slot 1) and for the paired difference A - B (slot 2), with the binomial error of A as a dashed
 reference. Logarithmic y axis: the values span more than two orders of magnitude.
 """
@@ -57,8 +57,8 @@ def block_table(d):
     out = ("| Blocks | number | SE precision, A | SE precision, A − B | MDE precision | SE recall, A | SE recall, A − B | MDE recall |\n"
            "|---|---:|---:|---:|---:|---:|---:|---:|\n")
     out += "\n".join(f"| {s} m | {v['blocks']:,} | {v['se_precision_A']:.4f} | {v['se_precision_diff']:.4f} | {v['mde_precision']:.4f} | "
-                     f"{v['se_recall_A']:.5f} | {v['se_recall_diff']:.5f} | {v['mde_recall']:.5f} |" for s, v in sorted(b.items(), key=lambda kv: float(kv[0])))
-    out += f"\n| points independent | | {i['precision_A']:.4f} | {i['precision_diff']:.4f} | {2.8 * i['precision_diff']:.4f} | {i['recall_A']:.5f} | | |"
+                     f"{v['se_recall_A']:.4f} | {v['se_recall_diff']:.4f} | {v['mde_recall']:.4f} |" for s, v in sorted(b.items(), key=lambda kv: float(kv[0])))
+    out += f"\n| points independent | | {i['precision_A']:.4f} | {i['precision_diff']:.4f} | {2.8 * i['precision_diff']:.4f} | {i['recall_A']:.4f} | | |"
     return out
 
 
@@ -70,8 +70,52 @@ def floor_table(d):
             f"| A − B in standard errors (10 m blocks) | | {d['N1']['z_precision']:+.2f} | {d['N1']['z_recall']:+.2f} |")
 
 
+def replicate_table(r):
+    """Section 13.4: for every design the spread of equal maps against the 10 m bootstrap."""
+    out = ("| Sweeps | score | spread of a difference | 10 m bootstrap error | pairs called different | MDE from the spread |\n"
+           "|---|---|---:|---:|---:|---:|")
+    for name, sweeps in (("walk", "340"), ("stretch", "50")):
+        for metric in ("precision", "recall"):
+            for tau in ("0.03", "0.05", "0.1"):
+                b = r["designs"][name][metric][tau]["blocks"]["10"]; spread = b["factor"] * b["error"]
+                out += (f"\n| {sweeps} | {metric}, {100 * float(tau):.0f} cm | {spread:.4f} | {b['error']:.4f} | "
+                        f"{100 * b['false_alarms']:.0f} % | {2.8 * spread:.4f} |")
+    return out
+
+
+def factor_chart(r):
+    """Figure 13.1: spread over 10 m error with its 95 % range, one row per design."""
+    rows = [(d, m, t, r["designs"][d][m][t]["blocks"]["10"]) for d in ("walk", "stretch") for m in ("precision", "recall") for t in ("0.03", "0.05", "0.1")]
+    top = max(4.0, *(b["factor_range"][1] for *_, b in rows)); W, L, R, T, H = 640, 150, 60, 30, 30 + 24 * len(rows) + 24 + 44
+    x = lambda v: L + (W - L - R) * v / top; names = dict(walk="340 sweeps per map", stretch="50 sweeps per map")
+    o = [f'<svg class="chart" viewBox="0 0 {W} {H}" role="img" aria-labelledby="f132t f132d">',
+         '<title id="f132t">Spread of equal maps divided by the error of the 10 m bootstrap</title>',
+         '<desc id="f132d">' + " ".join(f"{names[d]}, {m} at {100 * float(t):.0f} cm: {b['factor']:.2f}, 95 % range {b['factor_range'][0]:.2f} to {b['factor_range'][1]:.2f}." for d, m, t, b in rows) + "</desc>"]
+    y0, y1 = T, H - 44
+    for v in range(int(top) + 1):
+        o.append(f'<line class="{"ref" if v == 1 else "grid"}" x1="{x(v):.1f}" x2="{x(v):.1f}" y1="{y0}" y2="{y1}"/><text class="tick" x="{x(v):.1f}" y="{y1 + 16}" text-anchor="middle">{v}</text>')
+    o.append(f'<text class="tick" x="{x(top / 2):.1f}" y="{y1 + 36}" text-anchor="middle">spread of equal maps / 10 m bootstrap error (1 would be right)</text>')
+    for i, (d, m, t, b) in enumerate(rows):
+        y = T + 14 + 24 * i + (24 if i >= 6 else 0); c = "s1" if m == "precision" else "s2"; lo, hi = b["factor_range"]
+        if i % 6 == 0:
+            o.append(f'<text class="lab" x="4" y="{y - 14}">{names[d]}</text>')
+        o.append(f'<text class="tick" x="{L - 10}" y="{y + 4}" text-anchor="end">{m}, {100 * float(t):.0f} cm</text><line class="line {c}" x1="{x(lo):.1f}" x2="{x(hi):.1f}" y1="{y}" y2="{y}"/>'
+                 f'<circle class="dot {c}" cx="{x(b["factor"]):.1f}" cy="{y}" r="4"><title>{b["factor"]:.2f} ({lo:.2f} to {hi:.2f})</title></circle>'
+                 f'<text class="tick" x="{W - R + 8}" y="{y + 4}">{b["factor"]:.2f}</text>')
+    return "\n".join(o + ["</svg>"])
+
+
+def own_table(r):
+    """Section 13.3: map A against changed copies of itself, each with the error of its own pair."""
+    out = ("| Change of map A | effect on precision at 5 cm | $\\sigma_\\Delta$ of this pair, 10 m blocks | MDE | with 40 m blocks |\n|---|---:|---:|---:|---:|")
+    for k, name in (("own_moved_1cm", "moved by 1 cm"), ("own_moved_2cm", "moved by 2 cm"), ("own_voxels_2cm", "2 cm voxels instead of 1 cm")):
+        v = r["own"][k]; out += f"\n| {name} | {v['effect']:+.4f} | {v['error_10m']:.4f} | {2.8 * v['error_10m']:.4f} | {2.8 * v['error_40m']:.4f} |"
+    return out.replace("-0.", "−0.")
+
+
 if __name__ == "__main__":
-    d = json.loads((Path(sys.argv[1]) / "floor/full/floor.json").read_text()); doc = DOC.read_text()
-    for k, v in (("fig13-1-chart", se_chart(d)), ("block-table", block_table(d)), ("floor-table", floor_table(d))):
+    d = json.loads((Path(sys.argv[1]) / "floor/full/floor.json").read_text()); r = json.loads((Path(sys.argv[1]) / "replicates/full/replicates.json").read_text()); doc = DOC.read_text()
+    for k, v in (("fig13-1-chart", se_chart(d)), ("block-table", block_table(d)), ("floor-table", floor_table(d)),
+                 ("replicate-table", replicate_table(r)), ("own-table", own_table(r)), ("fig13-2-chart", factor_chart(r))):
         doc = put(doc, k, v)
     DOC.write_text(doc); print("updated", DOC)

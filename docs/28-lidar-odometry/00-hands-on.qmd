@@ -8,9 +8,9 @@ subtitle: "Chapter 28 · LiDAR odometry"
 exec(open("../_setup.py").read())
 ```
 
-The four sections built the parts: a map that remembers and forgets, a registration to it, the motion taken out of a sweep, and two ways to measure what comes out. On this page you put them into one class, test it on a walk whose every pose is known, see what four small mistakes do to it, and run it next to a published odometry. Then you take it to the place in Keble College where it breaks, and find out what it was missing.
+The four sections built the parts, a local map, a registration to it, the de-skewing of a sweep, and two measures of error. Here they become one class. It follows a constructed flight to a centimetre and twenty seconds of the real walk to 5 cm. At another place on the same walk it is 2.1 m off after twenty seconds, and a gyroscope repairs that.
 
-Start Python in the repository root, in the environment from [Setup](../setup/index.qmd), with these three lines. Every cell below assumes them.
+Run from the repository root, in the [course environment](../setup/index.qmd):
 
 ```python
 import numpy as np
@@ -39,11 +39,12 @@ from recon3d.odometry import (
 sweeps = SP.Sweeps("kb04")
 ```
 
-## Step 1. One class, one sweep at a time {#ch28-step-one}
+## Step 1. Write the class {#ch28-step-one}
 
-A robot does not hand over a finished recording. Sweeps arrive one after the other, and after each the pose is wanted at once. So the interface is a single method, `step`, that takes a sweep and returns its pose, and whatever has to survive until the next sweep lives in the object: the map, the last pose and its time, and the twist.
+On a robot the sweeps arrive one after the other, and after each the pose is needed at once. So the class has one method, `step`, that takes a sweep and returns its pose. The object keeps what the next sweep needs: the map, the last pose and its time, and the twist.
 
 ```{python}
+# recon3d/odometry.py
 class Odometry:
     """Feed sweeps in order with step(); read .times, .poses and .fits.
     passes=0: no de-skewing. 1: de-skewed with the last motion. 2: then once more
@@ -85,15 +86,15 @@ class Odometry:
 ```
 1. The first sweep defines the world
 2. The time between two medians is not always 0.1 s. Where a part of the turn sees only sky there are no returns, and the median shifts
-3. A seam: the rotation of the guess can come from outside. Step 5 uses it
-4. `ready` is called again, because the twist has changed since the registration. The map gets the best version of the sweep there is, since every later sweep will be measured against it. It also gets all points, while the registration makes do with about 1,500 of them, evenly picked, which [Section 28.2](28-02-features-or-dense-points.qmd#ch28-floor) found to be enough
-5. One entry per registered sweep. The slice does nothing now; it will replace an entry when a sweep is placed a second time, in Step 2
+3. The rotation of the guess can come from outside, which Step 5 uses
+4. `ready` is called again, because the twist has changed since the registration and every later sweep will be measured against this one. The map gets all points, while the registration uses about 1,500 of them, evenly picked, which [Section 28.2](28-02-features-or-dense-points.qmd#ch28-floor) found to be enough
+5. One entry per registered sweep. The slice does nothing yet. In Step 2 it replaces an entry when a sweep is placed a second time
 
-Nothing in it checks the evidence that `register_to_map` returns. It is kept in `fits`, and you will look at it when things go wrong.
+`fits` keeps what `register_to_map` returns about each registration. Step 4 uses it.
 
-## Step 2. A walk whose answer is known {#ch28-step-known}
+## Step 2. Test it on a known flight {#ch28-step-known}
 
-Take one real sweep as the world, so that the geometry is realistic, and let a sensor fly through it with a constant twist: 1.2 m/s ahead and 18° per second to the left. For each of its sweeps, every point is seen from the pose at its own time. Whatever the odometry returns can be compared with the twist you chose.
+Take one real sweep as the world, and let a sensor fly through it with a constant twist, 1.2 m/s ahead and 18° per second to the left. For each of its sweeps, every point is seen from the pose at its own time. The poses that the odometry returns can then be compared with the true ones.
 
 ```{python}
 World, stamp = read_sweep(sweeps[3000])
@@ -121,9 +122,9 @@ print("off by (cm) ", (100 * e[::4, 0]).round(1))
 print("off by (deg)", e[::4, 1].round(2))
 ```
 
-Five centimetres and a tenth of a degree. One could live with that. But look at the shape of the error. It is there at the fifth sweep and does not grow for the rest of the flight. An error that adds up would grow. This one was made once, at the beginning.
+The odometry is off by five centimetres and a tenth of a degree at the fifth sweep, and stays there for the rest of the flight. Errors that add up would grow, so this one was made once, at the beginning.
 
-What is special about the beginning? The first sweep has no motion before it, so its twist was taken to be zero and it went into the map bent. All later sweeps are measured against it. If that is the reason, telling the odometry its motion before the first sweep must make the offset disappear:
+The first sweep has no motion before it. Its twist was taken to be zero, and it went into the map bent. If that is the reason, the offset must disappear when the odometry is told its motion before the first sweep:
 
 ```{python}
 told = Odometry()
@@ -134,9 +135,10 @@ print("off by (cm) ", (100 * e[::4, 0]).round(1))
 print("off by (deg)", e[::4, 1].round(2))
 ```
 
-It does. So the first sweep needs a second chance. When the second sweep has been placed, the motion is known:
+The offset falls to 0.6 cm. On a real walk the motion is known only once the second sweep has been placed, so the first sweep is then placed again:
 
 ```{python}
+# recon3d/odometry.py: step, Odometry.step
 def step(self, P, t, turn=None):
     t0 = float(np.median(t))
     X = np.eye(4)
@@ -161,15 +163,15 @@ e = flown(Odometry())
 print("off by (cm) ", (100 * e[::4, 0]).round(1))
 print("off by (deg)", e[::4, 1].round(2))
 ```
-1. When the second sweep has been placed, the motion during the first is known. Its map is thrown away, the first sweep goes in again without its distortion, and the second is placed once more
-2. A function assigned to a class becomes a method of it. In your file, simply write the new version in the place of the old
+1. After the second sweep the map is thrown away, the first sweep goes in again without its distortion, and the second is placed once more
+2. A function assigned to a class becomes a method of it. In your file, replace the old version by the new one
 
-The offset falls from 5 cm to little more than one. The world of this test is one sweep of a real courtyard, with a few points on many of its surfaces, and a centimetre is about what planes from such points allow.
+Without being told its motion, the odometry is now a little more than a centimetre off. The world of this test is one sweep of a real courtyard, with a few points on many of its surfaces, and a centimetre is about what planes from such points allow.
 
-Is that good enough to catch a mistake? A test that everything passes is no test. Here are four mistakes that are easy to make and leave a program that runs. Each is one changed line:
+Would this test catch a mistake? Run it on four versions with one wrong line each: the time running backwards, the motion applied on the wrong side, bent sweeps in the map, and the time stamp of the file instead of the median return:
 
 ::: {.callout-tip appearance="simple"}
-## Predict before you read on
+## Predict
 
 Which of the four does the test catch, by the pose at the end or by the residual?
 :::
@@ -186,6 +188,7 @@ class WrongSide(Odometry):  # the motion applied in the world, not in the sensor
         if len(self.poses) > 1:
             dt = t0 - self.times[-1]
             wrong = exp(self.twist * dt) @ self.poses[-1]
+            # step() accepts a twist, not a guess: pass the one that leads to `wrong`
             self.twist = twist_between(self.poses[-1], wrong, dt)
         return super().step(P, t)
 
@@ -219,15 +222,13 @@ for version in (Odometry, Backwards, WrongSide, RawMap, FileTime):
     )
 ```
 
-It catches two. A map of bent sweeps costs 4.6 cm, and a wrong time stamp 0.6°. The other two pass, and it is worth knowing why.
+Two of the four show. Bent sweeps in the map cost 4.6 cm, and the wrong time stamp 0.6°. The other two mistakes pass because the motion is constant. Every pose of this flight is $\exp(t\,\boldsymbol\xi)$ with the same $\boldsymbol\xi$, and two such poses can be multiplied in either order, so the wrong side makes no difference. Time running backwards bends every sweep twice instead of straightening it, but it bends all of them in the same way, and equally bent sweeps fit each other well.
 
-Applying the motion on the wrong side makes no difference here. The whole flight is one steady motion, every pose is $\exp(t\,\boldsymbol\xi)$ with the same $\boldsymbol\xi$, and two such poses can be multiplied in either order. Time running backwards bends every sweep twice instead of straightening it. But it bends all of them in the same way, and equally bent sweeps fit each other well.
+The tests in `tests/test_odometry.py` fly three times as fast through a hall that is sampled anew for every sweep, and check the residual. There the walls come out more than twice as thick with time running backwards. The wrong side needs a different test (Exercise 8).
 
-A test with a constant motion is blind to every mistake that a constant motion hides. The tests in `tests/test_odometry.py` therefore fly three times as fast through a hall that is sampled anew for every sweep, and look at the residual: with time running backwards the walls come out more than twice as thick. The wrong side is harder to catch than one would think (Exercise 8).
+## Step 3. Run it on twenty seconds of the walk {#ch28-step-run}
 
-## Step 3. Twenty seconds of the real walk {#ch28-step-run}
-
-Run it on 200 sweeps, once without de-skewing and once with two passes. Next to it runs KISS-ICP [@vizzo2023kiss], from its published package. It gets exactly the same points and times and keeps its own settings, which include constant-velocity de-skewing. It moves each sweep to the time of its last return, so that is the time of its pose.
+Run 200 sweeps, once without de-skewing and once with two passes, and KISS-ICP [@vizzo2023kiss] from its published package. KISS-ICP gets the same points and times, our range limits of 1 and 60 m with its usual voxel size of a hundredth of the range, and otherwise keeps its own settings, which include constant-velocity de-skewing. Its pose belongs to the last return of each sweep.
 
 ```{python}
 from kiss_icp.config import KISSConfig
@@ -282,13 +283,13 @@ for name, o in runs.items():
     )
 ```
 
-Both variants of yours follow the reference to about 5 cm over 24 m. De-skewing with two passes makes the drift over 10 m smaller, 0.39 % against 0.71, and leaves the ATE where it was.
+Both variants of your odometry follow the reference to about 5 cm over 24 m. The two passes of de-skewing reduce the drift over 10 m, from 0.71 to 0.39 %, and leave the ATE where it was.
 
-KISS-ICP does worse on this stretch, 23 cm. That is no verdict on it. It runs with its default settings, it registers points to points, and it corrects every sweep with the last motion, which [Section 28.3](28-03-de-skewing-without-a-reference.qmd#ch28-which) found useless for this walker. Which of these matters was not tested. Over the whole walk it is the best of the LiDAR-only odometries (Step 6).
+KISS-ICP is 23 cm off on this stretch. It registers points to points and corrects every sweep with the last motion, which on this walk helps close to the sensor and does harm beyond 10 m ([Section 28.3](28-03-de-skewing-without-a-reference.qmd#ch28-guess-cost)). Over the whole walk it is the best of the odometries that use the LiDAR alone (Step 6).
 
-## Step 4. Where it comes apart {#ch28-step-hard}
+## Step 4. Run it where it fails {#ch28-step-hard}
 
-The lab ran its version of this odometry over the whole walk, 6,827 sweeps in several hours ([Section 28.5](28-05-the-lab.qmd)). All variants went well for about four minutes and then lost the building. Go straight to that place and start fresh there, at 255 s.
+Over the whole walk every variant of the lab's odometry does well for about four minutes and then gets lost ([Section 28.5](28-05-the-lab.qmd)). Start fresh near that place, at 255 s:
 
 ```{python}
 hard = drive(Odometry(passes=2), 2550, 200)
@@ -300,39 +301,65 @@ print(
     f"after 20 s off by {off[-1, 0]:.1f} m and {off[-1, 1]:.0f} deg;"
     f" first beyond 1 m at sweep {lost}"
 )
-evidence = np.array([(f.rms, f.overlap, f.weakest) for f in hard.fits])
+evidence = np.array([(f.rms, f.overlap, f.least) for f in hard.fits])
+clock = np.array(hard.times) - sweeps.t[0]
 ```
 
 ```{python}
 #| label: fig-ch28-hands-hard
-#| fig-cap: "Twenty seconds from 255 s on. Top: how far the pose is off. Below: the three numbers the registration returned with every pose."
-#| fig-alt: "Four curves over time. Up to 266.5 s the rotation error stays below one degree, the residual near 5 cm, the matched share above 50 percent and the weakest eigenvalue near 0.27. Within half a second the error jumps to 25 degrees, the residual to 33 cm, the matched share falls to 34 percent and the eigenvalue to 0.11; none of them recovers for long."
+#| fig-cap: "Twenty seconds from 255 s on. Top: how far the pose is off. Below: the residual, the matched share and the least eigenvalue that the registration returned with every pose. Dashed: Chapter 27's limit for the eigenvalue."
+#| fig-alt: "Four curves over time. Up to 266.5 s the rotation error stays below one degree, the residual near 5 cm, the matched share above 50 percent and the least eigenvalue near 0.045. Within half a second the error jumps to 25 degrees, the residual to 33 cm, and the matched share falls to 34 percent. The eigenvalue stays above the dashed limit of 0.01 and even rises."
 fig, ax = plt.subplots(4, 1, figsize=(7.5, 6.4), sharex=True)
-clock = 255 + np.arange(len(off)) * 0.1
 ax[0].semilogy(clock, np.maximum(off[:, 1], 0.01), color="#d9541e")
 ax[0].set_ylabel("off by (deg)")
 for a, y, name in zip(
     ax[1:],
     (evidence[:, 0] * 100, evidence[:, 1] * 100, evidence[:, 2]),
-    ("residual (cm)", "matched (%)", "weakest"),
+    ("residual (cm)", "matched (%)", "least"),
 ):
     a.plot(clock[1:], y, color="#257de0")
     a.set_ylabel(name)
-ax[3].set_ylim(0, 0.34)
+ax[3].axhline(0.01, color="#4a4741", ls="--", lw=1)  # the limit of Chapter 27
+ax[3].set_ylim(0, 0.12)
 ax[3].set_xlabel("time in the walk (s)")
 plt.tight_layout()
 plt.show()
 ```
 
-For almost twelve seconds nothing is wrong. Then, within half a second, the pose is 25° off and stays there. This is no drift.
+For almost twelve seconds the error stays small. Then, within half a second, the pose is 25° off. It comes back twice for a moment, and is lost again.
 
-All three numbers saw it. The residual rose from 5 cm to more than 30, the matched share fell from 54 to 34 %, and the weakest direction lost more than half of its support. The odometry had this information and did not use it. A gate on the residual and the matched share, like the one Chapter 27 built, would have stopped it here.
+The residual rises from 5 cm to more than 30, and the matched share falls from 54 to 34 %. Limits on these two, as in Chapter 27, would have stopped the odometry here.
 
-The curves also say what it was not. The weakest eigenvalue was 0.27 right up to the jump, close to the ideal third. The geometry was not poor and no direction was free. The registration was asked from the wrong place. According to the reference the sensor turns at about 50° per second in the two seconds from 266 s on, after some 20° per second before. The guess repeats a motion that is already over.
+The least eigenvalue ([Section 27.3](../27-point-cloud-registration/27-03-basins-degeneracy-and-the-precision-of-one-regis.qmd)) gives no warning. It stays at more than twice Chapter 27's limit of 0.01, before the jump and after it, so the walls held all six motions and the geometry was not the problem.
 
-## Step 5. A guess from outside {#ch28-step-gyro}
+That leaves the guess, which repeats the motion of the sweep before. Suppose the odometry had been exactly right up to then. How far off would its next guess be?
 
-[Section 28.3](28-03-de-skewing-without-a-reference.qmd#ch28-which) showed that the last motion is a poor guess for this walker's rotation. If that is what breaks the odometry here, then a good rotation should repair it, with nothing else changed. A gyroscope measures it. Integrate its rate between two sweeps, turned into the axes of the LiDAR by the calibration ([Section 8.3](../08-inertial-sensing/08-03-integrating-and-why-it-drifts.qmd)):
+```{python}
+def ideal_guess(G, times):
+    """Rotation error (deg) of the guess for each sweep, if the two poses before it
+    were exactly right."""
+    e = np.full(len(G), np.nan)
+    for k in range(2, len(G)):
+        last = twist_between(G[k - 2], G[k - 1], times[k - 1] - times[k - 2])
+        guess = G[k - 1] @ exp(last * (times[k] - times[k - 1]))
+        e[k] = difference(G[k], guess)[1]
+    return e
+
+e = ideal_guess(start, hard.times)
+print(f"half of the guesses are within {np.nanmedian(e):.1f} deg")
+for k in np.flatnonzero(e > 8):
+    before, now = (difference(start[j - 1], start[j])[1] for j in (k - 1, k))
+    print(
+        f"{clock[k]:.1f} s: {e[k]:.1f} deg off; the sensor turned by {before:.1f} deg"
+        f" in the step before and by {now:.1f} deg in this one"
+    )
+```
+
+At 266.5 s, where the odometry is lost, even a perfect past gives a guess that is 18° wrong. The sensor had swung to the left by 14° within a tenth of a second and was already on its way back. On the [diagnosis page](01-diagnosing-the-jumps.qmd) the registration does not find back from this guess, not even on a map built from the reference.
+
+## Step 5. Take the turn from a gyroscope {#ch28-step-gyro}
+
+If the poor guess breaks the odometry, a good one should repair it. A gyroscope measures the rotation. Integrate its rate between two sweeps, turned into the axes of the LiDAR by the calibration ([Section 8.3](../08-inertial-sensing/08-03-integrating-and-why-it-drifts.qmd)):
 
 ```{python}
 ti, _, rate = SP.imu("kb04")
@@ -348,9 +375,9 @@ def gyro_turn(t0, t1):
 ```
 
 ::: {.callout-tip appearance="simple"}
-## Write a rule before you run it
+## Predict
 
-The gyroscope only replaces three of the six numbers of the guess. The map, the registration and the translation stay the odometry's own. The lab never separated the two things its inertial odometry changed, the guess and the fusion. This run does. Decide now what result would convince you that the guess was the cause. Here: the error stays below 0.5 m for the 20 s.
+The gyroscope replaces three of the six numbers of the guess. The map, the registration and the translation stay the odometry's own. Will the error stay below 0.5 m for the 20 s?
 :::
 
 ```{python}
@@ -374,15 +401,22 @@ print(
 )
 ```
 
-By the rule the guess was the cause. With three numbers per sweep from a gyroscope, and everything else as before, the odometry passes the place: 10 cm off at the end instead of 2.1 m, and never more than 17 cm.
+The error stays below 17 cm. This run also registered each sweep once (`passes=1`), where Step 4 did it twice. All four combinations over the same 200 sweeps show which of the two changes mattered:
 
-The last line keeps one from celebrating too much. The turn of a single step is still wrong by more than a degree 29 times in 200. The gyroscope repaired the guess and the shape of the sweep before registration. After it the twist is computed from the poses again, noise included, and the registration remains free to turn the sweep as it likes. [Chapter 29](../29-lidar-inertial-odometry/index.qmd) keeps what the gyroscope said until the end.
+| Error after 20 s | one pass | two passes |
+|---|---:|---:|
+| without the gyroscope | 5.87 m | 2.13 m |
+| with the gyroscope | 0.10 m | 0.10 m |
+
+The gyroscope repairs the odometry with either number of passes. Its turn does two jobs here, the guess and the de-skewing. With one pass, and the gyroscope only in the guess, the error is 0.08 m, with the gyroscope only in the de-skewing 0.62 m.
+
+The turn of a single step is still wrong by more than a degree 29 times in 200. The gyroscope improves the guess and the shape of the sweep before the registration. Afterwards the registration is free to turn the sweep, and the next twist comes from the poses again. [Chapter 29](../29-lidar-inertial-odometry/index.qmd) uses the gyroscope's measurement in the estimate itself.
 
 ## Step 6. The whole walk {#ch28-step-ate}
 
 []{#ch28-step-full}
 
-The lab saved the trajectories of its full runs. Your `ate` and `drift` score them in seconds:
+The lab ran four variants of its own odometry over all 6,827 sweeps. That takes hours, so the trajectories are stored in the repository. Your `ate` and `drift` score them:
 
 ```{python}
 def score(file):
@@ -392,23 +426,32 @@ def score(file):
     e = drift(X[ok], G[ok], 100.0)
     return ate(X[ok], G[ok]), e[:, 1].mean(), e[:, 2].mean()
 
-print("variant                 ATE (m)   drift over 100 m")
+print("variant                          ATE (m)   drift over 100 m")
 for name, file in (
-    ("no de-skewing", "ch28/full/none-tum.txt"),
-    ("last motion", "ch28/full/cv-tum.txt"),
-    ("two passes", "ch28/full/cvi-tum.txt"),
-    ("reference de-skewing", "ch28/full/oracle-tum.txt"),
+    ("no de-skewing (none)", "ch28/full/none-tum.txt"),
+    ("last motion (cv)", "ch28/full/cv-tum.txt"),
+    ("two passes (cvi)", "ch28/full/cvi-tum.txt"),
+    ("reference de-skewing (oracle)", "ch28/full/oracle-tum.txt"),
     ("KISS-ICP", "ch28/full/kiss-tum.txt"),
     ("with the IMU (Ch. 29)", "ch29/full/lio-tum.txt"),
 ):
-    print(f"{name:22s} %8.2f %8.1f %% %5.1f deg" % score(Path("results") / file))
+    print(f"{name:31s} %8.2f %8.1f %% %5.1f deg" % score(Path("results") / file))
 ```
 
-These are the numbers of [Section 28.5](28-05-the-lab.qmd), found with your own functions. The whole walk contains several places like the one of Step 4, and an odometry that loses the building once has lost it for the rest of the walk. The table is a list of accidents more than a ranking of methods. The last row shows the order of magnitude that is possible with the same LiDAR and an IMU.
+The names in brackets are those of [Section 28.5](28-05-the-lab.qmd). The walk contains several places like the one of Step 4, and none of the runs with LiDAR alone ends on course. The order of the rows depends on where each run failed and is not a ranking of the methods. The last row shows what the same LiDAR reaches together with an IMU.
 
-## What to save {#ch28-step-save}
+## Step 7. Save it {#ch28-step-save}
 
-Put `read_sweep`, `cube_number`, `first_per_cell`, `LocalMap`, `register_to_map`, `deskew`, `twist_between`, `Odometry`, `ate`, `drift` and `block_bootstrap` into `recon3d/odometry.py`. Compare your class with the one that is there:
+`recon3d/odometry.py` holds what this chapter wrote:
+
+| From | Functions |
+|:---|:---|
+| [Section 28.1](28-01-scan-to-scan-and-scan-to-map.qmd) | `read_sweep`, `cube_number`, `first_per_cell`, `LocalMap`, `register_to_map` |
+| [Section 28.3](28-03-de-skewing-without-a-reference.qmd) | `deskew`, `twist_between` |
+| [Section 28.4](28-04-measuring-drift.qmd) | `ate`, `drift`, `block_bootstrap` |
+| Steps 1 and 2 | `Odometry` |
+
+Compare your class with the one that is there:
 
 ```{python}
 import recon3d.odometry as course
@@ -421,11 +464,4 @@ for k in range(10):
 print("same poses:", np.array_equal(mine.poses, theirs.poses))
 ```
 
-`tests/test_odometry.py` keeps the flight of Step 2, the promises of the map from Section 28.1 and the known errors of Section 28.4. None of them needs the dataset. Chapter 29 uses the map as it is and replaces everything that was guessed here.
-
-The full runs of the lab, for whoever has an evening:
-
-```bash
-python -W error -m labs.ch28.odom runs/ch28 --smoke          # 600 sweeps, all variants, O1-O3
-python -W error -m labs.ch28.odom runs/ch28 --variant cv     # the full walk, one variant per call
-```
+`tests/test_odometry.py` contains the flight of Step 2, the tests of the map from Section 28.1 and the known errors of Section 28.4, and needs no dataset. Chapter 29 uses the map as it is and replaces the guesses by measurements. The commands for the runs over the whole walk are in [Section 28.5](28-05-the-lab.qmd).

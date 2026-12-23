@@ -1,35 +1,29 @@
 ---
-title: "Results and open issues"
+title: "Results"
 subtitle: "Chapter 23 · A batch reference implementation and synthetic validation"
 ---
 
-Smoke run (3 positions, 57,600 firings, 150 iterations): B1 PASS, B2 PASS (largest relative error $10^{-8}$), B3 FAIL (log backscatter 77 % and transmittance 72 % within 3 se, against 90 %), B4 FAIL (clutter probability +3.3 se, range offset −3.0 se, incidence term −6.5 se). The fast engine (`fast.py`, numba) agrees with the per-firing reference on all 57,600 smoke firings, at the initial and at the true parameters: the worst difference is 0.002 of F1's tolerance (F1 PASS; a consistency check between two versions of the code, not a verification). F2 failed where `log_ndtr` underflows and scipy returns −0.0; F2b, added with its own rule, passes.
+## What we found
 
-Full run (9 positions, 172,800 firings, 150 iterations, 6.8 h on 20 workers): B1 PASS; B2 FAIL on 1 of 60 parameters, cause found by `diag_b2.py` (a jump at a cell edge, Section 23.6); B3 FAIL (transmittance 49 %, log backscatter 82 %); B4 FAIL (clutter probability +5.2 se, incidence term −6.5 se).
+The fit does not recover a scene whose data follow its own model exactly. In the full scene only 82 % of the backscatters and 49 % of the transmittances lie within three standard errors of the truth. [Chapter 25](../25-batch-reconstruction-of-the-keble-college-04-sequence/index.qmd), which was to use the fit on the walk, is therefore not built.
 
-Cause of the B3 and B4 failures, tested: the search stops at a lower maximum. Started at the true parameters, the smoke fit passes B3 and ends 101 above the truth's bound; from the default start it ends 1,637 below. B4 fails at the truth start too, on $\sigma$ (−6.2 se). The cause of that is found as well: the estimator divided the squared residuals by the number of echoes, 33,019, although 1,080 of them had been used up by the offsets fitted to the same echoes (`diag_dof.py`). With the count corrected $\sigma$ comes out at −1.8 se, inside the limit.
+The main cause is the search. In the small scene it stops 1,637 below the bound of the true parameters if it starts from the data, and 101 above it if it starts from the truth. Even then 7 to 35 times too many elements lie outside three standard errors.
 
-Generator 2: H0 PASS after a fix to the pulse index; H1 FAIL, kept (HELIOS++ ranges about 5 mm short, a constant offset by test). The smoke fit failed G1 to G4. The full generator-2 fit was not run, for the reason given in Section 23.6.
+## What did not work
 
-The chapter's code is not yet a validated estimator. The noise estimate is corrected. What is still missing is a search that reaches the maximum from a start computed from the data; Chapter 25 depends on it.
+- In both scenes fewer than the required 90 % of the backscatters and transmittances lie within three standard errors (B3)
+- No fit gets all six shared parameters that close (B4). The incidence term misses by 6.5 standard errors from the data, the noise by 6.2 from the truth
+- In the full scene one of 60 gradients disagrees with finite differences, because the bound jumps at the edge of a cell (B2)
+- After a wider search and a corrected noise estimate B3 and B4 still fail, on a new scene B2 as well ([Section 23.6](23-06-tests-with-known-answers.qmd#a-wider-search))
+- On events from the simulator HELIOS++, offsets, existence, transmittances and two shared parameters miss their limits (G1 to G4). Its ranges are 5.9 mm shorter than calculated by hand, where 5 mm were allowed (H1)
+- Our logarithm of the normal distribution differs from SciPy's far in the tail, where SciPy returns zero (F2)
 
-`diag_basin.py` shows where the search lost. Of the 1,738 by which the default fit lies below the one started at the truth, about 1,250 come from beams through the hedge, whose three layers divided the light wrongly. Much of the rest comes from ground elements more than 4 cm from their starting guess. They drifted the wrong way, went dark, dropped out of existence, and their echoes were booked as clutter. Small uphill steps cannot undo that. `relocate()` now lets every element try distant offsets, brightnesses and transmittances and keeps one only if the exact bound rises. Continued from the old fit it closes three quarters of the gap (69,810 to 71,147; the truth start reaches 71,549), brings the clutter probability from +3.3 to +0.8 se and leaves one global outside its limit, the incidence term at −3.7 se. B3 still fails: backscatter 79 % and transmittance 69 % within 3 se, against 90 %. B2 failed on that continued fit too, on one offset, analytic 982 against a difference quotient of −9.7 million. `diag_b2.py` traced it to one firing of the 151 that reach the element: its likelihood jumps there, and without it the two gradients agree to 5 parts in 10 million. No sub-ray changes its cell, so this is another kind of jump than in the full run, and which switch makes it was not found. A step that moves all brightnesses and transmittances together gains nothing, so the fit does not creep along a ridge; it sits in another maximum.
+## Open
 
-Two fits from the usual start, with the search and the corrected noise count from the first iteration, decide whether the repair is enough. It is not.
+- How a search from the data can reach the best maximum
+- Why the incidence term is wrong in every fit from the data
+- Whether the standard errors are too small or the estimates biased
+- Whether a bound without jumps helps
+- How the fit does with the real sensor's pulse, three times as long
 
-| Fit | Bound | B2 | B3: distance, backscatter, transmittance | B4: outside 3 se |
-|:---|---:|:---|:---|:---|
-| the scene used so far | 70,750 | PASS | 96 %, 77 %, 71 % | incidence term −5.8 |
-| a second scene, never used before | 71,139 | FAIL | 96 %, 76 %, 63 % | incidence term −6.9, noise +4.9, scale +3.5 |
-
-B3 asks for 90 % on each. On the first scene five of the six shared parameters now pass, where three had passed before. On the second scene three of six fail, so part of the gain belonged to the scene the repair was developed on. B2 failed there as well, on one of the 20 element parameters it samples, a distance whose two gradients differ by 1.2 %. Again one firing makes the difference, of 20: its likelihood has a kink at the tested point, and without it the gradients agree to one part in a billion. The full scene was not fitted again, because the smoke fits fail.
-
-History of the search, each step with a cause test whose rule was written before running (docstring of `labs/ch23/batch.py`):
-
-- The projected joint step was replaced by per-block solves (`diag_block.py`)
-- Elements, not globals, decide the basin (starting at the true elements or the true globals)
-- The glass hypothesis was refuted (`diag_glass.py`)
-- The per-element acceptance with colouring raised the smoke bound from 35,934 to 69,810
-- After an existence step, the E-pass is now refreshed. B1 had failed by 1,108 when it was stale
-
-The full run was made on the second machine (Python 3.12, numpy 2.5.5) with 20 workers. A clean-clone re-run has not been made.
+[Run records](https://github.com/Armanasq/map-reconstruction/blob/main/results/ch23/CHECKS.md)

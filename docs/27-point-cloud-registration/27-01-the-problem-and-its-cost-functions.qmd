@@ -8,9 +8,9 @@ subtitle: "Chapter 27 · Point-cloud registration"
 exec(open("../_setup.py").read())
 ```
 
-Here is the problem on real data. Two sweeps of Keble College, recorded one second apart, each in the LiDAR's own frame at the moment it was taken. Load them and draw both from above, first as recorded, then with the answer applied.
+Two sweeps of Keble College were recorded one second apart, each in the LiDAR's own frame at the moment it was taken. Here are both from above, first as recorded and then with the answer applied.
 
-Start Python in the repository root, in the environment from [Setup](../setup/index.qmd), with these three lines. Every cell below assumes them.
+Run from the repository root, in the [course environment](../setup/index.qmd):
 
 ```python
 import numpy as np
@@ -20,8 +20,8 @@ from pathlib import Path
 
 ```{python}
 #| label: fig-ch27-problem
-#| fig-cap: "Two sweeps recorded 1 s apart, seen from above, 1.5 to 6 m above the sensor. Left: as recorded, each in its own LiDAR frame. Right: the source moved by the reference pose. Axes in metres, x and y of the target's LiDAR frame, sensor at the origin."
-#| fig-alt: "Two top views of building walls as point outlines. On the left every wall appears twice, rotated by about six degrees and shifted by about a metre. On the right the two outlines coincide."
+#| fig-cap: "Two sweeps recorded 1 s apart, seen from above, 1.5 to 6 m above the sensor. First: as recorded, each in its own LiDAR frame. Second: the source moved by the reference pose. Axes in metres, x and y of the target's LiDAR frame, sensor at the origin."
+#| fig-alt: "Two top views of building walls as point outlines. In the first every wall appears twice, rotated by about six degrees and shifted by about a metre. In the second the two outlines coincide."
 from recon3d import spires as SP
 
 ts, T_ref = SP.tum(SP.seq_dir("kb04") / "processed/trajectory/gt-tum.txt")  # <1>
@@ -56,36 +56,36 @@ ax[0].set_ylabel("y (m)")
 plt.tight_layout()
 plt.show()
 ```
-1. The reference trajectory: `ts` holds the times, `T_ref` the 4 x 4 poses, world from base ([Chapter 11](../11-reading-the-data-correctly/index.qmd)). Here it serves as the answer sheet and nothing else
+1. The reference trajectory: `ts` holds the times, `T_ref` the 4 x 4 poses, world from base ([Chapter 11](../11-reading-the-data-correctly/index.qmd)). Here it is used only to check the result
 2. The points of sweep `i` in the LiDAR's frame, with the motion during the sweep taken out ([Chapter 14](../14-motion-distortion-and-de-skewing/index.qmd)), and the LiDAR's pose $G$, world from LiDAR
-3. Source coordinates go to the world with $G_s$, and from the world to the target's frame with $G_t^{-1}$. Read the product from right to left
+3. Read from right to left: source coordinates go to the world with $G_s$, and from the world to the target's frame with $G_t^{-1}$
 4. A slice above the sensor keeps walls and drops the ground, which would cover the picture. It starts at 1.5 m because the sensor is tilted by a few degrees, which lifts distant ground
 
-Registration is the step from the left picture to the right one without the answer sheet. The unknowns are six numbers, a rotation $R$ and a translation $\mathbf t$. The knowns are two lists of points. What makes it hard is a third thing nobody recorded: which point of one list belongs to which point of the other. This section assumes that away and solves the easy problem completely. [Section 27.2](27-02-iterating-icp-and-its-variants.qmd) then puts the difficulty back.
+Registration is the step from the first picture to the second, without the reference. The unknowns are six numbers, a rotation $R$ and a translation $\mathbf t$. The two lists of points are known, but nobody recorded which point of one list belongs to which point of the other. In this section the pairs are given, and the motion then has a closed form. [Section 27.2](27-02-iterating-icp-and-its-variants.qmd) finds the pairs as well.
 
 ## The cost, and where its minimum comes from {#ch27-closed-form}
 
-Let row $i$ of the source, $\mathbf p_i$, belong to row $i$ of the target, $\mathbf q_i$, both $3 \times 1$ and in metres. If the partners were exact, some $R$ and $\mathbf t$ would give $R\mathbf p_i + \mathbf t = \mathbf q_i$ for every $i$. With noise no motion does, so ask for the one with the least squared distance:
+Let row $i$ of the source, $\mathbf p_i$, belong to row $i$ of the target, $\mathbf q_i$, both $3 \times 1$ and in metres. If the partners were exact, some $R$ and $\mathbf t$ would give $R\mathbf p_i + \mathbf t = \mathbf q_i$ for every $i$. With noise no motion does, so we look for the one with the least squared distance:
 
 $$
 J(R, \mathbf t) = \sum_{i=1}^{n} \lVert R\mathbf p_i + \mathbf t - \mathbf q_i \rVert^2 .
 $$ {#eq-ch27-cost}
 
-This is the maximum-likelihood answer if each target point carries independent Gaussian noise, equal in every direction. Keep that assumption in view; the next section breaks it.
+This is the maximum-likelihood answer if each target point carries independent Gaussian noise, equal in every direction. Section 27.2 shows that a LiDAR's nearest points do not behave like that.
 
-Take the translation first. Setting $\partial J/\partial \mathbf t = 2\sum_i (R\mathbf p_i + \mathbf t - \mathbf q_i) = 0$ gives
+Setting $\partial J/\partial \mathbf t = 2\sum_i (R\mathbf p_i + \mathbf t - \mathbf q_i) = 0$ gives the translation,
 
 $$
 \mathbf t = \bar{\mathbf q} - R\,\bar{\mathbf p},
 $$ {#eq-ch27-t}
 
-with $\bar{\mathbf p}$ and $\bar{\mathbf q}$ the centroids. Whatever the rotation turns out to be, the best motion puts one centroid on the other. Substitute it back and write $\mathbf p'_i = \mathbf p_i - \bar{\mathbf p}$, $\mathbf q'_i = \mathbf q_i - \bar{\mathbf q}$. The translation is gone:
+with $\bar{\mathbf p}$ and $\bar{\mathbf q}$ the centroids. Whatever the rotation is, the best motion puts one centroid on the other. Substituting this and writing $\mathbf p'_i = \mathbf p_i - \bar{\mathbf p}$, $\mathbf q'_i = \mathbf q_i - \bar{\mathbf q}$ removes the translation:
 
 $$
 J(R) = \sum_i \lVert R\mathbf p'_i - \mathbf q'_i \rVert^2 = \sum_i \lVert\mathbf p'_i\rVert^2 + \sum_i\lVert\mathbf q'_i\rVert^2 - 2\sum_i \mathbf q_i'^\top R\,\mathbf p'_i .
 $$
 
-A rotation keeps lengths, so the first two sums do not depend on $R$. Only the last one matters, and it should be large. Each of its terms is a number, equal to its own trace, and a trace does not change when its factors are cycled:
+A rotation keeps lengths, so the first two sums do not depend on $R$, and $J$ is smallest where the last sum is largest. Each of its terms is a number, equal to its own trace, and a trace does not change when its factors are cycled:
 
 $$
 \begin{aligned}
@@ -94,7 +94,7 @@ H &= \sum_i \mathbf p'_i\,\mathbf q_i'^\top .
 \end{aligned}
 $$ {#eq-ch27-h}
 
-All the points, however many, have collapsed into one $3 \times 3$ matrix $H$, in m². It remains to find the rotation with the largest $\operatorname{tr}(RH)$. Factor $H = U\Sigma V^\top$ with singular values $\sigma_1 \ge \sigma_2 \ge \sigma_3 \ge 0$ and cycle once more:
+However many points there are, they enter only through the $3 \times 3$ matrix $H$, in m². It remains to find the rotation with the largest $\operatorname{tr}(RH)$. Factor $H = U\Sigma V^\top$ with singular values $\sigma_1 \ge \sigma_2 \ge \sigma_3 \ge 0$ and cycle once more:
 
 $$
 \operatorname{tr}(RU\Sigma V^\top) = \operatorname{tr}(\Sigma\, \underbrace{V^\top R\, U}_{Z}) = \sum_k \sigma_k Z_{kk} .
@@ -102,7 +102,7 @@ $$
 
 $Z$ is a product of orthogonal matrices, so it is orthogonal and none of its entries exceeds 1. The sum is therefore largest when $Z = I$, which means $R = VU^\top$ [@arun1987least].
 
-One case is left. $VU^\top$ is orthogonal, but it may have determinant $-1$: a mirror image, which no moving sensor can produce. Then $Z$ has to have determinant $-1$ too for $R$ to be a rotation, and the cheapest way to give up something is to flip the sign on the smallest singular value, $Z = \operatorname{diag}(1, 1, -1)$. @umeyama1991least proved that this is the best rotation there is. Both cases in one line:
+$VU^\top$ is orthogonal, but its determinant may be $-1$. Then it is a mirror image, which no moving sensor can produce. For $R$ to be a rotation, $Z$ must have determinant $-1$ too, and the sum loses least if the sign is flipped on the smallest singular value, $Z = \operatorname{diag}(1, 1, -1)$. @umeyama1991least proved that this is the best rotation there is. Both cases together read
 
 $$
 R = V \operatorname{diag}\big(1,\, 1,\, \det(VU^\top)\big)\, U^\top .
@@ -110,7 +110,7 @@ $$ {#eq-ch27-r}
 
 ## By hand, on three points {#a-worked-example-by-hand}
 
-Before writing code, produce one answer that does not come from code. Take $\mathbf p_1 = (0,0,0)$, $\mathbf p_2 = (2,0,0)$, $\mathbf p_3 = (0,1,0)$, turn them by 90° about $z$ and shift by $(1,1,0)$. The partners are $\mathbf q_1 = (1,1,0)$, $\mathbf q_2 = (1,3,0)$, $\mathbf q_3 = (0,1,0)$. The centroids are $\bar{\mathbf p} = (\tfrac23, \tfrac13, 0)$ and $\bar{\mathbf q} = (\tfrac23, \tfrac53, 0)$, and the three outer products add up to
+A result worked out on paper will show whether the code is right. Take $\mathbf p_1 = (0,0,0)$, $\mathbf p_2 = (2,0,0)$, $\mathbf p_3 = (0,1,0)$, turn them by 90° about $z$ and shift by $(1,1,0)$. The partners are $\mathbf q_1 = (1,1,0)$, $\mathbf q_2 = (1,3,0)$, $\mathbf q_3 = (0,1,0)$. The centroids are $\bar{\mathbf p} = (\tfrac23, \tfrac13, 0)$ and $\bar{\mathbf q} = (\tfrac23, \tfrac53, 0)$, and the three outer products add up to
 
 $$
 H = \frac13\begin{bmatrix} 2 & 8 & 0 \\ -2 & -2 & 0 \\ 0 & 0 & 0 \end{bmatrix}.
@@ -120,9 +120,9 @@ All points lie in one plane, so $R$ is a turn by $\theta$ about $z$, and writing
 
 ## Build it {#ch27-build-kabsch}
 
-Six equations, one function. Before writing any of it, decide what the function promises. In: two arrays of shape `(n, 3)` in metres, row `i` of one matching row `i` of the other. Out: one `4 x 4` matrix that takes source coordinates to target coordinates. And an error instead of a matrix when the points do not decide one, which happens when they all lie on one line. [Below](#ch27-line) is what the formula does with such points if nobody stops it.
+The function takes two arrays of shape `(n, 3)` in metres, where row `i` of one matches row `i` of the other. It returns one `4 x 4` matrix that takes source coordinates to target coordinates. When the points do not decide a motion, because they all lie on one line, it raises an error ([below](#ch27-line)).
 
-You write it here, a line or two at a time, on the three points of the hand calculation. The code runs in this page, on your machine, and nothing is sent anywhere. If you prefer your own Python, copy each step there and open the expected result to compare.
+Write it here step by step, on the three points of the hand calculation. The code runs in this page, on your machine, and nothing is sent anywhere. In your own Python, copy each step and open the expected result to compare.
 
 {{< include _walk-kabsch.html >}}
 
@@ -132,12 +132,12 @@ You write it here, a line or two at a time, on the three points of the hand calc
 
 ## Try it on the sweep {#ch27-kabsch-real}
 
-Three points are enough to find mistakes and too few to notice slowness. Take 10,000 points of the real source, move them by the real motion, and ask for that motion back. The same cell times the loop over outer products against the matrix product that replaced it:
+Three points are too few to show whether the code is slow. Take 10,000 points of the real source, move them by the real motion, and ask for that motion back. The same cell compares the loop over outer products with the matrix product that replaced it:
 
 ```{python}
 import time
 
-# yours, if you saved it; the repository's version is the same function
+# yours, if you saved it; the repository's version adds a switch for Section 28.4
 from recon3d.register import kabsch
 
 rng = np.random.default_rng(0)
@@ -159,10 +159,16 @@ print(
 
 ## Points that do not decide {#ch27-line}
 
-Two matched points fix a motion up to a turn about the line through them. It is tempting to guard against that by counting, and to refuse fewer than three. Fifty points along the edge of a roof are more than three. Move them by a known motion, without any noise, and give them to the formula without its guard:
+Two matched points fix a motion up to a turn about the line through them. A test for at least three points does not guard against this, because fifty points along the edge of a roof lie on a line too. Move them by a known motion, without any noise, and give them to the formula without its guard. `difference(A, B)` says how far apart two poses are, as the length and the angle of $A^{-1}B$. Every later section measures its errors with it:
 
 ```{python}
-from recon3d.register import difference
+from scipy.spatial.transform import Rotation
+
+def difference(A, B):
+    """How far pose B is from pose A: (metres, degrees)."""
+    D = np.linalg.inv(A) @ B
+    turn = Rotation.from_matrix(D[:3, :3]).as_rotvec()
+    return float(np.linalg.norm(D[:3, 3])), float(np.degrees(np.linalg.norm(turn)))
 
 edge = rng.normal(size=(50, 1)) * np.array([[1.0, 2.0, 0.5]])
 moved = edge @ T_true[:3, :3].T + T_true[:3, 3]
@@ -180,13 +186,15 @@ except ValueError as e:
     print("with the guard:", e)
 ```
 
-A perfect fit and a wrong motion. The turn about the line is whatever the decomposition happened to return for directions in which it saw nothing. The singular values say so: $\sigma_1$ measures how far the points spread along their longest direction, $\sigma_2$ how far along the next, and here the second is zero next to the first. That is the test the function makes, $\sigma_2 \le 10^{-6}\,\sigma_1$. The entries of $H$ are products of two lengths, so the limit corresponds to a line a thousand times longer than it is wide: 1 cm of width, about the sensor's noise, on 10 m. The third singular value may vanish, as it does for every wall. Two directions fix all three turns.
+The fit is perfect and the motion is wrong. Along two directions the points have no extent, so the turn about the line is whatever the decomposition happened to return.
 
-One use does not need the turn. If only the distances left over are wanted, as for the error of a trajectory after alignment in [Section 28.4](../28-lidar-odometry/28-04-measuring-drift.qmd#ch28-ate), every turn about the line leaves the same ones, and a straight walk is a legitimate input. The library's function takes `any_turn=True` for that. The default stays the refusal, because a registration hands its turn on to everything that follows.
+The singular values show it. $\sigma_1$ measures how far the points spread along their longest direction and $\sigma_2$ how far along the next, and here the second is zero next to the first. The function therefore refuses when $\sigma_2 \le 10^{-6}\,\sigma_1$. The entries of $H$ are products of two lengths, so the limit corresponds to a line a thousand times longer than it is wide, 1 cm (about the sensor's noise) on 10 m. The third singular value may vanish, as it does for every wall, since two directions fix all three turns.
 
-## How often would the mirror have struck? {#ch27-reflection}
+The error of a trajectory after alignment, in [Section 28.4](../28-lidar-odometry/28-04-measuring-drift.qmd#ch28-ate), needs only the distances left over. Every turn about the line leaves the same ones, and a straight walk is a legitimate input there. For that use Section 28.4 gives the function a switch. The default stays the refusal, because a registration passes its turn on to everything that follows.
 
-Step 8 of the bench showed one wall patch for which the plain formula returns a mirror image. Is that a rare accident? Count it over 1,000 patches: 20 points, flat to 1 cm, 5 cm of noise on the partners.
+## How often the plain formula returns a mirror image {#ch27-reflection}
+
+Step 8 of the bench showed one wall patch for which the plain formula returns a mirror image. Here are 1,000 such patches of 20 points each, flat to 1 cm, with 5 cm of noise on the partners:
 
 ```{python}
 mirrored = 0
@@ -210,17 +218,17 @@ print(
 )
 ```
 
-In one case in five the formula without the sign returns a mirror image. It is not even a worse fit: the mirrored answer has the smaller residual, 7.99 cm against 8.41 cm, because it is the best over a larger set of matrices, one that includes motions no sensor can make. The smallest number is the wrong answer here. That pattern returns in [Section 27.3](27-03-basins-degeneracy-and-the-precision-of-one-regis.qmd) in a form that no one-line sign can repair.
+In one case in five the formula without the sign returns a mirror image. The mirrored answer even has the smaller residual, 7.99 cm against 8.41 cm, because it is the best over a larger set of matrices, one that includes motions no sensor can make.
 
 ## Four ways to measure the distance {#four-ways-to-measure-the-distance}
 
-With partners known, squared point-to-point distance was the natural cost. Without them, the choice of distance becomes the main design decision, because a LiDAR never samples the same point twice. Two sweeps from places a metre apart see one wall along different rings. A source point has no true partner in the target, only a surface it lies on.
+A LiDAR never samples the same point twice. Two sweeps from places a metre apart see one wall along different rings, so a source point has no true partner in the target, only a surface it lies on. The methods differ in how they measure the distance to that surface:
 
-| Cost | Residual for a source point $\mathbf s$, partner $\mathbf q$ | Assumes | Pays for |
+| Cost | Residual for a source point $\mathbf s = R\mathbf p + \mathbf t$, already moved, and its partner $\mathbf q$ | Assumes | Pays for |
 |---|---|---|---|
 | point to point [@besl1992method] | $\mathbf s - \mathbf q$ | the same physical point was measured twice | sliding along a wall, although that is not an error |
 | point to plane [@chen1992object] | $(\mathbf s - \mathbf q)\cdot\mathbf n$ | the target is locally flat with normal $\mathbf n$ | distance across the wall only |
 | generalised ICP [@segal2009generalized, sec. III] | $\mathbf s - \mathbf q$, weighted by $(C_q + R\,C_s R^\top)^{-1}$ | both clouds are locally flat | distance across either surface |
 | normal distributions transform [@biber2003normal] | no partner: the Gaussian of the 1 m cell that $\mathbf s$ falls in | each cell holds one simple surface | low density of the target's distribution |
 
-The first two are built in the next section, and the difference between them is measured. Generalised ICP contains both: equal covariances in every direction give the first, a target covariance flattened to a plane gives the second. The transform based on cells has its own [section](27-04-the-normal-distributions-transform-in-practice.qmd).
+Generalised ICP contains the first two. Equal covariances in every direction give point to point, and a target covariance flattened to a plane gives point to plane. [Section 27.2](27-02-iterating-icp-and-its-variants.qmd) builds those two and measures the difference. The transform based on cells has its own [section](27-04-the-normal-distributions-transform-in-practice.qmd).

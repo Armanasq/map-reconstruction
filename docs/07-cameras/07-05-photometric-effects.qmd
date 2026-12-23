@@ -3,12 +3,166 @@ title: "7.5 Photometric effects"
 subtitle: "Chapter 7 · Cameras"
 ---
 
-Vignetting, the fall of brightness towards the edge of the field [@szeliski2022computer, sec. 2.2.3], can be measured with a uniformly lit target, a flat field [@szeliski2022computer, sec. 10.1.3]. The lab averaged 30 images per camera and found brightness profiles that rise and fall with the scene, with sky at the top and grass at the bottom, rather than with the lens. Thirty natural images cannot separate the two, so no vignetting curve is reported.
+```{python}
+#| include: false
+exec(open("../_setup.py").read())
+```
 
-### White balance
+The same brick is about a third darker in these images when it lies 60° from the axis than when it lies in the middle. [Chapter 37](../37-fusing-lidar-and-cameras/index.qmd) colours the map from the images, so it matters how large this effect is, and how it differs from a change of the camera's exposure.
 
-The mean colour of the images, as ratios to green, differs between cameras and over the sequence: cam0 has a median R/G of 1.04 and B/G of 1.09, and cam2 1.06 and 1.06. On each camera the ratios move by 0.07 to 0.16 between the 5th and 95th percentile of the 30 images. Some of that is the scene, brick against sky. Some is processing: the dataset's authors white-balanced the images with a colour constancy method before release [@tao2025oxford, under "Raw – camera images"], and its gains are not in the files read here. Anything that compares colours across cameras or along the sequence has to correct for it, and Chapter 37 has to when it colours the map.
+```{python}
+import numpy as np
+import matplotlib.pyplot as plt
+from pathlib import Path
+```
 
-### Lighting between sessions
+## Vignetting {#vignetting}
 
-Keble College 02 to 05 were recorded on the same afternoon, 12 March 2024. Over an afternoon the sun moves, shadows move and exposure follows. Methods that compare images across sequences, from loop closure to radiance fields, inherit those differences.
+The fall of brightness towards the edge of the image is called *vignetting*. For a simple lens in front of a flat sensor it follows $\cos^4\theta$: one factor because the opening looks narrower from the side, two because the way to the sensor is longer, and one because the light arrives at a slant [@szeliski2022computer, sec. 2.2.3]. A fisheye lens does not follow this law, so the factor $V(\theta)$, with $V(0) = 1$, has to be measured.
+
+The usual way is a photograph of an evenly lit wall [@szeliski2022computer, sec. 10.1.3]. Averaging 30 images of the walk instead does not work, because all of them have the sky at the top and grass at the bottom, and the average shows the scene.
+
+## The same brick in two images {#ch07-same-brick}
+
+Two frames half a second apart show the same brick at different places in the image. If its brightness is $B$ and the automatic exposure sets the gains $g_1$ and $g_2$, the images hold $I = g\,V(\theta)\,B$, and $B$ drops out of the ratio:
+
+$$
+\ln\frac{I_2}{I_1} = \ln\frac{g_2}{g_1} + \ln V(\theta_2) - \ln V(\theta_1) .
+$$ {#eq-ch07-vignetting}
+
+With $\ln V = a_2\theta^2 + a_4\theta^4$ this is linear in the unknowns: two for the lens and one for each pair of frames. The LiDAR says which pixels show the same brick. A return is put into the world with the pose at its own time ([Section 14.2](../14-motion-distortion-and-de-skewing/14-02-per-return-de-skewing.qmd#ch14-place)) and projected into both frames.
+
+The fit looks for the smallest sum of absolute differences by reweighting, as in [Section 7.3](07-03-shutters-exposure-and-motion-blur.qmd#ch07-exposure), so that a return that hits something else in the second image does little harm.
+
+The method assumes that a brick looks equally bright from both directions, which is reasonable for matt brick and half a second of walking. It also measures the fall in the numbers of the file, which are not proportional to the light, because images are usually stored after a display curve, roughly a power of 0.45. If that holds here, the light on the sensor falls by about the square of what we find. A program that colours a map needs the fall in the numbers.
+
+```{python}
+import io
+import zipfile
+from PIL import Image
+from scipy.ndimage import uniform_filter
+from recon3d import spires as SP
+from recon3d.camera import Fisheye, bilinear
+from recon3d.deskew import place, returns  # written in Chapter 14
+
+seq = SP.seq_dir("kb04")
+ts, T = SP.tum(seq / "processed/trajectory/gt-tum.txt")
+sweeps = SP.Sweeps("kb04")
+archive = zipfile.ZipFile(seq / "raw/images.zip")
+
+def frames(cam):
+    n = sorted(
+        x for x in archive.namelist() if x.startswith(f"cam{cam}/") and x[-3:] == "jpg"
+    )
+    return n, np.array([float(Path(x).stem) for x in n])
+
+def seen_by(camera, cam, name, when, W):
+    """Grey value and angle from the axis at which one frame saw the world points W."""
+    pose = SP.interp(ts, T, [when])[0]
+    C = SP.T_CAM_LIDAR[cam] @ np.linalg.inv(pose @ SP.T_BASE_LIDAR)
+    X = W @ C[:3, :3].T + C[:3, 3]
+    angle = np.arctan2(np.hypot(X[:, 0], X[:, 1]), X[:, 2])
+    uv = np.where((angle < 1.5)[:, None], camera.project(X), np.nan)
+    photo = Image.open(io.BytesIO(archive.read(name))).convert("L")
+    grey = uniform_filter(np.asarray(photo, dtype=float), 7)  # brick, not mortar
+    uv = np.where(np.isfinite(uv), uv, -1.0)
+    return bilinear(grey, uv), angle
+
+def pairs(cam, count=60, apart=10):
+    """One row for each return seen by two frames: pair, ln I2/I1, angle 1, angle 2."""
+    camera = Fisheye.from_yaml(SP.ROOT / f"calibration/cam{cam}.yaml")
+    names, when = frames(cam)
+    good = np.nonzero((when > ts[0] + 1) & (when < ts[-1] - 2))[0]
+    rows = []
+    for q, i in enumerate(good[np.linspace(0, len(good) - 30, count).astype(int)]):
+        middle = sweeps.t + 0.05  # a sweep lasts 0.1 s and is named by its start
+        k = int(np.argmin(np.abs(middle - when[i])))
+        p, t, _ = returns(sweeps[k], nearest=3, farthest=25)
+        p, t = p[::8], t[::8]  # one in eight is plenty
+        W = place(p, SP.interp(ts, T, t))
+        a, first = seen_by(camera, cam, names[i], when[i], W)
+        b, second = seen_by(camera, cam, names[i + apart], when[i + apart], W)
+        ok = (a > 15) & (a < 235) & (b > 15) & (b < 235)  # neither black nor white
+        rows.append(np.c_[np.full(ok.sum(), q), np.log(b / a)[ok], first[ok], second[ok]])
+    return np.concatenate(rows)
+
+def fall(rows):
+    """a2, a4 of ln V, with one free gain per pair of frames; least absolute error."""
+    q = np.unique(rows[:, 0], return_inverse=True)[1]
+    lens = np.c_[
+        rows[:, 3] ** 2 - rows[:, 2] ** 2, rows[:, 3] ** 4 - rows[:, 2] ** 4
+    ]
+    A, y = np.c_[lens, np.eye(q.max() + 1)[q]], rows[:, 1]
+    w = np.ones(len(y))
+    for _ in range(15):
+        Aw = A * w[:, None]
+        x = np.linalg.solve(Aw.T @ A, Aw.T @ y)
+        w = 1 / np.maximum(np.abs(y - A @ x), 0.02)
+    return x[:2]
+```
+
+To test the fit, keep the geometry of the front camera's returns and replace the brightness ratios by those of an invented lens, $V = \exp(-0.3\,\theta^2)$, with random gains and a scatter of 5 %. The fit should return $V(50°)$ within 3 %.
+
+```{python}
+front = pairs(0)
+rng = np.random.default_rng(0)
+fake = front.copy()
+gain = rng.normal(0, 0.1, int(front[:, 0].max()) + 1)
+fake[:, 1] = -0.3 * (front[:, 3] ** 2 - front[:, 2] ** 2) + gain[front[:, 0].astype(int)]
+fake[:, 1] += rng.laplace(0, 0.05, len(fake))
+V = lambda a, deg: np.exp(a[0] * np.radians(deg) ** 2 + a[1] * np.radians(deg) ** 4)
+print(f"{len(front)} returns seen twice")
+print(f"made-up lens at 50 deg: true {V([-0.3, 0], 50):.3f}, found {V(fall(fake), 50):.3f}")
+```
+
+The errors of returns from one pair of frames are related, because they show the same scene. The standard errors therefore come from drawing whole pairs again with replacement.
+
+```{python}
+#| label: fig-ch07-vignetting
+#| fig-cap: "Fall of brightness from the centre to the edge, for the three cameras, in the numbers of the files. Bands of one standard error are drawn but hardly wider than the lines. Dashed: the fourth power of the cosine, after a display curve of 0.45."
+#| fig-alt: "Three curves start at 1 on the axis and fall together, slowly to 30 degrees and then faster, to just under 0.7 at 60 degrees. The dashed curve falls faster than all three and is at 0.3 at 60 degrees."
+deg = np.linspace(0, 62, 63)
+for cam, colour in zip(range(3), ("#257de0", "#f47230", "#00b894")):
+    rows = front if cam == 0 else pairs(cam)
+    group = [rows[rows[:, 0] == q] for q in np.unique(rows[:, 0])]
+    a = fall(rows)
+    again = []
+    for _ in range(40):
+        d = rng.integers(0, len(group), len(group))
+        new = [np.c_[np.full(len(group[j]), i), group[j][:, 1:]] for i, j in enumerate(d)]
+        again.append(V(fall(np.concatenate(new)), deg))
+    se = np.std(again, axis=0)
+    plt.plot(deg, V(a, deg), color=colour, label=f"cam{cam}")
+    plt.fill_between(deg, V(a, deg) - se, V(a, deg) + se, color=colour, alpha=0.2, lw=0)
+    print(
+        f"cam{cam}: {len(rows)} returns;"
+        + ", ".join(f" {V(a, d):.2f} ± {se[d]:.2f} at {d} deg" for d in (30, 45, 60))
+    )
+simple = np.cos(np.radians(deg)) ** (4 * 0.45)
+plt.plot(deg, simple, "--", color="#4a4741", label="cos⁴ after display curve")
+plt.xlabel("angle from the optical axis (deg)")
+plt.ylabel("brightness, relative to the centre")
+plt.ylim(0, 1.1)
+plt.legend()
+plt.show()
+```
+
+All three lenses lose about a third of the brightness by 60° from the axis, and nearly the same amount at every angle. The dashed law of a simple lens would lose 70 %. When a map takes its colours from many images, dividing each by $V(\theta)$ removes this fall. Without the division, a wall is darker wherever it was seen near the edge of an image. [Chapter 37](../37-fusing-lidar-and-cameras/37-05-the-lab.qmd#ch37-trivial-answers) did not divide its published colours, and tests what the division changes.
+
+## White balance {#white-balance}
+
+The mean colour of the images, as ratios to green, differs between cameras and over the walk. The table gives the median of 30 images per camera, with the 5th and 95th percentile in brackets:
+
+<!-- generated:colour-table -->
+| Camera | red / green | blue / green |
+|---|---:|---:|
+| cam0 | 1.038 (1.01–1.08) | 1.091 (1.06–1.14) |
+| cam1 | 0.999 (0.98–1.15) | 1.049 (1.02–1.11) |
+| cam2 | 1.064 (0.98–1.12) | 1.056 (1.02–1.12) |
+<!-- /generated:colour-table -->
+
+On each camera the ratios move by 0.07 to 0.16 between the two percentiles. Some of that is the scene, brick against sky. Some is processing: the dataset's authors corrected the colours of every image with a learned method before release [@tao2025oxford, under "Raw – camera images"], and the gains are not in the files. A comparison of colours between cameras, or along the walk, therefore needs these gains to be estimated first, for example from the ratio of the same surface in two images.
+
+## Lighting between sessions {#lighting-between-sessions}
+
+Keble College 02 to 05 were recorded on the same afternoon, 12 March 2024. Over an afternoon the sun moves, shadows move and exposure follows. Methods that compare images across sequences, such as loop closure and radiance fields, inherit those differences.

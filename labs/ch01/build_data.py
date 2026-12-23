@@ -18,7 +18,7 @@ SMOKE CRITERIA (written before the first run, --smoke uses 60 sweeps):
  S3 20 sweeps spread evenly over the covered sequence (the same 20 in smoke and full runs), duplicates removed,
     de-skewed returns at 2-10 m pooled: median distance to the survey <= 2.5 cm (survey C6 measured 2.0 cm pooled over 20
     sweeps), and the same returns without de-skewing have a larger pooled median.
-    Revised 2026-12-14 by the owner's ruling. The first form used one sweep and failed (2.55 cm). The cause test
+    Revised 2026-12-14 by the author's ruling. The first form used one sweep and failed (2.55 cm). The cause test
     (diag_s3.py) showed single-sweep medians of 1.2-14 cm, so one sweep cannot carry a 20-sweep known answer. The
     single-sweep medians are still reported (sweep_median_by_range_m, S3_single_sweep_*), not checked.
  S4 every reference pose quaternion has unit norm within 1e-6, and the trajectory covers >= 99 % of the fused sweeps.
@@ -68,10 +68,13 @@ def merge(k, p, c, f, l):
     return u, P, C, F, L
 
 
-def load_tls(lo, hi):
-    a = read_pcd(S.tls_path(KEY)); p = xyz(a)
-    m = np.all((p >= lo) & (p <= hi), 1); p = p[m]
-    rgb = a["rgb"][m]
+def load_tls(lo, hi, chunk=4_000_000):
+    """The survey's points and colours in a box, and the number of all its points. Read in pieces: the whole cloud as
+    float64 takes 1.6 GB, and its temporaries as much again."""
+    a = read_pcd(S.tls_path(KEY)); P, C = [], []
+    for s in range(0, len(a), chunk):
+        b = a[s:s + chunk]; p = xyz(b); m = np.all((p >= lo) & (p <= hi), 1); P.append(p[m]); C.append(b["rgb"][m])
+    p, rgb = np.concatenate(P), np.concatenate(C)
     v = rgb.view(np.uint32) if rgb.dtype.kind == "f" else rgb.astype(np.uint32)
     col = np.stack([(v >> 16) & 255, (v >> 8) & 255, v & 255], 1).astype(np.uint8)
     return p, col, int(len(a))

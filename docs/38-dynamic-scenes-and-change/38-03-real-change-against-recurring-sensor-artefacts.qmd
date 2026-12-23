@@ -3,14 +3,154 @@ title: "38.3 Real change against recurring sensor artefacts"
 subtitle: "Chapter 38 · Dynamic scenes and change"
 ---
 
-A flagged point is either a change of the scene or an artefact of the measurement: a grazing angle, a mixed pixel at an edge, a return through glass or leaves, a pose error between the two sessions. Each artefact recurs wherever its geometry recurs, so it appears in the control as well as in the cross-session comparison, and nothing in the two sessions alone tells the two causes apart.
+```{python}
+#| include: false
+exec(open("../_setup.py").read())
+```
 
-An independent reference could, but only if it was taken at the time of each session. One survey cannot match two sessions, and for Keble College the dataset does not say when the scan was made (Section 10.3). So a surface that is in the survey and flagged as gone between 03 and 04 is either an artefact or a change that came and went. A flagged point far from the survey is either a change that was not there when the survey was made, such as a person, or an artefact off any surface. The lab reports both shares for the cross-session comparison and the control (38.4); where they are alike, the flags behave as artefacts do.
+In the lab the rule with one beam finds 99 % of the walkers and accuses 5.5 % of the points that the survey confirms, and 11.6 % of all points that do not belong to a walker. The truth for the points that stayed lies between the two, because some of the points off the survey may really have gone. The chance that an accused point has really gone also depends on how many points have gone, which is not known.
 
-Separating the two needs one of:
+## How much has changed matters {#base-rate}
 
-1. a reference dated to each session (a second survey, or photographs with time stamps);
-2. a known change, placed and recorded, such as an object moved between sessions on purpose;
-3. a model of each artefact good enough to predict where it occurs, which is the forward model of Part F applied to change
+Let a share $\pi$ of the points have gone, and let the rule accuse a share $f_1$ of those and a share $f_0$ of the others. Of all points, $\pi f_1$ are accused rightly and $(1-\pi)f_0$ wrongly, so
 
-The lab uses the second in simulation: a 1 m cube inserted into one session's map where the other session's rays pass. That shows the test can find a change of that size, not that the flags in the real data are changes.
+$$
+P(\text{gone}\mid\text{accused}) = \frac{\pi f_1}{\pi f_1+(1-\pi)f_0} .
+$$ {#eq-bayes}
+
+```{python}
+import numpy as np
+
+f1, f0 = 0.990, 0.055  # Section 38.4
+for share in (0.001, 0.01, 0.05, 0.2):
+    right = share * f1 / (share * f1 + (1 - share) * f0)
+    print(f"{share:5.1%} gone: {right:4.0%} of the accused have gone")
+```
+
+If 1 % of the surfaces of a college court have changed ten minutes after the first visit, five accusations out of six are false, and more than that with a larger $f_0$. Raising $f_1$ from 99 % can hardly improve this, so the rest of this section is about $f_0$.
+
+## One answer {#one-look}
+
+To measure how reliable a single answer is, we need points known to have stayed and points known to have gone. The first are the returns within 5 cm of the survey, which is used here for evaluation only. The second are walkers added to the sweeps, as in [Section 38.1](38-01-transient-objects-within-a-session.qmd#walker).
+
+```{python}
+from scipy.spatial import cKDTree
+from recon3d import change as H, spires as SP
+from recon3d.observations import survey_square
+
+LOW = np.array([-50.0, -25.0])  # the square of Section 38.2
+ts, T = SP.tum(SP.seq_dir("kb04") / "processed/trajectory/gt-tum.txt")
+sweeps = SP.Sweeps("kb04")
+at = SP.interp(ts, T, sweeps.t + 0.05)[:, :2, 3]
+near = np.flatnonzero(np.linalg.norm(at - LOW - 12.5, axis=1) < 25)
+survey = cKDTree(survey_square("kb04", LOW, 25.0))
+
+def load(i):
+    raw = sweeps[int(i)]
+    x = SP.deskew(raw, ts, T, rmax=30.0)
+    keep = ~SP.dual_duplicate_mask(raw)[x["keep"]]
+    G = SP.interp(ts, T, [np.median(x["t"][keep])])[0] @ SP.T_BASE_LIDAR
+    return x["p"][keep], x["o"][keep], x["ring"][keep], G[:3, 3], G[:3, :3]
+
+asked = near[np.linspace(0, len(near) - 1, 48).astype(int)]
+images = [H.range_image(p, ring, o, R) for p, _, ring, o, R in map(load, asked)]
+
+def answers(points, i, **how):
+    """Answers (points, sweeps) of all sweeps at least 10 s away from sweep i."""
+    far = [k for k, j in enumerate(asked) if abs(sweeps.t[j] - sweeps.t[i]) > 10]
+    return np.stack([H.ask(images[k], points, **how) for k in far], 1)
+
+rng = np.random.default_rng(38)
+stayed, went = {}, {}
+sources = near[np.linspace(5, len(near) - 6, 12).astype(int)]
+for name, how in (("one beam", dict(both=False)), ("both sides", dict(both=True))):
+    s, w = [], []
+    rng = np.random.default_rng(38)
+    for i in sources:
+        p, origin, _, o, _ = load(i)
+        mine = ((p[:, :2] > LOW) & (p[:, :2] < LOW + 25)).all(1)
+        still = p[mine][survey.query(p[mine], distance_upper_bound=0.05)[0] < 0.05]
+        a = rng.uniform(0, 2 * np.pi)
+        cut, hit = H.add_walker(p, origin, o[:2] + 4 * np.array([np.cos(a), np.sin(a)]))
+        size = len(images)
+        fill = lambda x: np.pad(x, ((0, 0), (0, size - x.shape[1])))  # <1>
+        s.append(fill(answers(still[::5], i, **how)))
+        w.append(fill(answers(cut[hit], i, **how)))
+    stayed[name], went[name] = np.concatenate(s), np.concatenate(w)
+
+rate = {}
+for name in stayed:
+    row = []
+    for x in (stayed[name], went[name]):
+        t, c = np.sum(x == H.THROUGH), np.sum(x == H.CONFIRMED)
+        row.append(t / (t + c))
+    rate[name] = row
+    print(
+        f"{name:10s} answers 'through': {row[0]:.2%} on what stayed,"
+        f" {row[1]:.1%} on walkers"
+    )
+```
+1. Each source sweep is asked by a different number of sweeps. Zeros mean "no answer"
+
+With one beam, 12 % of the answers on static points are a false "through". Asking the other side reduces this to 1.4 %, and walkers are still seen through in 84 % of the answers.
+
+## Several answers {#many}
+
+If the answers of different sweeps were independent, the odds would multiply. Write $p_1$ for the chance that an answer is "through" when the point has gone and $p_0$ when it has stayed, and count $n_t$ answers "through" and $n_c$ "confirmed":
+
+$$
+\ln\frac{P(\text{gone})}{P(\text{stayed})} = \ln\frac{\pi}{1-\pi} + n_t\ln\frac{p_1}{p_0} + n_c\ln\frac{1-p_1}{1-p_0} .
+$$ {#eq-odds}
+
+This is the sum that [Chapter 17](../17-occupancy-and-free-space/index.qmd) makes for a voxel. Independence can be tested on points that stayed and got two answers or more. The second answer should then be "through" equally often, whatever the first was.
+
+```{python}
+for name, x in stayed.items():
+    first, second = [], []
+    for row in x:
+        a = row[(row == H.THROUGH) | (row == H.CONFIRMED)]
+        if len(a) > 1:
+            first.append(a[0] == H.THROUGH)
+            second.append(a[1] == H.THROUGH)
+    first, second = np.array(first), np.array(second)
+    print(
+        f"{name:10s} second answer 'through': {second.mean():.2%} of all,"
+        f" {second[first].mean():.1%} after a first 'through' ({first.sum()} points)"
+    )
+```
+
+The answers are not independent. After one false "through" a second is twice as likely as usual with one beam, and eight times with both sides. The false answers that remain sit on certain points, such as twigs and edges, which look empty from many places.
+
+Because of this dependence @eq-odds counts the same evidence several times. The next cell gives every point the odds of the formula, with $\pi=1\,\%$, and compares how many of the points that stayed get a probability over one half with the rule of the lab.
+
+```{python}
+print("                        stayed, accused   walkers, found")
+for name in stayed:
+    p0, p1 = rate[name]
+    out = {}
+    for x, key in ((stayed[name], "s"), (went[name], "w")):
+        t, c = (x == H.THROUGH).sum(1), (x == H.CONFIRMED).sum(1)
+        got = t + c > 0
+        t, c = t[got], c[got]
+        L = np.log(0.01 / 0.99) + t * np.log(p1 / p0) + c * np.log((1 - p1) / (1 - p0))
+        out[key] = (
+            np.mean(L > 0),
+            np.mean(H.gone(t, c)),
+            np.mean(L[L > 0] > np.log(1e3)),
+        )
+    print(f"{name:10s} odds       {out['s'][0]:9.2%} {out['w'][0]:17.1%}")
+    print(f"{name:10s} lab's rule {out['s'][1]:9.2%} {out['w'][1]:17.1%}")
+    print(
+        f"           of the wrongly accused, {out['s'][2]:.0%} at odds over 1,000 to 1"
+    )
+```
+
+With one beam the formula accuses far fewer static points than the counting rule, and finds fewer walkers. With both sides the two are similar. Its probabilities are wrong in either case. If the odds were right, every static point with odds of 1,000 to 1 for having gone would come with at least 1,000 points that really have. Those are at most the 1 % of $\pi$, which leaves room for one such static point in 100,000. The table gives $0.28\,\%\times10\,\%$, or 28 in 100,000, with one beam and $0.17\,\%\times24\,\%$, or 41, with both sides. The lab therefore counts answers and does not turn them into a probability.
+
+## Artefacts that repeat {#repeat}
+
+A twig between two rings, the rim of a window or a pane of glass will be accused in every session that sees it from the same side. More sweeps of the same walk do not remove such artefacts, and the comparison of two sessions needs the control of [Section 38.2](38-02-comparing-sessions-of-the-same-site.qmd#control).
+
+The survey separates artefacts from change only in part. A point on the survey's surface that 04 calls gone is either an artefact, or something that left between 15:12 and 15:17 and is present in the survey. A point off the survey is either something that was there only that afternoon, such as a person, a chair or an open door, or a stray return. The dataset does not say on which day the scan of Keble College was made ([Chapter 10](../10-the-oxford-spires-dataset/index.qmd)), so the survey does not show the state of either visit.
+
+A decision would need more data: a reference made at the time of each visit, a change made on purpose between two recordings, or a model of the sensor that predicts where its artefacts fall, like the one in [Chapter 22](../22-the-physical-firing-model/index.qmd). The lab has a change made on purpose only in simulation, a cube of 1 m put into one session's map. It shows that the rule would find such a change. Whether any flag in the real data is a change remains unknown.

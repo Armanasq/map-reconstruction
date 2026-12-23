@@ -8,11 +8,9 @@ subtitle: "Chapter 11 · Reading the data correctly"
 exec(open("../_setup.py").read())
 ```
 
-In an earlier project of this course's author, a PCD reader ignored the COUNT field and read 21 of every 24 bytes per point. Its first test on real data failed. The failure was explained away, and about 38 hours of work on four GPUs were then built on depth that was wrong from the first byte. Nothing in that pipeline crashed. Every array had the right shape.
+The pipeline in the [introduction](index.qmd) of this chapter read 21 of every 24 bytes per point. Nothing crashed, and every array had the right shape. Which checks would have stopped it? To find out, this page reads sweep 3000 of Keble College 04 in seven wrong ways and once from a damaged copy, and runs the same checks on each. The results decide how the course's reader is built and which tests it keeps.
 
-The hands-on page wrote a correct reader for this dataset and broke it once. This page asks a different question: which checks would have stopped that pipeline, which would not, and how a reader is put together so that a wrong read cannot reach the rest of the course without something failing loudly. It reads the same sweep 3000 of Keble College 04, reads it seven wrong ways and once from a damaged copy, and keeps the predictions that turned out wrong.
-
-Start Python in the repository root, in the environment from [Setup](../setup/index.qmd), with these three lines. Every cell below assumes them.
+Run from the repository root, in the [course environment](../setup/index.qmd):
 
 ```python
 import numpy as np
@@ -39,7 +37,7 @@ print(
 
 ## What the reader has to carry {#ch11-eng-size}
 
-The zip's central directory, written by the archiver and not by any code of this course, already says how much data there is. The headers say how many points. Neither needs a single record to be decoded:
+The amount of data is known before any record is decoded. The zip's central directory, written by the archiver, lists the size of every file, and the PCD headers give the number of points:
 
 ```{python}
 infos = [sw.z.getinfo(nm) for nm in sw.names]
@@ -71,32 +69,41 @@ print(
 ```
 1. Only the first kilobyte of each member is inflated. A deflate stream can be read from its start without decoding the rest
 
-That last line is check B1 of the lab without reading a single point, and it agrees: every member is 4,096 bytes of header and zero padding plus 48 bytes per point. Two numbers on it come from outside the reader, the archiver's sizes and the header's POINTS, which is what makes it a known answer rather than the reader agreeing with itself.
+Every member is 4,096 bytes of header and zero padding plus 48 bytes per point. This is a real test of the record size, because the archiver's sizes and the header's POINTS both come from outside the reader.
 
-The sizes set the requirements before any design:
+The sizes lead to four requirements:
 
-- The walk does not fit in the memory of an ordinary workstation as records (19 GB), and its coordinates alone as float64 take 9.5 GB. The reader must hand out one sweep at a time, and a sweep is at most 3.6 MB
-- Chapters read sweeps by index (Chapter 18 fuses sweeps 3000 to 3099), so the reader must give random access, not only a stream from the start
-- Every read must be checked, because a check run once on a sample is a check of the sample. The checks must therefore cost little next to the read itself, which the section on streaming measures
-- Extracting the zip would need about four times its disk space, 19 GB in place of 4.6 GB. Whether that is worth it depends on how often the walk is read, which is also measured below
+- The records of the walk take 19 GB, more than the memory of many workstations, and the coordinates alone 9.5 GB as float64. The reader must hand out one sweep at a time, at most 3.6 MB
+- Chapters read sweeps by index (Chapter 18 fuses sweeps 3000 to 3099), so a stream from the start is not enough
+- Every read must be checked, since a check run once on a sample covers only the sample. The checks must therefore be cheap next to the read itself
+- The zip should be read as it is, unless the time saved is worth 19 GB of disk in place of 4.6 GB
+
+The cost of the checks and of unzipping is measured [below](#ch11-eng-interface).
 
 ## Eight ways to read the wrong bytes {#ch11-eng-matrix}
 
-Each of these is a mistake made in one line: ignoring COUNT, assuming network byte order, hard-coding the field order, reading a field with the wrong type of the same size, casting the timestamp to float32 to save memory, losing the header's last newline when computing the offset. The last row is not a reader mistake but a damaged file of the right size, which a reader also has to survive.
+Seven of the eight rows below are readers with one wrong line. They ignore COUNT (and stop after POINTS records, or read to the end), assume network byte order, hard-code the wrong field order, read a field with the wrong type of the same size, cast the timestamp to float32 to save memory, or lose the header's last newline when they compute the offset. In the eighth, the reader is correct and the file is damaged, with its last part overwritten by zeros.
 
-Seven checks run on each read. Four compare with something the reader did not produce: the sensor's 64 rings and a possible range [@hesai2024qt64, sec. 1.4], the time in the file's name and the 10 Hz rotation, the archiver's size together with the header's POINTS, and the PCD reader of Open3D [@zhou2018open3d], a separate implementation in C++ that runs in a child process for a reason the section after next explains. The other three are what tends to be written first: the shape, the absence of warnings, and the same accounting done with the reader's own row count. The prediction was written before the first run, for the five checks that existed then; the warning column and the accounting by POINTS were added after it, for reasons given below:
+Seven checks run on each read. Four of them compare with something the reader did not produce:
+
+- `plausible`: the sensor has 64 rings and a limited range [@hesai2024qt64, sec. 1.4]
+- `time`: the file's name gives the start of the sweep, and one rotation takes about 0.1 s
+- `bytes (POINTS)`: the archiver's file size must match the header's number of points
+- `open3d`: the PCD reader of Open3D [@zhou2018open3d], a separate implementation in C++, must return the same values. It runs in a child process because it can crash, as [shown below](#ch11-eng-open3d)
+
+The other three look only at the reader's own output: its shape, the absence of warnings, and the byte accounting done with the number of rows it returned.
 
 ```{python}
-PRED = {  # shape, plausible, time, bytes, open3d (written before the first run)
-    "ignore COUNT": "pass FAIL FAIL FAIL FAIL",
-    "ignore COUNT, to end": "FAIL FAIL FAIL FAIL FAIL",
-    "big-endian": "pass FAIL FAIL pass FAIL",
-    "x and y swapped": "pass pass pass pass FAIL",
-    "intensity as uint32": "pass pass pass pass FAIL",
-    "timestamp to float32": "pass pass FAIL pass FAIL",
-    "offset one byte early": "pass FAIL FAIL FAIL FAIL",
-    "file tail zeroed": "pass FAIL FAIL pass pass",
-}
+MISTAKES = [
+    "ignore COUNT",
+    "ignore COUNT, to end",
+    "big-endian",
+    "x and y swapped",
+    "intensity as uint32",
+    "timestamp to float32",
+    "offset one byte early",
+    "file tail zeroed",
+]
 
 CHILD = r'''
 import sys, numpy as np, open3d as o3d
@@ -191,7 +198,7 @@ def checks(r, t, b, o):
             and 0.09 < t64.max() - t64.min() < 0.11
         )
     c["bytes (POINTS)"] = accounting(b, o, n, r.dtype.itemsize)
-    c["bytes (own count)"] = accounting(b, o, len(r), r.dtype.itemsize)
+    c["bytes (own)"] = accounting(b, o, len(r), r.dtype.itemsize)
     q, rc, _ = open3d_fields(b)
     c["open3d"] = (
         rc == 0
@@ -206,37 +213,25 @@ def checks(r, t, b, o):
     return c
 
 cols = None
-missed = []
-for label in ["correct"] + list(PRED):
+for label in ["correct"] + MISTAKES:
     c = checks(*read_as(label))
     if cols is None:
         cols = list(c)
-        print(f"{'':22s}" + "".join(f"{k:>18s}" for k in cols))
+        for part in (0, 2):  # a name of two words goes on two lines
+            print(" " * 21 + "".join(f"{k.rpartition(' ')[part]:>10s}" for k in cols))
     print(
-        f"{label:22s}" + "".join(f"{'pass' if v else 'FAIL':>18s}" for v in c.values())
+        f"{label:21s}" + "".join(f"{'pass' if v else 'FAIL':>10s}" for v in c.values())
     )
-    if label in PRED:
-        p_ = dict(
-            zip(["shape", "plausible", "time", "bytes", "open3d"], PRED[label].split())
-        )
-        for k, v in c.items():
-            want = p_.get("bytes" if k.startswith("bytes") else k)
-            if want and (want == "pass") != v:
-                missed.append(
-                    f"{label}: {k} predicted {want}, got {'pass' if v else 'FAIL'}"
-                )
-print("\npredictions that failed:")
-print("\n".join("  " + m for m in missed))
 ```
 1. Open3D reads a file, not bytes, and runs in a fresh process for every file
 2. `info.file_size` comes from the zip's central directory, not from the buffer the reader was given
 3. Under this course's setup every warning is an error; here warnings are recorded so that the table can show them
 
-Read the table by columns. A shape check, the check most often written first, saw one row of eight, and only because the reader that runs to the end of the file returns too many rows. The ignore-COUNT reader of the incident passes it: it returns exactly 56,866 rows of three floats.
+The shape check finds one row of eight, the reader that runs to the end of the file and returns too many rows. The reader that ignores COUNT passes it, with exactly 56,866 rows of three floats.
 
-Byte accounting caught the incident's mistake, as predicted. It passed the four mistakes that keep the record size (byte order, field order, field type, a cast made after reading) and the damaged file of the right size, all as predicted, and one mistake it was predicted to catch: a reader whose offset is one byte early. The section after this one finds out how far that blindness goes.
+Byte accounting finds the reader that ignores COUNT. It cannot see the four mistakes that keep the record size (byte order, field order, field type, a cast after reading), nor the damaged file, which has the right size. It also passes a reader whose offset is one byte early. The [next section](#ch11-eng-offset) looks into that.
 
-The second failed prediction is the reader that ignores COUNT and simply reads until the bytes run out. The accounting that uses the header's POINTS catches it. The accounting that uses the reader's own row count passes, because on this sweep the 2,733,424 data bytes happen to be an exact multiple of 29:
+The reader that ignores COUNT and reads until the bytes run out also slips through one of the two accountings. The accounting with the header's POINTS catches it, but the accounting with the reader's own row count does not, because the size of this sweep's data happens to be a multiple of 29:
 
 ```{python}
 data_bytes = np.array([i.file_size for i in infos]) - offs.pop()
@@ -247,9 +242,9 @@ print(
 )
 ```
 
-That is about one sweep in 26, close to the one in 29 expected if point counts are spread evenly. A check computed from the reader's own output is the reader agreeing with itself, and here that agreement holds on 263 sweeps of a reader that is wrong on all of them.
+This is close to the one sweep in 29 expected if point counts are spread evenly. A check computed from the reader's own output would therefore pass 263 sweeps of a reader that is wrong on all of them.
 
-The warning column was not in the prediction. It was added after the first run of this cell stopped with `RuntimeWarning: invalid value encountered in cast`. When a reader reads from the wrong place, some 4-byte patterns it takes for floats are signalling NaNs, and converting a signalling NaN from float32 to float64 raises the floating-point invalid flag, which NumPy [@harris2020array] reports as that warning:
+For the reader that ignores COUNT, the warning comes first. A reader that starts in the wrong place takes arbitrary 4-byte patterns for floats, and some of them are signalling NaNs. Converting a signalling NaN from float32 to float64 raises the processor's invalid flag, which NumPy [@harris2020array] reports as this warning:
 
 ```{python}
 snan, qnan = np.array([0x7FA00000, 0x7FC00000], np.uint32).view(np.float32)
@@ -273,29 +268,30 @@ print(
 )
 ```
 
-So a pipeline that treats warnings as errors stops at the first cast, and a pipeline that silences them has thrown away the earliest alarm it had. That is one reason this course turns every warning into an error.
+The warning appears at the first cast, before any other check has run, and a pipeline that silences warnings loses it. The code of this course turns every warning into an error for that reason, with `warnings.simplefilter("error")`.
 
-The incident's pipeline did not look at the points as a picture either. Had it done so:
+A plot of the points is another quick check. The same sweep from above, read correctly and with COUNT ignored:
 
 ```{python}
 #| label: fig-ch11-eng-bev
-#| fig-cap: "Sweep 3000 from above, within 30 m of the sensor. Left: the correct reader. Right: the reader that ignores COUNT, the points of its output that fall in the same window (most do not)."
+#| fig-cap: "Sweep 3000 from above, within 30 m of the sensor, from the correct reader and from the one that ignores COUNT. About half of the second reader's points fall into this window."
+#| fig-alt: "Two views from above. The correct reader shows rings of ground returns around the sensor and walls on three sides. The reader that ignores COUNT shows half as many points, a cross along both axes, scattered points, and pieces of straight walls, some of them in the wrong place."
 fig, ax = plt.subplots(1, 2, figsize=(8, 3.8), sharex=True, sharey=True)
 for a_, p_, title in ((ax[0], p_ok, "correct"), (ax[1], p_bad, "COUNT ignored")):
     with np.errstate(invalid="ignore"):
         m = np.isfinite(p_).all(1) & (np.abs(p_[:, 0]) < 30) & (np.abs(p_[:, 1]) < 30)
-    a_.scatter(p_[m, 0], p_[m, 1], s=0.2, c="#4a4741", lw=0)
+    a_.scatter(p_[m, 0], p_[m, 1], s=0.5, c="#4a4741", lw=0)
     a_.set(title=f"{title}: {m.sum():,} points shown", xlabel="x (m)", aspect="equal")
 ax[0].set_ylabel("y (m)")
 plt.show()
 print(f"points in the window: correct {np.sum(np.all(np.abs(p_ok[:, :2]) < 30, 1)):,}")
 ```
 
-The wrong reader's picture is not noise. Half as many points fall in the window, and among them are straight walls, a corner and a line of returns along a facade, smaller and in other places than the real ones. Someone glancing at it could take it for a sparse sweep from somewhere else on the site. Why the misread bytes form walls was not tested here; 2.1 % of the wrong points are exact points of the sweep, which is part of the answer at most. A picture is a weak check because its pass criterion is someone's impression, and here the impression could go either way.
+Half as many of the wrong reader's points fall in the window, and most of these lie on top of each other within 10 cm of the origin. The rest show straight walls, some close to the real ones and some, such as the corner at the left, where there is none. At a glance it could pass for a sparse sweep from elsewhere on the site.
 
 ## What byte accounting cannot see {#ch11-eng-offset}
 
-The reader one byte early passed accounting because the accounting takes the data offset from the same parse that it is meant to check. If the offset moves, the count of bytes "left over" moves with it, and the allowance for the 4 KiB zero padding absorbs the difference as long as the bytes in question are zero. How far does that go? The prediction, written before the run: offsets late by anything up to the padding, 3,856 bytes, pass on every sweep, and 3,857 fails; offsets early pass only as far back as the records end in zero bytes.
+The accounting takes the data offset from the same parse that it is meant to check. If the offset is wrong by one byte, the count of bytes left over is wrong by one as well, and the sum still comes to 4,096. The only other condition is that the bytes left over are zero. An offset that is too late should therefore pass anywhere within the 3,856 bytes of padding and fail at 3,857, and one that is too early should pass only as far back as the records end in zero bytes.
 
 ```{python}
 from recon3d.pcd import _accounting
@@ -323,9 +319,9 @@ print(
 )
 ```
 
-The prediction held on the late side. On the early side two bytes pass: the last two bytes of every record of sweep 3000 are zero, so a read that starts two bytes early still finds zeros where it expects the padding. Every offset tested from −2 to +3,856 bytes passes the lab's accounting, and only one of them is right.
+Every offset tested from −2 to +3,856 bytes passes, and only one of them is right. The two early bytes pass because the last two bytes of every record are zero.
 
-So byte accounting proves the record size and the point count, and nothing about where the records start. The checks that do are the ones that look at content. A late offset by a whole record looked like the hardest case, because every record read is then a real record, one point along. The prediction for that read, written before running it: the warning, shape, time and both accounting checks pass; plausibility fails, because the last record read is 48 bytes of zero padding, a point at the origin; Open3D fails.
+Byte accounting thus confirms the record size and the point count, but not where the records start. For that, a check has to look at the content. The hardest case is an offset that is late by a whole record, because every record read is then a real one, one point along:
 
 ```{python}
 r48 = np.frombuffer(buf, dt, n, off + 48)
@@ -340,11 +336,11 @@ print(
 )
 ```
 
-The prediction failed in one cell: the time check fails too. The first record read is the sweep's second point, 2.15 µs after the time in the name, inside this page's 10 µs tolerance (the lab's T1 allows 1 µs and would have caught it on its own). But the zero record at the end has time zero, so the earliest time of the sweep is 1 January 1970 and its span is the whole of Unix time. Both content checks fail on the same 48 zero bytes. If the file had not ended in padding, the last record read would have been whatever followed, and this page did not test that case. The lab's survey asserts "no zero range" on every sweep, and the comparison with a second reader catches the shift outright.
+Three checks find it, but two of them only because this file ends in padding. The first record read is the sweep's second point, 2 µs after the time in the name and within this page's tolerance of 10 µs. But the last record read is 48 bytes of padding, a point at the origin with time zero, 1 January 1970. The plausibility check and the time check both fail on that one record. The comparison with a second reader does not depend on the padding.
 
-## The second reader is a program too {#ch11-eng-open3d}
+## How Open3D fails {#ch11-eng-open3d}
 
-The table leaned on Open3D as the independent reader. Independence is the point of it, so it deserves the same suspicion as the reader under test. Three observations on the dataset's files:
+Open3D was the only check that found swapped coordinates or a wrong field type, so its own behaviour matters. The next cell gives it the intact sweep and two truncated copies:
 
 ```{python}
 q, rc, msg = open3d_fields(buf)
@@ -359,9 +355,9 @@ for cut in (5_000, 200_000):
     )
 ```
 
-The file declares three padding fields of 4, 4 and 14 bytes, and Open3D returns one attribute `_` of one byte per point. It handles COUNT for the offsets of the fields it keeps, since the positions, times and rings agree with the course's reader, but not for the fields themselves. On a truncated file it prints a warning, returns a cloud with no attributes at all, and exits with status 0. A pipeline that called it in-process and did not compare point counts would carry on with an empty sweep.
+The file declares padding fields of 4, 4 and 14 bytes, and Open3D returns a single attribute `_` of one byte per point. It uses COUNT to find the other fields, since the positions, times and rings are correct, but it does not return fields with several elements in full. On a truncated file it prints a warning, returns a cloud with no attributes, and exits with status 0. A pipeline that called it directly and did not compare point counts would carry on with an empty sweep.
 
-The third observation came out of this page's own prototyping. A loop that read 40 sweeps with Open3D, comparing each with the course's reader, died with a segmentation fault after a few files. The hypothesis is that the COUNT > 1 padding fields trigger it. The test: rewrite each file's header so that every padding byte is its own field with COUNT 1, leaving every data byte as it was, and run the same loop. As a control, cut the trailing zero padding but keep the original header. The prediction, written before the run: the original and the cut files crash in every read order, the single-byte headers in none, with positions equal to the course reader's on all 40.
+It can also crash. A loop that reads 40 sweeps with Open3D and compares each with the course's reader dies with a segmentation fault after a few files. The padding fields with COUNT above one are the suspects. To test this, the next cell rewrites each header so that every padding byte is a field of its own with COUNT 1, without changing a data byte, and runs the same loop. A second variant keeps the original header and removes the zero padding at the end of the file. If the suspicion is right, only the rewritten headers survive.
 
 ```{python}
 CRASH = r'''
@@ -396,13 +392,13 @@ for mode in ("original", "trailing zeros cut", "COUNT 1 header"):
         for s in range(3)
     ]
     print(
-        f"{mode:20s} exit codes {[r.returncode for r in runs]}, files read before the"
-        f" end {[len(r.stdout.split()) for r in runs]}, positions equal"
-        f" {[r.stdout.split()[-1] if r.stdout else 0 for r in runs]}"
+        f"{mode}\n  exit codes       {[r.returncode for r in runs]}"
+        f"\n  files read       {[len(r.stdout.split()) for r in runs]}"
+        f"\n  positions equal  {[int((r.stdout.split() or [0])[-1]) for r in runs]}"
     )
 ```
 
-Exit code −11 is a segmentation fault. The prediction held in all nine runs: with the original headers the loop dies after 1, 3 or 6 files depending on the order, the same with the trailing padding removed, and with single-byte padding fields it reads all 40 and agrees with the course's reader on every one. The crash also depends on the rest of the process. A child that imports only Open3D and reads the same 40 original files does not crash:
+Exit code −11 is a segmentation fault. With the original headers the loop dies after a few files, a different number in each run, and removing the padding at the end does not help. With single-byte padding fields it reads all 40 files correctly in every run. The crash also depends on the rest of the process, because a child that imports only Open3D and NumPy reads the same 40 original files without crashing:
 
 ```{python}
 BARE = r'''
@@ -425,13 +421,11 @@ print(
 )
 ```
 
-A crash that comes and goes with what else the process has allocated is what memory written out of bounds looks like, but this page did not test that mechanism, and it did not look inside Open3D.
-
-The design consequence does not wait for the mechanism. The second reader runs in its own process, one file at a time, its exit status and point count are checked, and its warnings are read. The course's reader is the one the pipeline trusts; Open3D is a witness, and it runs where its crash cannot stop the pipeline.
+This is how memory written out of bounds typically behaves, though we did not look inside Open3D. Whatever the mechanism, the second reader has to run in its own process, one file at a time, with its exit status, its point count and its warnings checked. Open3D serves to test the course's reader and is never part of the pipeline itself.
 
 ## Streaming from the zip, and the shape of the interface {#ch11-eng-interface}
 
-The course reads sweeps straight out of the zip. The alternative is to extract 19 GB once and memory-map files. Both, timed on 40 sweeps spread over the walk, with a pure-Python record loop as a third option for scale:
+A sweep can be read straight out of the zip, or the 19 GB can be extracted once and the files memory-mapped. The next cell times both on 40 sweeps spread over the walk, together with a plain Python loop over the records:
 
 ```{python}
 import struct
@@ -464,20 +458,13 @@ fmt = "<3f4xf4xdH14x"  # <1>
 assert struct.calcsize(fmt) == 48
 t0 = time.perf_counter()
 rows = [struct.unpack_from(fmt, buf, off + 48 * j) for j in range(5000)]
-T["Python loop over records (scaled to a sweep)"] = (
+T["Python loop over the records"] = (
     (time.perf_counter() - t0) / 5000 * n
 )
-a3000 = read_pcd(buf)
-print(
-    "struct loop agrees with read_pcd:",
-    all(
-        r_[0] == a3000["x"][j] and r_[4] == a3000["timestamp"][j]
-        for j, r_ in enumerate(rows)
-    ),
-)
 base = T["inflate the zip member"]
+print("time per sweep, in units of inflating one")
 for k, v in T.items():
-    print(f"{k:46s} {v / base:7.3f} x inflating")
+    print(f"{k:39s}{v / base:8.3f}")
 print(
     f"inflating, the walk on one core: about {base * len(sw) / 60:.0f} min; "
     f"rate {np.mean([len(b) for b in bufs]) / base / 1e6:.0f} MB/s"
@@ -485,9 +472,9 @@ print(
 ```
 1. The same record as a `struct` format: three floats, 4 pad bytes, a float, 4 pad bytes, a double, an unsigned short, 14 pad bytes
 
-Inflating is the whole cost. Parsing a sweep with `np.frombuffer`, byte accounting included, takes well under 1 % of the time it took to decompress it, so the checks are free in the sense that matters. A Python loop over records takes several times longer than inflating, which is why the reader never touches a record in Python.
+Nearly all the time goes into inflating. Parsing a sweep with `np.frombuffer`, byte accounting included, takes well under 1 % of it, so there is no reason to skip the checks on any read. A Python loop over the records takes several times longer than inflating.
 
-Extracting would save the inflate on every pass over the walk, at the price of four times the disk. The extracted files above were read from the page cache, just written; reading 19 GB cold from disk was not measured, so this page does not claim the extracted reading would stay that fast. The course kept the zip: a pass over the walk costs about a minute of inflating on one core, and inflating is parallel. The lab's survey opens one `ZipFile` per worker process:
+The extracted files were read from the page cache, just after they were written. We did not measure 19 GB read cold from disk, so the advantage of extracting may be smaller than it looks here. The course kept the zip, because a pass over the walk costs only about a minute of inflating on one core, and the work can be shared among processes if each opens its own `ZipFile`:
 
 ```{python}
 from multiprocessing import Pool
@@ -509,7 +496,9 @@ for w in (2, 4, 8, 12):
 ```
 1. A first pass warms the operating system's file cache, so that the single-worker time is not charged for reading the zip from disk
 
-Eight workers read the same points faster than one, and twelve were slower than eight in this run. On a machine shared with other jobs the speed-ups move from run to run, and this page did not study where they stop growing. The interface itself is small. `Sweeps` holds the open zip and the sorted member names, and does nothing else until it is indexed:
+The gain per worker shrinks as workers are added. The machine was shared with other jobs, so these factors change from run to run.
+
+The class that hands out the sweeps holds the open zip and the sorted member names:
 
 ```{python}
 import inspect
@@ -517,12 +506,11 @@ import inspect
 print(inspect.getsource(SP.Sweeps))
 ```
 
-Four decisions are in those lines, each with a reason:
+It behaves like a list that inflates an element only when it is indexed. The sweep times come from the names, so `sw.t` exists before any member is read, and a chapter that needs 100 sweeps from the middle of the walk inflates 100.
 
-- It is a lazy sequence with `len` and indexing. Sweep times come from the names, so `sw.t` exists before any member is read, and a chapter that needs 100 sweeps in the middle of the walk inflates 100
-- It returns the raw records, every field and the padding, as a structured array. Which fields a caller needs varies by chapter; copying out `x, y, z` as float64 is a separate, visible step (`xyz`) that costs memory only when taken
-- All validation is inside `read_pcd`, which every path goes through, bytes or file. No caller can obtain records that skipped the accounting
-- The records are a read-only view of the member's bytes. A later stage that tried to correct points in place would raise instead of quietly changing what every other stage reads:
+Indexing returns the raw records with every field, because different chapters need different fields. The float64 copy of the coordinates is a separate call, `xyz`, and takes memory only where it is used. All validation sits inside `read_pcd`, which every path goes through, so no caller can obtain records that skipped the accounting.
+
+The records are a read-only view of the member's bytes. A later stage that tries to correct points in place gets an error, where a writeable array would silently change the data for every other stage:
 
 ```{python}
 a = sw[3000]
@@ -533,7 +521,7 @@ except ValueError as e:
     print("ValueError:", e)
 ```
 
-One part of the first design did not hold up. The reader validated with `assert`, and Python removes every `assert` when run with `-O`. The cell below appends 100 non-zero bytes to the sweep and runs two checks of it under each flag: an `assert` on the byte count, as the reader first had it, and the reader as it is now, whose checks are `if ...: raise ValueError` (`_require` in `recon3d/pcd.py`):
+A check written with `assert` can disappear, because Python removes every `assert` when it is run with `-O`. The cell below appends 100 non-zero bytes to the sweep and runs two checks under each flag. One is an `assert` on the byte count, and the other is the course's reader, whose checks are `if ...: raise ValueError` (`_require` in `recon3d/pcd.py`):
 
 ```{python}
 code = """
@@ -562,13 +550,13 @@ for flags in ([], ["-O"]):
     )
 ```
 
-Under `-O` the `assert` accepts a file it should have refused, and nothing says the check is gone. This page found that in the shared reader, which then had five checks written as `assert`; they were changed to `if ...: raise`, which no interpreter flag removes, and the tests that expected an `AssertionError` now expect a `ValueError`.
+Under `-O` the `assert` accepts a file it should have refused, without any message. No interpreter flag removes an `if ...: raise`.
 
 ## How a timing shortcut reaches the map {#ch11-eng-time}
 
-The reader's last job is to hand out times, and here the system view matters more than the bytes. A pipeline can skip the per-point times and compute each return's time from its azimuth, as the start time plus 0.1 s times the fraction of the revolution swept. Section 11.3 estimated that this shortcut makes timing errors of up to 2.5 ms, because the revolution period varies between about 97.7 and 100.6 ms. That estimate is the prediction: every return within 2.5 ms of its recorded time, and so, at turn rate $\omega$, speed $v$ and range $r$, displaced by at most $2.5\text{ ms} \times (\omega r + v)$.
+The reader also hands out the time of each return. Some pipelines ignore it and compute the time from the azimuth, as the start time plus 0.1 s times the fraction of the revolution swept. The revolution period varies by a few milliseconds (Section 11.3), the shortest being 96.0 ms, which suggests errors of up to 4 ms. At turn rate $\omega$, speed $v$ and range $r$, a return would then be displaced by at most $4\text{ ms} \times (\omega r + v)$.
 
-Take two sweeps: the one whose turn rate is the walk's median, and the walk's fastest turn. The reference trajectory gives the turn rate and places the returns in the world, once with their own times and once with the azimuth times. The survey is not used.
+The next cell tests this on two sweeps, the one whose turn rate is the walk's median and the one with the fastest turn. It places the returns in the world with the reference trajectory, once at their recorded times and once at the times computed from the azimuth. Two functions of Chapter 14 do this. `returns` drops the copies and every return nearer than 1 m or farther than 60 m, and `world` moves each return with the pose at its own time.
 
 ```{python}
 from scipy.spatial.transform import Rotation
@@ -619,31 +607,33 @@ for label, i in (("median turn", i_med), ("fastest turn", i_fast)):
     res[label] = (i, ring, az, t, t_az, p)
     print(
         f"{label} (sweep {i}): {omega[i]:.2f} rad/s, {speed[i]:.2f} m/s; time error"
-        f" median {np.median(dt_) * 1000:.2f} ms, over 2.5 ms for"
-        f" {np.mean(dt_ > 0.0025):.1%} of returns, largest {dt_.max() * 1000:.1f} ms"
+        f" median {np.median(dt_) * 1000:.2f} ms, over 4 ms for"
+        f" {np.mean(dt_ > 0.004):.1%} of returns, largest {dt_.max() * 1000:.1f} ms"
     )
     print(
         f"   world displacement: median {np.median(d) * 1000:.1f} mm, 99th percentile"
-        f" {np.percentile(d, 99) * 1000:.0f} mm, largest {d.max():.2f} m; the 2.5 ms"
-        f" bound at 60 m: {0.0025 * (omega[i] * 60 + speed[i]) * 1000:.0f} mm"
+        f" {np.percentile(d, 99) * 1000:.0f} mm, largest {d.max():.2f} m; the 4 ms"
+        f" bound at 60 m: {0.004 * (omega[i] * 60 + speed[i]) * 1000:.0f} mm"
     )
 ```
 1. The direction of rotation, from the data: the median step of azimuth between consecutive returns of one ring in time order
 2. Azimuth swept since the sweep's first return, in the direction of rotation
 
-The prediction failed, and not at the margin. At the median turn the typical return is within a millisecond, but 46.4 % are more than 2.5 ms off, some by nearly a whole revolution, and the 99th percentile of displacement is 157 mm against a bound of 49 mm. At the fastest turn, 2.86 rad/s, the 99th percentile is 815 mm and one return moves 1.83 m. The figure shows where the errors come from:
+Some errors are far larger than 4 ms. At the median turn 9 % of the returns exceed it, some by almost a whole revolution, and one return in a hundred lands more than 15 cm from its place. In the fastest turn that is 80 cm. Plotting the time error against the azimuth shows two causes:
 
 ```{python}
 #| label: fig-ch11-eng-azt
-#| fig-cap: "Median-turn sweep: azimuth-derived time minus the recorded time of each return, against azimuth, coloured by ring. The dashed lines are ±2.5 ms. Left: the returns between about 82° and 98° fired at the start of the sweep by rings whose azimuth lies behind the sweep's first return are given times near the end, a revolution late. Right: the same with the vertical axis limited, showing each ring's band."
+#| fig-cap: "The time computed from the azimuth minus the recorded time, for each return of the median-turn sweep, coloured by ring. Dashed: ±4 ms. Between about 82° and 98°, some returns get a time a whole revolution late, and in the zoomed panel each ring has a band of its own."
+#| fig-alt: "Two plots of time error against azimuth. In the first, nearly all returns lie near zero and a small group between 82 and 98 degrees lies near 96 to 100 milliseconds. The second shows the range from minus 8 to 6 milliseconds. The rings form two groups of bands, one between 0.5 and minus 1 and one between minus 3.4 and minus 4.9, across the lower dashed line."
 i, ring, az, t, t_az, p = res["median turn"]
 fig, ax = plt.subplots(1, 2, figsize=(9, 3.4))
-for k, lim in enumerate((None, (-8, 4))):
-    sc = ax[k].scatter(az, (t_az - t) * 1000, c=ring, s=0.3, cmap="viridis", lw=0)
-    ax[k].axhline(2.5, ls="--", c="k", lw=0.7)
-    ax[k].axhline(-2.5, ls="--", c="k", lw=0.7)
+for k, lim in enumerate((None, (-8, 6))):
+    sc = ax[k].scatter(az, (t_az - t) * 1000, c=ring, s=0.3, cmap="cool", lw=0)
+    ax[k].axhline(4, ls="--", c="k", lw=0.7)
+    ax[k].axhline(-4, ls="--", c="k", lw=0.7)
     ax[k].set(xlabel="azimuth (deg)", ylabel="azimuth time - recorded (ms)", ylim=lim)
-ax[1].set_title("same, zoomed")
+ax[0].set_title("all returns")
+ax[1].set_title("zoomed to -8 to 6 ms")
 fig.colorbar(sc, ax=ax[1], label="ring")
 plt.show()
 per_ring = [np.median((t_az - t)[ring == g]) * 1000 for g in (0, 20, 40, 63)]
@@ -651,9 +641,9 @@ print("median error on rings 0, 20, 40, 63 (ms):", np.round(per_ring, 2).tolist(
 print(f"returns more than 50 ms off: {np.mean(np.abs(t_az - t) > 0.05):.1%}")
 ```
 
-Two things the 2.5 ms estimate left out. The rings do not point at the same azimuth at the same moment: each ring's errors sit on a band of their own, from about 0 to −4.5 ms, so each ring's azimuth is offset from the sweep's first return by an amount of its own. The page measured those bands and did not test where the offsets come from; the horizontal angle offset that the manual gives each channel [@hesai2024qt64, app. I] is the obvious candidate. And a ring whose offset puts it behind the first return at the start of the sweep wraps around: its first firings have an azimuth the formula reads as almost a full turn away, and they are given times near the end of the revolution, close to a whole period late (the largest error is 99.9 ms). That is a wrap-around bug in one line of arithmetic. Section 11.3's estimate covers only the variation of the period and is too small for this shortcut; the per-point times in the file make the shortcut unnecessary.
+First, the rings do not point at the same azimuth at the same moment. The errors of each ring lie on a band of their own, from about 0 to −4.5 ms. The likely cause is the horizontal angle offset that the manual gives for each channel [@hesai2024qt64, app. I]. Second, some rings point behind the sweep's first return when the sweep starts. The formula reads their first azimuths as almost a full turn ahead and places these returns near the end of the revolution, up to 99.9 ms late. The per-point times in the file avoid both errors.
 
-The other way a reader damages time is by type. A float32 timestamp near $1.71 \times 10^9$ s has a spacing of 128 s, so every return of a sweep gets the same time, up to 64 s away from the true one:
+Times can also be damaged by their type. A float32 timestamp near $1.71 \times 10^9$ s has a spacing of 128 s, so every return of a sweep gets the same time, up to 64 s away from the true one:
 
 ```{python}
 i, ring, az, t, t_az, p = res["fastest turn"]
@@ -668,11 +658,11 @@ print(
 )
 ```
 
-The sweep lands tens of metres away, at a pose the walk did hold 40 seconds earlier, so the result is not NaN and not obviously absurd. The matrix's time check saw this mistake at the reader. A later stage sees only a sweep in a wrong but possible place.
+The sweep lands 45.9 m away, at a pose that the walk did hold 40 seconds earlier. A later stage would see no NaN and no impossible position. In the table above, the time check catches this mistake at the reader.
 
 ## Tests a repository would keep {#ch11-eng-tests}
 
-Each test has an answer that does not come from the reader: the archiver's sizes, arrays written by the test itself, the file name's time, and Open3D in a child process.
+In each of these tests the expected answer comes from outside the reader. It is the archiver's size, an array written by the test itself, the time in the file name, or the output of Open3D in a child process.
 
 ```{python}
 def write_pcd(rec, fields):
@@ -785,13 +775,13 @@ print(
 ```
 1. 37 bytes is an odd record size on purpose: the double `t` starts at byte 29, off any 8-byte boundary, so the test also covers unaligned fields
 
-The round trip writes a record with a three-element field and an odd-sized padding field, so it would fail a reader that ignores COUNT without needing any real file. The third damaged file in `test_refuses_damaged_files` is the incident in header form: the same bytes with every COUNT set to 1. The last line shows the second reader's limit from the other side. Open3D returns the synthetic three-element field as a single column holding the first element and drops the other two, so it cannot serve as the reference for any field with COUNT above one.
+The round trip has a three-element field and an odd-sized padding field, so it fails a reader that ignores COUNT without needing a real file. The third damaged file in `test_refuses_damaged_files` has the same bytes with every COUNT set to 1. The last line shows a limit of Open3D. It returns only the first element of the three-element field, so it cannot be the reference for a field with COUNT above one.
 
-None of these tests would have caught the azimuth-time shortcut, because it is not a reader bug. It is a decision a later stage makes, and the place to test it is that stage, against the per-point times this reader provides.
+None of these tests would catch times computed from the azimuth, because that happens in a later stage. It has to be tested there, against the per-point times of this reader.
 
 ## Your turn: a reader built from offsets {#ch11-eng-yourturn}
 
-The same data also comes as ROS 2 bags (Section 11.4), where a `sensor_msgs/PointCloud2` message describes each field by name, byte offset, datatype and count, and gives `point_step`, the bytes from one point to the next [@ros2-bag]. Offsets remove the arithmetic that went wrong in the incident, but they bring their own trap. Write `dtype_from_offsets`, which builds a NumPy record type that keeps only the named fields at their offsets, read sweep 3000 with it, and run it through the page's checks. Predict first: if you leave out `itemsize`, what record size does NumPy choose, and which columns of the table above would catch it?
+The same data also comes as ROS 2 bags (Section 11.4), where a `sensor_msgs/PointCloud2` message describes each field by name, byte offset, datatype and count, and gives `point_step`, the bytes from one point to the next [@ros2-bag]. With offsets, the sum over SIZE × COUNT is no longer needed. Write `dtype_from_offsets`, which builds a NumPy record type that keeps only the named fields at their offsets, read sweep 3000 with it, and run it through the page's checks. Predict first what record size NumPy chooses if you leave out `itemsize`, and which columns of the table above would catch it.
 
 ```python
 def offsets_of(buf):
@@ -818,7 +808,7 @@ for flag in (True, False):
 ```
 
 ::: {.callout-note collapse="true"}
-## Solution and its output
+## Solution
 
 ```{python}
 def offsets_of(buf):
@@ -837,7 +827,7 @@ def dtype_from_offsets(fields, point_step, with_itemsize=True):
     return np.dtype(spec)
 
 fields, step = offsets_of(buf)
-print("fields:", fields, "point_step:", step)
+print("point_step:", step, "with the fields", *fields, sep="\n  ")
 a_ref = read_pcd(buf)
 for flag in (True, False):
     d = dtype_from_offsets(fields, step, flag)
@@ -845,12 +835,11 @@ for flag in (True, False):
     c = checks(r, r["timestamp"], buf, off)
     same = all(np.array_equal(r[k], a_ref[k]) for k in d.names)
     print(
-        f"itemsize given: {flag!s:5s} record {d.itemsize} B, fields equal to read_pcd:"
-        f" {same}; "
-        + ", ".join(f"{k} {'pass' if v else 'FAIL'}" for k, v in c.items())
+        f"itemsize given: {flag}\n  record {d.itemsize} B, fields equal to read_pcd: {same}"
+        f"\n  checks failed: {', '.join(k for k, v in c.items() if not v) or 'none'}"
     )
 ```
 
-With `itemsize` the offset reader is the course's reader without the padding fields, field for field. Without it NumPy ends the record at the last field it was given, the 2-byte ring at offset 32, and chooses 34 bytes: the incident's bug again, reached by a different road, since nothing about offsets says where the next point starts. The table's checks see it as they saw the ignore-COUNT reader. So `point_step` is not optional metadata: it is the one number that says where the next point starts, and a reader built from offsets has to use it and assert `point_step × points = data bytes` just as the PCD reader asserts its accounting.
+With `itemsize`, every field equals that of the course's reader. Without it NumPy ends the record after the last field it was given, the 2-byte ring at offset 32, and chooses 34 bytes. This is the mistake of ignoring COUNT again, because the offsets do not say where the next point starts. Only `point_step` does, so a reader built from offsets has to use it, and has to check that `point_step × points` equals the number of data bytes.
 
 :::

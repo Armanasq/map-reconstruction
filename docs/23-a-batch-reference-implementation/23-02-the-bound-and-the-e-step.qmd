@@ -3,18 +3,37 @@ title: "23.2 The bound and the E-step"
 subtitle: "Chapter 23 · A batch reference implementation and synthetic validation"
 ---
 
-Existence differs from the other hidden variables. Whether the bin is there is decided once for the whole walk, so every firing that reaches it sees the same answer. Summing it out exactly would couple all of those firings. The implementation gives each element's existence $z_j$ a mean-field factor [@blei2017variational, sec. 2.3] $q(z_j) = \text{Bernoulli}(\varepsilon_j)$, with a prior of one half, and sums everything else on a firing exactly: the foreground object, the clutter, and which returns are detected. The bound is
+Whether an element of the bin of Section 23.1 is there is decided once for the whole walk, and every firing that reaches it sees the same answer. A foreground object or a missed return, by contrast, belongs to one firing. Summing existence out exactly would therefore tie all those firings together. Instead, each element's existence $z_j$ gets a mean-field factor of its own [@blei2017variational, sec. 2.3], $q(z_j) = \text{Bernoulli}(\varepsilon_j)$: the element exists with probability $\varepsilon_j$. The prior is one half for every element, because the fit is not told which ones exist. Everything else about a firing is summed out exactly: the foreground object, the clutter, and which returns are detected.
+
+The price of the factors is that we maximise a lower bound on the log-likelihood instead of the log-likelihood itself. Let $E_f$ be what firing $f$ reports (nothing, one range or two), $E$ the reports of all firings, $\mathbf z$ the existence of the elements that a firing crosses, $q(\mathbf z)$ the product of their factors, and $\theta$ all other parameters. $H$ is the entropy, for one element $H(\varepsilon) = -\varepsilon\log\varepsilon - (1-\varepsilon)\log(1-\varepsilon)$. Then
 
 $$
-\mathcal L = \sum_f \sum_{\mathbf z} q(\mathbf z)\, \log p(E_f \mid \mathbf z, \theta) + \sum_j \Big( \mathbb E_q[\log p(z_j)] + H\big(q(z_j)\big) \Big) \le \log p(E \mid \theta).
+\begin{aligned}
+\mathcal L = {} & \sum_f \sum_{\mathbf z} q(\mathbf z)\, \log p(E_f \mid \mathbf z, \theta) \\
+& + \sum_j \Big( \mathbb E_q[\log p(z_j)] + H\big(q(z_j)\big) \Big) \\
+\le {} & \log p(E \mid \theta).
+\end{aligned}
 $$
 
-The inner probability $p(E_f \mid \mathbf z, \theta)$ is Chapter 22's event probability with existence fixed. The E-step enumerates, for each firing, every existence pattern of the elements it crosses, and within each pattern every foreground position, every subset of detected returns and every clutter case. It stores three things: the log-probability of the observed event for each pattern; the posterior weights of the hidden sources; and the gradient of the complete-data log-likelihood averaged under those weights. By Fisher's identity [@cappe2009line, eq. 4] that average is the gradient of $\log p(E_f \mid \mathbf z, \theta)$ itself, so the E-step gives the exact gradient of the bound.
+The inner probability $p(E_f \mid \mathbf z, \theta)$ is Chapter 22's event probability with existence fixed. For each firing, the E-step goes through every existence pattern of the elements it crosses. Within a pattern it goes through every foreground position, every subset of detected returns and every clutter case. The probabilities of all these cases add up to $p(E_f \mid \mathbf z, \theta)$, and each case divided by the sum is its posterior weight. The E-step stores the logarithm of the sum for each pattern. It also stores the gradient, for which it differentiates the log-probability of every single case and averages the results with the posterior weights. By Fisher's identity [@cappe2009line, eq. 4] that average is the gradient of $\log p(E_f \mid \mathbf z, \theta)$ itself, so the E-step gives the exact gradient of the bound.
 
-Apart from the entropies, the bound is linear in each $\varepsilon_j$ separately. With all other factors fixed, it is maximised in $\varepsilon_j$ by
+Apart from the entropies, the bound is linear in each $\varepsilon_j$ separately. The factor that multiplies $\varepsilon_j$ is
 
 $$
-\operatorname{logit} \varepsilon_j = \sum_f \Big( \mathbb E_{q_{-j}}\big[\log p(E_f \mid z_j = 1, \mathbf z_{-j})\big] - \mathbb E_{q_{-j}}\big[\log p(E_f \mid z_j = 0, \mathbf z_{-j})\big] \Big),
+\begin{aligned}
+A_j = \sum_{f \ni j} \Big( & \mathbb E_{q_{-j}}\big[\log p(E_f \mid z_j = 1, \mathbf z_{-j})\big] \\
+& - \mathbb E_{q_{-j}}\big[\log p(E_f \mid z_j = 0, \mathbf z_{-j})\big] \Big),
+\end{aligned}
 $$
 
-the coordinate-ascent step on existence, which @blei2017variational [sec. 2.4] derive for a general mean-field family. The sum runs over the firings that reach element $j$, and it can be read directly from the stored tables. Updating every element at once is not guaranteed to raise the bound, because elements that share a firing interact. So the joint step is halved in logit space until the bound, also computed from the tables, does not fall.
+where the sum runs over the firings that reach element $j$, $\mathbf z_{-j}$ is the existence of the other elements they cross and $q_{-j}$ the product of those elements' factors. $A_j$ is positive if the firings are explained better with the element than without it, and it needs only the stored tables.
+
+With all other factors fixed, the part of the bound that depends on $\varepsilon_j$ is $\varepsilon_j A_j + H(\varepsilon_j)$. Its derivative is $A_j - \log\frac{\varepsilon_j}{1-\varepsilon_j}$, so the best value is
+
+$$
+\operatorname{logit} \varepsilon_j = A_j, \qquad \operatorname{logit} \varepsilon = \log\frac{\varepsilon}{1-\varepsilon}.
+$$
+
+@blei2017variational [sec. 2.4] derive this coordinate-ascent step for a general mean-field family.
+
+The formula holds for one element at a time. Elements that share a firing interact, so updating all of them together can lower the bound. The joint step is therefore halved in logit space until the bound, also computed from the tables, does not fall.

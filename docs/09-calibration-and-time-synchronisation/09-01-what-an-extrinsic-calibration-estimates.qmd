@@ -3,7 +3,22 @@ title: "9.1 What an extrinsic calibration estimates"
 subtitle: "Chapter 9 · Calibration and time synchronisation of a sensor rig"
 ---
 
-An extrinsic calibration is one rigid transform per pair of sensors: three angles and three offsets. The Spires rig has five frames that matter to this course:
+```{python}
+#| include: false
+exec(open("../_setup.py").read())
+```
+
+If the file of this rig had the camera turned by 0.3°, a wall at 10 m would be coloured from a place 5 cm to the side. The sensors are bolted together, so the transform between any two of them, three angles and three distances, does not change during the walk. The rotation between a camera and the IMU can even be measured from the walk.
+
+Run from the repository root, in the [course environment](../setup/index.qmd).
+
+```{python}
+import numpy as np
+import matplotlib.pyplot as plt
+from pathlib import Path
+```
+
+## The frames of the rig {#ch09-frames}
 
 | Frame | Where it comes from | Used in |
 |---|---|---|
@@ -12,8 +27,184 @@ An extrinsic calibration is one rigid transform per pair of sensors: three angle
 | cameras $C_0, C_1, C_2$ | `T_cam_lidar` for each camera, same file | this chapter |
 | IMU $I$ | `T_cam0_imu`, same file, chained through $C_0$ and $L$ | Chapter 8 |
 
-The per-camera intrinsics files say they were "Created by Kalibr and DiffCal using joined-camchain.yaml". The authors used Kalibr for the camera–camera and camera–IMU transforms, from images of a calibration target [@tao2025oxford, secs. 4.1 and 4.3]. Its camera–IMU method models the motion of the IMU as a continuous-time spline [@furgale2013unified, sec. III‑B]. The camera–LiDAR transforms come from a second tool, DiffCal, which aligns the intensity the LiDAR sees on a checkerboard with the pattern the camera sees [@fu2023extrinsic]. The dataset paper says the three cameras were calibrated against the LiDAR as one bundle, with the camera–camera extrinsics from Kalibr held fixed, so the rig as a whole has a single LiDAR transform [@tao2025oxford, sec. 4.4]. It states no accuracy for it. Kalibr's camera–camera residuals are given: a mean of 0.22 to 0.23 px [@tao2025oxford, tab. 2].
+<figure class="plate" id="ch09-rig">
+<!-- generated:fig9-rig -->
+<a class="cn-full" href="../assets/ch09/rig.webp" title="Open at full size"><picture class="light-content"><source media="(max-width: 44em)" srcset="../assets/ch09/rig-narrow.webp" width="354" height="1130"><img class="light-content" src="../assets/ch09/rig.webp" width="828" height="289" style="background: none" loading="lazy" alt="Three sketches of the rig. From the side, the base is at the bottom, the unit with the cameras and the IMU above it and the LiDAR on top, 12.4 cm over the base; the base&#x27;s x axis points forward and the LiDAR&#x27;s backward. From above, the base has x forward and y to the left, and both axes of the LiDAR are opposite to them. The cameras look forward, left and right, and the IMU has x to the left and y backward."></picture></a>
+<a class="cn-full" href="../assets/ch09/rig-dark.webp" title="Open at full size"><picture class="dark-content"><source media="(max-width: 44em)" srcset="../assets/ch09/rig-narrow-dark.webp" width="354" height="1130"><img class="dark-content" src="../assets/ch09/rig-dark.webp" width="828" height="289" style="background: none" loading="lazy" alt="Three sketches of the rig. From the side, the base is at the bottom, the unit with the cameras and the IMU above it and the LiDAR on top, 12.4 cm over the base; the base&#x27;s x axis points forward and the LiDAR&#x27;s backward. From above, the base has x forward and y to the left, and both axes of the LiDAR are opposite to them. The cameras look forward, left and right, and the IMU has x to the left and y backward."></picture></a>
+<!-- /generated:fig9-rig -->
+<figcaption>The frames of the rig. <i>B</i> is the base, <i>L</i> the LiDAR, <i>C</i><sub>0</sub> to <i>C</i><sub>2</sub> the cameras, of which only the optical axis is drawn, and <i>I</i> the IMU. Positions are to scale, housings are not.</figcaption>
+</figure>
 
-The rotations in the file should place the cameras where their labels say. Chained into the base frame, the optical axes point along $(1.00, -0.01, -0.01)$ for `cam_front`, $(0.01, 1.00, 0.00)$ for `cam_left` and $(0.00, -1.00, 0.00)$ for `cam_right`, with $x$ forward and $y$ to the left. All three cameras sit 4.4 cm above the base origin. Those values are a check on the reading of the file, not on the calibration.
+The numbers come from three sources. Kalibr estimated the cameras against each other and against the IMU, from recordings of a printed target [@tao2025oxford, secs. 4.1 and 4.3]. For the IMU it describes the motion by a smooth curve in time and fits that curve to both the corners in the images and the readings of the IMU [@furgale2013unified, sec. III‑B]. For the LiDAR, the program DiffCal lines up the target's pattern in the LiDAR intensities, where a black square returns less light than a white one, with its pattern in the image [@fu2023extrinsic]. It treated the three cameras as one block, with their mutual transforms held fixed, so the whole block has a single transform to the LiDAR [@tao2025oxford, sec. 4.4]. The paper states no accuracy for it. The transform between base and LiDAR is exactly 180° in the file, so it is probably a design value.
 
-A calibration can be wrong in ways that small numbers hide. A rotation error of $\delta$ moves a point at range $r$ by $r\delta$; a translation error $t$ moves it by $t$ at every range, and so turns its direction by $t/r$. Angles dominate far away, offsets close by. Section 9.3 uses that difference as a test.
+A transform is easily read in the wrong direction. As a first check, each camera's optical axis in the base frame should point where the camera's label says, with $x$ forward and $y$ to the left:
+
+```{python}
+from recon3d import spires as SP
+
+for c, label in enumerate(("front", "left", "right")):
+    T_BC = SP.T_BASE_LIDAR @ np.linalg.inv(SP.T_CAM_LIDAR[c])  # camera to LiDAR to base
+    print(f"cam{c} ({label}): axis {T_BC[:3, 2].round(2)}, at {T_BC[:3, 3].round(3)} m")
+```
+
+The directions are right. An error of a degree in the calibration would not show here.
+
+## The effect of an error {#ch09-error}
+
+For a point at the distance $r$ from the camera, a wrong angle $\delta$ moves it sideways by $r\delta$. A wrong translation $\tau$ moves it by $\tau$ at any distance, which is an angle of $\tau/r$ seen from the camera. In pixels, near the axis of a camera with $f = 698$ px:
+
+| Error | at 3 m | at 10 m | at 30 m |
+|---|---:|---:|---:|
+| 0.3° | 1.6 cm, 3.7 px | 5.2 cm, 3.7 px | 15.7 cm, 3.7 px |
+| 2 cm sideways | 2 cm, 4.7 px | 2 cm, 1.4 px | 2 cm, 0.5 px |
+
+Far points show an error of the rotation, and near points show both. [Section 9.3](09-03-checking-a-calibration-with-the-data.qmd#rotation) compares the two to tell them apart.
+
+## The rotation between two sensors {#ch09-hand-eye}
+
+A target is not needed for the rotation. Let a camera $C$ and an IMU $I$ sit on one rig, with the unknown rotation $X = R_{CI}$ from the IMU's axes to the camera's. Between two moments the camera turns by $A$, written in its own axes, and the IMU by $B$, written in its own. Both describe the same turn, so
+
+$$
+A = X\,B\,X^\top .
+$$ {#eq-ch09-hand-eye}
+
+Write each turn as a vector along its axis, with the angle as its length. A change of axes turns this vector and keeps its length, $\mathbf a = X\mathbf b$. Every interval gives one pair of vectors, and $X$ is the rotation that brings the $\mathbf b_k$ closest to the $\mathbf a_k$. The singular value decomposition gives it in closed form [@kabsch1976solution], as for the alignment of two sets of points but without subtracting the means. In robotics this is called *hand–eye calibration*, after a camera on a robot's hand.
+
+The motion decides how well $X$ is determined. An error $\boldsymbol\epsilon$ of $X$ moves the prediction for $\mathbf a_k$ by $\boldsymbol\epsilon\times\mathbf a_k$. This is zero if $\boldsymbol\epsilon$ points along the axis of the turn.
+
+<figure class="plate">
+<!-- generated:fig9-blind -->
+<a class="cn-full" href="../assets/ch09/blind.webp" title="Open at full size"><picture class="light-content"><source media="(max-width: 44em)" srcset="../assets/ch09/blind-narrow.webp" width="354" height="676"><img class="light-content" src="../assets/ch09/blind.webp" width="720" height="341" style="background: none" loading="lazy" alt="Two sketches. On the left the vector a of a turn stands upright and the error rotates about the same upright axis, so a stays where it is. On the right the axis of the error, a circle with a cross at the foot of a, points away from the reader. The vector a leans over to the right, and an arrow from its old tip to the new one is marked epsilon cross a."></picture></a>
+<a class="cn-full" href="../assets/ch09/blind-dark.webp" title="Open at full size"><picture class="dark-content"><source media="(max-width: 44em)" srcset="../assets/ch09/blind-narrow-dark.webp" width="354" height="676"><img class="dark-content" src="../assets/ch09/blind-dark.webp" width="720" height="341" style="background: none" loading="lazy" alt="Two sketches. On the left the vector a of a turn stands upright and the error rotates about the same upright axis, so a stays where it is. On the right the axis of the error, a circle with a cross at the foot of a, points away from the reader. The vector a leans over to the right, and an arrow from its old tip to the new one is marked epsilon cross a."></picture></a>
+<!-- /generated:fig9-blind -->
+<figcaption>What an error <b>ϵ</b> of the rotation does to a turn <b>a</b>. If both have the same axis, nothing changes and the error stays hidden. The crossed circle is an axis that points into the page.</figcaption>
+</figure>
+
+If a rig only turns about the vertical, the angle between its sensors about the vertical cannot be measured. With errors of standard deviation $\sigma$ in each component of the turns, least squares gives
+
+$$
+\operatorname{cov}\boldsymbol\epsilon = \sigma^2\Big[\sum_k \big(|\mathbf a_k|^2 I - \mathbf a_k\mathbf a_k^\top\big)\Big]^{-1} .
+$$ {#eq-ch09-hand-eye-cov}
+
+The next cell invents a rotation $X$ and 700 turns, adds noise of 0.02° and recovers $X$, once with turns of about 5° about every axis, and once with 5° about the vertical and only 0.2° about the other two:
+
+```{python}
+# recon3d/imu.py: rotation_between
+def rotation_between(a, b):
+    """The rotation X with a ≈ X b, for turns a, b (n, 3) of two sensors on one rig."""
+    U, _, Vt = np.linalg.svd(a.T @ b)
+    flip = np.sign(np.linalg.det(U @ Vt))  # a rotation, not a mirror image
+    return U @ np.diag([1, 1, flip]) @ Vt
+```
+
+```{python}
+from recon3d.se3 import exp_so3, log_so3  # Chapter 4
+
+def its_error(a, sigma):
+    """Standard error (rad) of that rotation about each axis of the first sensor."""
+    H = np.sum(a**2) * np.eye(3) - a.T @ a
+    return sigma * np.sqrt(np.diag(np.linalg.inv(H)))
+
+rng = np.random.default_rng(0)
+X = exp_so3([0.3, -1.2, 0.8])
+noise = np.radians(0.02)
+print("wrong by, about x y z (deg)      predicted (deg)")
+for name, tilt in (("all axes", 5.0), ("mostly z", 0.2)):
+    # turns in the first sensor's axes
+    a = np.radians(rng.normal(0, [tilt, tilt, 5.0], (700, 3)))
+    seen = a @ X + rng.normal(0, noise, a.shape)  # the same turns in the second's
+    wrong = np.degrees(log_so3(rotation_between(a, seen) @ X.T))
+    print(f"{name}: {wrong.round(4)}   {np.degrees(its_error(a, noise)).round(4)}")
+```
+
+When the rig hardly turns about $x$ and $y$, the error about the vertical is much larger than about the other two axes.
+
+The translation between the sensors can be measured in a similar way, because a turn moves them by different amounts, the lever arm times the angle. For a lever arm of a few centimetres this needs fast turns and positions good to a millimetre, which this walk does not provide.
+
+## The camera and the IMU, without a target {#ch09-camera-imu}
+
+The dataset includes a COLMAP reconstruction of the walk from the images alone, with about 700 poses for each camera, 0.9 s apart. The turn from one pose to the next is $A$. The gyroscope gives $B$. Its samples, minus the bias of Section 8.2, are added up between the two time stamps as in [Section 8.3](../08-inertial-sensing/08-03-integrating-and-why-it-drifts.qmd#ch08-adding). The function `integrate` does this, and [Chapter 14](../14-motion-distortion-and-de-skewing/14-02-per-return-de-skewing.qmd#ch14-gyro) builds it. The LiDAR and the calibration file play no part in it.
+
+The file stores cameras that look along $-z$ with $y$ up, as in computer graphics, so two axes change sign first.
+
+```{python}
+import json
+from recon3d.deskew import integrate  # orientation along the gyroscope
+
+seq = SP.seq_dir("kb04")
+ti, _, gyr = SP.imu("kb04")
+bias = np.array([4.36, 1.64, 0.29]) / 1000  # rad/s, Section 8.2
+turned = integrate(ti, gyr - bias)
+
+stored = json.loads((seq / "processed/colmap/transforms_colmap.json").read_text())
+photos = {c: [] for c in range(3)}
+for f in stored["frames"]:
+    c = int(f["file_path"].split("_cam")[1][0])
+    R = np.array(f["transform_matrix"])[:3, :3] @ np.diag([1, -1, -1])
+    photos[c].append((float(Path(f["file_path"]).stem), R))
+
+def turns(c, late=0.0):
+    """Turns of camera c and of the IMU between neighbouring images, (n, 3) each.
+
+    late: seconds added to the images' time stamps before the IMU is read.
+    """
+    t, R = zip(*sorted(photos[c], key=lambda p: p[0]))
+    t, R = np.array(t), np.array(R)
+    k = np.nonzero((np.diff(t) < 1.5) & (t[:-1] > ti[0] + 1) & (t[1:] < ti[-1] - 1))[0]
+    a = np.array([log_so3(R[i].T @ R[i + 1]) for i in k])
+    b = (turned(t[k] + late).inv() * turned(t[k + 1] + late)).as_rotvec()
+    return a, b
+
+def fit(a, b, keep=0.9):
+    """rotation_between, once more without the tenth that fits worst."""
+    off = np.linalg.norm(a - b @ rotation_between(a, b).T, axis=1)
+    good = off < np.quantile(off, keep)
+    return rotation_between(a[good], b[good])
+
+def blocks(a, b, m=11):
+    """Standard error of the fit (rad, 3 axes) from m stretches of the walk."""
+    whole = fit(a, b)
+    parts = zip(np.array_split(a, m), np.array_split(b, m))
+    e = np.array([log_so3(fit(x, y) @ whole.T) for x, y in parts])
+    return e.std(axis=0, ddof=1) / np.sqrt(m)
+
+R_LI = SP.T_CAM_LIDAR[0][:3, :3].T @ SP.T_CAM0_IMU[:3, :3]
+print("images against the file, about the camera's x, y, z (deg)")
+for c in range(3):
+    a, b = turns(c)
+    X = fit(a, b)
+    off = np.degrees(np.linalg.norm(a - b @ X.T, axis=1))
+    published = SP.T_CAM_LIDAR[c][:3, :3] @ R_LI
+    d = np.degrees(log_so3(X @ published.T))
+    print(
+        f"cam{c}: {len(a)} turns, agree to {np.median(off):.3f} deg;"
+        f" {d.round(2)} ± {np.degrees(blocks(a, b)).round(2)}"
+    )
+```
+
+The camera's and the gyroscope's turns agree to 0.06° over an interval, and the rotations between the sensors come out 0.3° to 0.4° away from the file. The standard errors are more than ten times smaller, so this is not noise.
+
+A part of it belongs to the cameras. [Section 7.4](../07-cameras/07-04-intrinsic-calibration-and-how-to-judge-it.qmd#two-calibrations) found that COLMAP's intrinsics come with camera directions that differ from Kalibr's by up to 0.5°. The next cell takes this turn off and writes what is left in the axes of the base, where the three cameras can be compared:
+
+```{python}
+from scipy.optimize import least_squares
+from recon3d.camera import Fisheye, colmap_cams  # Sections 7.2 and 7.4
+
+theirs = colmap_cams(seq / "processed/colmap/transforms_colmap.json")
+u, v = np.meshgrid(np.arange(0, 1440, 40), np.arange(0, 1080, 40))
+grid = np.c_[u.ravel(), v.ravel()].astype(float)
+print("what is left, about the base's x, y, z (deg)")
+for c in range(3):
+    rays = Fisheye.from_yaml(SP.ROOT / f"calibration/cam{c}.yaml").unproject(grid)
+    m = theirs[c]
+    # COLMAP counts pixels from the corner of the image, Section 7.1
+    other = Fisheye(m.fx, m.fy, m.cx - 0.5, m.cy - 0.5, m.k)
+    gap = lambda w: (other.project(rays @ exp_so3(w).T) - grid).ravel()
+    lens = exp_so3(least_squares(gap, np.zeros(3), loss="soft_l1").x)
+    published = SP.T_CAM_LIDAR[c][:3, :3] @ R_LI
+    left = log_so3(lens.T @ fit(*turns(c)) @ published.T)
+    R_BC = SP.T_BASE_LIDAR[:3, :3] @ SP.T_CAM_LIDAR[c][:3, :3].T
+    print(f"cam{c}: {np.degrees(R_BC @ left).round(2)}")
+```
+
+With the turn taken off, all three cameras show the same rotation, about −0.3° about $y$ and −0.2° about $z$ of the base, and differ from each other by at most 0.15° about any axis and 0.22° in all. An error of a single camera would appear in that camera alone. A rotation that all three share belongs to the IMU, so either the file's rotation between IMU and cameras is off by about 0.35°, or the gyroscope's three axes are not quite where its housing says. The LiDAR does not enter this comparison, so it says nothing about the LiDAR's place on the rig.

@@ -2,7 +2,11 @@ import numpy as np
 import pytest
 from scipy.spatial.transform import Rotation
 
-S = pytest.importorskip("labs.ch33.sfm", reason="needs pycolmap and the dataset calibration")
+from recon3d import spires
+
+if not (spires.ROOT / "calibration/cam0.yaml").exists():
+    pytest.skip("labs.ch33.sfm reads the dataset's calibration", allow_module_level=True)
+S = pytest.importorskip("labs.ch33.sfm", reason="needs pycolmap")
 
 
 def test_umeyama_recovers_a_known_similarity():

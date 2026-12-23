@@ -8,13 +8,13 @@ subtitle: "Chapter 15 · Accumulating a point-cloud map"
 exec(open("../_setup.py").read())
 ```
 
-One minute of the walk filled 376 MB with coordinates. The whole recording has 202.7 million returns, 4.9 GB as double-precision points before anything is done with them, and `np.unique` wants room for several copies. A longer walk would not fit at all. This page builds the program that does not mind: it reads one sweep, adds it to the map and forgets it. Then it draws the college.
+One minute of the walk filled 376 MB with coordinates. The whole recording has 202.7 million returns, 4.9 GB as double-precision points, and `np.unique` needs room for several copies of them. The program on this page reads one sweep at a time, adds it to the map and forgets it, so its memory does not grow with the number of returns. With it we draw the whole college.
 
-Start Python in the repository root, in the environment from [Setup](../setup/index.qmd). `recon3d/accumulate.py` should hold what the sections wrote: `voxel_keys`, `add_up`, `table` and `merge` from [15.3](15-03-voxels-and-outliers.qmd#ch15-table), and `neighbour_distance` and `keep_dense` from [the same section](15-03-voxels-and-outliers.qmd#ch15-sor). In the repository the three arrays of a table travel together in a small class with the voxel size, so that nobody can add a map of 1 cm cubes to one of 5.
+Run from the repository root, in the [course environment](../setup/index.qmd). `recon3d/accumulate.py` should hold what [Section 15.3](15-03-voxels-and-outliers.qmd#ch15-table) wrote: `Table`, `voxel_keys`, `_add_up`, `table`, `merge`, `neighbour_distance`, `keep_dense` and `lookup`. `pack` and `unpack` go into `recon3d/voxels.py`. `Table` keeps the voxel size with its three arrays, so that a map of 1 cm cubes cannot be added to one of 5 cm by mistake.
 
 ## A stream of sweeps {#ch15-step-accumulate}
 
-A Python function that says `yield` instead of `return` hands out one result, stops, and goes on when the next one is asked for. That is what we need to feed the map: at no time does more than one sweep exist.
+A Python function that says `yield` instead of `return` hands out one result, stops, and goes on when the next one is asked for. With it, only one sweep is in memory at a time:
 
 ```{python}
 import numpy as np
@@ -38,9 +38,10 @@ for W in clouds(range(3000, 3003)):
 
 ## When to add up {#ch15-step-voxels}
 
-Adding every sweep to the big table as it comes is correct and slow. `merge` sorts all rows of the map each time, although only 30,000 are new. The other extreme, collecting everything and sorting once, is what we wanted to avoid. In between: collect a batch, make a small table of it, and merge two tables only when they are of similar size, as you would merge piles of sorted cards. Then every row is sorted again only when its table at least grows by half, which happens a few times in the life of a map and not once per batch.
+Adding every sweep to the big table as it comes is correct and slow, because `merge` sorts all rows of the map each time, although only 30,000 are new. Collecting everything and sorting once needs too much memory. A compromise is to collect a batch, make a small table of it, and merge two tables only when they are of similar size. A row is then sorted again only when its table grows by at least half, which happens a few times in the life of a map and not once per batch.
 
 ```{python}
+# recon3d/accumulate.py
 from recon3d.accumulate import table, merge
 
 def accumulate(clouds, size, batch=2_000_000):
@@ -58,9 +59,9 @@ def accumulate(clouds, size, batch=2_000_000):
         done.append(table(np.concatenate(waiting), size))
     return merge(*done)
 ```
-1. The newest table is more than half as large as the one before it: put them together, and look again
+1. If the newest table is more than half as large as the one before it, merge the two and compare again
 
-Does it hold what it promises? `tracemalloc` records the largest amount of memory in use. Give both programs, the stream and the one that collects everything first, one, two and four times as many sweeps of the same place:
+`tracemalloc` records the largest amount of memory in use. The next cell gives the stream, and a program that collects everything first, one, two and four times as many sweeps of the same place:
 
 ```{python}
 import tracemalloc
@@ -82,11 +83,11 @@ for n in (30, 60, 120):
     print(f"{n:6d} {m.count.sum():10,} {len(m.key):16,} {stream:13.0f} {collect:15.0f}")
 ```
 
-Both give the same map. The second column of megabytes doubles with the sweeps. The first grows with the number of occupied cubes, and those grow more slowly the longer you stay in one place: the hundredth look at a wall adds counts and hardly any cubes. How large a map gets depends on how much surface there is and how fine you cut it, no longer on how long you walked.
+Both give the same map. The memory of the second program doubles with the sweeps. That of the stream follows the number of occupied cubes, which grows more slowly the longer you stay in one place, because the hundredth look at a wall adds counts and hardly any cubes. The size of a map now depends on how much surface there is and how fine the cubes are, not on the length of the walk.
 
-## Check it against other people's sums {#ch15-step-check}
+## Check the table {#ch15-step-check}
 
-Three independent answers. By hand, on four points. By Open3D, whose voxel filter is written in C++. And by accounting: every return went into exactly one cube, so the counts must add up to the returns.
+The table can be checked in three ways: by hand on four points, against Open3D, whose voxel filter is written in C++, and by accounting. Every return goes into exactly one cube, so the counts must add up to the number of returns.
 
 ```{python}
 import open3d as o3d
@@ -110,9 +111,9 @@ print(f"account  {mine.count.sum():,} of {len(W):,} returns")
 ```
 1. Open3D starts its grid at a corner it is given. Ours starts at zero, so the corner must be a multiple of 5 cm
 
-All three agree, Open3D's means to the last digit. The Open3D filter gives the points and forgets the counts; ours keeps them, for the reason that Section 15.3 found.
+All three agree, Open3D's means to the last digit. The filter of Open3D returns the points without their counts. Ours keeps the counts, which Section 15.3 needed for the weights.
 
-## Three wrong ones {#ch15-step-faults}
+## Three planted faults {#ch15-step-faults}
 
 - truncation: `(p / size).astype(int)` without the floor
 - mean of means: store means, and average the old mean with the new one when a cube is met again
@@ -147,15 +148,15 @@ print(f"single precision: the mean of 200,000 readings of 87.654321 m comes out 
       f"{total / len(far):.4f} m")
 ```
 
-Truncation makes the cubes on the three planes through the origin twice as wide, and spares all others. In the coordinates of the college, where the origin is tens of metres away, 136 cubes in 195,000 are affected. A test on real data would let that pass; move the same points about the origin, and it shows five times as clearly. The hand case with its one negative number shows it at once.
+Truncation doubles the width of the cubes on the three planes through the origin and spares all others. In the coordinates of the college, where the origin is tens of metres away, the table loses only 136 cubes in 195,000, which a test on real data could easily miss. With the same points moved about the origin it loses 693. The hand case with its one negative number shows the fault at once.
 
-The mean of means looks reasonable and forgets. The last reading has half the say, the one before a quarter, and what a thousand sweeps knew is gone: the result is as good as the mean of three readings. The table keeps sums for that reason.
+A mean of means depends almost only on the last few readings. The last one has half the weight and the one before a quarter, so after a thousand readings the result is only as good as the mean of three. The table keeps sums for that reason.
 
-Single precision is the quiet one. It holds seven digits. A sum of a hundred thousand coordinates uses them up before the decimal point, and what is added after that is rounded off. The mean comes out 15 cm wrong. Our totals are `float64`, and they stay so even when memory is short.
+Single precision holds seven digits. After a hundred thousand coordinates the sum uses them up before the decimal point, and most of what is added after that is rounded off. The mean comes out 15 cm wrong. Our totals are `float64`, and they should stay so even when memory is short.
 
 ## The college {#ch15-step-map}
 
-Now the whole walk. Every twentieth sweep in cubes of 5 cm is enough for a picture:
+For a picture of the whole walk, every twentieth sweep in cubes of 5 cm is enough:
 
 ```{python}
 start, end = SP.interp(ts, T, sweeps.t), SP.interp(ts, T, sweeps.t + 0.11)
@@ -192,13 +193,15 @@ plt.show()
 ```
 1. `top[i, j] = max(...)` would keep only the last of several cubes in the same column. `np.maximum.at` goes through them all
 
-There it is: two quadrangles, the gateway between the street and the first of them, the tall chapel at the western edge, and a tree in the second quadrangle whose crown is 24 m across. Nothing was estimated here and nothing was cleaned.
+The plan shows two quadrangles, the gateway between the street and the first of them, the tall chapel at the western edge, and a tree in the second quadrangle whose crown is 24 m across.
 
-At this thinning the table is no smaller than the returns would be, since most cubes hold one or two. The saving comes with repetition. All 6,825 sweeps hold twenty times as many returns and stay in the same college.
+At this thinning the table is no smaller than the returns would be, since most cubes hold one or two. All 6,825 sweeps hold twenty times as many returns from the same college, and there a table of 5 cm cubes saves memory. One of 1 cm cubes does not: it takes 6.9 GB, and the returns 4.9.
 
-## When even the map does not fit {#ch15-step-tiles}
+## Maps larger than memory {#ch15-step-tiles}
 
-The stream keeps the returns out of memory. The table still has to fit, and it grows with the surface and with the fineness of the grid. The lab's map of all sweeps in cubes of 1 cm has 172 million rows. At 40 bytes each that is 6.9 GB, and a merge needs a second copy. The way out uses the property from Section 15.3 once more. Cut the ground into squares of 25 m, send every return to the file of its square, and make the table of one square after the other. A cube belongs to one square only, so the tables of the squares simply stand next to each other. This works if the edges of the squares are edges of cubes. Look what happens if they are not:
+The table itself still has to fit in memory, and it grows with the surface and with the fineness of the grid. The lab's map of all sweeps in cubes of 1 cm has 172 million rows. At 40 bytes each that is 6.9 GB, and a merge needs a second copy.
+
+Such a map can be built in parts. Cut the ground into squares of 25 m, write every return to the file of its square, and make the table of one square after the other. If every cube belongs to one square only, the tables of the squares together are the whole map. That requires the edges of the squares to be edges of cubes. The next cell counts what happens with cubes of 5 cm, which divide 25 m, and of 3 cm, which do not:
 
 ```{python}
 def by_squares(W, size, side):
@@ -217,16 +220,16 @@ for size in (0.05, 0.03):
           f"{cut - whole} cubes cut in two")
 ```
 
-25 m is 500 cubes of 5 cm, and nothing is cut. It is 833.3 cubes of 3 cm, so the cubes at the edge between two squares appear in both tables, each with half of its returns. Six in 370,000 is not many. It is six points that depend on where you drew a line, and a finer grid on a larger map would have more of them.
+25 m is 500 cubes of 5 cm, and nothing is cut. It is 833.3 cubes of 3 cm, so the cubes at the edge between two squares appear in both tables, each with part of its returns. Here that adds six points in 370,000, whose positions depend on where the squares were drawn, and a finer grid on a larger map would have more of them.
 
 ## Your turn: a filter that counts sweeps {#ch15-step-count}
 
-The outlier filter of Section 15.3 asks how close the neighbours are. Here is another question to ask of a point: how many different sweeps put a return near it? A person walking past is seen by a few, a wall by many. Keep a 1 cm cube only if its 10 cm cube was seen by at least three sweeps. Compare both filters on a minute of the walk, and let the survey judge: precision and recall at 5 cm, before and after ([Section 12.2](../12-evaluating-a-3d-reconstruction/12-02-the-metrics.qmd)).
+The outlier filter of Section 15.3 judges a point by the distance to its neighbours. Another criterion is how many different sweeps put a return near it. A person walking past is seen by a few, a wall by many. Keep a 1 cm cube only if its 10 cm cube was seen by at least three sweeps. Compare both filters on every fourth sweep of the minute 3000 to 3600. Cut the survey to a box 20 m larger than the path, take the surveyed points within 15 m of the path as the target for recall, and use `lookup` of Section 15.3 to find the 10 cm cube of a point. Score by precision and recall at 5 cm, before and after ([Section 12.2](../12-evaluating-a-3d-reconstruction/12-02-the-metrics.qmd)).
 
 Predict first. For the recall it costs, which filter buys more precision?
 
 ::: {.callout-note collapse="true"}
-## One solution, and what it prints
+## Solution
 
 ```{python}
 from scipy.spatial import cKDTree
@@ -270,13 +273,13 @@ for name, keep in (("neighbours", keep_dense(X)), ("two sweeps", seen_by >= 2),
 ```
 1. A point near the edge of the cut-out survey could have its nearest surveyed point outside. One metre of margin is enough for a threshold of 5 cm
 
-The outlier filter gives 0.62 of precision for each unit of recall it costs. Counting sweeps gives 0.51 at two sweeps, and less the more sweeps are asked for. If you predicted the opposite, the reasoning was sound and the setting was not: this solution used every fourth sweep, and in 150 sweeps many a good piece of wall is seen once or twice. A threshold on a count means something else each time the number of sweeps changes. The question behind it is how often a point was seen compared with how often it could have been, and that needs the beams that passed through. Chapter 17 asks it.
+The outlier filter gives 0.62 of precision for each unit of recall it costs. Counting sweeps gives 0.51 at two sweeps, and less the more sweeps are asked for. This solution used every fourth sweep, and in 150 sweeps many a good piece of wall is seen only once or twice. A threshold on the count also changes its meaning with the number of sweeps. A better measure compares how often a point was seen with how often it could have been, and that needs the beams that passed through it (Chapter 17).
 
-No standard errors were computed here, and the ranking of two filters on one minute of one walk is an observation and not a result.
+No standard errors were computed here, so the ranking of the two filters is an observation on one minute of one walk.
 
 :::
 
-## Keep it {#ch15-step-full}
+## Save it {#ch15-step-full}
 
 `tests/test_accumulate.py` holds the hand case, the order test (a cloud shuffled and cut into 37 pieces must give the table of the whole), the refusal to add tables of different voxel sizes, and the outlier filter against Open3D.
 
@@ -284,4 +287,6 @@ No standard errors were computed here, and the ranking of two filters on one min
 python -m pytest tests/test_accumulate.py
 ```
 
-The map of record, from every sweep in cubes of 1 cm, was made by the lab with squares on disk. [Section 15.5](15-05-the-first-full-map-of-keble-college.qmd) looks at it, and [Run it yourself](run-it-yourself.qmd) has the commands.
+## The whole walk {#ch15-step-walk}
+
+The lab made its map from every sweep in cubes of 1 cm, with squares on disk. [Section 15.5](15-05-the-first-full-map-of-keble-college.qmd) discusses it, and [Run the lab](run-it-yourself.qmd) has the commands.

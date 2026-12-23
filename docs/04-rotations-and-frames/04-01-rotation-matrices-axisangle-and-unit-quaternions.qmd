@@ -3,18 +3,206 @@ title: "4.1 Rotation matrices, axis–angle and unit quaternions"
 subtitle: "Chapter 4 · Rotations, rigid motion and coordinate frames"
 ---
 
-A rotation matrix $R$ is orthogonal with determinant $+1$. Its columns are the rotated axes, and $R^{-1} = R^\top$. Nine numbers describe three degrees of freedom, so most of the numbers are redundant.
+```{python}
+#| include: false
+exec(open("../_setup.py").read())
+```
 
-A rotation by angle $\theta$ about the unit axis $\mathbf a$ can be written as the rotation vector $\boldsymbol\phi = \theta\mathbf a$. Rodrigues' formula turns it into a matrix [@sola2017quaternion, sec. 2.3.3]:
+Run from the repository root, in the [course environment](../setup/index.qmd). The second line sets how arrays are printed on the pages of this chapter.
 
-$$R = I + \sin\theta\,[\mathbf a]_\times + (1-\cos\theta)\,[\mathbf a]_\times^2,$$
+```{python}
+import numpy as np
 
-where $[\mathbf a]_\times$ is the matrix of the cross product, $[\mathbf a]_\times \mathbf v = \mathbf a \times \mathbf v$.
+np.set_printoptions(precision=4, suppress=True)
+```
 
-A unit quaternion stores the same rotation as $\mathbf q = (\sin\tfrac\theta2\,\mathbf a,\ \cos\tfrac\theta2)$, vector part first and scalar last in the course's storage order. The half angle has a consequence: $\mathbf q$ and $-\mathbf q$ describe the same rotation [@sola2017quaternion, sec. 2.4.6], because adding a full turn to $\theta$ flips the sign of both parts. The calibration quaternion $(0, 0, 1, 0)$ is therefore $\sin\tfrac\theta2 = 1$ about the $z$ axis, a half turn.
+## Nine numbers {#ch04-matrix}
 
-Composing rotations multiplies quaternions. The Hamilton product of $\mathbf q_a = (\mathbf v_a, w_a)$ and $\mathbf q_b = (\mathbf v_b, w_b)$ is
+Turn a point by 90° to the left about the vertical axis. What was ahead, along $x$, is now to the left, along $y$, and what was to the left is behind, along $-x$. Each column of a rotation matrix $R$ is the place where one axis ends up, so
 
-$$\mathbf q_a \otimes \mathbf q_b = \big(w_a\mathbf v_b + w_b\mathbf v_a + \mathbf v_a\times\mathbf v_b,\ \ w_a w_b - \mathbf v_a\cdot\mathbf v_b\big),$$
+$$R = \begin{pmatrix} 0 & -1 & 0\\ 1 & 0 & 0\\ 0 & 0 & 1\end{pmatrix}, \qquad R\begin{pmatrix}3\\4\\1\end{pmatrix} = \begin{pmatrix}-4\\3\\1\end{pmatrix}.$$
 
-and $R(\mathbf q_a\otimes\mathbf q_b) = R(\mathbf q_a)\,R(\mathbf q_b)$. The test suite checks that identity on 500 random pairs. To go back from a matrix to a quaternion, `rot_to_quat` divides by the largest of four candidate expressions, the method of @shepperd1978quaternion. The naive formula divides by $w$, which is zero for every half turn, including this rig's.
+The columns are perpendicular and of length 1, which is $R^\top R = I$, so the inverse of a rotation is its transpose. A mirror image has that property too. It has determinant $-1$, a rotation $+1$.
+
+The nine numbers describe only three degrees of freedom, a direction to turn about and an angle.
+
+## From an axis and an angle to the matrix {#ch04-rodrigues}
+
+Let a point $\mathbf p$ turn at 1 rad per second about the unit axis $\mathbf a$. Its velocity is $\mathbf a\times\mathbf p$. The cross product is linear in $\mathbf p$ and can be written as a matrix,
+
+$$
+\begin{gathered}
+[\mathbf a]_\times = \begin{pmatrix} 0 & -a_z & a_y\\ a_z & 0 & -a_x\\ -a_y & a_x & 0\end{pmatrix},\\[.5em]
+\dot{\mathbf p} = [\mathbf a]_\times\,\mathbf p .
+\end{gathered}
+$$
+
+The solution after $\theta$ seconds, when the point has turned by $\theta$, is the matrix exponential
+
+$$R = \exp(\theta[\mathbf a]_\times) = I + \theta[\mathbf a]_\times + \tfrac{\theta^2}{2!}[\mathbf a]_\times^2 + \tfrac{\theta^3}{3!}[\mathbf a]_\times^3 + \dots$$
+
+For the $z$ axis the first powers can be written down:
+
+$$
+\begin{gathered}
+[\mathbf z]_\times = \begin{pmatrix} 0 & -1 & 0\\ 1 & 0 & 0\\ 0&0&0\end{pmatrix},\\[.5em]
+[\mathbf z]_\times^2 = \begin{pmatrix} -1 & 0 & 0\\ 0 & -1 & 0\\ 0&0&0\end{pmatrix},\\[.5em]
+[\mathbf z]_\times^3 = -[\mathbf z]_\times .
+\end{gathered}
+$$
+
+The third power is minus the first, and that holds for every unit axis, because $\mathbf a\times(\mathbf a\times(\mathbf a\times\mathbf p)) = -\mathbf a\times\mathbf p$. All odd powers are therefore $\pm[\mathbf a]_\times$ and all even ones $\pm[\mathbf a]_\times^2$. Collected, their coefficients are the series of the sine, and of one minus the cosine. This is Rodrigues' formula [@sola2017quaternion, sec. 2.3.3]:
+
+$$R = I + \sin\theta\,[\mathbf a]_\times + (1-\cos\theta)\,[\mathbf a]_\times^2 .$$
+
+With $\theta = 90°$ and the $z$ axis it is $I + [\mathbf z]_\times + [\mathbf z]_\times^2$, the matrix at the top of the page. In code the axis and the angle travel together as the *rotation vector* $\boldsymbol\phi = \theta\,\mathbf a$:
+
+```{python}
+# recon3d/se3.py
+import numpy as np
+
+def skew(v):
+    """The matrix of the cross product: skew(v) @ p is np.cross(v, p)."""
+    return np.array([[0, -v[2], v[1]], [v[2], 0, -v[0]], [-v[1], v[0], 0]], float)
+
+def exp_so3(phi):
+    """The rotation matrix of the rotation vector phi (radians)."""
+    th, K = np.linalg.norm(phi), skew(phi)
+    if th < 1e-8:
+        return np.eye(3) + K + K @ K / 2  # <1>
+    return np.eye(3) + np.sin(th) / th * K + (1 - np.cos(th)) / th**2 * K @ K  # <2>
+
+quarter = exp_so3([0, 0, np.pi / 2])
+print(quarter)
+print("(3, 4, 1) goes to", quarter @ [3, 4, 1])
+```
+1. For a tiny angle the two coefficients become 0/0. They tend to 1 and 1/2
+2. `K` holds $\theta\,[\mathbf a]_\times$ and not $[\mathbf a]_\times$, hence the division by $\theta$ and $\theta^2$
+
+Adding up the series itself is a second way to the same matrix, without sine or cosine. It checks the formula for a turn of 76° about a slanted axis:
+
+```{python}
+phi = np.array([0.3, -0.5, 1.2])
+for terms in (5, 10, 20):
+    power, total = np.eye(3), np.eye(3)
+    for n in range(1, terms):
+        power = power @ skew(phi) / n
+        total += power
+    print(f"{terms:2d} terms: off by {np.abs(total - exp_so3(phi)).max():.0e}")
+```
+
+## Four numbers {#ch04-quaternion}
+
+A trajectory file stores a rotation as a *unit quaternion*, which holds half the angle:
+
+$$\mathbf q = (\sin\tfrac\theta2\,\mathbf a,\ \cos\tfrac\theta2) = (x, y, z, w).$$
+
+The quarter turn about $z$ is $(0, 0, \sin 45°, \cos 45°) = (0, 0, 0.7071, 0.7071)$. The calibration file of the rig gives the LiDAR's mounting as $(0, 0, 1, 0)$. There $\cos\tfrac\theta2 = 0$, so $\theta$ is 180°, a half turn about $z$. A full turn more changes $\tfrac\theta2$ by 180° and with it the sign of all four numbers, so $\mathbf q$ and $-\mathbf q$ describe the same rotation [@sola2017quaternion, sec. 2.4.6].
+
+The matrix follows from Rodrigues' formula with $\sin\theta = 2\sin\tfrac\theta2\cos\tfrac\theta2$ and $1 - \cos\theta = 2\sin^2\tfrac\theta2$. With $\mathbf v = (x, y, z)$ it becomes $R = I + 2w[\mathbf v]_\times + 2[\mathbf v]_\times^2$, or written out [@sola2017quaternion, sec. 2.5]
+
+$$R = \begin{pmatrix} 1 - 2(y^2+z^2) & 2(xy - zw) & 2(xz + yw) \\ 2(xy + zw) & 1 - 2(x^2+z^2) & 2(yz - xw) \\ 2(xz - yw) & 2(yz + xw) & 1 - 2(x^2+y^2) \end{pmatrix}.$$
+
+For $(0, 0, 1, 0)$ only $z^2 = 1$ is left, and $R = \operatorname{diag}(-1, -1, 1)$. The LiDAR looks backwards.
+
+```{python}
+# recon3d/se3.py
+def quat_to_rot(q, order="xyzw"):
+    """Rotation matrix of a quaternion (4,), or matrices (n, 3, 3) of quaternions (n,
+    4)."""
+    q = np.asarray(q, float)
+    if order == "wxyz":
+        q = q[..., [1, 2, 3, 0]]
+    elif order != "xyzw":
+        raise ValueError(f"order must be 'xyzw' or 'wxyz', not {order!r}")
+    x, y, z, w = np.moveaxis(
+        q / np.linalg.norm(q, axis=-1, keepdims=True), -1, 0
+    )  # <1>
+    R = np.array([
+        [1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+        [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+        [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)],
+    ])
+    return np.moveaxis(R, (0, 1), (-2, -1))  # <2>
+
+print(quat_to_rot([0, 0, 1, 0]))
+s = np.sin(np.pi / 4)
+print("quarter turn as above:", np.allclose(quat_to_rot([0, 0, s, s]), quarter))
+```
+1. A file with six decimals holds quaternions whose length is not quite 1. Without the division their matrices would stretch the map
+2. With many quaternions the array comes out as (3, 3, n), and this puts the two matrix axes last
+
+[Section 4.2](04-02-quaternion-conventions.qmd) explains the argument `order`.
+
+## Two turns in a row {#ch04-compose}
+
+First turn by $\mathbf q_b$, then by $\mathbf q_a$. The matrices multiply as $R_aR_b$, and the quaternions by the Hamilton product
+
+$$
+\begin{aligned}
+\mathbf q_a \otimes \mathbf q_b = \big(\,&w_a\mathbf v_b + w_b\mathbf v_a + \mathbf v_a\times\mathbf v_b,\\
+&w_a w_b - \mathbf v_a\cdot\mathbf v_b\,\big).
+\end{aligned}
+$$
+
+Two quarter turns about $z$ give $z = 2\cdot 0.7071^2 = 1$ and $w = 0.7071^2 - 0.7071^2 = 0$, the half turn of the rig.
+
+```{python}
+# recon3d/se3.py
+def qmul(a, b):
+    """Hamilton product of two x, y, z, w quaternions: turn by b, then by a."""
+    av, aw, bv, bw = a[:3], a[3], b[:3], b[3]
+    return np.r_[aw * bv + bw * av + np.cross(av, bv), aw * bw - av @ bv]
+
+q = np.array([0, 0, s, s])
+print("two quarter turns:", qmul(q, q))
+```
+
+## Back from the matrix {#ch04-from-matrix}
+
+The trace of the matrix above is $4w^2 - 1$, which gives $w$, and $R_{21} - R_{12} = 4xw$ then gives $x$. For this rig that fails, because its $w$ is 0. The other diagonal entries give the other squares in the same way:
+
+$$
+\begin{aligned}
+4x^2 &= 1 + R_{00} - R_{11} - R_{22},\\
+4y^2 &= 1 - R_{00} + R_{11} - R_{22},\\
+4z^2 &= 1 - R_{00} - R_{11} + R_{22},\\
+4w^2 &= 1 + R_{00} + R_{11} + R_{22}.
+\end{aligned}
+$$
+
+For $\operatorname{diag}(-1, -1, 1)$ they are 0, 0, 4 and 0. The four always add up to 4, so the largest is at least 1, and dividing by its root is safe. That is the method of @shepperd1978quaternion, and SciPy uses a variant of it [@markley2008unit]:
+
+```{python}
+# recon3d/se3.py
+def rot_to_quat(R):
+    """The x, y, z, w quaternion of a rotation matrix, with w >= 0."""
+    t = np.trace(R)
+    i = int(np.argmax([R[0, 0], R[1, 1], R[2, 2], t]))  # <1>
+    q = np.empty(4)
+    if i == 3:
+        q[3] = np.sqrt(1 + t) / 2
+        q[:3] = [R[2, 1] - R[1, 2], R[0, 2] - R[2, 0], R[1, 0] - R[0, 1]]
+        q[:3] /= 4 * q[3]
+    else:
+        j, k = (i + 1) % 3, (i + 2) % 3
+        q[i] = np.sqrt(1 + R[i, i] - R[j, j] - R[k, k]) / 2
+        q[j] = (R[j, i] + R[i, j]) / (4 * q[i])
+        q[k] = (R[k, i] + R[i, k]) / (4 * q[i])
+        q[3] = (R[k, j] - R[j, k]) / (4 * q[i])
+    return q if q[3] >= 0 else -q
+
+print("half turn:   ", rot_to_quat(np.diag([-1.0, -1.0, 1.0])))
+print("quarter turn:", rot_to_quat(quarter))
+
+g, worst = np.random.default_rng(4), 0
+for a, b in g.uniform(-1.8, 1.8, (500, 2, 3)):
+    A, B = exp_so3(a), exp_so3(b)
+    c, d = qmul(rot_to_quat(A), rot_to_quat(B)), rot_to_quat(A @ B)
+    worst = max(worst, min(np.abs(c - d).max(), np.abs(c + d).max()))  # <2>
+print(f"q(A) q(B) against q(A B), 500 random pairs: largest difference {worst:.0e}")
+```
+1. The largest of the four squares belongs to the largest of these four numbers
+2. $\mathbf q$ and $-\mathbf q$ are the same rotation, so the nearer of the two counts
+
+A quaternion needs four numbers where the matrix needs nine, and slight rounding is repaired by one division. To move points the matrix is cheaper, nine multiplications each. Files hold quaternions for that reason, and the program turns each into a matrix once.

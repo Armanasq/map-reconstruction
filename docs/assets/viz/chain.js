@@ -9,7 +9,8 @@ document.querySelectorAll(".viz-chain").forEach(function (box) {
   var error = slider("Heading error of one registration", 0, .3, .01, .05, function (v) { return v.toFixed(2) + "°"; }),
       sweeps = slider("Sweeps in the map", 1, 50, 1, 1, String), again = document.createElement("button"), seed = 11, G;
   again.type = "button"; again.style.cssText = "font:inherit;color:var(--cb-ink);background:none;border:1px solid var(--cb-rule-strong);border-radius:3px;padding:.25rem .8rem;min-height:2rem"; again.textContent = "Other random errors"; again.addEventListener("click", function () { seed += 1000; toss(); draw(); }); ui.appendChild(again);
-  var svg = document.createElementNS(NS, "svg"); svg.setAttribute("viewBox", "0 0 640 400"); svg.setAttribute("class", "chart"); svg.setAttribute("role", "img");
+  var svg = document.createElementNS(NS, "svg"); svg.setAttribute("class", "chart"); svg.setAttribute("role", "img"); var phone = matchMedia("(max-width: 44em)"), U, V; phone.addEventListener("change", function () { size(); draw(); });
+  function size() { U = phone.matches ? 350 : 640; V = phone.matches ? 300 : 400; svg.setAttribute("viewBox", "0 0 " + U + " " + V); }
   var say = document.createElement("p"); say.className = "viz-say"; say.setAttribute("aria-live", "polite"); box.append(ui, svg, say);
   function add(t, a, text) { var e = document.createElementNS(NS, t); for (var k in a) e.setAttribute(k, a[k]); if (text) e.textContent = text; svg.appendChild(e); return e; }
   var PER = 5, n = (path.length - 1) * PER;                                             // the path has a point every half second, five sweeps
@@ -22,15 +23,15 @@ document.querySelectorAll(".viz-chain").forEach(function (box) {
       var h = e[(i - 1) * PER + 2], c = Math.cos(h), s = Math.sin(h), dx = path[i][0] - path[i - 1][0], dy = path[i][1] - path[i - 1][1];
       q.push([q[i - 1][0] + c * dx - s * dy, q[i - 1][1] + s * dx + c * dy]); worst = Math.max(worst, Math.hypot(q[i][0] - path[i][0], q[i][1] - path[i][1]));
     }
-    var pad = 25, f = Math.min(600 / (x1 - x0 + 2 * pad), 370 / (y1 - y0 + 2 * pad)), X = function (x) { return 320 + f * (x - (x0 + x1) / 2); }, Y = function (y) { return 196 - f * (y - (y0 + y1) / 2); };
+    var pad = 25, f = Math.min((U - 40) / (x1 - x0 + 2 * pad), (V - 30) / (y1 - y0 + 2 * pad)), X = function (x) { return U / 2 + f * (x - (x0 + x1) / 2); }, Y = function (y) { return V / 2 - 4 - f * (y - (y0 + y1) / 2); };
     var line = function (p) { return p.map(function (a) { return X(a[0]).toFixed(1) + "," + Y(a[1]).toFixed(1); }).join(" "); };
     svg.replaceChildren();
     add("polyline", { points: line(path), fill: "none", stroke: "var(--cb-mute)", "stroke-width": 5, "stroke-opacity": .35, "stroke-linejoin": "round" });
     add("polyline", { points: line(q), fill: "none", stroke: "var(--s2)", "stroke-width": 1.8, "stroke-linejoin": "round" });
     add("circle", { cx: X(path[0][0]), cy: Y(path[0][1]), r: 5, fill: "var(--cb-ink)" }); add("text", { class: "lab", x: X(path[0][0]) + 9, y: Y(path[0][1]) + 4 }, "start");
-    add("line", { class: "ref", x1: 24, x2: 24 + 20 * f, y1: 386, y2: 386 }); add("text", { class: "tick", x: 30 + 20 * f, y: 390 }, "20 m");
+    add("line", { class: "ref", x1: 24, x2: 24 + 20 * f, y1: V - 14, y2: V - 14 }); add("text", { class: "tick", x: 30 + 20 * f, y: V - 10 }, "20 m");
     var end = q[q.length - 1], z = path[path.length - 1], t = "At the end the heading is off by " + Math.abs(e[n - 1] * 180 / Math.PI).toFixed(1) + "° and the position by " + Math.hypot(end[0] - z[0], end[1] - z[1]).toFixed(1) + " m; at its worst the position is off by " + worst.toFixed(1) + " m.";
     say.textContent = t; svg.setAttribute("aria-label", "The walk from above, reference in grey, odometry in colour. " + t);
   }
-  toss(); draw();
+  toss(); size(); draw();
 });

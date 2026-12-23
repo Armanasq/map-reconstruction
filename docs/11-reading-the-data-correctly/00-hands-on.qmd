@@ -8,7 +8,7 @@ subtitle: "Chapter 11 · Reading the data correctly"
 exec(open("../_setup.py").read())
 ```
 
-A reader that reads the wrong bytes rarely crashes. It returns numbers, the numbers look like coordinates, and everything downstream runs. This page builds a reader for the dataset's binary PCD files from the header up, shows the mistake that makes one silently wrong, and tests the right one against an independent reader and against the file's own size. Then it checks the timestamps the way Chapter 11's lab does. Every output was printed by the cell above it on the course machine. The [engineering page](01-a-reader-that-cannot-be-silently-wrong.qmd) turns this reader into one a repository can rely on (its failure modes, tests and speed); this page does not repeat it.
+Ignore one header line of a PCD file, and the second point of a sweep comes out at x = 5.7e−37 m without any error message. On this page you write a reader for the dataset's binary PCD files, make this mistake on purpose, and test the correct reader against the size of the file and against Open3D. The timestamps and the empty firings of the sweep follow. The [engineering page](01-a-reader-that-cannot-be-silently-wrong.qmd) takes the same reader further, to its failure modes, its tests and its speed.
 
 ```{mermaid}
 flowchart TD
@@ -20,7 +20,7 @@ flowchart TD
   E --> F["timestamps:<br/>start, span, spacing"]
 ```
 
-Start Python in the repository root, in the environment from [Setup](../setup/index.qmd), with these three lines. Every cell below assumes them.
+Run from the repository root, in the [course environment](../setup/index.qmd):
 
 ```python
 import numpy as np
@@ -30,7 +30,7 @@ from pathlib import Path
 
 ## Step 1. Look at the bytes {#ch11-step-bytes}
 
-A PCD file is an ASCII header [@pcl-pcd] followed, in this dataset, by binary records. Read one sweep's bytes straight out of the zip and print the header:
+A PCD file is an ASCII header [@pcl-pcd] followed, in this dataset, by binary records. The sweeps can be read straight out of the zip:
 
 ```{python}
 import zipfile
@@ -47,7 +47,7 @@ print(buf[:end].decode("ascii"))
 
 ## Step 2. Work out the record size by hand {#ch11-step-record}
 
-Each field has a SIZE in bytes, a TYPE (F float, U unsigned, I signed) and a COUNT. A field named `_` is padding in these files. The record size is $\sum \text{SIZE} \times \text{COUNT}$, not $\sum \text{SIZE}$:
+Each field has a SIZE in bytes, a TYPE (F float, U unsigned, I signed) and a COUNT. A field named `_` is padding in these files. A record takes $\sum \text{SIZE} \times \text{COUNT}$ bytes, and $\sum \text{SIZE}$ alone is too small wherever a COUNT is above one:
 
 ```{python}
 hd = {}
@@ -68,7 +68,7 @@ print(
 )
 ```
 
-The leftover bytes are all zero, and header plus leftover is exactly 4,096 bytes: the writer reserved 4 KiB for the header and left the unused part as zeros at the end of the file. A reader may allow exactly that and nothing else.
+3,856 bytes are left over. Together with the 240 bytes of the header they make 4,096, so the writer probably reserved 4 KiB for the header and the unused part ended up at the end of the file. The next cell checks that they are all zero. A correct reader may accept this padding, and no other surplus.
 
 ```{python}
 tail = buf[end + n * rec :]
@@ -76,14 +76,14 @@ print("all zero:", tail.count(0) == len(tail), "| header + tail =", end + len(ta
 ```
 
 ::: {.callout-tip appearance="simple"}
-## Predict before you run step 3
+## Predict
 
-The wrong record type is shorter than the right one. Will the wrong reader's first point be correct? Its second? Write down your answer, then compare with the output.
+A reader that ignores COUNT uses records of 29 bytes in place of 48. Will its first point be correct? Its second?
 :::
 
 ## Step 3. The wrong reader {#ch11-step-wrong}
 
-Build the record type as a reader that ignores COUNT would, one element per field, and read the same bytes:
+The type `wrong` has one element per field, as if there were no COUNT line, and `right` has as many as COUNT says. Both read the same bytes:
 
 ```{python}
 kind = {"F": "f", "U": "u", "I": "i"}
@@ -105,46 +105,65 @@ for k in (0, 1, 2, 1000):
     )
 ```
 
-The first point agrees: the two readers start at the same byte. After that the wrong one slips by the missing bytes at every record, and its numbers soon stop being coordinates. Nothing raised an error. Without `count=n`, `frombuffer` would also have read more "points" than the file holds, from the bytes of later records and the padding.
+Both readers start at the same byte, so the first point agrees. After that the wrong one falls 19 bytes further behind at every record, and what it takes for a coordinate is a piece of a timestamp, an intensity or padding. The `count=n` hides one more symptom. Without it, `frombuffer` would read to the end of the file and return more points than the header announces.
 
 ## Step 4. Write the reader {#ch11-step-reader}
 
-Steps 2 and 3 found the three things a correct reader needs: the record type built from SIZE × COUNT, a read of exactly POINTS records, and a byte count that must come out exact. Put them in one function. The only surplus it allows is the zero padding of step 2, and only when it brings header plus padding to a multiple of 4,096 bytes.
+The reader builds the record type from SIZE × COUNT, reads exactly POINTS records, and refuses the file if the bytes do not add up. The only surplus it accepts is the zero padding of Step 2, when it brings header plus padding to a multiple of 4,096 bytes.
 
 ```{python}
-def read_sweep(buf):
-    end = buf.find(b"DATA binary\n")
-    if end < 0:
+# recon3d/pcd.py
+import numpy as np
+
+KIND = {"F": "f", "U": "u", "I": "i"}
+DATA = b"DATA binary\n"
+
+def pcd_header(buf):
+    """Where the data starts, the type of one record and the number of records."""
+    start = buf.find(DATA)
+    if start < 0:
         raise ValueError("not a binary PCD")
-    end += len(b"DATA binary\n")
+    start += len(DATA)
     hd = {}
-    for line in buf[:end].decode("ascii").splitlines():
-        if line and not line.startswith("#"):
+    for line in buf[:start].decode("ascii").splitlines():
+        if line.strip() and not line.startswith("#"):
             k, *v = line.split()
             hd[k] = v
-    size, count = [int(s) for s in hd["SIZE"]], [
-        int(c) for c in hd.get("COUNT", ["1"] * len(hd["FIELDS"]))
-    ]  # <1>
-    dt = np.dtype([
-        (f"_pad{i}" if f == "_" else f, kind[t] + str(s), (c,) if c > 1 else ())
-        for i, (f, s, t, c) in enumerate(zip(hd["FIELDS"], size, hd["TYPE"], count))
+    lost = [k for k in ("FIELDS", "SIZE", "TYPE", "POINTS") if k not in hd]
+    if lost:
+        raise ValueError(f"the header lacks {', '.join(lost)}")  # <1>
+    count = hd.get("COUNT", ["1"] * len(hd["FIELDS"]))  # <2>
+    columns = [hd["FIELDS"], hd["TYPE"], hd["SIZE"], count]
+    if len({len(c) for c in columns}) != 1:
+        raise ValueError("FIELDS, SIZE, TYPE and COUNT differ in length")
+    record = np.dtype([
+        (f"_pad{i}" if f == "_" else f, KIND[t] + s, (int(c),) if int(c) > 1 else ())
+        for i, (f, t, s, c) in enumerate(zip(*columns))
     ])
-    n = int(hd["POINTS"][0])
-    extra = len(buf) - end - n * dt.itemsize  # <2>
-    tail = buf[end + n * dt.itemsize :]
-    if not (
-        extra == 0
-        or (extra > 0 and (end + extra) % 4096 == 0 and tail.count(0) == extra)
-    ):
-        raise ValueError(f"byte accounting: {extra} bytes left over")  # <3>
-    return np.frombuffer(buf, dtype=dt, count=n, offset=end)  # <4>
-```
-1. The PCD format allows COUNT to be left out, in which case every field has one element [@pcl-pcd]
-2. What is left after the header and POINTS records. A reader that ignored COUNT would see a large positive number here
-3. The one allowance, and nothing else: zero bytes that bring header plus leftover to 4,096. A deficit, or a surplus that is not that padding, stops the read
-4. `count=n` stops after POINTS records, so the padding is never read as points
+    return start, record, int(hd["POINTS"][0])
 
-Before any real file, a file whose every byte you know: two points, with a field `xy` of COUNT 2, a one-byte padding field `_`, and a 4-byte ring number. Write it by hand, read it back, and check the values and the accounting:
+def read_pcd(src):
+    """The records of a binary PCD, from the bytes of a file or from its path."""
+    if isinstance(src, bytes):
+        buf = np.frombuffer(src, np.uint8)
+    else:
+        buf = np.memmap(src, np.uint8, "r")  # <3>
+    start, record, n = pcd_header(buf[: 1 << 16].tobytes())
+    end = start + n * record.itemsize
+    extra = len(buf) - end  # <4>
+    padding = extra > 0 and (start + extra) % 4096 == 0 and not buf[end:].any()
+    if extra != 0 and not padding:
+        raise ValueError(f"byte accounting: {extra} bytes left over")  # <5>
+    return buf[start:end].view(record)  # <6>
+```
+1. A file cut off inside its header should say so, and not fail later with a message about a missing key
+2. The PCD format allows COUNT to be left out, in which case every field has one element [@pcl-pcd]
+3. A path is mapped into memory, and only the parts that are used are read from the disk. The laser scan of Keble College that later chapters score against has 64.6 million points, and a program that looks at one corner of it does not load the rest
+4. What is left after the header and POINTS records. A reader that ignored COUNT would see a large positive number here
+5. Reached when bytes are missing, or when the surplus is not zero padding up to a multiple of 4,096
+6. The same bytes, now read as records. The slice stops after POINTS records, so the padding is never read as points
+
+Test it first on a file whose every byte you know. This one has two points, with a field `xy` of COUNT 2, a one-byte padding field `_`, and a 4-byte ring number:
 
 ```{python}
 import struct
@@ -155,7 +174,7 @@ hdr = (
 )
 # 13 bytes per record
 body = struct.pack("<2fBI", 1.5, -2.0, 0, 7) + struct.pack("<2fBI", 3.0, 4.25, 0, 63)
-r2 = read_sweep(hdr + body)
+r2 = read_pcd(hdr + body)
 print(
     "xy",
     r2["xy"].tolist(),
@@ -166,32 +185,35 @@ print(
     "bytes (hand answer 4 x 2 + 1 + 4 = 13)",
 )
 try:
-    read_sweep(hdr + body + b"\x00")
+    read_pcd(hdr + body + b"\x00")
 except ValueError as e:
     print("one stray byte:", e)
+try:
+    read_pcd(hdr.replace(b"POINTS 2\n", b"") + body)
+except ValueError as e:
+    print("a line of the header lost:", e)
 ```
 
-`struct.pack` with `<` writes little-endian with no alignment padding, the layout of this dataset's files. The PCD documentation itself promises less: the binary form is a copy of the writer's memory [@pcl-pcd], so its byte order is the writer's. One stray zero byte does not bring header plus leftover to 4,096, so the reader refuses it.
+`struct.pack` with `<` writes little-endian numbers with no alignment padding, which is the layout of this dataset's files. Other PCD files may differ, because the binary form is a copy of the writer's memory [@pcl-pcd] and so has the writer's byte order.
 
-Check it twice: against the course's reader `recon3d.pcd.read_pcd` on 50 sweeps spread over the walk (the records must be byte for byte the same), and, because agreement with the course's own code is only consistency, against the PCD reader of Open3D [@zhou2018open3d], a different implementation:
+On real sweeps, compare it first with the course's own copy, `recon3d.pcd.read_pcd`, on 50 sweeps spread over the walk. The two were written with the same understanding of the format and could share a mistake, so compare it also with the PCD reader of Open3D [@zhou2018open3d], a separate implementation:
 
 ```{python}
 import tempfile, open3d as o3d
-from recon3d.pcd import read_pcd, xyz
+from recon3d import pcd
+from recon3d.pcd import xyz
 
 same = 0
 sample = np.linspace(0, len(names) - 1, 50).astype(int)
 for i in sample:
     b_ = z.read(names[i])
-    mine = read_sweep(b_)
-    same += (
-        mine.dtype == read_pcd(b_).dtype and mine.tobytes() == read_pcd(b_).tobytes()
-    )
+    mine, theirs = read_pcd(b_), pcd.read_pcd(b_)
+    same += mine.dtype == theirs.dtype and mine.tobytes() == theirs.tobytes()
 print(
     f"your reader and the course's agree byte for byte on {same} of {len(sample)}"
     " sweeps"
 )
-a = read_sweep(buf)
+a = read_pcd(buf)
 with tempfile.NamedTemporaryFile(suffix=".pcd") as f:
     f.write(buf)
     f.flush()
@@ -202,25 +224,24 @@ print(
     f" identical: {np.array_equal(xyz(a), p_o3d)}"
 )
 try:
-    read_sweep(buf[:-5000])
+    read_pcd(buf[:-5000])
 except ValueError as e:
     print("a file cut 5,000 bytes short:", e)
 ```
 
-The cut file fails the accounting and the reader stops instead of returning fewer points with no warning.
 
 ## Step 5. Timestamps {#ch11-step-time}
 
-Three claims to test on every sweep. The dataset paper says the file name's time is the start of the sweep [@tao2025oxford, sec. 5.1.2]. One revolution at 10 Hz takes 0.1 s. Sweeps follow each other at 0.1 s. Run the first two on 200 sweeps spread over the walk:
+The dataset paper says the file name's time is the start of the sweep [@tao2025oxford, sec. 5.1.2]. At 10 Hz every sweep should also span 0.1 s, and sweeps should follow each other every 0.1 s. The first two can be tested on 200 sweeps spread over the walk, and the third needs only the file names:
 
 ```{python}
 #| label: fig-ch11-hands-span
-#| fig-cap: "Time from each sweep's file time to its last point, for 200 sweeps. The dashed line is 0.1002 s, the limit the lab's check T2 set; many sweeps exceed it."
+#| fig-cap: "Time from each sweep's file time to its last point, for 200 sweeps. The dashed line is one revolution at 10 Hz plus the last firing, 100.2 ms. A third of the sweeps are longer."
 idx = np.linspace(0, len(names) - 2, 200).astype(int)
 t_name = np.array([float(names[i].split("/")[-1][:-4]) for i in range(len(names))])
 start_err, span = [], []
 for i in idx:
-    t = read_sweep(z.read(names[i]))["timestamp"].astype(np.float64)
+    t = read_pcd(z.read(names[i]))["timestamp"].astype(np.float64)
     start_err.append(t.min() - t_name[i])
     span.append(t.max() - t_name[i])
 start_err, span = np.array(start_err), np.array(span)
@@ -241,11 +262,11 @@ plt.ylabel("sweeps")
 plt.show()
 ```
 
-The first claim holds to a microsecond. The span does not stay under 100.2 ms. The lab's cause test (`labs/ch11/diag_t2.py`) found that each sweep starts at the same azimuth, 82.05°, so sweeps are cut by angle, and the revolution period itself varies between about 97.7 and 100.6 ms. Its check T2 assumed a period of at most 0.1 s and stays failed as written. The third claim fails with it: the file spacing runs from 96.0 to 102.2 ms, and the lab's check T3, which allowed 1 ms either side of 0.1 s, finds 710 of the 6,827 intervals outside. None is long enough to hide a missing sweep.
+The file name's time is the start of the sweep, to within a microsecond. The other two expectations are wrong. Every sweep starts at the same azimuth, so sweeps are cut by angle, and the time of one revolution varies. No interval is long enough to hide a missing sweep.
 
 ## Step 6. Which firings are empty? {#ch11-step-slots}
 
-A firing that returns nothing leaves no record, so absence has to be inferred from the 64 × 600 firing grid of Chapter 6. Map one sweep's occupied slots:
+A firing that returns nothing leaves no record in the file. It can only be inferred, as a gap in the grid of 64 rings × 600 azimuths from Chapter 6. The simplest map of that grid sorts the azimuths into bins of 0.6°:
 
 ```{python}
 #| label: fig-ch11-hands-occ
@@ -265,11 +286,11 @@ per_bin = np.bincount((az[a["ring"] == 35] / 0.6).astype(int) % 600, minlength=6
 print("ring 35, returns per 0.6 deg bin:", dict(enumerate(np.bincount(per_bin))))
 ```
 
-The firings of ring 35 fall on the 0.6° bin edges, so of its 600 bins 305 hold no return and 132 hold 4, against 161 with the expected 2 (and 2 bins with 1); the empty bins show as a dotted line. A map of empty slots must therefore group returns by firing, as `labs.ch06.firing.slots` does: within a ring it starts a new slot wherever the azimuth jumps by more than 0.05°, so the two echoes of one firing share a slot wherever the bin edges fall.
+The dotted line at ring 35 is an artefact. The firings of this ring lie on the edges of the 0.6° bins, so a little jitter moves them to one side or the other. Half of its bins look empty, and others hold the returns of two firings. To count empty slots correctly, the returns have to be grouped by firing and not by bin.
 
 ## Step 7. Your turn: group returns by firing {#ch11-step-firing}
 
-The fix that Step 6 asks for: within one ring, sort the returns by azimuth and start a new firing wherever the azimuth jumps by more than 0.05°. Returns closer together than that belong to the same firing (its echoes). Fill in the gaps, then count firings and returns per firing over the whole sweep. Predict first: on average, how many returns does one firing of sweep 3000 leave, closer to 1 or to 2?
+Within one ring, sort the returns by azimuth and start a new firing wherever the azimuth jumps by more than 0.05°. Returns closer together than that are the echoes of one firing. Fill in the gaps, then count the firings and the returns per firing over the whole sweep. Predict first whether a firing of sweep 3000 leaves closer to 1 or to 2 returns on average.
 
 ```python
 ring = a["ring"].astype(np.int64)
@@ -283,7 +304,7 @@ print(f"{firing.max() + 1:,} firings, {per_firing.mean():.3f} returns per firing
 ```
 
 ::: {.callout-note collapse="true"}
-## Solution and its output
+## Solution
 
 ```{python}
 # the lab's grouping, to check yours against
@@ -311,16 +332,15 @@ print(
 )
 ```
 
-Every one of the 28,433 firings of sweep 3000 left exactly two returns, none one or three, and your grouping gives the same firings as the lab's `slots`, return for return. The sensor runs in dual-return mode (Chapter 6), and in this sweep it wrote both returns for every firing it recorded, whether or not they differ. Ring 35's 426 firings group cleanly too, although its 0.6° bins held anything from 0 to 4 returns.
+Every firing of sweep 3000 that is recorded left exactly two returns. The sensor runs in dual-return mode (Chapter 6), and in this sweep it wrote both returns even where they are the same echo. Ring 35 behaves like the others once its returns are grouped by firing.
 
 :::
 
-## Predict before you run
+[Open a whole recording](02-open-a-recording.qmd) builds the rest of the course's data access on this reader.
 
-- The full survey reads all 6,828 sweeps with the byte accounting checked. Will any sweep's padding differ from 4,096 bytes with the header?
-- Step 5 found 69 of 200 spans over 100.2 ms. Over every sweep, will the share be larger or smaller?
+## The whole walk {#ch11-step-full}
 
-## Run the full lab {#ch11-step-full}
+The lab repeats the byte accounting, the timestamps and the count of empty firings on all 6,828 sweeps:
 
 ```bash
 python -m labs.ch11.survey runs/ch11/survey --smoke     # 50 sweeps
@@ -329,4 +349,4 @@ python -m labs.ch11.diag_t2 runs/ch11/diag_t2
 python -m labs.ch11.diag_near runs/ch11/diag_near
 ```
 
-The full survey reads every sweep with the byte accounting checked (check B1). Results: `results/ch11/survey/full/survey.json`.
+Header and padding make 4,096 bytes on every sweep, and a quarter of all firings are empty ([Section 11.5](11-05-firings-and-what-a-slot-can-be.qmd)).

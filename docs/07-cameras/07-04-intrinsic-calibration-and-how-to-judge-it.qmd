@@ -3,56 +3,265 @@ title: "7.4 Intrinsic calibration and how to judge it"
 subtitle: "Chapter 7 · Cameras"
 ---
 
-A calibration can be judged by its reprojection error on the target it was estimated from, which can be as simple as a flat pattern shown at a few orientations [@zhang2000flexible]. The dataset's own calibration is reported that way, with means of 0.22 to 0.23 px between the cameras [@tao2025oxford, table 2]. That number says how well the model fits its own data. It does not say whether the model is right far from the target, at the edge of the field, or months later.
+```{python}
+#| include: false
+exec(open("../_setup.py").read())
+```
 
-Two other judgements are available here: a second, independent estimate, and the scene itself.
+Two calibrations of the same simulated camera below both reach a reprojection error of 0.20 px. Over the whole image, one of them is right to 0.1 px and the other is wrong by thousands of pixels in the corners. The authors of the dataset report an average error of 0.22 px for the front camera [@tao2025oxford, table 2], a number that leaves open which of the two cases theirs is.
 
-### Two calibrations
+```{python}
+import numpy as np
+import matplotlib.pyplot as plt
+from pathlib import Path
+```
 
-COLMAP estimates intrinsics while it reconstructs the scene [@schonberger2016structure]. Its `transforms_colmap.json` for this sequence holds one set per camera. Check C2, written before the run, asked that Kalibr and COLMAP send the same rays to pixels within 3 px at the 95th percentile, over a 20 px grid of each image.
+## What a calibration solves {#ch07-problem}
+
+A flat board has printed corners at known places $\mathbf B_i = (x_i, y_i, 0)$. It is photographed in $m$ different poses, and the corners are located in every photograph. The pose of the board in photograph $j$, a rotation $R_j$ and a translation $\mathbf t_j$ in the camera's axes, is unknown. The corner $i$ should appear at $\pi(R_j\mathbf B_i + \mathbf t_j)$, where $\pi$ is the projection of [Section 7.2](07-02-lens-distortion-and-fisheye-models.qmd#ch07-project) with its unknown $f_x, f_y, c_x, c_y, k_1 \dots k_4$. Calibration looks for the values that come closest to the measured corners $\mathbf z_{ij}$ [@zhang2000flexible]:
+
+$$
+\min_{K,\,k,\,R_j,\,\mathbf t_j}\ \sum_{j}\sum_{i}\big\|\pi_{K,k}(R_j\mathbf B_i + \mathbf t_j) - \mathbf z_{ij}\big\|^2 .
+$$ {#eq-ch07-calibration}
+
+The root mean square of what is left is the *reprojection error*. There are eight unknowns for the camera and six for each photograph, against 288 equations from each photograph of a board with 144 corners.
+
+The problem is not linear, so the solver needs a start: the middle of the image, a focal length of 600 px, and a rough pose of each board. SciPy's `least_squares` is the damped Gauss–Newton method of [Section 3.4](../03-mathematical-toolkit/03-04-nonlinear-optimisation.qmd). It needs the vector of differences. A focal length is counted in hundreds of pixels and $k_4$ in thousandths, and `x_scale="jac"` tells the solver to measure its steps in units in which every unknown changes the differences by a similar amount.
+
+```{python}
+# recon3d/camera.py
+from scipy.optimize import least_squares
+from recon3d.se3 import exp_so3  # Chapter 4: rotation vector to matrix
+
+def reprojection(x, board, views):
+    """Predicted minus measured pixels, all corners of all photographs in one vector.
+
+    x: fx, fy, cx, cy, k1 to k4, then six numbers for the board in each photograph.
+    """
+    camera = Fisheye(*x[:4], x[4:8])
+    out = []
+    for pose, uv in zip(x[8:].reshape(-1, 6), views):
+        ok = np.isfinite(uv[:, 0])  # corners that this photograph shows
+        X = board[ok] @ exp_so3(pose[:3]).T + pose[3:]
+        out.append(camera.project(X) - uv[ok])
+    return np.concatenate(out).ravel()
+
+def calibrate(board, views, poses, start=(600, 600, 720, 540, 0, 0, 0, 0)):
+    """The solution x, and its covariance if every pixel has a standard error of 1."""
+    x0 = np.r_[start, np.ravel(poses)]
+    fit = least_squares(reprojection, x0, args=(board, views), x_scale="jac")
+    return fit.x, np.linalg.inv(fit.jac.T @ fit.jac)
+```
+
+## Two calibrations with the same score {#ch07-two-scores}
+
+To compare a calibration with the truth, take the camera of the file as the true one and simulate its photographs of a board with 12 by 12 corners, 8 cm apart, located with an error of 0.2 px. In the first set the board is held close to the camera and visits the whole field. In the second it is held further away and stays in the middle. It is tilted by up to 35° in both.
+
+```{python}
+from recon3d import spires as SP
+from recon3d.camera import Fisheye, seen  # Section 7.2
+from recon3d.se3 import log_so3
+
+rng = np.random.default_rng(7)
+true = Fisheye.from_yaml(SP.ROOT / "calibration/cam0.yaml")
+line = np.arange(12) * 0.08 - 0.44
+board = np.array([(x, y, 0.0) for y in line for x in line])
+
+def hold(right, up, distance, tilt):
+    """A board seen `right` and `up` degrees off the axis, tilted by two angles (deg)."""
+    a, e = np.radians([right, up])
+    towards = exp_so3([0, a, 0]) @ exp_so3([e, 0, 0])
+    turn = towards @ exp_so3([np.radians(tilt[1]), np.radians(tilt[0]), 0])
+    return np.r_[log_so3(turn), distance * towards[:, 2]]
+
+def tilt():
+    return rng.uniform(-35, 35, 2)
+
+plans = {
+    "whole field": [
+        hold(a, e, 0.7, tilt()) for a in (-45, -22, 0, 22, 45) for e in (-28, 0, 28)
+    ]
+    + [hold(0, 0, 0.5, (0, 0))],
+    "middle only": [
+        hold(rng.uniform(-8, 8), rng.uniform(-6, 6), 1.6, tilt()) for _ in range(16)
+    ],
+}
+u, v = np.meshgrid(np.arange(0, 1440, 20), np.arange(0, 1080, 20))
+grid = np.c_[u.ravel(), v.ravel()].astype(float)
+rays = true.unproject(grid)
+off_axis = np.degrees(np.arccos(rays[:, 2]))
+
+photos, result = {}, {}
+for name, poses in plans.items():
+    exact = [seen(true, board @ exp_so3(p[:3]).T + p[3:]) for p in poses]
+    photos[name] = [uv + rng.normal(0, 0.2, uv.shape) for uv in exact]
+    rough = [p + rng.normal(0, 0.02, 6) for p in poses]
+    x, C = calibrate(board, photos[name], rough)
+    left = reprojection(x, board, photos[name])
+    wrong = np.linalg.norm(Fisheye(*x[:4], x[4:8]).project(rays) - grid, axis=1)
+    result[name] = x, C, wrong
+    print(f"{name}: {len(left) // 2} corners, reprojection error {left.std():.3f} px")
+    print("   fx fy cx cy", x[:4].round(1), "  k", x[4:8].round(3))
+    print(
+        f"   error over the image: median {np.median(wrong):.2f} px,"
+        f" 95 % below {np.percentile(wrong, 95):.1f} px"
+    )
+```
+
+```{python}
+#| label: fig-ch07-coverage
+#| fig-cap: "Two calibrations with the same reprojection error: how far each one is from the true camera, by the angle of the ray. Dashed: the standard error that the calibration itself predicts."
+#| fig-alt: "On a logarithmic scale, the calibration that used the whole field stays near 0.1 pixels at every angle. The one that kept the board in the middle is below 0.2 pixels up to 28 degrees, then rises steeply, through 10 pixels at 40 degrees and 1,000 beyond 60. The dashed predictions follow their curves, except that below 28 degrees the one for the board in the middle lies at 0.4 pixels, above its curve."
+def predicted(x, C, angles):
+    """Standard error (px) of the place of a ray at each angle, from the covariance."""
+    X = np.c_[np.sin(angles), 0 * angles, np.cos(angles)]
+    base = Fisheye(*x[:4], x[4:8]).project(X)[:, 0]
+    J = np.empty((len(angles), 8))
+    for i in range(8):
+        y = x[:8].copy()
+        y[i] += 1e-6
+        J[:, i] = (Fisheye(*y[:4], y[4:]).project(X)[:, 0] - base) / 1e-6
+    return 0.2 * np.sqrt(np.einsum("ni,ij,nj->n", J, C[:8, :8], J))
+
+edges = np.arange(0, 85, 5)
+mid = edges[:-1] + 2.5
+for name, colour in (("whole field", "#257de0"), ("middle only", "#f47230")):
+    x, C, wrong = result[name]
+    b = np.digitize(off_axis, edges) - 1
+    plt.plot(
+        mid, [np.median(wrong[b == i]) for i in range(16)], color=colour, label=name
+    )
+    plt.plot(mid, predicted(x, C, np.radians(mid)), "--", color=colour, lw=1)
+plt.yscale("log")
+plt.xlabel("angle from the optical axis (deg)")
+plt.ylabel("error of the calibration (px)")
+plt.legend()
+plt.show()
+```
+
+Both sets of photographs fit equally well. Without corners beyond about 28° from the axis, nothing in the fit restrains the polynomial there, and $k_3$ and $k_4$ grow until the model is useless in the corners. The covariance of the fit shows this without knowing the true camera. From 30° outwards its standard error (dashed) stays within 35 % of the real error in both calibrations. Closer to the axis, with the board in the middle, it is 0.4 px, while this fit happens to be wrong by only 0.13 to 0.19 px. The covariance costs one line of code and the curve a short function. A calibration should be reported with it.
+
+New photographs also reveal the difference if they show the board where the first set did not. The next cell keeps each calibration fixed, fits only the pose of the board in one new photograph and prints the reprojection error, for a board in the middle and for one at 45°:
+
+```{python}
+def held_out(x, uv, pose):
+    """Reprojection error of one new photograph when only the board's pose is fitted."""
+    f = lambda p: reprojection(np.r_[x[:8], p], board, [uv])
+    return np.sqrt(np.mean(f(least_squares(f, pose, x_scale="jac").x) ** 2))
+
+print("reprojection error on new photographs (px)")
+for where, new in (
+    ("middle", hold(3, 2, 1.6, (20, -15))),
+    ("at 45 deg", hold(45, -10, 0.7, (20, -15))),
+):
+    uv = seen(true, board @ exp_so3(new[:3]).T + new[3:])
+    uv = uv + rng.normal(0, 0.2, uv.shape)
+    for name in plans:
+        print(f"   {where:10s} {name:12s} {held_out(result[name][0], uv, new):6.2f}")
+```
+
+The reported 0.22 px therefore says that the corners were located well and that the model fits them. The error at the edge of the field depends on where the target was held, which the paper does not say. The recordings of the target are published with the dataset [@tao2025oxford, under "Calibration"], but this course does not use them.
+
+## Two calibrations of the real camera {#two-calibrations}
+
+COLMAP estimates the same eight numbers while it reconstructs the scene [@schonberger2016structure]. The points of the college, spread over the whole image, take the place of the board, and their positions are unknowns too. The dataset's authors ran it on this walk, and `transforms_colmap.json` holds one set per camera. The table shows how far apart the two put the same ray, over a grid of the whole image. We allowed 3 px at the 95th percentile.
 
 <!-- generated:calib-table -->
-| Camera | source | $f_x, f_y$ (px) | $c_x, c_y$ (px) | $k_1$ | C2: difference, 95th pct (max), px | with Kalibr's principal point |
+| Camera | source | difference, 95th pct (max), px | with Kalibr's principal point | $k_1$ | $f_x, f_y$ (px) | $c_x, c_y$ (px) |
 |---|---|---:|---:|---:|---:|---:|
-| cam0 | Kalibr | 698.17, 698.51 | 712.76, 560.58 | −0.0411 | | |
-| | COLMAP | 698.09, 698.07 | 713.59, 559.81 | −0.0437 | *1.47* (5.8) | 0.55 |
-| cam1 | Kalibr | 697.49, 696.92 | 719.17, 543.74 | −0.0442 | | |
-| | COLMAP | 697.04, 697.17 | 720.40, 541.08 | −0.0397 | *3.85* (14.5) | 1.69 |
-| cam2 | Kalibr | 698.46, 699.39 | 708.65, 533.74 | −0.0425 | | |
-| | COLMAP | 697.30, 697.56 | 714.36, 534.37 | −0.0422 | *6.15* (15.6) | 0.77 |
+| cam0 | Kalibr | | | −0.0411 | 698.17, 698.51 | 712.76, 560.58 |
+| | COLMAP | 1.47 (5.8) | 0.55 | −0.0437 | 698.09, 698.07 | 713.59, 559.81 |
+| cam1 | Kalibr | | | −0.0442 | 697.49, 696.92 | 719.17, 543.74 |
+| | COLMAP | 3.85 (14.5) | 1.69 | −0.0397 | 697.04, 697.17 | 720.40, 541.08 |
+| cam2 | Kalibr | | | −0.0425 | 698.46, 699.39 | 708.65, 533.74 |
+| | COLMAP | 6.15 (15.6) | 0.77 | −0.0422 | 697.30, 697.56 | 714.36, 534.37 |
 <!-- /generated:calib-table -->
 
-C2 passed on cam0 and *failed on cam1 and cam2*. The cause was tested by giving COLMAP's model Kalibr's principal point and nothing else. The differences then fell to 0.55, 1.69 and 0.77 px. The two calibrations agree on the focal lengths to 0.3 % and on the shape of the distortion. They disagree on the principal point, by 2.9 px on cam1 and 5.7 px on cam2.
+Only cam0 stays below 3 px. When COLMAP's model is given Kalibr's principal point and nothing else is changed, the differences fall to 0.55, 1.69 and 0.77 px. The two calibrations therefore agree on the focal lengths, to 0.3 %, and on the shape of the distortion, and disagree on the principal point.
 
-That matters more than it sounds. A principal point 5.7 px off turns every ray near the centre by $5.7/698$ rad, or 0.47°. At 10 m the turn is 8 cm. A principal-point error also trades off against the rotation between camera and LiDAR, so an extrinsic calibration can absorb it without any warning. Which of the two is right cannot be settled by comparing them. [Section 9.3](../09-calibration-and-time-synchronisation/09-03-checking-a-calibration-with-the-data.qmd) projects LiDAR returns into the images, and that did not settle it either: with the other principal point the best rotation moves by about the same angle.
+The table compares the numbers as recorded, although COLMAP counts pixels from the corner of the image ([Section 7.1](07-01-the-pinhole-model.qmd#ch07-intrinsics)). A second comparison takes off the half pixel and tests how much of the difference is a rotation. Close to the axis, a shift of the principal point by $\delta$ pixels moves the whole image, and so does a turn of the camera by $\delta/f$. The cell further down therefore looks for the turn that brings the two calibrations closest together. With `loss="soft_l1"` the solver counts large differences in proportion to their size instead of their square, so the corners of the image, where the two disagree most, do not decide the turn.
 
-### The scene
+COLMAP's numbers are stored with every image, under `frames`. All images of a camera have the same ones, so the first of each is enough:
 
-Straight lines in the world project to great circles on the sphere of rays, whatever the lens. A correct calibration turns straight edges back into straight lines, and that is the plumb-line method [@brown1971close; @devernay2001straight]. The lab finds edge chains in 30 images per camera, at least 150 px long once undistorted, and measures how far each chain's rays lie from their best-fit great circle, in pixels at the image centre.
+```{python}
+# recon3d/camera.py
+import json
+
+def colmap_cams(path):
+    """One Fisheye for each camera of a transforms_colmap.json, as recorded there."""
+    cameras = {}
+    for f in json.loads(Path(path).read_text())["frames"]:
+        c = int(f["file_path"].split("_cam")[1][0])  # the digit after _cam
+        k = [f["k1"], f["k2"], f["k3"], f["k4"]]
+        one = Fisheye(f["fl_x"], f["fl_y"], f["cx"], f["cy"], k, f["w"], f["h"])
+        cameras.setdefault(c, one)
+    return cameras
+```
+
+```{python}
+theirs = colmap_cams(SP.seq_dir("kb04") / "processed/colmap/transforms_colmap.json")
+
+def p95(uv):
+    return np.percentile(np.linalg.norm(uv - grid, axis=1), 95)
+
+print("95th percentile of the difference (px)")
+print("camera  as recorded  half pixel off  and best turn   turn about x, y (deg)")
+for c in range(3):
+    ours = Fisheye.from_yaml(SP.ROOT / f"calibration/cam{c}.yaml")
+    other = theirs[c]
+    half = Fisheye(other.fx, other.fy, other.cx - 0.5, other.cy - 0.5, other.k)
+    b = ours.unproject(grid)
+    gap = lambda w: (half.project(b @ exp_so3(w).T) - grid).ravel()
+    w = least_squares(gap, np.zeros(3), loss="soft_l1").x
+    print(
+        f"cam{c} {p95(other.project(b)):12.2f} {p95(half.project(b)):13.2f}"
+        f" {p95(half.project(b @ exp_so3(w).T)):15.2f}"
+        f"        {np.degrees(w[0]):+.2f}, {np.degrees(w[1]):+.2f}"
+    )
+```
+
+The half pixel lowers the difference on cam2 and raises it on the other two, and cam1 and cam2 still exceed 3 px. A turn of up to 0.48° removes half of the difference on cam1 and more on the other two, so an error of the principal point can hide in the direction of the camera. Bundle adjustment estimates both at once, and its residuals would show little of it. A set of intrinsics should therefore be used only with the camera directions that were estimated together with it. With Kalibr's intrinsics and COLMAP's poses, cam2 would look 0.48° to the side, which is 8 cm at 10 m. [Chapter 9](../09-calibration-and-time-synchronisation/index.qmd) measures the directions with other sensors.
+
+## Straight edges of the building {#the-scene}
+
+Straight lines in the world give rays in one plane, whatever the lens ([Section 7.2](07-02-lens-distortion-and-fisheye-models.qmd#ch07-ridge-straight)). A correct calibration turns straight edges back into straight lines, and calibrating by that demand is the plumb-line method [@brown1971close; @devernay2001straight]. We collected edges in 30 images of each camera, at least 150 px long once undistorted, and measured how far the rays of each stand off their best plane.
 
 <!-- generated:straight-table -->
-| Camera | chains | raw image, median (px) | undistorted with Kalibr | with COLMAP | colour R/G, median (5th–95th pct) | B/G |
-|---|---:|---:|---:|---:|---:|---:|
-| cam0 | 213 | 0.492 | 0.398 | 0.399 | 1.038 (1.01–1.08) | 1.091 (1.06–1.14) |
-| cam1 | 222 | 0.516 | 0.423 | 0.423 | 0.999 (0.98–1.15) | 1.049 (1.02–1.11) |
-| cam2 | 229 | 0.535 | 0.397 | 0.396 | 1.064 (0.98–1.12) | 1.056 (1.02–1.12) |
+| Camera | chains | raw image, median (px) | undistorted with Kalibr | with COLMAP |
+|---|---:|---:|---:|---:|
+| cam0 | 213 | 0.492 | 0.398 | 0.399 |
+| cam1 | 222 | 0.516 | 0.423 | 0.423 |
+| cam2 | 229 | 0.535 | 0.397 | 0.396 |
 <!-- /generated:straight-table -->
 
-Undistortion straightens the chains, from a median of 0.49 to 0.40 px on cam0. Kalibr and COLMAP give the same straightness to the third decimal. That is expected, because they differ mainly in the principal point, and a straight line stays nearly straight when its rays are all turned by about the same small angle.
+Undistortion straightens the edges, from a median of 0.49 to 0.40 px on cam0. The two calibrations give the same straightness to about 0.001 px, because they differ mainly by a small turn, and a plane of rays stays a plane when it is turned.
 
-## A check that could not have passed {#a-check-that-could-not-have-passed}
+A wrong $k_1$ moves the points of an edge along lines through the principal point. An edge that itself passes through the principal point therefore stays straight, although its points move by many pixels. @fig-ch07-lens shows how much an edge bends when it passes further out.
 
-The original plan used the plumb line as a check on $k_1$. Check C1 moved $k_1$ by −0.03 to +0.03 in steps of 0.005 and required the straightest quarter of the chains to be straightest within 0.005 of Kalibr's value. In the smoke run, with 2 images per camera, the minimum fell at the end of the scan on every camera.
+::: {#fig-ch07-lens}
+```{=html}
+<div class="viz-lens"><noscript>With scripts on, this drawing shows a straight edge undistorted with a wrong k1. An edge through the optical axis slides along itself and stays straight; an edge that passes 25 degrees from the axis bends by a few pixels when k1 is wrong by 0.03.</noscript></div>
+<script src="../assets/viz/lens.js" defer></script>
+```
 
-Before the full run, 300 synthetic straight lines were projected through the cam0 model, with 0.3 px of noise and rounded to whole pixels, like real edge pixels. On those lines the scan has its minimum exactly at 0, as it should. The whole curve changes by only 0.025 px across ±0.03, though. A change of 0.005 moves the score by about a thousandth of a pixel, far below the scatter of any percentile over a few hundred real chains. C1 could not resolve its own tolerance, and that was computable from the camera model before any image was opened. C1 was withdrawn and the scan is reported instead.
+A straight edge in a pinhole view (dashed), and the same edge undistorted with a wrong $k_1$ (orange). Thin lines join each dot to the place where it belongs.
+:::
+
+## How well do these edges fix $k_1$? {#a-check-that-could-not-have-passed}
+
+Change $k_1$ by −0.03 to +0.03 and look for the value at which the straightest quarter of the edges is straightest. For lines whose answer is known, we projected 300 synthetic straight lines through the cam0 model, with 0.3 px of noise and rounded to whole pixels, like real edge pixels. On those the minimum lies at 0, but the whole curve changes by only 0.025 px across ±0.03. A change of 0.005 moves the score by about a thousandth of a pixel, far below the scatter of any percentile over a few hundred real edges.
+
+A few hundred edges of this kind therefore cannot fix $k_1$ to 0.005. This can be computed from the camera model before any image is opened.
 
 <figure class="plate">
 <!-- generated:fig7-2-chart -->
 <a class="cn-full" href="../assets/ch07/k1scan.webp" title="Open at full size"><picture class="light-content"><source media="(max-width: 44em)" srcset="../assets/ch07/k1scan-narrow.webp" width="354" height="251"><img class="light-content" src="../assets/ch07/k1scan.webp" width="710" height="342" style="background: none" loading="lazy" alt="Straightness of edges in pixels against a change of k1 from minus 0.03 to plus 0.03. On synthetic straight lines the curve is a shallow bowl with its lowest point at 0, about 0.025 px deep. On edges of real images it falls slowly over the whole range and has no lowest point inside it."></picture></a>
 <a class="cn-full" href="../assets/ch07/k1scan-dark.webp" title="Open at full size"><picture class="dark-content"><source media="(max-width: 44em)" srcset="../assets/ch07/k1scan-narrow-dark.webp" width="354" height="251"><img class="dark-content" src="../assets/ch07/k1scan-dark.webp" width="710" height="342" style="background: none" loading="lazy" alt="Straightness of edges in pixels against a change of k1 from minus 0.03 to plus 0.03. On synthetic straight lines the curve is a shallow bowl with its lowest point at 0, about 0.025 px deep. On edges of real images it falls slowly over the whole range and has no lowest point inside it."></picture></a>
 <!-- /generated:fig7-2-chart -->
-<figcaption><b>Figure 7.2.</b> The 25th percentile of chain straightness on cam0 as <i>k</i><sub>1</sub> is moved around its calibrated value: 300 synthetic straight lines through the same model, and 213 edge chains from 30 real images. Code: <code>labs/ch07/lines.py</code>, <code>chart.py</code>.</figcaption>
+<figcaption><b>Figure 7.7.</b> The 25th percentile of chain straightness on cam0 as <i>k</i><sub>1</sub> is moved around its calibrated value: 300 synthetic straight lines through the same model, and 213 edge chains from 30 real images.</figcaption>
 </figure>
+
+<details><summary>The values of the figure</summary>
 
 <!-- generated:fig7-2-table -->
 | change of k1 | synthetic lines (px) | real edges (px) |
@@ -72,4 +281,8 @@ Before the full run, 300 synthetic straight lines were projected through the cam
 | +0.030 | 0.420 | 0.325 |
 <!-- /generated:fig7-2-table -->
 
-The real chains do worse than flat: they keep improving above Kalibr's value, to +0.03 on cam0 and cam2 and to +0.015 on cam1. A college is full of edges that are not straight, such as arches, tracery, worn steps and the curved bay of Figure 7.1, and some of them are among the straightest quarter of short chains. The plumb line with short natural edges is not a calibration check at this level. Long, known-straight edges, such as a ruler or a building corner filling the frame, would be. The ledger of the course records the check as built before its sensitivity was computed.
+</details>
+
+On the real edges the score keeps falling above Kalibr's value. A college has many edges that are not straight, such as arches and worn steps, but they are not needed to explain this. We replaced every chain by an exactly straight edge in the same place and added the chain's own errors back in shuffled order (`labs/ch07/diag_scan.py`). This test used another 30 images per camera, with 200 chains on cam0. There the score of the real chains falls from 0.352 to 0.336 px, and that of the straightened copies from 0.349 to 0.333 px. On all three cameras the copies score lowest at the end of the scan, so the errors of the edge pixels alone move the minimum.
+
+A long edge that is known to be straight and passes far from the principal point does better. The RMS of the roof ridge in [Section 7.2](07-02-lens-distortion-and-fisheye-models.qmd#ch07-ridge-straight) goes from 0.25 to 0.44 px when $k_1$ is raised by 0.005.

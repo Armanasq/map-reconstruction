@@ -8,9 +8,9 @@ subtitle: "Chapter 41 · Reading, reproducing and comparing published results"
 exec(open("../_setup.py").read())
 ```
 
-Table 3 of the dataset paper gives VILENS-SLAM [@wisth2023vilens] an error of 0.16 m on Keble College 04 [@tao2025oxford]. To use that number, to beat it or to doubt it, you have to be able to produce it. This section takes it apart, rebuilds it and 31 others from the released trajectories, and finds that one of them cannot be rebuilt from what the paper says.
+Table 3 of the dataset paper gives VILENS-SLAM [@wisth2023vilens] an error of 0.16 m on Keble College 04 [@tao2025oxford]. Before comparing anything with that number, check that you can compute it yourself. On this page 32 numbers of the table are computed from the released trajectories. For one of them the result depends on a choice that the paper does not state.
 
-Start Python in the repository root, in the environment from [Setup](../setup/index.qmd), with these three lines. Every cell below assumes them.
+Run from the repository root, in the [course environment](../setup/index.qmd):
 
 ```python
 import numpy as np
@@ -18,25 +18,26 @@ import matplotlib.pyplot as plt
 from pathlib import Path
 ```
 
-## Read the protocol out of the paper {#ch41-protocol}
+## The protocol of a published number {#ch41-protocol}
 
-"ATE 0.16 m" is the end of a computation with at least five choices in it. Read a paper with this list beside it and write down where each choice is stated. For Table 3 it looks like this:
+At least five choices lie behind "ATE 0.16 m". Some are in the paper. Others are only in the dataset's own evaluation code [@spires-tools, folder "scripts/localisation_benchmark"], which calls the evaluation package evo [@grupp2017evo] with the options `--align --t_max_diff 0.01`. For Table 3 they are stated in these places:
 
-| Choice | What it decides | The paper | The released scripts |
+| Choice | What it decides | The paper | The scripts |
 |---|---|---|---|
 | pairing | which estimated pose is compared with which reference pose | not stated | nearest time stamp, at most 0.01 s apart |
-| alignment | how the estimate is moved onto the reference before measuring | "SE(3) Umeyama alignment", section "Localisation benchmark" | `--align` |
+| alignment | how the estimate is moved onto the reference before measuring | "SE(3) Umeyama alignment", in the text | `--align` |
 | statistic | how many errors become one | "RMS (m)", caption of the table | the root mean square |
 | body frame | which point of the device the trajectory describes | not stated | the files of the reference and the estimate are taken as they are |
 | subset | which walks and which poses count | walks "completely within the ground truth TLS map" | the poses that found a partner |
 
-The last column comes from the dataset's own evaluation code [@spires-tools, folder "scripts/localisation_benchmark"], which calls the evaluation package evo [@grupp2017evo] with the options `--align --t_max_diff 0.01`. Two of the five choices are in the code only. @zhang2018tutorial [sec. I.A] observe that papers often describe such details vaguely although they have a big effect on the result, so this is the rule and not a lapse of one paper.
+The pairing and the body frame are in the code only, and so is the rule that drops poses without a partner. This is common: @zhang2018tutorial [sec. I.A] observe that papers often describe such details vaguely although they have a big effect on the result.
 
-## The choices as separate functions {#ch41-parts}
+## A function for each choice {#ch41-parts}
 
-If a protocol is a chain of choices, the code should be one too, with each choice a part that can be exchanged while the others stay. A trajectory is a pair of times and poses.
+To exchange one choice while the others stay, each gets its own function. A trajectory is a pair of times and poses.
 
 ```{python}
+# recon3d/metrics.py
 from recon3d import spires as SP
 
 def interpolated(reference, estimate):
@@ -57,15 +58,16 @@ def nearest(reference, estimate, tolerance=0.01):
 1. The first reference time that is not before $t$
 2. True counts as 1, so this steps back to the time before when that one is nearer
 
-Alignment is needed because a SLAM system starts in a frame of its own. The usual way is to give the estimate the benefit of the best possible placement: the rigid motion that minimises the very sum of squares that is reported afterwards,
+Alignment is needed because a SLAM system starts in a frame of its own. Usually the estimate is moved by the rigid motion that minimises the same sum of squares that is reported afterwards,
 
 $$\text{ATE}^2 = \min_{R,\,\mathbf t}\; \frac1n \sum_i \lVert R\,\mathbf p_i + \mathbf t - \mathbf g_i \rVert^2 .$$
 
-Chapter 10 derived its closed form [@umeyama1991least, eqs. 40-43]. It follows that no other placement can give a smaller root mean square, and that the ATE hides every error that one rigid motion can explain. With a free scale $s$ in front of $R$ the minimum can only fall further. That is right for one camera, which cannot know the scale, and a gift to a LiDAR, which can.
+Chapter 10 derived its closed form [@umeyama1991least, eqs. 40-43]. No other rigid placement can give a smaller root mean square, and any error that one rigid motion can explain is removed before measuring. With a free scale $s$ in front of $R$ the minimum can only fall further. A single camera needs this because it cannot measure the scale. A LiDAR measures it, so there a free scale hides an error.
 
-The other placement in use takes the first pose alone. A system that starts exactly right and drifts is then measured the way its user meets it. But the whole result hangs on one pose. If its heading is wrong by a small angle $\varepsilon$, every later position at distance $d$ from the start is off by $\varepsilon d$, however good it is.
+The other common placement puts the first pose on the reference and leaves the rest. It measures drift as a user meets it, starting from a known place. But the whole result then depends on one pose. If its heading is wrong by a small angle $\varepsilon$, every later position at distance $d$ from the start is off by $\varepsilon d$, however good it is.
 
 ```{python}
+# recon3d/metrics.py
 def fitted(G, T, scale=False):
     """Positions of T after the best rigid motion (and scale) onto those of G."""
     a, b = G[:, :3, 3], T[:, :3, 3]
@@ -89,11 +91,11 @@ def ate(reference, estimate, pair=interpolated, align=fitted, statistic=rms):
     return statistic(e), e, t
 ```
 
-`ate` has a default for each choice, and every later call names only what it changes. Save the functions to `recon3d/metrics.py`; the hands-on page tests them against a case whose answer is known by hand.
+`ate` has a default for each choice, and every later call names only what it changes. Save the functions to `recon3d/metrics.py`. The hands-on page tests them on a case that can be computed by hand.
 
 ## Rebuild the table {#ch41-rebuild}
 
-The dataset publishes the trajectories of three of the paper's seven systems: VILENS-SLAM, the LiDAR bundle adjustment HBA [@liu2023large] and COLMAP [@schonberger2016structure]. Eleven of the paper's fourteen walks are on the course's disk. The paper prints no value for COLMAP on one of them, which leaves 32 numbers. The table prints two decimals, so rounding alone allows 0.005 m. Twice that, 0.01 m, is the tolerance for this page, and it was fixed before the cell was run.
+The dataset publishes the trajectories of three of the paper's seven systems: VILENS-SLAM, the LiDAR bundle adjustment HBA [@liu2023large] and COLMAP [@schonberger2016structure]. This course uses eleven of the paper's fourteen walks. The paper prints no value for COLMAP on one of them, which leaves 32 numbers. The table has two decimals, so rounding alone can cause a difference of 0.005 m. We accept twice that, 0.01 m, and decide this before computing anything.
 
 ```{python}
 # Table 3 of the paper, in metres: VILENS-SLAM, HBA, COLMAP
@@ -136,11 +138,11 @@ missed = [k for k in mine if abs(mine[k] - paper[k]) > 0.01]
 print(f"\nwithin 0.01 m: {len(mine) - len(missed)} of {len(mine)}; missed: {missed}")
 ```
 
-Thirty-one of 32 agree, most of them to the last printed digit. A first reproduction rarely goes this well, and it says something: the defaults of `ate` are close to what the authors did, and the released files are the ones they scored. It also makes the exception worth attention. The error of VILENS-SLAM on Blenheim Palace 05 comes out at 0.957 m and the paper has 1.05 m, a difference almost ten times the tolerance.
+Since 31 of 32 agree, most of them to the last printed digit, the defaults of `ate` must be close to what the authors did, and the released files must be the ones they scored. The exception is VILENS-SLAM on Blenheim Palace 05, with 0.957 m against 1.05 m in the paper, a difference almost ten times the tolerance.
 
-## The number that does not come out {#ch41-missed}
+## The number that does not agree {#ch41-missed}
 
-A failed reproduction is the moment to change one thing at a time. The paper is silent on the pairing, so that comes first. The other choices follow, to see what they could have done.
+To find the cause, change one choice at a time. The paper does not state the pairing, so that comes first. The other choices follow for comparison.
 
 ```{python}
 walk = "2024-03-14-blenheim-palace-05"
@@ -159,9 +161,9 @@ for name, choice in trials.items():
     print(f"{name:20s} {value:6.3f} m from {len(e)} of {len(estimate[0])} poses")
 ```
 
-Only the pairing brings the paper's number back, and it does so exactly: 1.052 m. The count beside it is the surprise. This score is made from 134 of 340 poses. The median, at 0.543 m, would have told a reader that half of the poses are much better than the headline.
+Only the pairing gives the paper's number, 1.052 m. But this score is made from 134 of 340 poses. The median of 0.543 m also shows that half of the poses are much better than either RMS value suggests.
 
-Nearest pairing changes two things at once. It compares poses up to 10 ms apart, during which a walker moves about a centimetre, and it drops every pose without a partner. Those are different explanations, and an experiment can hold one of them fixed: keep the interpolated reference, and score only the poses that the nearest pairing had kept.
+Nearest pairing changes two things at once. It compares poses up to 10 ms apart, during which a walker moves about a centimetre, and it drops every pose without a partner. To separate them, keep the interpolated reference and score only the poses that the nearest pairing had kept.
 
 ```{python}
 value, e, kept_times = ate(reference, estimate, pair=nearest)
@@ -176,7 +178,7 @@ print(f"typical gap in the reference: {gap * 1000:.0f} ms;"
       f" two windows of 10 ms cover {0.02 / gap:.0%} of it")
 ```
 
-The time difference is innocent: with and without it the same 134 poses give the same error to a millimetre. The missing poses make the difference. On this walk the estimate's time stamps do not coincide with those of the reference, which come every 50 ms, so a pose finds a partner within 10 ms only by luck, in about 40 % of the cases. That is the share that was kept. On Keble College 04 the stamps coincide, 723 of 724 poses find a partner, and the two pairings agree.
+The time difference does not matter, because the same 134 poses give the same error to a millimetre with and without it. The difference comes from the missing poses. On this walk the estimate's time stamps do not coincide with those of the reference, which come every 50 ms, so only about 40 % of the poses have a partner within 10 ms. On Keble College 04 the stamps coincide, 723 of 724 poses find a partner, and the two pairings agree.
 
 ```{python}
 #| label: fig-ch41-kept
@@ -191,13 +193,32 @@ plt.ylabel("position error (m)")
 plt.legend()
 plt.show()
 first = t - t[0] < 30
-print(f"first 30 s: error {rms(e[first]):.2f} m RMS, {kept[first].mean():.0%} kept;"
-      f" the rest: {rms(e[~first]):.2f} m, {kept[~first].mean():.0%} kept")
+for name, part in (("first 30 s", first), ("the rest", ~first)):
+    print(f"{name}: {kept[part].mean():.0%} kept; error of all {rms(e[part]):.2f} m,"
+          f" of the kept {rms(e[part & kept]):.2f} m")
 ```
 
-The kept poses are not a fair sample. Nearly half of the first 30 seconds is kept, where the error is largest, and 39 % of the rest. Squaring gives those few seconds much weight. Nobody chose this. An option with the innocent name `t_max_diff` did.
+The error is largest in the first 30 seconds, 48 % of those poses are kept and only 39 % of the rest, and squaring gives large errors a large weight. To see how much of the rise this explains, give the first 30 seconds the weight they have among the kept poses and change nothing else.
 
-With the pairing of the authors' scripts, run all 32 again:
+The kept poses could also be the worse ones by chance. They come in runs, because the distance between a time stamp of the estimate and the nearest one of the reference changes slowly along the walk. The errors change slowly too, so drawing single poses at random would make chance look too weak. The last lines of the cell move the whole pattern of kept poses along the walk, one pose at a time, which leaves the runs as they are:
+
+```{python}
+def fitted_rms(i):
+    return rms(np.linalg.norm(fitted(G[i], T[i]) - G[i, :3, 3], axis=1))
+
+w = first[kept].mean()  # share of the first 30 s among the kept poses
+weighted = np.sqrt(w * np.mean(e[first] ** 2) + (1 - w) * np.mean(e[~first] ** 2))
+print(f"all poses                      {rms(e):.3f} m")
+print(f"first 30 s weighted as in kept {weighted:.3f} m")
+print(f"kept poses                     {only_kept:.3f} m")
+moved = np.array([fitted_rms(np.roll(kept, shift)) for shift in range(1, len(t))])
+print(f"the pattern moved along the walk: {moved.mean():.3f} +- {moved.std():.3f} m,"
+      f" {np.sum(moved >= only_kept)} of {len(moved)} reach the kept ones")
+```
+
+The first 30 seconds explain about a third of the rise. The rest arises because the kept poses are worse than their neighbours in both parts, 1.90 against 1.83 m in the first 30 seconds and 0.88 against 0.81 m after them. Of the 338 other positions of the pattern, 11 give an error as large or larger. That would be rare for a walk picked beforehand. This one was picked because it was the only one of 32 numbers that disagreed, so chance remains possible, and we know of no other cause.
+
+With the pairing of the authors' scripts, all 32 numbers again:
 
 ```{python}
 theirs = rebuild(pair=nearest)
@@ -207,14 +228,14 @@ print(f"within 0.01 m: {sum(v <= 0.01 for v in off.values())} of {len(off)};"
       f" largest difference {off[worst]:.3f} m, {worst[0][11:]} {worst[1]}")
 ```
 
-All 32 numbers are reproduced now. The paper's value is correct, for a quantity that the paper does not fully describe. Which of the two is the better measure of the trajectory is a separate question, and the answer is the one that uses every pose. Which of the two belongs in a comparison with Table 3 has another answer: the paper's.
+All 32 numbers are reproduced now. As a measure of the trajectory, the score over every pose is the better one. In a comparison with Table 3, the paper's pairing has to be used.
 
-## What to write when you publish a number {#ch41-write}
+## Stating a protocol {#ch41-write}
 
 One sentence would have made the table reproducible from the paper alone:
 
 > ATE is the root mean square of the position errors after one rigid least-squares alignment per walk, over the estimated poses that have a reference pose within 10 ms (134 of 340 on Blenheim Palace 05), in the frame of the released files.
 
-It names all five choices, and it gives the count of what was left out. The count is the part that is most often missing and the part that would have shown a reader where to look.
+It names all five choices and says how many of the poses were scored. That count would have shown a reader that something is unusual about Blenheim Palace 05.
 
-The same care is owed to the other common family of trajectory scores, the relative errors over stretches of fixed length that the KITTI benchmark uses [@geiger2012we]. They have choices of their own, above all the length of the stretch [@zhang2018tutorial, sec. IV.B].
+The other common trajectory scores, the relative errors over stretches of fixed length that the KITTI benchmark uses [@geiger2012we], depend on choices of their own, above all the length of the stretch [@zhang2018tutorial, sec. IV.B].

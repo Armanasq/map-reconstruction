@@ -8,9 +8,9 @@ subtitle: "Chapter 29 · LiDAR–inertial odometry"
 exec(open("../_setup.py").read())
 ```
 
-Sections 29.1 to 29.4 built a summary of the IMU's samples, a start while walking, a forecast with its covariance, a registration that listens to the forecast, and a path through every sweep. On this page they become one estimator. You test it on a walk through a hall that exists only in the computer, break it on purpose, take it to the place where Chapter 28's odometry lost its way, and ask at the end whether it knows how good it is.
+The odometry of Chapter 28's hands-on page, started 255 s into the walk, lost its way twelve seconds later. Here the parts of Sections 29.1 to 29.4 become one estimator, which follows the same twenty seconds with an ATE of 1.0 cm. Before that, it is tested in a made-up hall where the true answer is known and where mistakes can be put in on purpose.
 
-Start Python in the repository root, in the environment from [Setup](../setup/index.qmd), with these three lines. Every cell below assumes them.
+Run from the repository root, in the [course environment](../setup/index.qmd):
 
 ```python
 import numpy as np
@@ -27,7 +27,9 @@ from recon3d import spires as SP
 
 file = SP.seq_dir("kb04") / "raw/imu.csv"
 with open(file) as f:
-    print(f.readline() + f.readline(), end="")
+    names, first = (f.readline().strip().split(",") for _ in range(2))
+for name, value in zip(names, first):
+    print(f"{name:10s} {value}")
 
 def read_imu(file):
     x = np.loadtxt(file, delimiter=",", skiprows=1)
@@ -36,16 +38,16 @@ def read_imu(file):
 imu = t, a, w = read_imu(file)
 gaps = np.diff(t)
 print(
-    f"{len(t):,} samples over {t[-1] - t[0]:.0f} s, one every"
-    f" {np.median(gaps) * 1000:.2f} ms, longest gap {gaps.max() * 1000:.2f} ms"
+    f"{len(t):,} samples over {t[-1] - t[0]:.0f} s\n"
+    f"one every {np.median(gaps) * 1000:.2f} ms, longest gap {gaps.max() * 1000:.2f} ms"
 )
 print(
-    f"smallest step a time can make: float64 {np.spacing(t[0]) * 1e6:.2f} us,"
+    f"smallest step a time can make:\n  float64 {np.spacing(t[0]) * 1e6:.2f} us,"
     f" float32 {np.spacing(np.float32(t[0])):.0f} s"
 )
 ```
 
-The last line is there because of a mistake that no plot of the rates would show. Seconds since 1970 have ten digits before the point. In float32 all samples of two minutes get the same time.
+The last line shows why the times must be read in float64. Seconds since 1970 have ten digits before the point, and in float32 all samples of two minutes would get the same time.
 
 ```{python}
 #| label: fig-ch29-hands-raw
@@ -59,19 +61,18 @@ for c, (axis, colour) in enumerate(zip("xyz", ("#257de0", "#00b894", "#d9541e"))
 ax[0].set_ylabel("deg/s")
 ax[1].set_ylabel("m/s²")
 ax[1].set_xlabel("time (s)")
-ax[0].legend(ncol=3)
+ax[0].legend(ncol=3, loc="lower right", bbox_to_anchor=(1, 1))
 plt.show()
 ```
 
 ## Step 2. The estimator {#ch29-step-lio}
 
-It keeps the interface of [Chapter 28's class](../28-lidar-odometry/00-hands-on.qmd#ch28-step-one): `step` takes a sweep. Two decisions shape it.
+The class has the interface of [Chapter 28's](../28-lidar-odometry/00-hands-on.qmd#ch28-step-one): `step` takes a sweep. All calculations are done in the IMU's frame, because the state is the IMU's. The points are transformed into it once, when a sweep arrives, and the resulting poses are turned back into the LiDAR's.
 
-Everything happens in the IMU's frame. The state is the IMU's, so the points are carried into its axes once, at the door, and no lever arm appears anywhere else. The poses that come out are turned back into the LiDAR's.
-
-[]{#ch29-step-eskf}The first second and a half is special. There is no state yet, and [Section 29.2](29-02-error-state-kalman-filtering.qmd#ch29-start) needs a few poses to find one. So the first fifteen sweeps are held back. Chapter 28's odometry places them, with the gyroscope's turn as its guess, `start` reads gravity and velocity off the result, and then the same fifteen sweeps go through the real estimator.
+[]{#ch29-step-eskf}The first fifteen sweeps are held back, because there is no state yet and `start` from [Section 29.2](29-02-error-state-kalman-filtering.qmd#ch29-start) needs a few poses to find one. Chapter 28's odometry places them, with the gyroscope's turn as its guess, and `start` computes gravity and velocity from the result. Then the same fifteen sweeps go through the real estimator.
 
 ```{python}
+# recon3d/inertial.py
 from recon3d.inertial import (
     Noise,
     deskew_along,
@@ -162,16 +163,16 @@ class InertialOdometry:
             self.follow(P, t)
         self.waiting = []
 ```
-1. The forecast: where the IMU says the sensor is now, and how sure that is
-2. The sweep, straightened with the same samples and the same state
-3. Both sensors in one sum. `sigma` is the size of an honest point-to-plane residual, about 5 cm for these sweeps. [Section 28.2](../28-lidar-odometry/28-02-features-or-dense-points.qmd#ch28-count) showed that with it the formula describes the random part of a registration well
-4. The world is now the IMU's frame at the first sweep. Which way is down in it is a part of the state, with its uncertainty and its tie to the accelerometer bias
+1. The forecast of the IMU and its covariance
+2. The sweep, de-skewed with the same samples and the same state
+3. Both sensors in one sum. `sigma` is the standard deviation of a point-to-plane residual, about 5 cm for these sweeps. [Section 28.2](../28-lidar-odometry/28-02-features-or-dense-points.qmd#ch28-count) showed that with it the formula describes the random part of a registration well
+4. The world is now the IMU's frame at the first sweep. The direction of gravity in it is part of the state, with its covariance with the accelerometer bias
 
-Compare `follow` with `Odometry.step`. The loop through the last two poses has gone. The guess now comes from a sensor, and the twist is no longer computed from the odometry's own output.
+In `Odometry.step`, the twist for de-skewing was computed from the odometry's own last two poses, in a loop. In `follow` both the guess and the motion during the sweep come from the IMU, so the loop is gone.
 
-## Step 3. A hall that does not exist {#ch29-step-known}
+## Step 3. Test it in a made-up hall {#ch29-step-known}
 
-`made_up_walk` gives an IMU stream and the true states. For a test the LiDAR has to be made up too, and it must do what a real one does: measure every point at its own time, from where the sensor is at that time. A hall with a floor, four walls and a pillar is enough. The LiDAR is mounted on the IMU at an odd angle and 11 cm away, so that a mistake with the mounting cannot hide.
+`made_up_walk` gives an IMU stream and the true states. The LiDAR has to be made up too, and like a real one it must measure every point at its own time, from where the sensor is at that time. A hall with a floor, four walls and a pillar is enough. The LiDAR sits on the IMU at an odd angle and 11 cm away, so that a mistake with the mounting has a visible effect.
 
 ```{python}
 from recon3d.inertial import made_up_walk
@@ -220,7 +221,7 @@ def examine(name, odometry, count=48):
         for k in range(count):
             odometry.step(*recorded(k, rng))
     except (ValueError, np.linalg.LinAlgError) as problem:
-        print(f"{name:24s} stopped: {problem}")
+        print(f"{name:17s} stopped: {problem}")
         return
     o = odometry
     A, B = true_pose(o.times[0]) @ mount, true_pose(o.times[-1]) @ mount
@@ -228,28 +229,29 @@ def examine(name, odometry, count=48):
     down = lean(o.states[-1], true_pose(o.times[-1])[2, :3])
     rms = np.median([f.rms for f in o.fits])
     print(
-        f"{name:24s} {m * 100:7.1f} cm {turn:6.2f} deg {down:9.2f} deg"
-        f" {rms * 100:9.1f} cm"
+        f"{name:17s} {m * 100:6.1f} {turn:6.2f} {down:6.2f} {rms * 100:8.1f}"
     )
     return o
 
-print(f"{'':24s} {'end off by':>21} {'up off by':>13} {'residual':>12}")
+head = f"""{'':17s}    end off by     up residual
+{'':17s} {'cm':>6} {'deg':>6} {'deg':>6} {'cm':>8}"""
+print(head)
 good = examine("as written", InertialOdometry(stream, mount))
-examine("mounting the wrong way", InertialOdometry(stream, np.linalg.inv(mount)))
+examine("mounting inverted", InertialOdometry(stream, np.linalg.inv(mount)))
 late = (stream[0] + 0.02, stream[1], stream[2])
-examine("IMU clock 20 ms late", InertialOdometry(late, mount))
+examine("clock 20 ms late", InertialOdometry(late, mount))
 swapped = (stream[0], stream[1][:, [1, 0, 2]], stream[2][:, [1, 0, 2]])
 _ = examine("x and y exchanged", InertialOdometry(swapped, mount))
 ```
 1. One face per point, chosen at random. The floor is in the list twice so that it gets more points
 
-As written, the odometry ends 7 mm and 0.13° from the truth after five seconds, and it has found out which way is up to 0.04°.
+As written, the odometry ends 7 mm and 0.13° from the truth after five seconds, and it has found the direction of gravity to 0.04°.
 
-The mistakes teach caution. With the mounting inverted the trajectory is only 4.5 cm off, which on real data one might take for a rough day. The residual of 10.5 cm and an "up" that is wrong by 6° give it away. The late clock is the quiet one. It doubles the residual and changes little else, and without the right version next to it nobody would know that 1.3 cm was possible. Only the exchanged axes fail loudly.
+Of the three mistakes only the exchanged axes are obvious. With the mounting inverted the trajectory is just 4.5 cm off, and the mistake shows in the residual of 10.5 cm and in an "up" that is wrong by 6°. The late clock makes every number two to six times worse, but all of them stay small enough to pass for a good result. Without the first row nobody would suspect it.
 
-### Levelled once and for all {#ch29-step-level}
+### Gravity fixed at the start {#ch29-step-level}
 
-One more version deserves a closer look, because it is the obvious design, and the first one tried for this page. Take the gravity that `start` finds, declare it known, and let the filter care about the rest. In code: remove its uncertainty at the first sweep.
+A simpler design would take the gravity that `start` finds as known from then on. In code, the uncertainty of gravity is removed at the first sweep:
 
 ```{python}
 class LevelledOnce(InertialOdometry):
@@ -260,27 +262,29 @@ class LevelledOnce(InertialOdometry):
             C[15:, 15:] = 1e-10 * np.eye(3)
         super().remember(t0, x, C, Q)
 
+print(head)
 bad = examine("levelled once", LevelledOnce(stream, mount))
-print("\naccelerometer bias (m/s^2)  found                    claimed to")
-print("true          ", truth[0].ba.round(3))
+
+def xyz(name, v):
+    print(f"{name:17s}" + "".join(f"{q:9.4f}" for q in v))
+
+print(f"\naccelerometer bias (m/s^2)\n{'':17s}" + "".join(f"{c:>9}" for c in "xyz"))
+xyz("true", truth[0].ba)
 for name, o in (("as written", good), ("levelled once", bad)):
-    sd = np.sqrt(np.diag(o.covariances[-1])[12:15])
-    print(f"{name:14s}", o.states[-1].ba.round(3), " ", sd.round(4))
-print(
-    "gyroscope bias, true",
-    truth[0].bg.round(4),
-    "and found",
-    good.states[-1].bg.round(4),
-)
+    xyz(name, o.states[-1].ba)
+    xyz("  claimed error", np.sqrt(np.diag(o.covariances[-1])[12:15]))
+print("gyroscope bias (rad/s)")
+xyz("true", truth[0].bg)
+xyz("as written", good.states[-1].bg)
 ```
 
-The trajectory of this version is good, 2.9 cm at the end. But it is wrong about gravity by 1.9°, and about the bias by 0.33 m/s², while it claims to know the bias to 0.7 mm/s². It is off by hundreds of its own standard deviations.
+The trajectory of this version is only 2.9 cm off at the end. But its gravity is wrong by 1.9° and its bias by 0.33 m/s², hundreds of times the error it claims.
 
-How can a filter that passed the test of Section 29.2 do this? There, the poses came from outside. Here they come from a map that the estimator built. At the first sweep "up" was wrong by 1.9°, because of a bias nobody knew about. The map was built in that leaning world, and every later sweep is registered to it, to a hundredth of a degree. The filter hears the same orientation confirmed sweep after sweep and concludes that the accelerometer must be fine. Only a gravity that is allowed to be wrong can be corrected without contradicting the map. Then the bias comes out right in all three components, and the claimed uncertainty covers the error.
+The same filter passed the test of Section 29.2, where the poses came from outside. Here they come from a map that the estimator built. At the first sweep "up" was wrong by 1.9° because of the unknown bias, and the map was built in that tilted world. Every later sweep registers to it, so the wrong orientation is confirmed again and again, and the estimate of the accelerometer bias goes to zero. When gravity is part of the state, it can be corrected without contradicting the map. Then all three components of the bias come out right, and the claimed uncertainty covers the error.
 
-## Step 4. Back to the hard place {#ch29-step-hard}
+## Step 4. The place where LiDAR alone failed {#ch29-step-hard}
 
-[Chapter 28's hands-on page](../28-lidar-odometry/00-hands-on.qmd#ch28-step-hard) started its odometry at 255 s of the walk and lost it within twenty seconds. The same sweeps again, with two estimators. The second is the lab's, written with gtsam [@dellaert2012factor]: a factor graph solved by iSAM2 [@kaess2012isam2] that registers first and adds the resulting pose ([Section 29.3](29-03-factor-graph-formulations.qmd#ch29-lab-graph)). It shares no code with yours but the reading of the sweeps.
+These are the twenty seconds on which [Chapter 28's hands-on page](../28-lidar-odometry/00-hands-on.qmd#ch28-step-hard) lost its odometry. The same sweeps go through two estimators, yours and the lab's. The lab's is a factor graph in gtsam [@dellaert2012factor] solved by iSAM2 [@kaess2012isam2], which registers first and adds the resulting pose ([Section 29.3](29-03-factor-graph-formulations.qmd#ch29-lab-graph)). The two share only the reading of the sweeps.
 
 ```{python}
 from labs.ch29 import lio as lab
@@ -290,6 +294,8 @@ sweeps = SP.Sweeps("kb04")
 T_imu_lidar = np.linalg.inv(SP.T_BASE_IMU) @ SP.T_BASE_LIDAR
 ts, T_ref = SP.tum(SP.seq_dir("kb04") / "processed/trajectory/gt-tum.txt")
 data = [read_sweep(sweeps[k]) for k in range(2550, 2750)]
+
+scores = f"{'':17s} {'ATE':>7}  one step off by"
 
 def judge(name, times, X):
     """Compare LiDAR poses with the reference; returns its poses."""
@@ -301,22 +307,22 @@ def judge(name, times, X):
     ]
     e = np.median(e, axis=0)
     print(
-        f"{name:22s} ATE {ate(X, G) * 100:5.1f} cm; one step off by"
-        f" {e[0] * 1000:4.1f} mm, {e[1]:.2f} deg"
+        f"{name:17s} {ate(X, G) * 100:4.1f} cm {e[0] * 1000:5.1f} mm {e[1]:.2f} deg"
     )
     return X, G
 
 mine = InertialOdometry(imu, T_imu_lidar)
 for P, t_ in data:
     mine.step(P, t_)
+print(scores)
 X, G = judge("yours", mine.times, mine.poses)
 times, Y = lab.run("lio", list(range(200)), data, imu, log=lambda *a, **k: None)
-_ = judge("the lab's, with gtsam", times, Y)
+_ = judge("the lab's, gtsam", times, Y)
 ```
 
 ```{python}
 #| label: fig-ch29-hands-hard
-#| fig-cap: "The same twenty seconds from above (left), and the height over time (right). The walk climbs about 1.2 m within four seconds and then turns."
+#| fig-cap: "The same twenty seconds from above, and the height over time. The walk climbs about 1.2 m within four seconds and then turns."
 #| fig-alt: "The estimated path lies inside the reference line everywhere. The height shows the bobbing of the steps, a few centimetres twice a second, and a climb of 1.2 m between 262 and 266 s; the two curves coincide."
 A = np.linalg.inv(G[0]) @ G
 B = np.linalg.inv(X[0]) @ X
@@ -332,27 +338,30 @@ ax[0].set_xlabel("x (m)")
 ax[0].set_ylabel("y (m)")
 ax[1].set_xlabel("time in the walk (s)")
 ax[1].set_ylabel("height (m)")
-ax[0].legend()
+ax[0].set_title("from above")
+ax[1].set_title("height")
+ax[1].legend(loc="lower right")
 plt.tight_layout()
 plt.show()
 ```
 1. The first pose is a tilted sensor. Turning the positions with it makes $z$ the height again
 
-One centimetre over twenty seconds, at the level of what the reference itself is trusted to. The step from one sweep to the next is right to 1.4 mm, where the LiDAR alone was off by centimetres ([Section 28.2](../28-lidar-odometry/28-02-features-or-dense-points.qmd#ch28-floor)). In the right-hand picture you can count the person's footsteps.
+Over twenty seconds the ATE is one centimetre, about the accuracy of the reference itself. The step from one sweep to the next is right to 1.4 mm, where the LiDAR alone was off by centimetres ([Section 28.2](../28-lidar-odometry/28-02-features-or-dense-points.qmd#ch28-floor)). The ripple in the height is the person's footsteps.
 
-The lab's estimator also gets through, with 7.6 cm. It differs from yours in at least three ways: it levels the world once with half a second of specific force, it registers first and fuses afterwards, and it uses fixed standard deviations. Which of these makes the difference was not tested. And twenty seconds at one place are a demonstration, not a ranking.
+The lab's estimator also gets through, with 7.6 cm. It differs from yours in at least three ways: it levels the world once with half a second of specific force, it registers first and fuses afterwards, and it uses fixed standard deviations. Twenty seconds at one place are too little to rank the two.
 
-## Step 5. The one number you chose {#ch29-step-sigma}
+## Step 5. The weight of a point {#ch29-step-sigma}
 
-Everything in the sum has a source except `sigma`. The IMU's noise is from its calibration, the start uncertainties from Section 29.2. What if the 5 cm are wrong? A small value makes the points shout down the forecast, a large one lets the IMU carry the state.
+The IMU's noise comes from its calibration and the uncertainties of the start from Section 29.2. Only `sigma`, 5 cm, was chosen by hand. A smaller value gives the points more weight against the forecast, a larger one less.
 
 ::: {.callout-tip appearance="simple"}
-## Predict before you read on
+## Predict
 
-Which of the two hurts more here, 1 cm or 30 cm? With 30 cm each sweep counts thirty-six times less than with 5 cm. What happens to a double integral that is corrected so gently?
+Which of the two hurts more here, 1 cm or 30 cm? With 30 cm each sweep counts thirty-six times less than with 5 cm, so the doubly integrated IMU is corrected more weakly.
 :::
 
 ```{python}
+print(scores)
 for sigma in (0.01, 0.3):
     o = InertialOdometry(imu, T_imu_lidar, sigma=sigma)
     for P, t_ in data:
@@ -360,13 +369,11 @@ for sigma in (0.01, 0.3):
     judge(f"sigma {sigma * 100:.0f} cm", o.times, o.poses)
 ```
 
-Neither hurts. The ATE stays between 0.6 and 1.7 cm while the weight of the LiDAR changes by a factor of 900. The IMU is so good over a tenth of a second, and the walls are so many, that the balance between the two hardly matters.
+With 1 cm the ATE is 0.6 cm and with 30 cm it is 1.7 cm, against 1.0 cm with the 5 cm used so far. The weight of the LiDAR changes by a factor of 900 and the result by a centimetre. Over a tenth of a second the IMU is accurate enough, and the walls are numerous enough, that the balance hardly matters.
 
-It was not always so. The first version of this estimator, levelled once at the start, was run over forty seconds around this place. With 3 cm it had an ATE of 3 cm, and with 30 cm it ended 2.3 m away. A design that needs its parameters tuned is often trying to tell you that something else is wrong.
+## Step 6. Compare the claimed errors with the real ones {#ch29-step-honest}
 
-## Step 6. Does it know how good it is? {#ch29-step-honest}
-
-The made-up walks of Section 29.2 said that the filter is honest when its assumptions hold. Here they do not all hold. The planes come from a map that the estimator built itself, and it treats them as true. Compare what it claims at the end with what happened:
+On the made-up walks of Section 29.2 the filter's covariance was correct, because all its assumptions held. Here the planes come from a map that the estimator built itself, and it treats them as true. Compare what it claims at the end with the reference:
 
 ```{python}
 C = mine.covariances[-1]
@@ -374,29 +381,35 @@ G_imu = SP.interp(ts, T_ref, mine.times) @ SP.T_BASE_IMU
 x = mine.states[-1]
 moved = np.linalg.inv(X[0]) @ X[-1], np.linalg.inv(G[0]) @ G[-1]
 print(
-    f"position: claims {1000 * np.sqrt(np.trace(C[6:9, 6:9])):.1f} mm;"
-    f" off by {1000 * difference(*moved)[0]:.0f} mm after {len(X) / 10:.0f} s"
+    f"position after {len(X) / 10:.0f} s: claimed error"
+    f" {1000 * np.sqrt(np.trace(C[6:9, 6:9])):.1f} mm,\n"
+    f"  off by {1000 * difference(*moved)[0]:.0f} mm"
 )
 leans = [lean(s, g[2, :3]) for s, g in zip(mine.states, G_imu)]
 print(
-    f"up, against the reference: {leans[0]:.2f} deg at the start,"
-    f" {np.median(leans):.2f} in the median, {leans[-1]:.2f} at the end"
+    f"up against the reference (deg):\n  {leans[0]:.2f} at the start,"
+    f" {np.median(leans):.2f} median, {leans[-1]:.2f} at the end"
 )
-print("gyroscope bias:", x.bg.round(4), "rad/s; Chapter 8 found 0.0044 0.0016 0.0003")
-print("accelerometer bias:", x.ba.round(3), "m/s^2; Chapter 8 found 0.13 -0.10 -0.15")
+print("gyroscope bias (rad/s)")
+xyz("found", x.bg)
+xyz("Chapter 8", (0.0044, 0.0016, 0.0003))
+print("accelerometer bias (m/s^2)")
+xyz("found", x.ba)
+xyz("Chapter 8", (0.13, -0.10, -0.15))
 ```
 
-About gravity and the biases the estimator is right, and it got there by itself. At the start its "up" is 1.35° from the reference's, as Section 29.2 led us to expect, and at the end 0.09°. The accelerometer bias agrees with the one that Chapter 8 measured with the help of the reference to 3 cm/s² in every component. No reference was read here.
+Gravity and the biases are right. "Up" was 1.35° off at the start and is 0.09° off at the end, and the accelerometer bias agrees with the one for which Chapter 8 needed the reference.
 
-About its position it is not. It claims 2 mm and is 44 mm off. The position in the map may well be good to 2 mm. The map itself has drifted, and the filter has no way of saying so. [Section 29.5](29-05-observability-and-failure-modes.qmd#how-sure-is-the-estimator) follows this up.
+Its position is claimed to 2 mm and is 44 mm off when the paths are joined at their first pose. Part of the 44 mm is the error of that first pose. Aligned over all sweeps, the last pose is still 10 mm off. Part of that belongs to the reference, but five times the claim is too much: the covariance says how well a sweep is placed in the map, and the map has errors too. [Section 29.5](29-05-observability-and-failure-modes.qmd#how-sure-is-the-estimator) follows this up.
 
-## Your turn: how long can it go blind? {#ch29-step-yours}
+## Your turn: a LiDAR that sees nothing {#ch29-step-yours}
 
-A LiDAR that sees nothing, in fog, against the sky, or behind a hand, leaves the IMU alone. Take away the sweeps 100 to 110 of the stretch, a second, and see what is left of the trajectory. Then take away three seconds.
+In fog, against the sky or behind a hand the LiDAR returns nothing, and only the IMU is left. Remove one second of sweeps, starting at sweep 100 of the stretch, and measure how far the forecast is off when the sweeps return. Then remove three seconds.
 
-Before you run it, work out by hand what to expect. The largest term is a velocity error $\delta v$ or an error in the direction of gravity. The covariance has the size of both. Section 8.3 says how each grows.
+First estimate the result by hand. The largest terms are the error of the velocity and that of the direction of gravity, and the covariance has the size of both. Section 8.3 says how each grows with time.
 
 ```python
+print(scores)
 for blind in (10, 30):
     o = InertialOdometry(imu, T_imu_lidar)
     for k, (P, t_) in enumerate(data):
@@ -410,9 +423,11 @@ for blind in (10, 30):
 ```
 
 ::: {.callout-note collapse="true"}
-## Solution and its output
+## Solution
 
 ```{python}
+said = []
+print(scores)
 for blind in (10, 30):
     o = InertialOdometry(imu, T_imu_lidar)
     for k, (P, t_) in enumerate(data):
@@ -426,17 +441,18 @@ for blind in (10, 30):
             ahead, C1 = predict(x0, C0, s)
             miss = np.linalg.norm(ahead.p - o.states[-1].p)
             claim = np.sqrt(np.trace(C1[6:9, 6:9]))
-            print(
-                f"after {now - before:.1f} s the forecast is off by"
-                f" {miss * 100:.1f} cm, and expected {claim * 100:.1f}"
+            said.append(
+                f"after {now - before:.1f} s: forecast off by {miss * 100:.1f} cm,"
+                f" expected {claim * 100:.1f}"
             )
     judge(f"blind for {blind / 10:.0f} s", o.times, o.poses)
+print(*said, sep="\n")
 ```
 
-After one second in the dark the forecast is 1.8 cm off and after three seconds 9.9 cm. The registration takes over from there as if nothing had happened, and the ATE does not change. But look at the expectations, 0.5 and 2.3 cm: the errors are four times larger. The overconfidence of Step 6 has come back. Whoever uses this covariance to decide whether a forecast can still be trusted should multiply it first.
+After one second without sweeps the forecast is 1.8 cm off and after three seconds 9.9 cm. The registration recovers from both, and the ATE does not change. The expected errors were 0.5 and 2.3 cm, four times too small, which is the overconfidence of Step 6. Whoever uses this covariance to decide whether a forecast can still be trusted should enlarge it first.
 :::
 
-## What to save {#ch29-step-save}
+## Save it {#ch29-step-save}
 
 `steps`, `Noise`, `Summary`, `right_jacobian` and `preintegrate` from Section 29.1, `State`, `start`, `carry`, `predict` and `correct_with_pose` from 29.2, `register_with_prior` from 29.3, `path` and `deskew_along` from 29.4 and `InertialOdometry` from this page go into `recon3d/inertial.py`. Check yours against it:
 
@@ -449,11 +465,8 @@ for P, t_ in data[:20]:
 print("same poses:", np.array_equal(theirs.poses, mine.poses[:20]))
 ```
 
-`tests/test_inertial.py` keeps the still sensor, the repeated noise, the finite differences, the comparison with gtsam, the honest filter, the ground that must not slide and the hall. None needs the dataset. [Chapter 30](../30-loop-closure-and-pose-graph-optimisation/index.qmd) takes the trajectory and does what no odometry can: it repairs the past.
+`tests/test_inertial.py` repeats the checks of this chapter without the dataset: the still sensor, the repeated noise, the finite differences, the comparison with gtsam, the NEES, the ground that must not slide and the hall. [Chapter 30](../30-loop-closure-and-pose-graph-optimisation/index.qmd) corrects the drift that remains in the trajectory.
 
-[]{#ch29-step-full}The lab's estimator over the whole walk takes more than an hour. Its results are in [Section 29.6](29-06-the-lab.qmd).
+## The whole walk {#ch29-step-full}
 
-```bash
-python -W error -m labs.ch29.lio runs/ch29 --smoke --ch28 runs/ch28/full          # 600 sweeps, both variants, L1-L4
-python -W error -m labs.ch29.lio runs/ch29 --variant lio --ch28 runs/ch28/full    # the full walk
-```
+Fed with every sweep of the walk, your `InertialOdometry` stays on its way to the end, with an ATE of 8.2 cm and no position more than 19 cm from the reference. The lab's estimator, which takes more than an hour for the walk, has an ATE of 35 cm ([Section 29.6](29-06-the-lab.qmd)).

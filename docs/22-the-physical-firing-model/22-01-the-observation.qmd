@@ -3,12 +3,98 @@ title: "22.1 The observation"
 subtitle: "Chapter 22 · The physical firing model"
 ---
 
-One firing is one laser pulse of one channel at one azimuth. The QT64 runs in dual-return mode, first and last [@hesai2024qt64, sec. 3.1.2], which [Section 6.4](../06-lidar-as-a-measuring-instrument/06-04-multiple-returns.qmd) looks at, so a firing reports one of three events:
+```{python}
+#| include: false
+exec(open("../_setup.py").read())
+```
 
-- nothing, which leaves no point in the recording and shows only as a gap in the grid of 600 firings per ring and turn (Chapter 11)
-- one echo, which the recording stores twice with identical range: 95.7 % of the two-point slots in Chapter 6
-- two echoes, a first and a last, the nearer stamped first in every one of the 424,017 differing pairs Chapter 6 found
+One firing is one laser pulse of one channel in one direction. The QT64 is set to report the first and the last echo [@hesai2024qt64, sec. 3.1.2], so a firing ends in one of three events: no echo, one echo, or two. The recording stores points, and a point does not show which event it belongs to. A single echo is stored twice, and a firing without an echo leaves nothing.
 
-The firing also has an origin and a direction, from the reference trajectory and the channel's elevation, and a footprint. The manual gives no beam divergence, so the footprint is a parameter that Part F estimates. In the model, as in the simulator HELIOS++ [@winiwarter2022virtual, sec. 3.4], the footprint is a set of $K$ sub-rays around the nominal direction, with weights $a_k$ summing to one. Each sub-ray stands for the share of the beam's energy that travels in its direction.
+To see firings, the sweep is laid out as an image with one row per ring and one column per 0.6° of azimuth, as in [Section 6.4](../06-lidar-as-a-measuring-instrument/06-04-multiple-returns.qmd#does-the-recording-do-that). The azimuth divided by 0.6° gives the column, once the constant offset of each ring is removed. In the code `offset` is the mean fraction of a column in that ring. It is averaged on a circle, because the fractions 0.99 and 0.01 are close together. Here each firing also keeps the intensity of its two echoes.
 
-A firing with more than two surfaces on its beam reports at most two of them, the first and the last. Echoes in between are lost. The model has to account for them anyway, because they absorb light and so decide whether the last echo is detected.
+```{python}
+# recon3d/firing.py: firings
+import numpy as np
+import matplotlib.pyplot as plt
+from recon3d import spires as SP
+from recon3d.pcd import xyz
+
+def firings(a):
+    """A sweep as firings, four arrays (64, 600): range of the nearest and of the
+    farthest return, and their intensities. NaN where nothing came back."""
+    p = xyz(a)
+    r = np.linalg.norm(p, axis=1)
+    turn = np.degrees(np.arctan2(p[:, 1], p[:, 0])) % 360 / 0.6
+    near, far, near_i, far_i = np.full((4, 64, 600), np.nan)
+    for ring in range(64):
+        m = np.flatnonzero(a["ring"] == ring)
+        if not len(m):
+            continue
+        offset = np.angle(np.exp(2j * np.pi * turn[m]).mean()) / (2 * np.pi)
+        m = m[np.argsort(r[m], kind="stable")]
+        col = np.round(turn[m] - offset).astype(int) % 600
+        far[ring, col] = r[m]  # <1>
+        far_i[ring, col] = a["intensity"][m]
+        near[ring, col[::-1]] = r[m[::-1]]
+        near_i[ring, col[::-1]] = a["intensity"][m[::-1]]
+    return near, far, near_i, far_i
+
+sweeps = SP.Sweeps("kb04")
+near, far, near_i, far_i = firings(sweeps[3000])
+nothing = np.isnan(near)
+two = far - near > 0.02
+print(f"no echo {nothing.sum():,}, one {(~nothing & ~two).sum():,}, two {two.sum():,}")
+```
+1. The returns are sorted by range. When several go to the same column, the last one written stays, so writing in ascending order leaves the farthest and in descending order the nearest
+
+The next cell shows 24 neighbouring firings of one ring across the edge of an object. The code looks at firings with two echoes that lie between two smooth surfaces, and picks the one whose weaker echo is strongest.
+
+```{python}
+#| label: fig-ch22-strip
+#| fig-cap: "24 neighbouring firings of one ring across an edge. A cross on a dot is a single echo, first and last at once. First panel: range, with the firing on the edge returning two echoes. Second panel: intensity. The near echo of the edge firing is much weaker than its neighbours on the same surface, and the far echo is about as bright as its own."
+#| fig-alt: "First panel: a row of dots at the range of the far surface, then a jump to the range of the near one. At the jump one firing has a dot on each level. Second panel: the intensities of the same firings, between 150 and 220. At the jump the first echo lies at 18, far below all others, and the last echo at 163, among its neighbours."
+# recon3d/firing.py: shifted, flanked
+def shifted(x, k):
+    """The value k firings further on."""
+    return np.roll(x, -k, axis=1)
+
+def flanked(near, far, near_i):
+    """Range and intensity before and after each firing, where the two neighbours on
+    each side have one echo each and agree within 5 cm. NaN elsewhere."""
+    one = np.abs(far - near) < 0.02
+    before, after = shifted(near, -1), shifted(near, 1)
+    ok = shifted(one, -2) & shifted(one, -1) & shifted(one, 1) & shifted(one, 2)
+    ok &= np.abs(shifted(near, -2) - before) < 0.05
+    ok &= np.abs(shifted(near, 2) - after) < 0.05
+    i_before = (shifted(near_i, -2) + shifted(near_i, -1)) / 2
+    i_after = (shifted(near_i, 1) + shifted(near_i, 2)) / 2
+    return [np.where(ok, x, np.nan) for x in (before, after, i_before, i_after)]
+
+before, after, i_before, i_after = flanked(near, far, near_i)
+step = np.abs(after - before)
+edge = two & (step > 1.5) & (step < 4) & (np.fmax(i_before, i_after) < 250)
+edge &= np.abs(near - np.fmin(before, after)) < 0.06
+edge &= np.abs(far - np.fmax(before, after)) < 0.06
+weaker = np.where(edge, np.fmin(near_i, far_i), 0)
+ring, col = np.unravel_index(weaker.argmax(), weaker.shape)
+show = np.arange(col - 12, col + 12) % 600
+fig, ax = plt.subplots(1, 2, figsize=(9, 3.2), layout="constrained")
+panels = ((ax[0], near, far, "range (m)"), (ax[1], near_i, far_i, "intensity"))
+for a, first, last, name in panels:
+    a.plot(np.arange(-12, 12), first[ring, show], "o", c="#257de0", label="first echo")
+    a.plot(np.arange(-12, 12), last[ring, show], "x", c="#f47230", label="last echo")
+    a.set(xlabel="firing, 0 = on the edge", ylabel=name)
+ax[0].legend()
+plt.show()
+print(f"ring {ring}: neighbours at {before[ring, col]:.2f}", end=" ")
+print(f"and {after[ring, col]:.2f} m,", end=" ")
+print(f"intensity {i_before[ring, col]:.0f} and {i_after[ring, col]:.0f}")
+print(f"on the edge: {near[ring, col]:.2f} and {far[ring, col]:.2f} m,", end=" ")
+print(f"intensity {near_i[ring, col]:.0f} and {far_i[ring, col]:.0f}")
+```
+
+A single range per firing loses this information. The two ranges show that part of the beam reached the farther surface. The near echo has an intensity of 18, a tenth of its neighbours, which suggests that only a small part of the beam met the near surface. The far echo, with 163, is about as bright as the firings beside it, which have 154 to 187. This chapter builds a model that gives every event of a firing a probability, given the surfaces along the beam.
+
+The model needs the origin and direction of the firing, from the reference trajectory and the channel's elevation, and the width of the beam. The manual gives no beam divergence. As in the simulator HELIOS++ [@winiwarter2022virtual, sec. 3.4], the beam is divided into $K$ sub-rays with weights $a_k$ that add up to one, each carrying part of the energy in its own direction.
+
+At most two echoes are reported. If a beam meets three surfaces, an echo in between is lost, but its surface still absorbed light and so influenced whether the last echo was detected.

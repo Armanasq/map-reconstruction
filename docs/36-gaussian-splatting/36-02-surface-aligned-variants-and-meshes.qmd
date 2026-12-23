@@ -3,6 +3,103 @@ title: "36.2 Surface-aligned variants, and extracting meshes from splats"
 subtitle: "Chapter 36 · Gaussian splatting"
 ---
 
-A 3D Gaussian is a blob, and a scene made of blobs has no surface to extract. Its means sit near surfaces, but the rendering only needs the blobs' combined colour along each ray, so they can float in front of or behind the true surface as long as the images come out right. The authors of SuGaR describe the Gaussians after optimisation as having no special arrangement, which makes a mesh hard to extract [@guedon2024sugar, fig. 3]. The lab measures where its rendered depth lies with the same depth-map protocol as Chapter 35.
+```{python}
+#| include: false
+exec(open("../_setup.py").read())
+```
 
-Surface-aligned variants constrain the shape. 2D Gaussian splatting [@huang20242d] flattens each primitive into an oriented disc with a well-defined normal and intersects rays with it exactly, so that depth and normals are consistent across views and a mesh can be extracted by fusing rendered depth maps into a TSDF (Chapter 18). SuGaR [@guedon2024sugar] adds a regulariser that pulls Gaussians onto a surface and then meshes it with Poisson reconstruction. Both trade some image quality for geometry: on the outdoor scenes of the mip-NeRF 360 data, 3D Gaussian splatting reaches 24.64 dB, the 2D variant 24.34 dB and SuGaR 22.93 dB [@huang20242d, table 4]. Neither is run in this lab.
+This section puts clouds exactly on a known wall and compares the depth they render with the wall. The wall is slanted, $z=4+0.6\,x$ in the axes of the camera, 31° away from facing it, and has one cloud every 10 cm. The first version uses round clouds with a radius of 6 cm, the second discs, 6 cm along the wall and 2 mm across it.
+
+```{python}
+import numpy as np
+import matplotlib.pyplot as plt
+from recon3d.render import splat
+
+SLOPE = 0.6
+K, size = np.array([[200.0, 0, 99.5], [0, 200, 59.5], [0, 0, 1]]), (120, 200)
+gx, gy = np.meshgrid(np.arange(-3, 6, 0.1), np.arange(-2.5, 2.5, 0.1))
+mean = np.column_stack([gx.ravel(), gy.ravel(), 4 + SLOPE * gx.ravel()])
+along = np.array([1, 0, SLOPE]) / np.hypot(1, SLOPE)
+normal = np.array([-SLOPE, 0, 1]) / np.hypot(1, SLOPE)
+disc = np.column_stack([0.06 * along, [0, 0.06, 0], 0.002 * normal])  # half-axes
+kinds = {"round clouds": 0.06 * np.eye(3), "discs": disc}
+
+v, u = np.mgrid[: size[0], : size[1]]
+ray = np.stack([(u - K[0, 2]) / K[0, 0], (v - K[1, 2]) / K[1, 1], np.ones(size)], -1)
+true = 4 / (1 - SLOPE * ray[..., 0])  # where the ray (x, y, 1) z meets the wall
+print(f"{len(mean):,} clouds; true depth {true.min():.2f} to {true.max():.2f} m")
+```
+
+## The depth of the centre {#centre}
+
+`splat` returns, for every fragment, its cloud, its pixel, and its share $w$ of the pixel. The usual depth image averages the depths of the cloud centres with these shares. This is what gsplat's `ED` (expected depth) mode does [@ye2025gsplat, eq. 4], and what the lab of this chapter measures.
+
+```{python}
+def rendered(shape):
+    """Centre depth, averaged by the shares of the fragments, and the fragments."""
+    n = len(mean)
+    args = mean, np.tile(shape, (n, 1, 1)), np.full(n, 0.9), mean[:, 2:]
+    C, left, memo = splat(*args, np.eye(4), K, size)
+    return C[:, 0] / (1 - left), left, memo
+
+for name, shape in kinds.items():
+    z, left, _ = rendered(shape)
+    off = 100 * (z - true.ravel())
+    print(
+        f"{name:13s} light left at most {left.max():.3f}; error of the centre depth:"
+        f" median {np.median(off):+.1f} cm, 95 % within"
+        f" {np.percentile(np.abs(off), 95):.1f} cm"
+    )
+```
+
+The depth is too near although every cloud sits on the wall. Neighbouring clouds overlap, and the one with the nearer centre is painted first and takes the larger share. On a slanted wall that is always the neighbour on the near side. Round clouds do worse where the wall runs away from the camera, because each of them sticks out of the wall by 6 cm and hides more of what is behind it.
+
+## The depth where the ray meets the disc {#disc}
+
+A cloud with a thin axis is almost a piece of surface. Its plane passes through the mean $\boldsymbol\mu$, with the thin axis as its normal $\mathbf n$. A ray $z\,\mathbf d$, with $\mathbf d=(x,y,1)$, meets it where $\mathbf n\cdot(z\,\mathbf d-\boldsymbol\mu)=0$:
+
+$$
+z=\frac{\mathbf n\cdot\boldsymbol\mu}{\mathbf n\cdot\mathbf d} .
+$$
+
+2D Gaussian splatting is built on this [@huang20242d, sec. 4]. Its primitives are discs with two axes instead of three, and both the depth and the opacity at a pixel are computed at the point where the ray meets the disc.
+
+```{python}
+def disc_depth(shape, memo, left):
+    """Depth image from the places where the rays meet the plane of each cloud."""
+    who, pixel, w = memo[3], memo[4], memo[8]
+    axes, length, _ = np.linalg.svd(shape)
+    n = axes[:, 2]  # the direction of the shortest half-axis
+    z = (mean[memo[0]][who] @ n) / (ray.reshape(-1, 3)[pixel] @ n)
+    return np.bincount(pixel, w * z, len(left)) / (1 - left)
+
+_, left, memo = rendered(disc)
+z = disc_depth(disc, memo, left)
+print(
+    f"largest error of the disc depth: {1000 * np.abs(z - true.ravel()).max():.1e} mm"
+)
+```
+
+The depth is now exact up to rounding, because all discs lie in the wall and their thin axes record its slant. The depth of the centre does not use that direction.
+
+```{python}
+#| label: fig-ch36-disc
+#| fig-cap: "Error of three depths along the middle row of the image, on the same slanted wall."
+#| fig-alt: "Error in centimetres against the column of the image. Both curves for the centre depth lie below zero and ripple with the spacing of the clouds. The one for discs stays between 1 and 2 centimetres too near, the one for round clouds grows to 5 centimetres at the far right. The curve for the ray meeting the discs is flat at zero."
+fig, ax = plt.subplots(figsize=(6.8, 2.8))
+row = np.s_[60 * size[1] : 61 * size[1]]
+for name, shape in kinds.items():
+    ax.plot(100 * (rendered(shape)[0] - true.ravel())[row], label=f"{name}, centre")
+ax.plot(100 * (z - true.ravel())[row], label="discs, where the ray meets them")
+ax.set(xlabel="column (px)", ylabel="depth error (cm)")
+ax.legend()
+plt.show()
+```
+
+## Clouds after a fit {#free}
+
+A fit to photographs does not place the clouds on the surface. Its loss compares colours, and Section 35.3 showed that colours do not fix the depth where a wall is plain or where there are few views. A half-transparent cloud can also hang in front of the surface if another one behind it supplies the rest of the colour. The authors of SuGaR describe the clouds after the fit as having no particular arrangement, which leaves no surface to extract [@guedon2024sugar, fig. 3].
+
+SuGaR adds a term to the loss that pulls the clouds towards a surface and flattens them. It then samples points from the surface and meshes them with the Poisson method of [Chapter 16](../16-surfaces-from-points/index.qmd). 2D Gaussian splatting adds one term that wants all fragments of a ray close together in depth, and one that wants their normals to agree with the slope of the depth image. It fuses the rendered depth images in a truncated signed distance field, as in [Chapter 18](../18-truncated-signed-distance-fusion/index.qmd).
+
+Both lose picture quality. On the outdoor scenes of a benchmark, the paper of the discs reports a PSNR of 24.64 dB for ordinary splatting, 24.34 dB for its discs and 22.93 dB for SuGaR [@huang20242d, table 4]. This rig has a LiDAR, and the next section uses it to place the clouds.

@@ -1,4 +1,4 @@
-"""Chapter 19: an orthographic point renderer for meshes coloured by their error, used by errmesh.py and grow.py.
+"""Chapter 19: an orthographic point renderer for meshes coloured by their error, used by draw.py and grow.py.
 
 Each vertex is drawn as one pixel, the nearest to the camera wins, and its colour is shaded by its normal. The mesh
 vertices are 5 or 10 cm apart, so at the pixel sizes used here every pixel of a surface holds at least one of them.

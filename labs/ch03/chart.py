@@ -8,6 +8,7 @@ categorical slots 1-3 of Chapters 1 and 2; every series carries a direct label a
 """
 import json, math, sys
 from pathlib import Path
+import numpy as np
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
@@ -60,10 +61,17 @@ def hist(w):
              f"| robust scale, 1.4826 × MAD | {s:.2f} cm |\n| standard deviation | {w['residual_sd_m'] * 100:.2f} cm |\n"
              f"| share beyond 3 robust scales | {w['share_beyond_3mad'] * 100:.1f} % (Gaussian: 0.27 %) |\n"
              f"| share beyond 5 robust scales | {w['share_beyond_5mad'] * 100:.1f} % |\n"
-             f"| angle between LiDAR and survey normals, TLS | {w['tls_angle_to_survey_deg']:.3f}° |\n"
+             f"| angle between LiDAR and survey normals, total least squares | {w['tls_angle_to_survey_deg']:.3f}° |\n"
              f"| the same, Huber | {w['huber_angle_to_survey_deg']:.3f}° |\n"
              f"| bound standard deviation of that angle (Gaussian, per axis) | {w['crb_sd_deg'][0]:.3f}°, {w['crb_sd_deg'][1]:.3f}° |").replace("−", "−").replace("| -", "| −")
     return "\n".join(o), table
+
+
+def sig3(v):
+    """Three significant digits; large numbers without an exponent, tiny ones as 1.09 × 10⁻⁶."""
+    if 0 < v < 1e-4:
+        m, e = f"{v:.2e}".split("e"); return f"{m}\u00a0×\u00a010" + str(int(e)).translate(str.maketrans("-0123456789", "⁻⁰¹²³⁴⁵⁶⁷⁸⁹"))
+    return f"{v:.3g}" if v < 1000 else f"{float(f'{v:.3g}'):,.0f}"
 
 
 def fp32(f):
@@ -77,7 +85,7 @@ def fp32(f):
          '<title id="f34t">Error of a float32 point-to-point distance against the distance of the points from the origin</title>',
          '<desc id="f34d">Logarithmic error axis. The direct difference in float32 stays below a micrometre near the origin and grows to 1.8 mm at 100 km. '
          f'The expanded form has a median error of {f["site"]["f32_expand"]["median_m"] * 100:.1f} cm already at the site\'s own coordinates, '
-         'about the size of the distances being measured (dashed line), and a 99th percentile of 45 m at 100 km. Values in the table below.</desc>']
+         'a fifth of the distances being measured (dashed line), and a 99th percentile of 45 m at 100 km. Values in the table below.</desc>']
     for k in range(-6, 6, 2):
         o.append(f'<line class="grid" x1="{L}" x2="{W - R}" y1="{y(10 ** k):.1f}" y2="{y(10 ** k):.1f}"/><text class="tick" x="{L - 8}" y="{y(10 ** k) + 4:.1f}" text-anchor="end">{pow10(k)}</text>')
     o.append(f'<text class="tick" x="{L - 8}" y="{T - 6}" text-anchor="end">mm</text>')
@@ -92,7 +100,7 @@ def fp32(f):
         mm = [c[1][key][stat] * 1e3 for c in cols]
         o.append(f'<polyline class="line {cls}" points="{" ".join(f"{xx:.1f},{y(v):.1f}" for xx, v in zip(xs, mm))}"/>')
         for xx, v, c in zip(xs, mm, cols):
-            o.append(f'<circle class="dot {cls}" cx="{xx:.1f}" cy="{y(v):.1f}" r="4.5"><title>{c[2]}, {name}: {v:.3g} mm</title></circle>')
+            o.append(f'<circle class="dot {cls}" cx="{xx:.1f}" cy="{y(v):.1f}" r="4.5"><title>{c[2]}, {name}: {sig3(v)} mm</title></circle>')
         ends.append((y(mm[-1]), name, cls))
     ends.sort(); last = -1e9
     for yy, name, cls in ends:
@@ -100,7 +108,7 @@ def fp32(f):
         mark = f'<line class="{cls if cls == "ref" else "line " + cls}" x1="{W - R + 8}" x2="{W - R + 22}" y1="{yy:.1f}" y2="{yy:.1f}"/>'
         o.append(f'{mark}<text class="lab" x="{W - R + 28}" y="{yy + 4:.1f}">{name}</text>')
     o.append("</svg>")
-    mmf = lambda v: f"{v * 1e3:.3g}"
+    mmf = lambda v: sig3(v * 1e3)
     bars = lambda s: s.replace("|x|", r"$\lvert x\rvert$")          # a bare bar would end the table cell
     rows = "\n".join(f"| {bars(c[2])} | {mmf(c[1]['f32_diff']['median_m'])} | {mmf(c[1]['f32_diff']['max_m'])} | {mmf(c[1]['f32_expand']['median_m'])} | "
                      f"{mmf(c[1]['f32_expand']['p99_m'])} | {c[1]['expand_zero_share'] * 100:.0f} % |" for c in cols)
@@ -122,7 +130,7 @@ def lmtrace(t):
          'not at the sphere (dotted line, the expected cost at the true sphere).</desc>']
     for k in range(-1, 10, 2):
         o.append(f'<line class="grid" x1="{L}" x2="{W - R}" y1="{y(10 ** k):.1f}" y2="{y(10 ** k):.1f}"/><text class="tick" x="{L - 8}" y="{y(10 ** k) + 4:.1f}" text-anchor="end">{pow10(k)}</text>')
-    o.append(f'<text class="tick" x="{L - 8}" y="{T - 6}" text-anchor="end">cost</text>')
+    o.append(f'<text class="tick" x="{L}" y="{T - 6}" text-anchor="start">cost</text>')
     for i in range(0, n + 1, 5):
         o.append(f'<text class="tick" x="{x(i):.1f}" y="{H - B + 18}" text-anchor="middle">{i}</text>')
     o.append(f'<text class="tick" x="{(L + W - R) / 2:.1f}" y="{H - 8}" text-anchor="middle">iteration (a rejected Levenberg-Marquardt step repeats the cost)</text>')
@@ -154,9 +162,23 @@ def crb_table(c):
     return "| Patch | N | bound SD of the tilt | variance / bound, both tilts |\n|---|---:|---:|---:|\n" + "\n".join(rows)
 
 
-def graph_png(src, dst):
-    from PIL import Image
-    dst.parent.mkdir(parents=True, exist_ok=True); Image.open(src).save(dst, "WEBP", lossless=True)
+GRAPH_ALT = ("Four square sparsity plots of 681 by 681 matrices. The first, H in time order, is a thin diagonal with short diagonal streaks off it where loops "
+             "close. The second, its Cholesky factor in time order, has large filled triangles below the diagonal. The third, the factor in a random order, is a "
+             "scatter of points densest in the bottom-right corner. The fourth, the factor in reverse Cuthill–McKee order, is a thin band along the diagonal.")
+
+
+def graph(z):
+    """Figure 3.5: the nonzeros of H and of its factor in three orders, from graph.npz of labs/ch03/graph.py."""
+    import matplotlib; matplotlib.use("Agg"); import matplotlib.pyplot as plt
+    sys.path.insert(0, str(ROOT / "docs/tools")); import figures
+    fig, ax = plt.subplots(2, 2, figsize=(6.4, 6.8)); n = int(z["n"])
+    for a, (k, title) in zip(ax.ravel(), dict(H="H, time order", time="L, time order", random="L, random order", rcm="L, reverse Cuthill-McKee").items()):
+        y, x = z[k].T; a.scatter(x, y, s=0.5, c="#257de0", linewidths=0, edgecolors="none", rasterized=True)
+        a.set_xlim(0, n); a.set_ylim(n, 0); a.set_aspect("equal"); a.set_xticks([]); a.set_yticks([])
+        for sp in a.spines.values(): sp.set_color("#7a766e")
+        a.set_title(f"{title}\n{len(x):,} nonzeros", fontsize=9.5)
+        figures.on_phone(a, 1.0)
+    return figures.save(fig, ROOT / "docs/assets/ch03/graph", "../assets/ch03/graph", GRAPH_ALT).rstrip()
 
 
 if __name__ == "__main__":
@@ -166,5 +188,5 @@ if __name__ == "__main__":
     svg, tab = fp32(json.loads((run / "fp32/full/fp32.json").read_text())); doc = put(doc, "fig3-4-chart", svg); doc = put(doc, "fig3-4-table", tab)
     doc = put(doc, "fig3-2-chart", lmtrace(json.loads((run / "lm/full/lm.json").read_text())["trace"]))
     doc = put(doc, "crb-table", crb_table(json.loads((run / "crb/full/crb.json").read_text())))
-    graph_png(run / "graph/graph.png", ROOT / "docs/assets/ch03/graph.webp")
+    doc = put(doc, "graph", graph(np.load(run / "graph/graph.npz")))
     DOC.write_text(doc); print("updated", DOC)

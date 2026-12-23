@@ -2,7 +2,7 @@
 
     python labs/ch14/chart.py RUNS_CH14
 
-RUNS_CH14 holds deskew/full/deskew.json. Figure 14.1: precision at 5 cm against the survey by range band, for the
+RUNS_CH14 holds deskew/full/deskew.json. Figure 14.7: precision at 5 cm against the survey by range band, for the
 per-return de-skew, constant velocity, one pose per sweep and the 50 ms late control, labelled at the line ends.
 """
 import json, sys
@@ -24,9 +24,10 @@ def precision_chart(d):
     W, L, R, T, B, H = 640, 52, 200, 18, 44, 300
     x = lambda i: L + 20 + (W - L - R - 40) * i / (n - 1)
     y = lambda v: T + (H - T - B) * (1 - v)
-    o = [f'<svg class="chart" viewBox="0 0 {W} {H}" role="img" aria-labelledby="f141t f141d">',
+    o = [f'<svg class="chart" viewBox="0 -8 {W} {H + 8}" role="img" aria-labelledby="f141t f141d">',
          '<title id="f141t">Precision at 5 cm against the survey, by range band, for four ways of placing the returns</title>',
          '<desc id="f141d">' + " ".join(f"{NAMES[m].capitalize()}: " + ", ".join(f"{b} {V[m]['by_band'][b]['precision']:.3f}" for b in bands) + "." for m in ("point", "cv", "single", "late50")) + '</desc>']
+    o.append('<text class="tick" x="0" y="4">precision</text>')
     for v in (0, 0.2, 0.4, 0.6, 0.8, 1.0):
         o.append(f'<line class="grid" x1="{L}" x2="{W - R}" y1="{y(v):.1f}" y2="{y(v):.1f}"/><text class="tick" x="{L - 6}" y="{y(v) + 4:.1f}" text-anchor="end">{v:.1f}</text>')
     for i, b in enumerate(bands):
@@ -50,7 +51,7 @@ def precision_chart(d):
 def displacement_table(d):
     A = d["A"]; bands = list(A["single"])
     out = "| Method | " + " | ".join(bands) + " |\n|---|" + "---:|" * len(bands) + "\n"
-    return out + "\n".join(f"| {NAMES[m]} | " + " | ".join(f"{A[m][b]['median_mm']:.1f} / {A[m][b]['p99_mm']:.1f}" for b in bands) + " |" for m in A)
+    return out + "\n".join(f"| {NAMES[m]} | " + " | ".join(f"{A[m][b]['median_mm']:.1f}<br>{A[m][b]['p99_mm']:.1f}" for b in bands) + " |" for m in A)
 
 
 def choice_table(d):

@@ -8,7 +8,7 @@ subtitle: "Chapter 34 · Multi-view stereo"
 exec(open("../_setup.py").read())
 ```
 
-The sweep of Section 34.1 decides every pixel alone, from its own column of scores. You would not do that. Where a stretch of lawn gives no clear answer, you would look at the lawn around it. Learned stereo methods keep the sweep and replace two of its parts: the comparison of windows, and the decision. This section takes the second one apart with the tools at hand, because it can be understood without a network.
+The sweep of Section 34.1 decides every pixel alone, from its own column of scores. On a stretch of lawn without a clear answer, the pixels around it could help. Learned stereo methods keep the sweep and replace the comparison of windows and the decision. The decision can be studied without a network. The cell prepares image 300, its volume and the LiDAR as in Section 34.1, and `judge` measures the plain maximum.
 
 ```{python}
 import numpy as np
@@ -58,11 +58,11 @@ def judge(name, depth):
 judge("each pixel alone", pick(zs, volume, least=-1)[0])
 ```
 
-All pixels answer here, also those with a poor score. The last number is the one to bring down.
+All pixels answer here, also those with a poor score, and 20 % are more than 10 % off.
 
-## Average the scores, not the depths {#cost-volume}
+## Averaging the scores {#cost-volume}
 
-The scores of all pixels at all depths form a block of numbers, two image directions and one of depth. It is called the *cost volume*. Averaging the finished depth map of neighbours would be a mistake: a pixel that says 5 m and one that says 20 m do not make 12.5. But their columns of scores can be added. If both have a small peak at 5 m, the sum has a clear one, and the false peaks, which are in different places, remain small.
+The scores of all pixels at all depths form a block of numbers with two image directions and one of depth, the *cost volume*. Averaging the finished depths of neighbours would give wrong results, because the mean of 5 m and 20 m is 12.5 m, where neither pixel saw a surface. The columns of scores can be added, however. If both have a small peak at 5 m, the sum has a clear one, and the false peaks, which are in different places, remain small.
 
 ```{python}
 for width in (3, 7, 15):
@@ -70,19 +70,19 @@ for width in (3, 7, 15):
     judge(f"scores averaged over {width} x {width}", pick(zs, soft, least=-1)[0])
 ```
 
-Over 3 by 3 or 7 by 7 pixels it helps a little: the share of gross errors falls from 20 % to 17 %. Over 15 by 15 it does harm.
+Over 3 by 3 or 7 by 7 pixels, averaging reduces the share of gross errors from 20 % to 17 %. Over 15 by 15 it increases it to 24 %.
 
-A box average is a crude way to let neighbours speak. It also lets the wall speak for the bush in front of it. A better filter would stop at the edges of things, follow a slanted surface from plane to plane, and trust some columns more than others. Nobody can write that filter down, and it can be learned. MVSNet [@yao2018mvsnet, sec. 3] warps feature maps, computed by a network, instead of grey windows, takes their variance over the images as the cost, and runs the volume through a three-dimensional convolutional network. That network is the filter, trained on scenes whose depth is known.
+A box average also mixes the scores of a wall with those of a bush in front of it. A better filter would stop at the edges of objects, follow a slanted surface from plane to plane, and weight some columns more than others. Such a filter is hard to write by hand and can be learned. MVSNet [@yao2018mvsnet, sec. 3] warps feature maps, computed by a network, instead of grey windows, takes their variance over the images as the cost, and runs the volume through a three-dimensional convolutional network. This second network acts as the filter and is trained on scenes whose depth is known.
 
-## A maximum that has a derivative {#soft-argmin}
+## A weighted mean instead of the maximum {#soft-argmin}
 
-Training needs to know how the result changes when a score changes a little. For the best plane the answer is: not at all, until it jumps. MVSNet replaces the maximum by an expectation. A column of scores is turned into weights that add up to one, larger for better scores, and the depth is the weighted mean of all planes:
+Training needs the derivative of the result with respect to each score. The best plane has none, because it does not change until it jumps. MVSNet replaces the maximum by an expectation. A column of scores is turned into weights that add up to one, larger for better scores, and the depth is the weighted mean of all planes:
 
 $$
 \hat z = \sum_k p_k\,z_k, \qquad p_k = \frac{e^{\beta s_k}}{\sum_l e^{\beta s_l}} .
 $$ {#eq-ch34-softargmin}
 
-Every score now has an influence. The factor $\beta$ belongs to our scores between −1 and 1. A network learns its own. On two columns the strength and the weakness show:
+Every score now influences the depth. The larger $\beta$, the closer the mean comes to the maximum. For our scores between −1 and 1 we take 8 for two made-up columns and 40 for the real volume. A network learns the scale of its own scores.
 
 ```{python}
 def soft_pick(zs, volume, beta):
@@ -102,14 +102,12 @@ judge("same, averaged over 7 x 7", soft_pick(zs, uniform_filter(volume, (1, 7, 7
 ```
 1. Subtracting the largest score first keeps the exponentials from overflowing and changes nothing, since the weights are divided by their sum
 
-With one peak the mean lands between the planes, without a parabola. With two peaks it lands in the empty space between them, at a depth that no evidence supports. A column with two peaks is common at the edge of a wall, and this is where the depth maps of such networks have their typical veil of points between the near and the far surface, the same shape that a LiDAR beam makes when it is split by an edge ([Section 6.4](../06-lidar-as-a-measuring-instrument/index.qmd)). MVSNet therefore also outputs how much of the weight lies near the answer and discards pixels where it is spread out [@yao2018mvsnet, sec. 3].
+With one peak the mean lies between the planes, without a parabola. With peaks at 5 and 16 m it gives 10.1 m, where there is no surface. Columns with two peaks are common at the edge of a wall. The depth maps of such networks have a veil of points between the near and the far surface there, like the points of a LiDAR beam that is split by an edge ([Section 6.4](../06-lidar-as-a-measuring-instrument/index.qmd)). MVSNet also outputs how much of the weight lies near the answer and discards pixels where it is spread out [@yao2018mvsnet, sec. 3].
 
-On the real volume the weighted mean does worse than the plain maximum, with a third of the pixels more than 10 % off instead of a fifth. Our scores were not made for it. The columns of the asphalt have a long shelf nearly as high as the peak, and the shelf drags the mean away. A network that is trained through @eq-ch34-softargmin learns scores that are low everywhere but at the answer, because anything else is punished. The two parts only work together.
+On the real volume the weighted mean is worse than the plain maximum, with a third of the pixels more than 10 % off instead of a fifth. The columns of the asphalt have scores nearly as high as the peak at many depths, and these pull the mean away. A network trained through @eq-ch34-softargmin learns scores that are low everywhere but at the answer.
 
-Later methods first sweep coarsely at low resolution and then finely around the answer, which saves most of the memory [@gu2020cascade]. Feed-forward models of the last years predict the points of two images directly, and the poses follow from the points [@wang2024dust3r].
+Later methods first sweep coarsely at low resolution and then finely around the answer, which saves most of the memory [@gu2020cascade]. Recent feed-forward models predict the points of two images directly, and the poses follow from the points [@wang2024dust3r].
 
-## What a learned filter knows, and from where {#generalise}
+## Learned methods on other data {#generalise}
 
-The filter fills a blank wall because it has seen many blank walls that were flat. That is knowledge about the training scenes, not about this wall. MVSNet was trained on objects scanned under controlled indoor light [@aanaes2016large] and carried over to the outdoor scenes of Tanks and Temples [@knapitsch2017tanks] without further training [@yao2018mvsnet, sec. 5.2]. A later benchmark found that learned methods that are given the camera poses, and asked for depth at its real scale, do not carry over well between datasets [@schroppel2022benchmark].
-
-So a number from a paper says little about a fisheye camera in an Oxford quad under grey sky. It would have to be measured here, with the survey, as the lab measures its own sweep. And one should look first at the places where the images say nothing, the sky line, the glass, the plaster. There the network has only its memory to go by, and what it returns looks as smooth and confident as everything else. The lab runs no learned method: none is installed on the course machine.
+A learned filter gives a blank wall the depth that blank walls had in its training scenes. MVSNet was trained on objects scanned under controlled indoor light [@aanaes2016large] and carried over to the outdoor scenes of Tanks and Temples [@knapitsch2017tanks] without further training [@yao2018mvsnet, sec. 5.2]. A later benchmark found that learned methods that are given the camera poses, and asked for depth at its real scale, do not carry over well between datasets [@schroppel2022benchmark].

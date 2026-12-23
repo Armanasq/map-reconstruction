@@ -1,5 +1,5 @@
 ---
-title: "Hands-on: render a ray by hand, then read a trained field"
+title: "Hands-on: a stretch of wall from eight photographs"
 subtitle: "Chapter 35 · Neural radiance fields"
 ---
 
@@ -8,331 +8,380 @@ subtitle: "Chapter 35 · Neural radiance fields"
 exec(open("../_setup.py").read())
 ```
 
-Training the lab's radiance field needs a CUDA GPU and PyTorch [@paszke2019pytorch], which the course's main Python environment does not have. On this page you therefore write the volume rendering of Section 35.1 and the lab's second-pass sampling in NumPy and check both against closed forms, then look at the benchmark's splits, and then read the records and images of the lab's training run, made on one RTX 5070. The commands that produced them are at the end.
+This page fits a radiance field to eight photographs of a real wall, on a CPU, in one to two minutes per fit. The field is then compared with a ninth photograph and a LiDAR sweep that were left out.
+
+Run from the repository root, in the [course environment](../setup/index.qmd). `recon3d/render.py` should hold the functions of Sections 35.1 to 35.4. The photographs are those of the novel-view benchmark from [Chapter 34](../34-multi-view-stereo/00-hands-on.qmd).
 
 ```{mermaid}
 flowchart LR
-  A["densities and colours<br/>along a ray"] --> B["alpha, transmittance,<br/>weights"]
-  B --> C["colour, depth,<br/>opacity"]
-  C --> D{"closed form<br/>of a slab"}
-  E["lab run records"] --> F["PSNR, SSIM, LPIPS"]
-  E --> G["geometry vs survey"]
+  P["8 photographs"] --> R["colours of rays"]
+  L["8 LiDAR sweeps"] --> S["ends of rays"]
+  R --> F["field on a grid"]
+  S --> F
+  F --> A["photograph 820<br/>never shown"]
+  F --> B["sweep at 820<br/>never shown"]
 ```
 
-Start Python in the repository root, in the environment from [Setup](../setup/index.qmd), with these three lines. Every cell below assumes them.
+## Step 1. Rays and returns {#ch35-step-rays}
 
-```python
+```{python}
+import time
+
 import numpy as np
 import matplotlib.pyplot as plt
-from pathlib import Path
+from recon3d import render as R
+
+wall = R.Facade()
+o, d, colour = (np.concatenate(x) for x in zip(*[wall.rays(i)[:3] for i in R.TRAIN]))
+print(f"{len(o):,} rays with a colour, from photographs {R.TRAIN}")
+
+pairs = [wall.returns(i) for i in R.TRAIN]
+lo, end = (np.concatenate(x) for x in zip(*pairs))
+r = np.linalg.norm(end - lo, axis=1)
+ld = (end - lo) / r[:, None]
+print(f"{len(r):,} LiDAR returns, from the sweeps of the same moments")
+
+ho, hd, held, mask = wall.rays(R.HELD)
+eo, ep = wall.returns(R.HELD)
+some = np.random.default_rng(1).choice(len(ep), 3000, replace=False)
+eo, er = eo[some], np.linalg.norm(ep - eo, axis=1)[some]
+ed = (ep[some] - eo) / er[:, None]
+print(f"held out: {len(held):,} pixels of photograph {R.HELD}, {len(er):,} returns")
 ```
 
-## Step 1. Volume rendering in eight lines {#ch35-step-render}
+The field lives in a box 12 m wide, 6.4 m high and 5 m deep that holds the wall, the plants in front of it and the ground. A ray that leaves through the top or the sides goes on to things outside the box, so `mask` leaves its pixel out. A ray that leaves through the back, behind the wall, or through the bottom, below the ground, must have met something inside.
+
+The held-out photograph and sweep lie in the middle of the eight others, with a gap of one metre on either side. This is an easier test than a view from a new place.
+
+## Step 2. The training loop {#ch35-step-loop}
+
+One step draws 1,024 pixels and 512 returns. The pixels give a derivative through `march_back`, and each return gives one through `return_loss`, along the LiDAR's own ray. The two are added with the weight $\lambda$ of [Section 35.4](35-04-lidar-depth-as-supervision.qmd#flat-lidar), and Adam moves the stored numbers.
 
 ```{python}
-def composite(sigma, rgb, t):
-    """sigma (S,), rgb (S, 3), t (S+1,) bin edges along one ray."""
-    delta = np.diff(t)
-    alpha = 1 - np.exp(-sigma * delta)  # <1>
-    T = np.cumprod(np.r_[1.0, 1 - alpha[:-1]])  # <2>
-    w = alpha * T  # <3>
-    mid = 0.5 * (t[1:] + t[:-1])
-    return (w[:, None] * rgb).sum(0), w.sum(), (w * mid).sum(), w
+def fit(weight, n_bins=64, steps=600, cell=0.1, window=None, refine=None):
+    """A field fitted to the photographs, and with weight > 0 to the returns."""
+    rng, start = np.random.default_rng(0), time.time()
+    field = R.Field(R.LO, R.HI, cell)
+    mover = R.Adam(field.raw, 0.05)
+    near, far = R.span(o, d, field.lo, field.hi)
+    near_l, far_l = R.span(lo, ld, field.lo, field.hi)
+    window = window or max(cell, 0.6 * (far_l - near_l).max() / n_bins)  # <1>
+    history = []
+    for _ in range(steps):
+        b = rng.integers(0, len(o), 1024)
+        edges = R.bins(near[b], far[b], n_bins, rng)
+        if refine:  # <2>
+            edges = refine(field, o[b], d[b], edges, rng)
+        C, w, T, _, memo = R.march(field, o[b], d[b], edges)
+        history.append(np.mean((C - colour[b]) ** 2))
+        g = R.march_back(field, 2 * (C - colour[b]) / C.size, w, T, memo)
+        if weight:
+            b = rng.integers(0, len(r), 512)
+            edges = R.bins(near_l[b], far_l[b], n_bins, rng)
+            if refine:
+                edges = refine(field, lo[b], ld[b], edges, rng)
+            middle = (edges[:, 1:] + edges[:, :-1]) / 2
+            x = lo[b, None] + middle[..., None] * ld[b, None]
+            sigma, c, memo = field.look(x.reshape(-1, 3))
+            _, gs = R.return_loss(
+                sigma.reshape(middle.shape), np.diff(edges), middle, r[b], window
+            )
+            g = g + weight * field.back(gs.ravel(), np.zeros_like(c), memo)
+        mover.step(g)
+    own = -10 * np.log10(np.mean(history[-50:]))
+    print(f"{time.time() - start:.0f} s, own photographs {own:.1f} dB")
+    return field, own
 ```
-1. The chance that the ray stops inside bin $i$, given that it reached it: $\alpha_i = 1 - e^{-\sigma_i\delta_i}$, exact for a constant density over the bin
-2. Transmittance: the chance that it reached bin $i$, the product of $1 - \alpha$ over all bins before it. The leading 1 is the first bin, which nothing hides
-3. The weight of bin $i$: reached it and stopped there. Colour, opacity and depth are all sums with these weights
-
-A slab of density 2 between 1 and 2 m, red, in front of nothing:
+1. The window of a return, in metres to either side. It has to hold the middle of a bin, or nothing pulls density to the return. With 64 bins it is 10 cm
+2. Only used in Step 6
 
 ```{python}
-t = np.linspace(0, 3, 1025)
-mid = 0.5 * (t[1:] + t[:-1])
-sigma = np.where((mid > 1) & (mid < 2), 2.0, 0.0)
-rgb = np.tile([1.0, 0, 0], (1024, 1))
-c, acc, dep, w = composite(sigma, rgb, t)
-A = 1 - np.exp(-2)
-D = 1 + 0.5 - np.exp(-2) / A
-print(f"opacity {acc:.5f} (closed form {A:.5f}); colour {np.round(c, 4)}")
-print(f"expected depth {dep / acc:.5f} m (closed form {D:.5f} m)")
-for n in (16, 64, 256, 1024):
-    tn = np.linspace(0, 3, n + 1)
-    mn = 0.5 * (tn[1:] + tn[:-1])
-    _, a_n, d_n, _ = composite(
-        np.where((mn > 1) & (mn < 2), 2.0, 0.0), np.zeros((n, 3)), tn
-    )
-    print(
-        f"{n:5d} samples: opacity error {abs(a_n - A):.1e}, depth error"
-        f" {abs(d_n / a_n - D):.1e} m"
-    )
+size = R.Field(R.LO, R.HI, 0.1).raw
+print(f"{len(size):,} corners with 4 numbers each: {size.size:,} numbers to find")
 ```
 
-With 1,024 samples the opacity is 0.86519 against 0.86466 and the depth 1.34291 m against 1.34348 m, the numbers of check N1. The error falls by a factor of about 4 for each fourfold increase in samples (opacity $3.0 \times 10^{-2}$ at 16, $8.2 \times 10^{-3}$ at 64, $5.3 \times 10^{-4}$ at 1,024), so the quadrature error is first order in the bin width: the bin straddling a slab edge is counted whole or not at all.
-
-The weights $w_i$ are where the ray stops. Their sum is the opacity, and their mean position is the depth the lab extracts as geometry.
-
-A second known answer tests the order: a red slab of density 2 between 1 and 2 m in front of a green one of density 1 between 2.5 and 3 m. The green one is seen only through what the red one lets pass, so the colour is $A_1$ red plus $(1 - A_1)A_2$ green, with $A_1 = 1 - e^{-2}$ and $A_2 = 1 - e^{-0.5}$:
+The next cell tests the whole chain, from ray to loss, by finite differences on a small field with random numbers and three rays.
 
 ```{python}
-rgb2 = np.where(((mid > 1) & (mid < 2))[:, None], [1.0, 0, 0], [0, 1.0, 0])
-sigma2 = np.where(
-    (mid > 1) & (mid < 2), 2.0, np.where((mid > 2.5) & (mid < 3), 1.0, 0.0)
-)
-c2, acc2, _, _ = composite(sigma2, rgb2, t)
-A1, A2 = 1 - np.exp(-2), 1 - np.exp(-0.5)
+rng = np.random.default_rng(3)
+tiny = R.Field(R.LO, R.HI, 1.0)
+tiny.raw = rng.normal(0, 1, tiny.raw.shape)
+three = rng.choice(len(o), 3, replace=False)
+near, far = R.span(o[three], d[three], tiny.lo, tiny.hi)
+edges = R.bins(near, far, 16)
+
+def loss(raw):
+    tiny.raw = raw
+    return ((R.march(tiny, o[three], d[three], edges)[0] - colour[three]) ** 2).sum()
+
+raw = tiny.raw.copy()
+C, w, T, _, memo = R.march(tiny, o[three], d[three], edges)
+mine = R.march_back(tiny, 2 * (C - colour[three]), w, T, memo)
+theirs = R.by_differences(loss, raw, h=1e-4)
 print(
-    f"colour {np.round(c2, 4)}, closed form {np.round([A1, (1 - A1) * A2, 0], 4)};"
-    f" opacity {acc2:.4f}, closed form {A1 + (1 - A1) * A2:.4f}"
+    f"largest derivative {np.abs(theirs).max():.4f},"
+    f" largest disagreement {np.abs(mine - theirs).max():.1e}"
 )
 ```
 
-The lab's renderer does not sample a ray evenly. It renders 64 samples once, uses their weights as a distribution of where the ray stops, and draws 64 more samples from it, so that the second pass looks where the surface is. Drawing from a distribution that is constant within each bin is inverse transform sampling, the second pass of NeRF [@mildenhall2020nerf, sec. 5.2]: build the cumulative sum of the bin probabilities, draw $u$ uniform in $[0, 1)$, find the bin whose cumulative interval contains $u$, and place the sample in it linearly.
+## Step 3. A test of the scores {#ch35-step-judge}
+
+A field gets three scores: PSNR on the pixels of photograph 820, and the median distance between the field's depth and 3,000 held-out returns along the LiDAR's rays, for each of the two depths of [Section 35.3](35-03-neural-surfaces-and-extracting-geometry.qmd#depth).
 
 ```{python}
-def sample_pdf(edges, w, n, rng):
-    p = w + 1e-5
-    p = p / p.sum()  # <1>
-    cdf = np.r_[0.0, np.cumsum(p)]
-    u = rng.random(n)
-    i = np.clip(np.searchsorted(cdf, u, side="right"), 1, len(cdf) - 1)  # <2>
-    c0, c1 = cdf[i - 1], cdf[i]
-    return edges[i - 1] + (u - c0) / np.maximum(c1 - c0, 1e-9) * (
-        edges[i] - edges[i - 1]
-    )  # <3>
+def judge(field):
+    """Picture of photograph 820, its PSNR, and errors of the mean and half depth."""
+    C = []
+    for a in range(0, len(ho), 4096):
+        s = np.s_[a : a + 4096]
+        edges = R.bins(*R.span(ho[s], hd[s], field.lo, field.hi), 128)
+        C.append(R.march(field, ho[s], hd[s], edges)[0])
+    C = np.concatenate(C)
+    edges = R.bins(*R.span(eo, ed, field.lo, field.hi), 200)
+    _, w, T, middle, _ = R.march(field, eo, ed, edges)
+    return C, R.psnr(C, held), R.mean_depth(w, middle) - er, R.half_depth(T, edges) - er
 ```
-1. The small constant gives every bin a little probability, so empty space is still sampled now and then; the lab uses the same $10^{-5}$
-2. `cdf[i - 1] <= u < cdf[i]`: bin $i - 1$ in the 0-based numbering of the weights
-3. Where $u$ falls within its bin's share of the cumulative sum decides where the sample falls within the bin
 
-Check it against the distribution it is meant to draw from: on the slab's 64-bin weights, draw 200,000 samples and compare the share that lands in each bin with that bin's probability.
+To test `judge`, make a grey field by hand, with −50 stored at every corner up to $z=3.8$ m and 200 from 3.9 m on. Between the two the stored number passes zero at 3.82 m and grows by 2,500 per metre, so the light has fallen to one half after a depth $u$ with $1250\,u^2=\ln 2$, that is at $z=3.84$ m. Rays that leave the box through the ground before they reach this plane have no half depth, and their pixels stay black. The expected PSNR therefore follows from the photograph and the directions of the rays.
 
 ```{python}
-t64 = np.linspace(0, 3, 65)
-m64 = 0.5 * (t64[1:] + t64[:-1])
-_, _, _, w64 = composite(
-    np.where((m64 > 1) & (m64 < 2), 2.0, 0.0), np.zeros((64, 3)), t64
-)
-x = sample_pdf(t64, w64, 200_000, np.random.default_rng(35))
-share = np.histogram(x, t64)[0] / len(x)
-p = (w64 + 1e-5) / (w64 + 1e-5).sum()
+made = R.Field(R.LO, R.HI, 0.1)
+z = made.lo[2] + 0.1 * np.arange(made.shape[2])
+made.raw[:, 0] = np.tile(np.where(z > 3.85, 200.0, -50.0), int(np.prod(made.shape[:2])))
+made.raw[:, 1:] = 0  # squash(0) is one half
+_, dB, _, off = judge(made)
+
+def reaches(o, d, z=3.84):
+    """Does a ray get to depth z before it leaves the box?"""
+    return o[:, 2] + R.span(o, d, made.lo, made.hi)[1] * d[:, 2] > z
+
+on = reaches(eo, ed)
+z_field = eo[on, 2] + (er + off)[on] * ed[on, 2]
 print(
-    "largest difference between sample share and probability over 64 bins:"
-    f" {np.abs(share - p).max():.4f} (one standard error of the largest bin:"
-    f" {np.sqrt(p.max() * (1 - p.max()) / len(x)):.4f})"
+    f"{on.mean():.1%} of the returns' rays reach the plane; found at a median"
+    f" z = {np.nanmedian(z_field):.3f} m"
 )
-# bins whose middle lies in the slab
-inside = (m64 > 1) & (m64 < 2)
-print(
-    f"samples in the slab's bins: {share[inside].sum():.4f}; probability of those bins:"
-    f" {p[inside].sum():.4f}"
-)
+print(f"rays with and without a half depth as expected: {np.mean(on != np.isnan(off)):.1%}")
+expected = np.where(reaches(ho, hd)[:, None], 0.5, 0.0)
+print(f"PSNR {dB:.2f} dB, expected {R.psnr(expected, held):.2f} dB")
 ```
 
-The largest difference over the 64 bins, 0.0008, is about one standard error of a bin's share, so the samples follow the distribution they were drawn from. Almost all of them land in the bins of the slab: the first pass told the second where to look.
+## Step 4. Two fields {#ch35-step-predict}
 
-## Step 2. Your turn: look where the surface is {#ch35-step-yours}
-
-Render the slab with 64 even samples, draw 64 more from their weights with your `sample_pdf`, merge both sets of edges and render again. Compare with 128 even samples, which cost the same number of density evaluations.
-
-Predict first: which gives the smaller depth error, and by roughly how much?
-
-```python
-slab = lambda t: np.where(
-    (0.5 * (t[1:] + t[:-1]) > 1) & (0.5 * (t[1:] + t[:-1]) < 2), 2.0, 0.0
-)
-t0 = np.linspace(0, 3, 65)
-_, _, _, w0 = composite(slab(t0), np.zeros((64, 3)), t0)
-t1 = ...  # gap 1: 64 samples drawn from w0
-t = ...  # gap 2: both sets of edges, in order
-_, a, d, _ = composite(slab(t), np.zeros((len(t) - 1, 3)), t)
-print(f"two passes: depth error {abs(d / a - D):.1e} m")
-```
-
-::: {.callout-note collapse="true"}
-## Solution and its output
-
-```{python}
-slab = lambda t: np.where(
-    (0.5 * (t[1:] + t[:-1]) > 1) & (0.5 * (t[1:] + t[:-1]) < 2), 2.0, 0.0
-)
-t0 = np.linspace(0, 3, 65)
-_, _, _, w0 = composite(slab(t0), np.zeros((64, 3)), t0)
-errs = []
-for seed in range(20):
-    t1 = sample_pdf(t0, w0, 64, np.random.default_rng(seed))
-    t = np.sort(np.r_[t0, t1])
-    _, a, d, _ = composite(slab(t), np.zeros((len(t) - 1, 3)), t)
-    errs.append((abs(a - A), abs(d / a - D)))
-e = np.array(errs)
-tu = np.linspace(0, 3, 129)
-_, au, du, _ = composite(slab(tu), np.zeros((128, 3)), tu)
-print(
-    f"128 even samples:          opacity error {abs(au - A):.1e}, depth error"
-    f" {abs(du / au - D):.1e} m"
-)
-print(
-    f"64 + 64, median of 20 draws: opacity error {np.median(e[:, 0]):.1e}, depth error"
-    f" {np.median(e[:, 1]):.1e} m (range {e[:, 1].min():.1e} to {e[:, 1].max():.1e})"
-)
-```
-
-128 even samples leave a depth error of 4.7 mm. The two-pass render with the same number of samples gives a median of 3.5 mm over 20 draws, but its range runs from 0.002 mm to 9.6 mm: it helps on average, and how much depends on where the random draws happen to put edges near the slab's two boundaries. Why single draws vary this much was not tested. In the lab each ray runs from 0.02 to 1,000 scene units. One unit is 37.3 m, so that is 0.75 m to 37 km, and 64 samples even in inverse depth are 2.4 m apart at a range of 10 m, and the second pass puts 64 more where the first found weight.
-
-:::
-
-
-## Step 3. The benchmark's splits {#ch35-step-splits}
-
-The frames are read by the `frames` function you wrote on the [Chapter 34 page](../34-multi-view-stereo/00-hands-on.qmd#ch34-step-poses) (plumbing here; the lab's copy is the same code, and it flips the OpenGL camera axes of the file into OpenCV's). The benchmark names each image `train_...` or `eval_...`. The lab splits them three ways: every training image whose index, counted in path order, ends in 5 is held out as an in-sequence test image, the rest train, and the `eval` images are the out-of-sequence test.
-
-```{python}
-from labs.ch35 import nvs
-from collections import Counter
-
-def split(fr):
-    tr = [f for f in fr if f["kind"] == "train"]  # <1>
-    return dict(
-        train=[f for i, f in enumerate(tr) if i % 10 != 5],
-        in_seq=[f for i, f in enumerate(tr) if i % 10 == 5],  # <2>
-        out_seq=[f for f in fr if f["kind"] == "eval"],
-    )
-
-fr = nvs.frames()
-sp = split(fr)
-t0 = min(f["t"] for f in fr)
-sp_lab = nvs.split(fr)
-print(
-    "your split vs the lab's:",
-    {k: [f["path"] for f in sp[k]] == [f["path"] for f in sp_lab[k]] for k in sp},
-)
-for k, v in sp.items():
-    ts = [f["t"] - t0 for f in v]
-    print(
-        f"{k:8s} {len(v):4d} images, cameras"
-        f" {dict(sorted(Counter(f['cam'] for f in v).items()))}, {min(ts):6.1f} to"
-        f" {max(ts):6.1f} s"
-    )
-f = fr[0]
-print(f"image size {f['w']} x {f['h']}, focal length {f['K'][0, 0]:.1f} px")
-```
-1. `frames` returns the images sorted by path, that is camera by camera and in time within a camera, so the held-out images are spread over the walk and over the cameras
-2. One in ten, at index 5 of every ten rather than 0, so that the very first image of each camera stays in training
-
-The 626 training images and the 69 in-sequence test images come from the same first 212 s, every tenth training image held out. The 312 out-of-sequence images come from the 142 s after it, a stretch of the walk from which no training image is taken. The three cameras contribute almost equally to every set.
-
-## Predict before you read step 4 {#ch35-predict}
+One field is fitted to the photographs alone, the other also to the returns, with $\lambda=0.1$. On the flat wall of Section 35.4 the depth was nearly the same for all values from 0.03 to 3.
 
 ::: {.callout-tip appearance="simple"}
-nerfacto reaches 21.10 dB in sequence and 20.29 dB out of sequence after 5,000 steps [@tao2025oxford, Table 5]. The lab's field has a hash grid like nerfacto's but no proposal network and no pose refinement [@tancik2023nerfstudio, sec. 5]. Write down what you expect for each test set.
+## Predict
+Which field reproduces its own eight photographs better, and which photograph 820? By what factor do their depths differ?
 :::
 
-## Step 4. View quality {#ch35-step-views}
+
+
+## Step 5. Fit and compare {#ch35-step-fit}
 
 ```{python}
-import json
-from pathlib import Path
+fields, verdicts = {}, {}
+for name, weight in (("photographs", 0.0), ("photographs and returns", 0.1)):
+    fields[name], own = fit(weight)
+    verdicts[name] = (own, *judge(fields[name]))
 
-r = json.loads(Path("results/ch35/nerf.full.json").read_text())
-for k in ("in_seq", "out_seq"):
-    v = r[k]
-    p = [x["psnr"] for x in v["rows"]]
-    print(
-        f"{k:8s} {v['images']:3d} images: PSNR {v['psnr']:.2f} dB (per image"
-        f" {min(p):.2f} to {max(p):.2f}), SSIM {v['ssim']:.3f}, LPIPS {v['lpips']:.3f}"
-    )
-s, l, sec = r["history"][-1]
-print(f"training: {s + 1} steps in {sec:.0f} s, last batch {-10 * np.log10(l):.2f} dB")
+def table(names):
+    print(f"{'fitted to':26s} own dB  820 dB  mean depth  half depth  within 10 cm")
+    for name in names:
+        own, _, dB, by_mean, by_half = verdicts[name]
+        print(
+            f"{name:26s} {own:6.1f} {dB:7.1f} {np.nanmedian(np.abs(by_mean)):9.3f} m"
+            f" {np.nanmedian(np.abs(by_half)):9.3f} m"
+            f" {np.mean(np.abs(by_half) < 0.1):10.0%}"
+        )  # <1>
+
+table(verdicts)
 ```
-
-In sequence the field reaches 18.23 dB, 2.87 dB below nerfacto; out of sequence 13.88 dB, 6.41 dB below. Single images range from 12.99 to 23.73 dB in sequence, so a set's mean hides a spread of 10 dB. The last training batch fitted at 23.64 dB: the field reproduces its training rays about 5 dB better than the held-out images.
-
-PSNR is the score the table reports [@szeliski2022computer, eq. 2.120]. For images with values in $[0, 1]$ it is $-10\log_{10}$ of the mean squared difference over all pixels and channels; 0.01 of RMS error, one per cent of the range, gives 40 dB, and every halving of the RMS error adds 6.02 dB.
-
-```{python}
-def psnr(a, b):
-    a, b = np.asarray(a, np.float64), np.asarray(b, np.float64)  # <1>
-    return float(-10 * np.log10(np.mean((a - b) ** 2)))
-
-z = np.zeros((4, 4, 3))
-print(
-    f"tiny input: RMS 0.01 gives {psnr(z, z + 0.01):.4f} dB, RMS 0.005 gives"
-    f" {psnr(z, z + 0.005):.4f} dB"
-)
-```
-1. In `uint8`, `a - b` would wrap around below 0 and the error would be garbage; work in floats scaled to $[0, 1]$
-
-The course keeps reduced JPEG copies of one in-sequence and one out-of-sequence render with their photographs. Score them with your `psnr`, and compare with the lab's score of the same two images at full size, before compression:
-
-```{python}
-from PIL import Image
-
-rows = {k: r[k]["rows"][1] for k in ("in_seq", "out_seq")}
-for k in ("in_seq", "out_seq"):
-    a_ = np.asarray(Image.open(f"docs/assets/ch35/{k}_1.jpg"), np.float64) / 255
-    b_ = np.asarray(Image.open(f"docs/assets/ch35/{k}_1_gt.jpg"), np.float64) / 255
-    print(
-        f"{k:8s} {rows[k]['path']}: your PSNR on the {a_.shape[1]} x {a_.shape[0]}"
-        f" copies {psnr(a_, b_):.2f} dB; the lab's at full size {rows[k]['psnr']:.2f}"
-        f" dB, with nvs.psnr on the copies {nvs.psnr(a_, b_):.2f} dB"
-    )
-```
-
-The tiny input gives 40.0000 and 46.0206 dB, as the formula says. On the course's copies your `psnr` and the lab's agree to the second decimal (20.49 and 15.83 dB). Both sit 0.2 to 0.3 dB above the lab's full-size scores of the same images (20.19 and 15.60 dB): the copies are halved in each direction and JPEG-compressed, which smooths both images. Which of the two raises the score was not tested.
+1. A ray that is never half stopped has no half depth (NaN). It counts as not within 10 cm
 
 ```{python}
 #| label: fig-ch35-hands-views
-#| fig-cap: "Rendered (left) and photographed (right) views: an in-sequence test image (top) and an out-of-sequence one (bottom)."
-from PIL import Image
+#| fig-cap: "Photograph 820 and what the two fields show from its place. White: rays that leave the box at its sides. Neither field was given this photograph."
+#| fig-alt: "Three pictures of a brick wall with windows and a round bush. The photograph is sharp. The field from photographs alone shows a washed-out wall, streaked windows, and the bush as a green smear. The field with returns shows clear windows, stone bands and a round bush, a little blurred."
+def page(C):
+    out = np.ones((*mask.shape, 3))
+    out[mask] = C
+    return out[18:].clip(0, 1)
 
-fig, ax = plt.subplots(2, 2, figsize=(7.5, 4.2))
-for i, k in enumerate(("in_seq_1", "out_seq_1")):
-    ax[i, 0].imshow(Image.open(f"docs/assets/ch35/{k}.jpg"))
-    ax[i, 1].imshow(Image.open(f"docs/assets/ch35/{k}_gt.jpg"))
-for a in ax.ravel():
+fig, ax = plt.subplots(3, 1, figsize=(6.4, 8.6))
+for a, (name, C) in zip(
+    ax,
+    [
+        ("photograph 820", held),
+        *((f"field from {n}", v[1]) for n, v in verdicts.items()),
+    ],
+):
+    a.imshow(page(C), interpolation="nearest")
+    a.set_title(name)
     a.axis("off")
-plt.tight_layout()
 plt.show()
 ```
 
-The in-sequence render keeps the layout and colours of the photograph and loses its fine texture. The out-of-sequence one is the field's guess at a view from ground it was not trained on.
+The field from photographs alone reproduces its own eight photographs better, but it is 5 dB worse on photograph 820, and its half depth is wrong by 0.93 m at the median. The returns reduce that to 6 cm. The mean depth is worse than the half depth in both fields, because a little density in front of or behind the wall shifts it.
 
-## Step 5. Why the test images are worse than training {#ch35-step-gap}
+We repeated the comparison three times, once with other random numbers only and twice with photograph 818 or 822 held out in place of 820. Without returns the half depth is off by 0.94 to 1.02 m, with them by 6 to 7 cm. The gain on the held-out photograph is 9.1 dB for 818 and 5.3 and 5.4 dB in the other two runs. New random numbers alone change the pictures by 0.1 dB or less. To repeat this yourself, set `R.HELD` and `R.TRAIN` right after `R.Facade()` and change the seed in `fit`.
+
+The next figure plots the light that is left along one held-out ray, the one whose errors in the two fields come closest to the medians in the table.
 
 ```{python}
-d = json.loads(Path("results/ch35/diag_gap.json").read_text())
-for k in ("train_own", "train_mean", "test_mean", "test_nearest_code"):
-    print(f"{k:18s} {d[k]:.2f} dB")
+#| label: fig-ch35-hands-ray
+#| fig-cap: "Share of the light left along one ray of the held-out sweep, in the two fields. The vertical line is the range the LiDAR measured on this ray, and the depth of a field is where its curve crosses one half."
+#| fig-alt: "Two falling curves against range. The one from photographs alone falls from the start and crosses one half at 3.5 metres, almost a metre in front of the return. The one with returns stays near one up to the line of the LiDAR at 4.4 metres, drops there below one half within about 20 centimetres, and then falls slowly to under two tenths."
+apart = 0
+for *_, by_half in verdicts.values():
+    typical = np.nanmedian(np.abs(by_half))
+    apart = apart + np.abs(np.abs(by_half) / typical - 1)
+k = np.nanargmin(apart)  # <1>
+fig, ax = plt.subplots(figsize=(6.4, 2.9))
+for name, field in fields.items():
+    edges = R.bins(*R.span(eo[[k]], ed[[k]], field.lo, field.hi), 300)
+    ax.plot(edges[0], R.march(field, eo[[k]], ed[[k]], edges)[2][0], label=name)
+ax.axvline(er[k], color="#8a8780", ls="--", lw=1.2, label="LiDAR")
+ax.axhline(0.5, color="#8a8780", ls=":", lw=1)
+ax.set(xlabel="range along the ray (m)", ylabel="light left")
+ax.legend()
+plt.show()
+```
+1. A ray without a half depth is NaN here and is passed over
+
+In the field from photographs two thirds of the light is lost before the wall, spread over 3 m of empty path. Density of the right colour there costs the loss nothing. The returns removed most of it. Behind the wall both curves fall slowly, because a photograph and a return constrain nothing there.
+
+## Step 6. Longer bins and a wider window {#ch35-step-bins}
+
+The pixel rays are 2 to 8 m long inside the box, 5 m at the median, so one of 64 bins is about as long as a cell. With 10 bins a step takes less than half the time. The window of a return then has to grow as well, because the loss sees a return only if the middle of a bin lies in its window.
+
+```{python}
+near, far = R.span(lo, ld, R.LO, R.HI)
+narrow, wide = (0.6 * (far - near).max() / n for n in (64, 10))
+edges = R.bins(near, far, 10)
+middle = (edges[:, 1:] + edges[:, :-1]) / 2
+print("10 bins on each ray")
+for window in (narrow, wide):
+    empty = ~(np.abs(middle - r[:, None]) <= window).any(1)
+    print(f"window of {window:.2f} m: no bin for {empty.mean():.0%} of the returns")
 ```
 
-Training images rendered whole through the evaluation code give 24.09 dB, the fit seen during training, so the evaluation path is sound. Swapping their own appearance codes for the mean code costs 1.57 dB; giving each test image the code of its nearest training image gains 2.24 dB. Appearance explains about 2 dB of the gap; Section 35.7 discusses the rest.
-
-## Step 6. Geometry against the survey {#ch35-step-geometry}
+With `n_bins=10`, `fit` therefore takes the wide window, and two things differ from Step 5. The next cell separates them. One field has 10 bins, another keeps the 64 bins and gets only the wide window. A third has 10 bins and no returns, so its window plays no part.
 
 ```{python}
-g = r["geometry"]
-print(
-    f"{g['points']:,} depth points in the survey's footprint (of"
-    f" {g['points_before_region']:,}), median {g['median_m'] * 100:.1f} cm from the"
-    " survey"
-)
-for th in (5, 10):
-    print(
-        f"{th:2d} cm: precision {g[f'precision_{th}cm']:.3f}, recall"
-        f" {g[f'recall_{th}cm']:.3f}"
+for name, weight, options in (
+    ("photographs, 10 bins", 0.0, dict(n_bins=10)),
+    ("both, 10 bins", 0.1, dict(n_bins=10)),
+    ("both, wide window", 0.1, dict(window=wide)),
+):
+    fields[name], own = fit(weight, **options)
+    verdicts[name] = (own, *judge(fields[name]))
+table(verdicts)
+```
+
+The wide window spoils the depth. With 64 bins and this window the half depth is off by 19 cm, even more than with 10 bins, because density anywhere within 67 cm of a return satisfies the loss. The long bins spoil the pictures: with returns and the same wide window, 10 bins instead of 64 cost 4 dB on the field's own photographs and 2 dB on photograph 820. From photographs alone they made neither photograph 820 nor the depth worse.
+
+So the window should be narrow, and for that the bins near the surface have to be short. A second pass puts them there. March the ray with few bins, see where the light stopped, and put new edges there. The weights $w_i$ are a distribution over the bins. To draw from it, add them up to a staircase that climbs from 0 to 1, draw a random height, and take the step it hits. This is the second pass of @mildenhall2020nerf [sec. 5.2].
+
+```{python}
+# recon3d/render.py: resample
+def resample(edges, w, n, rng):
+    """n further positions on each ray (rays, n), drawn where the weights w lie."""
+    p = w + 1e-5  # <1>
+    share = np.cumsum(p / p.sum(1, keepdims=True), axis=1)
+    share[:, -1] = 1
+    share = np.concatenate([np.zeros((len(w), 1)), share], axis=1)
+    row = np.arange(len(w))[:, None]
+    u = rng.random((len(w), n))
+    i = np.searchsorted((share + 2 * row).ravel(), (u + 2 * row).ravel(), side="right")
+    i = i.reshape(u.shape) - 1 - row * share.shape[1]  # <2>
+    low, high = share[row, i], share[row, i + 1]
+    return edges[row, i] + (u - low) / (high - low) * (
+        edges[row, i + 1] - edges[row, i]
     )
+
+# known answer: the slab of Section 35.1, and shares that must match the weights
+rng = np.random.default_rng(35)
+edges = np.linspace(0, 3, 65)
+middle, delta = (edges[1:] + edges[:-1]) / 2, np.diff(edges)
+sigma = np.where((middle > 1) & (middle < 2), 2.0, 0.0)
+w, _ = R.weights(sigma, delta)
+drawn = resample(edges[None], w[None], 200_000, rng)[0]
+share = np.histogram(drawn, edges)[0] / len(drawn)
+p = (w + 1e-5) / (w + 1e-5).sum()
 print(
-    "scoring chain check N5:",
-    {k: round(v, 3) for k, v in r["N5"].items() if k in ("in_region", "median_m")},
+    f"largest difference of a share {np.abs(share - p).max():.4f},"
+    f" one standard error {np.sqrt(p.max() * (1 - p.max()) / len(drawn)):.4f}"
 )
 ```
+1. A little chance for every bin, so that a first pass that missed something can be corrected
+2. `searchsorted` works on one sorted list. Adding $2\times$ the number of the ray to every row turns all staircases into one that climbs from row to row
 
-Of 5.29 million depth points, 2.06 million land inside the survey's footprint, a median 30.2 cm from it, and 10.7 % within 5 cm. The scoring chain itself is not the cause: the benchmark's own sparse points pass through it with 96.7 % in the footprint and a median of 3.9 cm.
+In `fit` the first pass only places the edges, and no derivative goes through it. The window is the narrow one again.
 
-## Run the lab {#ch35-step-run}
+```{python}
+def second_pass(field, o, d, edges, rng):
+    """The given edges and 32 more, placed where the field stops the light."""
+    w = R.march(field, o, d, edges)[1]
+    return np.sort(np.concatenate([edges, resample(edges, w, 32, rng)], axis=1))
+
+name = "both, 10 + 32 placed"
+fields[name], own = fit(0.1, n_bins=10, window=narrow, refine=second_pass)
+verdicts[name] = (own, *judge(fields[name]))
+table(verdicts)
+```
+
+The half depth is off by 6 cm again and photograph 820 is 0.5 dB below the field with 64 bins. Each row of Step 6 is a single fit that we did not repeat, so a difference of a centimetre or half a decibel should not be given weight. On rays this short the second pass saves no time. The lab's rays run for kilometres, and there bins as short as a cell cannot be laid along the whole ray.
+
+## Step 7. Your turn: half the photographs {#ch35-step-yours}
+
+Fit with photographs 816, 818, 822 and 824 only, two on either side of the gap, and with all the returns. Before running it, guess the PSNR on photograph 820 and the error of the half depth.
+
+```python
+keep = ...  # gap 1: which rays belong to the four photographs?
+all_rays = o, d, colour
+o, d, colour = ...  # gap 2
+fields["half"], own = fit(0.1)
+```
+
+::: {.callout-note collapse="true"}
+## Solution
+
+```{python}
+which = np.repeat(R.TRAIN, [len(wall.rays(i)[0]) for i in R.TRAIN])
+keep = np.isin(which, (816, 818, 822, 824))
+all_rays = o, d, colour
+o, d, colour = o[keep], d[keep], colour[keep]
+name = "4 photographs, returns"
+fields[name], own = fit(0.1)
+verdicts[name] = (own, *judge(fields[name]))
+o, d, colour = all_rays
+table(verdicts)
+```
+
+Photograph 820 loses 2.3 dB. The half depth stays at 6 cm, since all the returns were kept. The four photographs themselves are fitted better than the eight were, because fewer pictures have to agree.
+
+:::
+
+## The whole walk {#ch35-step-lab}
+
+The lab trains a hash-grid field with two small networks on 626 photographs of the whole square, from colours alone and on a graphics card ([Section 35.6](35-06-the-lab.qmd)). Like the first field above, it reproduces its training photographs better than the ones between them, 24 dB against 18 dB. Its surface lies a median of 30 cm from the survey.
+
+## Save it {#ch35-step-save}
+
+`recon3d/render.py` holds what this chapter wrote:
+
+| From | Functions |
+|:-----|:---------|
+| [Section 35.1](35-01-the-volume-rendering-equation.qmd) | `weights`, `composite`, `composite_back`, `by_differences`, `pixel_rays` |
+| [Section 35.2](35-02-positional-encodings-and-hash-grids.qmd) | `reading`, `squash`, `Adam` |
+| [Section 35.3](35-03-neural-surfaces-and-extracting-geometry.qmd) | `Field`, `span`, `bins`, `march`, `march_back`, `mean_depth`, `half_depth` |
+| [Section 35.4](35-04-lidar-depth-as-supervision.qmd) | `return_loss` |
+| [Section 35.5](35-05-evaluating-geometry-and-appearance-separately.qmd) | `psnr`, `ssim` |
+| Step 6 | `resample` |
+
+The tests need no dataset. They compare the rendering sum with an integral computed by SciPy, the derivatives with finite differences, and the scores with scikit-image:
 
 ```bash
-python -W error -m labs.ch35.prep_sparse                       # main environment
-python -W error -m labs.ch35.nerf runs/ch35/nerf --smoke        # GPU environment, 300 steps
-python -W error -m labs.ch35.nerf runs/ch35/nerf                # 5,000 steps, about 70 minutes with evaluation
-python -W error -m labs.ch35.diag_gap runs/ch35/nerf/full runs/ch35/diag_gap.json
+python -m pytest tests/test_render.py
 ```

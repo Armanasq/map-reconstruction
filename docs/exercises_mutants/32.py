@@ -1,0 +1,37 @@
+"""Mistakes that the tests of Chapter 32's programming exercises have to catch (docs/tools/check_exercises.py)."""
+MUTANTS = {
+    "point-covariance": {
+        "linear answer kept": [("        X = X + step\n", "")],
+        "not divided by the distance": [("(R - along) / d[:, None, None]", "R - along")],
+        "part along the ray not removed": [("(R - along)", "R")],
+        "covariance in the first camera's frame": [("    return X, C\n", "    return X, R[0] @ C @ R[0].T\n")],
+        "sigma not squared": [("sigma**2 * np.linalg.inv(H)", "sigma * np.linalg.inv(H)")],
+        "normal matrix not inverted": [("sigma**2 * np.linalg.inv(H)", "sigma**2 * H")],
+        "variance shared among the views again": [("sigma**2 * np.linalg.inv(H)", "sigma**2 * np.linalg.inv(H) / len(poses)")],
+        "points behind the cameras kept": [("if not ahead or ", "if ")],
+        "uncertain points kept": [("> 0.15 * nearest", "> np.inf")],
+        "parallel rays not looked for": [("    if not np.isfinite(X).all() or np.abs(X).max() > 1e6:\n        return refused\n", ""), ("        if np.linalg.cond(H) > 1e12:\n            return refused\n", "")],
+    },
+    "pose-from-plane": {
+        "twelve unknowns, as pose_linear": "import numpy as np\nfrom recon3d.multiview import pose_linear\ndef pose_from_plane(X, b):\n    return pose_linear(np.r_[X, X], np.r_[b, b])\n",
+        "sign left open": [("        P = -P\n", "        pass\n")],
+        "sign from the determinant": [("np.sum(b * (q / [s, s, 1] @ P.T)) < 0", "np.linalg.det(P) < 0")],
+        "axes of the plane left-handed": [("    axes[2] = np.cross(axes[0], axes[1])\n", "    axes[2] = -np.cross(axes[0], axes[1])\n")],
+        "third axis as the SVD gives it": [("    axes[2] = np.cross(axes[0], axes[1])\n", "")],
+        "plane taken to be level": [("    axes[2] = np.cross(axes[0], axes[1])\n", "    axes = np.eye(3)\n")],
+        "columns not made a rotation": [("U @ Vt @ axes", "np.c_[P[:, :2], np.cross(P[:, 0], P[:, 1])] @ axes")],
+        "scale not divided out": [("    P /= np.linalg.norm(P[:, :2], axis=0).mean()\n", "")],
+        "mean not taken back": [("P[:, 2] - T[:3, :3] @ m", "P[:, 2]")],
+        "points on a line accepted": [("    if size[1] < 1e-6 * size[0]:\n        raise ValueError(\"the points lie on one line\")\n", "")],
+        "three points accepted": [("len(X) < 4", "len(X) < 3")],
+    },
+    "did-it-move": {
+        "noise of one image only": [("(2 * sigma**2)", "sigma**2")],
+        "rotation costs nothing": [("2 * len(b1) - 3", "2 * len(b1)")],
+        "three numbers per bearing": [("2 * len(b1) - 3", "3 * len(b1) - 3")],
+        "other tail": [("chi2.sf", "chi2.cdf")],
+        "rotation the other way": [("b2.T @ b1", "b1.T @ b2"), ("b1 @ R.T", "b1 @ R")],
+        "no fit, bearings compared as they are": [("    misfit =", "    R = np.eye(3)\n    misfit =")],
+        "sum of the angles, not of their squares": [("np.sum((b2 - b1 @ R.T) ** 2) / (2 * sigma**2)", "np.linalg.norm(b2 - b1 @ R.T, axis=1).sum() / (np.sqrt(2) * sigma)")],
+    },
+}

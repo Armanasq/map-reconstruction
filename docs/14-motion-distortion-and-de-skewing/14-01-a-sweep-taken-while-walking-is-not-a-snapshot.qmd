@@ -8,11 +8,12 @@ subtitle: "Chapter 14 · Motion distortion and de-skewing"
 exec(open("../_setup.py").read())
 ```
 
-Late in the walk the operator stepped into the vaulted gateway of the college and swung round to look at it. The gateway has two long straight walls. Here they are in one sweep of the LiDAR, a tenth of a second of that turn.
+Late in the walk the operator stepped into the vaulted gateway of the college and swung round. The gateway has two long straight walls. @fig-ch14-gateway shows them in one sweep, recorded during a tenth of a second of that turn.
 
-Start Python in the repository root, in the environment from [Setup](../setup/index.qmd). The first function turns a raw sweep into the three arrays the whole chapter works with. It drops the second copy of a return that was recorded twice ([Section 15.2](../15-accumulating-a-point-cloud-map/15-02-counting-a-beam-twice.qmd) shows why), and everything nearer than 1 m or beyond 60 m.
+Run from the repository root, in the [course environment](../setup/index.qmd). The function `returns` turns a raw sweep into points, times and ranges. It drops the second copy of every return that was recorded twice ([Section 15.2](../15-accumulating-a-point-cloud-map/15-02-counting-a-beam-twice.qmd)), and everything nearer than 1 m or beyond 60 m.
 
 ```{python}
+# recon3d/deskew.py
 import numpy as np
 import matplotlib.pyplot as plt
 from recon3d import spires as SP
@@ -54,26 +55,27 @@ fig.colorbar(s, label="time since the first return (ms)")
 ax.set_ylabel("y (m)")
 plt.show()
 ```
-1. One pose for the whole cloud, the one at the sweep's median return. It turns the picture so that walls stand upright, and it cannot bend anything
+1. One pose for the whole cloud, the one at the sweep's median return. It turns the cloud upright as a rigid piece, so it cannot have broken the wall
 
-The head turns once in about 100 ms. It starts on the right-hand side of the rig ([Section 11.5](../11-reading-the-data-correctly/11-05-firings-and-what-a-slot-can-be.qmd); azimuth 82° in the sensor's own axes, which point backwards on this rig), runs clockwise and ends where it began. The wall on the right of the picture was met twice, by the first beams and by the last ones. It is one straight wall. The sweep shows two.
+The head turns once in about 100 ms. It starts on the right-hand side of the rig ([Section 11.5](../11-reading-the-data-correctly/11-05-firings-and-what-a-slot-can-be.qmd); azimuth 82° in the sensor's own axes, which point backwards on this rig), runs clockwise and ends where it began. The wall on the right was therefore hit twice, by the first beams and by the last ones, and between the two the rig had turned.
 
-## Put a ruler on the break {#ch14-break}
+## The angle between the two pieces {#ch14-break}
 
-How far did the rig turn between the two pieces? The wall can say, without any trajectory. A plane fitted to the first piece has a normal in the sensor's axes, and so has a plane fitted to the last piece. The wall did not turn. If the two normals differ, the axes did.
+The size of that turn can be measured from the wall alone, because a turn of the rig about the vertical turns an upright wall by the same angle. Fit a plane to the first piece and another to the last piece, both in the sensor's axes. The wall did not turn, so any angle between the two normals comes from the turn of the sensor.
 
-The wall has a bench, a door and notice boards on it, so the fit has to ignore a good part of the points. That is a job for the draws of [Section 3.5](../03-mathematical-toolkit/03-05-robust-estimation.qmd): three random points at a time, and the plane that the most points agree with wins.
+The vault begins at the height of the sensor, and a bench, a door and notice boards stand out from the wall, so many points do not belong to its plane. The fit therefore uses the random draws of [Section 3.5](../03-mathematical-toolkit/03-05-robust-estimation.qmd): take three random points at a time, and keep the upright plane that the most points agree with.
 
 ```{python}
 def wall_normal(P, rng, within=0.04, draws=1000):
-    """Unit normal, away from the sensor, of the plane that holds the most points."""
+    """Unit normal, away from the sensor, of the upright plane with the most points."""
     best = 0
     for _ in range(draws):
         a, b, c = P[rng.choice(len(P), 3, replace=False)]
         n = np.cross(b - a, c - a)
-        if np.linalg.norm(n) < 0.05:  # <1>
+        size = np.linalg.norm(n)
+        if size < 0.05 or abs(n[2]) > 0.15 * size:  # <1>
             continue
-        on = np.abs((P - a) @ n) < within * np.linalg.norm(n)
+        on = np.abs((P - a) @ n) < within * size
         if on.sum() > best:
             best, inliers = on.sum(), P[on]
     centre = inliers.mean(0)
@@ -97,22 +99,22 @@ turned = SP.T_BASE_LIDAR[:3, :3].T @ R2.T @ R1 @ SP.T_BASE_LIDAR[:3, :3]
 expected = np.degrees(np.arccos(n1 @ turned @ n1))
 print(f"the reference trajectory turns that normal by {expected:.1f} deg")
 ```
-1. Three points almost on a line fix no plane
+1. Three points almost on a line fix no plane. The sensor's $z$ axis is within 6° of the vertical here, so the normal of an upright plane has almost no $z$ part
 2. The direction in which the agreeing points spread least ([Section 5.4](../05-geometry-of-3d-data/05-04-local-geometry.qmd))
 
-So one sweep contains the evidence of its own motion. The two pieces of the wall stand at an angle of nine degrees, and the reference trajectory, which never saw this calculation, says ten and a half. The wall is a poor protractor: the second piece is seen at a flat angle, and a turn about the wall's own normal would leave no trace in it. As a sign of what is wrong it is good enough. The rig turned by some ten degrees between its first and its last look at the wall, and the recording is written as if it had stood still.
+The two pieces of the wall stand at 10.6°, and the reference trajectory, which this fit does not use, gives 14.0°. The fit is rough. Only a quarter and a third of the returns lie on the two planes, and even when every return is placed with its own pose, planes fitted this way disagree by 2.4° ([Exercise 5](exercises.qmd)). By either number the rig turned by more than ten degrees between its first and its last look at the wall, while the recorded coordinates assume that it stood still.
 
-A room of your own makes the rest easier to see. The rig stands in it, walks and turns, and the head starts on its right and goes round clockwise once in 100 ms. Every return is drawn where it would be put by a program that uses one pose for the sweep.
+The figure below does the same in a simulated room. The rig walks and turns, the head starts on its right and goes round clockwise once in 100 ms, and every return is drawn where one pose for the whole sweep would put it.
 
 ```{=html}
 <div class="viz-sweep"><noscript>This figure needs JavaScript. The formula and the test below hold the same content as printed code.</noscript></div>
 ```
 
-Set the turning to zero first. What walking alone does is small, and it is the same on every wall. Then turn left and right and watch the place where the sweep closes. Turning left, the head covers less than a full circle of the room and a strip is never seen; turning right, it covers more, and a strip of wall is drawn twice. Move the one pose through the sweep: the returns taken at that moment lie on their walls, and the damage moves to the others.
+Set the turning to zero first. Walking alone shifts the returns a little, by the same amount on every wall. Then turn left and right and watch the place where the sweep closes. During a left turn the head covers less than a full circle of the room, so a strip of wall is never seen. During a right turn it covers more, and a strip is drawn twice. Moving the time of the one pose changes which returns are right: those taken at that moment lie on their walls, and the error grows with the time from it.
 
 ## How far does one return move? {#ch14-displacement}
 
-Now without a picture. A return is taken at time $t$ and lies at $\mathbf p$ in the base's axes (metres, $x$ forward, $y$ left, $z$ up). The program places it with the pose of another moment $s$. Where it belongs is $\mathbf T(t)\mathbf p$, where it is put is $\mathbf T(s)\mathbf p$, and we want the difference.
+A return is taken at time $t$ and lies at $\mathbf p$ in the base's axes (metres, $x$ forward, $y$ left, $z$ up). A program places it with the pose of another moment $s$. It belongs at $\mathbf T(t)\mathbf p$ and is put at $\mathbf T(s)\mathbf p$, and the displacement is the difference between the two.
 
 Let the base move with velocity $\mathbf v$ and turn with rate $\boldsymbol\omega$, both along its own axes. Over a short time $\delta = s - t$ it advances by $\mathbf v\,\delta$ and turns by the small rotation vector $\boldsymbol\omega\,\delta$. A point carried along by the base moves by both ([Section 4.4](../04-rotations-and-frames/04-04-lie-groups-for-practitioners.qmd)), so in the base's axes
 
@@ -120,9 +122,9 @@ $$
 \mathbf e \;\approx\; \delta\,\big(\mathbf v + \boldsymbol\omega \times \mathbf p\big) .
 $$ {#eq-ch14-displacement}
 
-That is the whole theory of motion distortion. Everything it leaves out is of the size $\delta^2$: the bend of the path within the sweep, and any change of $\mathbf v$ and $\boldsymbol\omega$ during it.
+The terms left out are of the size $\delta^2$. They come from the bend of the path within the sweep and from any change of $\mathbf v$ and $\boldsymbol\omega$ during it.
 
-Take it apart. The rig turns about its vertical axis more than about the other two (13°, 5° and 6° per second at the median sweep), so for this paragraph let $\boldsymbol\omega = (0, 0, \omega)$, let it walk straight ahead at $v$, and write the point as $\mathbf p = (\rho\cos\alpha,\ \rho\sin\alpha,\ z)$, with $\alpha$ counted from straight ahead to the left. Then
+To see how the error depends on range and azimuth, simplify the motion. The rig turns about its vertical axis more than about the other two (13°, 5° and 6° per second at the median sweep), so let $\boldsymbol\omega = (0, 0, \omega)$, let it walk straight ahead at $v$, and write the point as $\mathbf p = (\rho\cos\alpha,\ \rho\sin\alpha,\ z)$, with $\alpha$ counted from straight ahead to the left. Then
 
 $$
 \mathbf v + \boldsymbol\omega\times\mathbf p = \begin{bmatrix} v - \omega\rho\sin\alpha \\ \omega\rho\cos\alpha \\ 0 \end{bmatrix},
@@ -130,17 +132,18 @@ $$
 \lVert \mathbf e\rVert = |\delta|\,\sqrt{v^2 + \omega^2\rho^2 - 2 v\,\omega\rho\sin\alpha} .
 $$ {#eq-ch14-azimuth}
 
-Range enters through $\omega\rho$ and nowhere else. A rig that only walks shifts near and far points alike. A rig that turns throws the far ones furthest. At the walk's median, 1.22 m/s and 17.8° per second (0.31 rad/s), the two are equal at $\rho = v/\omega = 3.9$ m, and at 20 m turning wins by five to one.
+Range enters only through $\omega\rho$. If the rig only walks, near and far points shift alike. If it turns, far points move furthest. At the walk's median, 1.22 m/s and 17.7° per second about all three axes together (0.31 rad/s), walking and turning contribute equally at $\rho = v/\omega = 3.9$ m, and at 20 m turning contributes five times as much.
 
-Azimuth enters twice. Under the root, walking and turning add on one side and cancel on the other. Turning left, the point with $\alpha = 90°$ and $\rho = v/\omega$ has $v - \omega\rho = 0$: it does not move at all. It is the centre about which the rig is turning at that moment, the small circle in the figure. The other way in is $\delta$. The head sweeps through azimuth as time passes, so where a return lies decides when it was taken, and with one pose from the middle of the sweep the returns opposite the seam are the good ones.
+Azimuth enters twice. Under the root, walking and turning add on one side of the rig and cancel on the other. In a left turn, the point with $\alpha = 90°$ and $\rho = v/\omega$ has $v - \omega\rho = 0$ and does not move at all. It is the centre about which the rig is turning at that moment, the small circle in the simulated room. Azimuth also sets $\delta$, because the head sweeps through azimuth as time passes. With one pose from the middle of the sweep, the returns opposite the seam have the smallest $\delta$ and the smallest error.
 
 The largest value over all azimuths is $|\delta|\,(v + \omega\rho)$. With a pose from the middle of the sweep, $|\delta|$ reaches 50 ms, and at the median motion a point at 20 m can be off by $0.05 \times (1.22 + 6.21) = 0.37$ m.
 
 ## Test it, return by return {#ch14-test-displacement}
 
-The gateway sweep has 37,099 returns, and for each of them the true displacement can be computed: place it with the pose at its own time, place it with the pose of the median return, subtract. The formula has to predict that vector from six numbers, the mean $\mathbf v$ and $\boldsymbol\omega$ of the sweep.
+For each of the 37,099 returns of the gateway sweep the true displacement can be computed: place it with the pose at its own time, place it with the pose of the median return, and subtract. The formula has to predict that vector from six numbers, the mean $\mathbf v$ and $\boldsymbol\omega$ of the sweep.
 
 ```{python}
+# recon3d/deskew.py
 from scipy.spatial.transform import Rotation
 
 def mean_rates(ts, T, t0, t1):
@@ -165,7 +168,7 @@ print(displacement(hand, np.full(3, 0.1), np.array([2.0, 0, 0]),
 1. The heading halfway through the turn. The path is a slight arc, and its chord points along the middle heading, not along the first one
 2. From the LiDAR's axes to the base's. The formula needs the point where the turning is measured
 
-The hand case checks the signs. The point 2 m to the left is the turning centre and stays, the one on the right moves by $0.1 \times 4$ m, the one ahead by 0.2 m forwards and 0.2 m to the left. Now the gateway:
+The hand case checks the signs. The point 2 m to the left is the turning centre and stays. The one on the right moves by $0.1 \times 4$ m, and the one ahead by 0.2 m forwards and 0.2 m to the left. The next cell does the same for the gateway sweep.
 
 ```{python}
 from recon3d.deskew import place  # <1>
@@ -192,9 +195,9 @@ print(f"left after the prediction: median {100 * np.median(left):.1f} cm, 95 % b
       f"{100 * np.percentile(left, 95):.1f} cm")
 print(f"share of the squared displacement explained: {explained(e, e_hat):.1%}")
 ```
-1. Three lines that multiply a pose and a point; [Section 14.2](14-02-per-return-de-skewing.qmd) writes them
+1. `place` multiplies a pose and a point; [Section 14.2](14-02-per-return-de-skewing.qmd) writes it
 
-Six numbers account for more than 99 % of it. Drawn against azimuth, the shape of @eq-ch14-azimuth is there to see:
+The formula explains 99.5 % of the squared displacement. Plotted against azimuth, the error is zero where the median return was taken and grows towards the seam, as @eq-ch14-azimuth says:
 
 ```{python}
 #| label: fig-ch14-azimuth
@@ -217,7 +220,7 @@ ax.legend()
 plt.show()
 ```
 
-A sweep at 164° per second is not a normal one. Does the formula hold for the walk as a whole? Take every hundredth sweep:
+At 164° per second this is the fastest turn of the walk. Every hundredth sweep of the walk can test the formula:
 
 ```{python}
 bands = ((1, 5), (5, 10), (10, 20), (20, 40), (40, 60))
@@ -240,9 +243,9 @@ for lo, hi in bands:
     print(f"{lo:2d} to {hi:2d} m {row[0]:10.0f} {row[1]:11.0f} {row[2]:11.0f}")
 ```
 
-It explains 93 % of the squared displacement, and its medians are at worst 7 % off. So a typical return, 1 to 5 m away, lands three centimetres from its spot, more than twice the ranging noise of [Section 6.8](../06-lidar-as-a-measuring-instrument/06-08-noise-models-for-range.qmd), and a return at 50 m lands a quarter of a metre from it. The survey agrees: placed with one pose per sweep, 69 % of the returns come within 5 cm of a surveyed point, and with a pose each, 83 % (Section 14.5).
+The formula explains 93 % of the squared displacement. With one pose per sweep, a typical return from 1 to 5 m lands three centimetres from its place, more than twice the [ranging noise](../06-lidar-as-a-measuring-instrument/06-08-noise-models-for-range.qmd), and one from 40 to 60 m lands a quarter of a metre from it.
 
-The last column is what six numbers per sweep cannot do, and it is not small. At 20 to 40 m it is 32 mm at the median. The formula took the rates as constant over a tenth of a second, and a walking person does not turn at a constant rate for even that long. That remainder is the subject of the next two sections.
+The last column is the part that six numbers per sweep cannot describe, 32 mm at the median at 20 to 40 m. The formula took the rates as constant over a tenth of a second, and a walking person does not turn that steadily.
 
 ```{=html}
 <script src="../assets/viz/sweep.js" defer></script>

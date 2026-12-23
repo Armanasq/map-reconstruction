@@ -3,10 +3,148 @@ title: "8.1 What an accelerometer and a gyroscope measure"
 subtitle: "Chapter 8 · Inertial sensing"
 ---
 
-A gyroscope measures angular velocity, $\boldsymbol\omega$, of its own frame relative to an inertial frame, expressed in its own axes. An accelerometer measures *specific force*, not acceleration [@forster2017manifold, eq. 28]:
+```{python}
+#| include: false
+exec(open("../_setup.py").read())
+```
 
-$$\mathbf f_I = R_{WI}^\top\,(\mathbf a_W - \mathbf g_W),$$
+The accelerometer of a phone that lies still on a table reports 9.8 m/s² upwards. While the phone falls it reports zero.
 
-where $\mathbf g_W = (0, 0, -g)$. An accelerometer at rest reads $+g$ upwards, and one in free fall reads zero. Getting this sign or the frame wrong breaks everything downstream. The first seconds of this sequence read $|\mathbf f| \approx 9.65$ m/s², gravity, the small accelerations of the person carrying it, and the bias of Section 8.2.
+Run from the repository root, in the [course environment](../setup/index.qmd).
 
-Both sensors sit in the IMU frame $I$, which is neither the body frame $B$ of the trajectory nor the LiDAR frame. The calibration in the dataset's official tools [@spires-tools] gives camera-to-IMU and camera-to-LiDAR transforms. Chained with the LiDAR-to-body transform of Chapter 4, they put the IMU turned 89.05° about the body's vertical axis and 3.9 cm above its origin. `recon3d/spires.py` keeps that chain as `T_BASE_IMU`.
+```{python}
+import numpy as np
+import matplotlib.pyplot as plt
+from recon3d import spires as SP
+```
+
+## A weight on springs {#ch08-spring}
+
+Inside an accelerometer a small mass hangs on springs in a frame, and the device measures how far the springs are bent. Newton's law for the mass, in a world that does not accelerate, is $m\,\mathbf a = \mathbf F + m\,\mathbf g$, with $\mathbf F$ the force of the springs and $\mathbf g$ the acceleration of gravity, 9.81 m/s² downwards. The device reports the force of the springs per mass,
+
+$$
+\frac{\mathbf F}{m} = \mathbf a - \mathbf g .
+$$
+
+This is the *specific force*. For a phone on a table $\mathbf a = 0$, and the reading is $-\mathbf g$, which points up, because the table pushes up. In free fall $\mathbf a = \mathbf g$ and the reading is zero.
+
+The springs are fixed to the case, so the three numbers are along the case's own axes. If $R$ turns the sensor's axes into the world's, with $z$ up, the reading is [@forster2017manifold, eq. 28]
+
+$$
+\mathbf f = R^\top(\mathbf a - \mathbf g), \qquad \mathbf g = (0, 0, -9.81)\ \text{m/s}^2 .
+$$ {#eq-ch08-force}
+
+## Angular rate {#ch08-gyro}
+
+A gyroscope reads how fast its case turns. Between two moments $h$ apart the orientation goes from $R(t)$ to $R(t + h)$, and seen from the first of them the turn is $R(t)^\top R(t + h)$. For small $h$ that is a small rotation, and a small rotation is $I + [\boldsymbol\omega h]_\times$ with a vector $\boldsymbol\omega$ along the axis, where $[\mathbf a]_\times$ is the matrix with $[\mathbf a]_\times\mathbf x = \mathbf a\times\mathbf x$ ([Section 4.1](../04-rotations-and-frames/index.qmd)). In the limit
+
+$$
+\dot R = R\,[\boldsymbol\omega]_\times .
+$$ {#eq-ch08-rate}
+
+The matrix $R^\top\dot R$ always has this form. Since $R^\top R = I$ at all times, its derivative $\dot R^\top R + R^\top\dot R$ is zero, and $R^\top\dot R$ equals minus its own transpose. A $3\times3$ matrix like that has three free numbers, and they are the angular rate along the sensor's axes.
+
+@eq-ch08-force and @eq-ch08-rate turn a path into readings. From positions and orientations every $h$ seconds, take the second difference of the position for $\mathbf a$ and the logarithm of the turn for $\boldsymbol\omega h$:
+
+```{python}
+# recon3d/imu.py
+import numpy as np
+from scipy.spatial.transform import Rotation
+
+G = 9.81
+
+def perfect_readings(t, R, p, step):
+    """What an ideal IMU would read on a path sampled every `step` seconds.
+
+    R (n, 3, 3): sensor to world, p (n, 3): position in the world.
+    Returns (times, force (n-2, 3)) and (times, rate (n-1, 3)), along the sensor's axes.
+    """
+    a = (p[2:] - 2 * p[1:-1] + p[:-2]) / step**2
+    force = np.einsum("nji,nj->ni", R[1:-1], a + [0, 0, G])  # R transposed
+    turn = np.einsum("nji,njk->nik", R[:-1], R[1:])
+    rate = Rotation.from_matrix(turn).as_rotvec() / step
+    return (t[1:-1], force), (t[:-1] + step / 2, rate)
+```
+
+Two cases can be worked out by hand. A sensor that lies on its side, its $y$ axis up, and does not move must read $(0, 9.81, 0)$. A sensor on a turntable, 2 m from the axis, at 0.5 rad/s, with $x$ pointing outwards, moves in a circle. Its acceleration is $\omega^2 r = 0.5$ m/s² towards the axis, so it reads $(-0.5, 0, 9.81)$ and turns at $(0, 0, 0.5)$.
+
+```{python}
+t = np.arange(200) * 0.001
+side = np.tile([[1, 0, 0], [0, 0, -1.0], [0, 1, 0]], (200, 1, 1))
+(_, f), (_, w) = perfect_readings(t, side, np.zeros((200, 3)), 0.001)
+print("on its side:", f[0], w[0])
+
+turning = Rotation.from_rotvec(np.outer(0.5 * t, [0, 0, 1])).as_matrix()
+(_, f), (_, w) = perfect_readings(t, turning, 2 * turning[:, :, 0], 0.001)
+print("turntable:  ", f[0].round(6), w[0].round(6))
+```
+
+## Where the sensor sits {#ch08-mount}
+
+The rig's IMU is inside the camera unit, and the trajectory describes a point elsewhere, the *base*. The dataset's calibration chain [@spires-tools] says how they are mounted: the IMU is 3.9 cm above the base and turned by 89.05° about the vertical. `recon3d/spires.py` keeps the transform as `T_BASE_IMU`. The IMU's orientation in the world is therefore $R_{WB}R_{BI}$, and its position is $\mathbf p_B + R_{WB}\,\mathbf t_{BI}$.
+
+The next cell computes the perfect readings from the reference trajectory and draws them over the samples for ten seconds. A second difference over 0.05 s multiplies an error of a millimetre in the trajectory by 400, to 0.4 m/s², so both sides are smoothed with the same Gaussian of 0.1 s. The two series have different times, so the IMU's is smoothed at its own 400 samples a second and then read at the times of the trajectory:
+
+```{python}
+# recon3d/imu.py
+from scipy.ndimage import gaussian_filter1d
+
+def smooth_at(t, x, seconds, at):
+    """The columns of x (n, c), smoothed over so many seconds, read at the times `at`."""
+    samples = seconds / np.median(np.diff(t))
+    y = gaussian_filter1d(x, samples, axis=0)
+    return np.stack([np.interp(at, t, column) for column in y.T], axis=1)
+```
+
+```{python}
+#| label: fig-ch08-readings
+#| fig-cap: "Ten seconds of the walk. Colours: the IMU's samples, smoothed over 0.1 s. Thin lines: what a perfect IMU would have read on the reference trajectory."
+#| fig-alt: "Two panels against time. In the upper one the three angular rates swing between minus 1 and 0.5 rad per second, and each thin line lies on its colour. In the lower one the horizontal forces stay near zero and the vertical one swings around 9.8 metres per second squared with every step, and the thin lines follow."
+seq = SP.seq_dir("kb04")
+ti, acc, gyr = SP.imu("kb04")  # times, specific force, angular rate
+ts, T = SP.tum(seq / "processed/trajectory/gt-tum.txt")
+step = 0.05
+grid = np.arange(max(ti[0], ts[0]) + 1, min(ti[-1], ts[-1]) - 1, step)
+P = SP.interp(ts, T, grid)
+R_WI = P[:, :3, :3] @ SP.T_BASE_IMU[:3, :3]
+p_I = P[:, :3, 3] + P[:, :3, :3] @ SP.T_BASE_IMU[:3, 3]
+p_I = gaussian_filter1d(p_I, 2, axis=0)  # 2 samples = 0.1 s
+(tf, force), (tw, rate) = perfect_readings(grid, R_WI, p_I, step)
+rate = gaussian_filter1d(rate, 2, axis=0)
+
+fig, ax = plt.subplots(2, 1, figsize=(7, 6), sharex=True)
+for row, (when, ideal, raw) in enumerate(((tw, rate, gyr), (tf, force, acc))):
+    k = (when > grid[0] + 300) & (when < grid[0] + 310)
+    read = smooth_at(ti, raw, 0.1, when[k])
+    for c, name in enumerate("xyz"):
+        ax[row].plot(when[k] - when[k][0], read[:, c], lw=3, alpha=0.6, label=name)
+        ax[row].plot(when[k] - when[k][0], ideal[k, c], color="#4a4741", lw=0.8)
+ax[0].set_ylabel("angular rate (rad/s)")
+ax[1].set_ylabel("specific force (m/s²)")
+ax[1].set_xlabel("time (s)")
+ax[0].legend(ncol=3, loc="lower right", bbox_to_anchor=(1, 1))  # above the panel
+plt.tight_layout()
+plt.show()
+```
+
+## The mean force over the walk {#ch08-mean-force}
+
+Small errors cannot be seen in such a figure. The mean over the walk gives a sharper test. Turn every accelerometer sample into the world's axes and average. By @eq-ch08-force the result is $\bar{\mathbf a} - \mathbf g$. The mean acceleration is the change of velocity divided by the time, and at walking speed that is at most 1.5 m/s in eleven minutes, about 0.002 m/s². The two horizontal numbers should therefore be below 0.005 m/s², and the vertical one should be $g$. The cell also runs the test with two common mistakes, to see whether it would notice them:
+
+```{python}
+inside = np.isfinite(SP.interp(ts, T, ti)[:, 0, 0])
+R_WB = SP.interp(ts, T, ti[inside])[:, :3, :3]
+R_BI = SP.T_BASE_IMU[:3, :3]
+f = acc[inside]
+for name, R in (
+    ("as derived", R_WB @ R_BI),
+    ("mounting forgotten", R_WB),
+    ("R transposed", (R_WB @ R_BI).transpose(0, 2, 1)),
+):
+    mean = np.einsum("nij,nj->i", R, f) / len(f)
+    print(f"{name:20s}", mean.round(4), "m/s²")
+```
+
+The mistakes give 60 and 400 times the 2 mm/s² of the correct version, so the signs, the direction of $R$ and the mounting are right.
+
+The vertical number is 0.15 m/s² short of Oxford's gravity, 9.812 m/s², which is an error of the sensor ([Section 8.2](08-02-error-models.qmd#bias-against-the-reference)). A horizontal error of the same size would not show here. It is fixed to the sensor's axes, and since the walk goes round the quads in all directions, it cancels in the world's axes. The vertical axis of the sensor stayed close to vertical, so nothing cancels there.

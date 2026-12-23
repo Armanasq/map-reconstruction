@@ -102,7 +102,7 @@ def test_ground_alone_is_held_by_the_forecast():
     world = LocalMap(); world.add(floor, np.zeros(3)); x = State(np.eye(3), np.zeros(3), np.array([0, 0, 1.5]))
     S = np.c_[rng.uniform(-10, 10, (2000, 2)), rng.normal(-1.45, 0.01, 2000)]                 # the floor seems 5 cm closer than forecast
     y, C, fit = register_with_prior(S, world, x, np.diag([0.01] * 18) ** 2)
-    assert abs(y.p[2] - 1.45) < 0.01 and np.abs(y.p[:2]).max() < 0.005 and fit.weakest < 0.01
+    assert abs(y.p[2] - 1.45) < 0.01 and np.abs(y.p[:2]).max() < 0.005 and fit.weakest < 0.01 and fit.least < 0.01
     sd = np.sqrt(np.diag(C)); assert sd[8] < 0.002 and 0.009 < sd[6] < 0.0101
 
 

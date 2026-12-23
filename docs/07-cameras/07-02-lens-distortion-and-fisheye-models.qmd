@@ -3,21 +3,367 @@ title: "7.2 Lens distortion and fisheye models"
 subtitle: "Chapter 7 · Cameras"
 ---
 
-For narrow lenses, distortion is a small correction to the pinhole: a polynomial in $r^2$ for radial distortion and two terms for decentring, lens elements that do not share one axis [@brown1971close]. That model is OpenCV's default [@opencv-calib].
+```{python}
+#| include: false
+exec(open("../_setup.py").read())
+```
 
-A fisheye lens is designed to be far from a pinhole. The *equidistant* model puts the ray at $r = f\theta$, proportional to the angle rather than its tangent. @kannala2006generic generalised it to an odd polynomial in $\theta$ (their eq. 6), which OpenCV writes with the focal length taken out [@opencv-fisheye]:
+At 60° from the axis, a pinhole with this camera's focal length would put a ray 1,209 px from the principal point. The rig's lens puts it at 697 px. A lens still sends each direction to one place, and what has to be known is the rule.
 
-$$\theta_d = \theta\,(1 + k_1\theta^2 + k_2\theta^4 + k_3\theta^6 + k_4\theta^8), \qquad r = f\,\theta_d .$$
+```{python}
+import numpy as np
+import matplotlib.pyplot as plt
+from recon3d import spires as SP
+```
 
-This is the model of the Spires calibration files, `distortion_model: equidistant` [@tao2025oxford, under "Calibration"], of Kalibr's `pinhole-equi` [@kalibr-wiki] and of COLMAP's `OPENCV_FISHEYE` [@colmap-docs]. With $k_1 = -0.041$ the correction is small, and the lens is close to an ideal equidistant one. At 60° the ray lands at 697 px.
+## The radius as a function of the angle {#ch07-families}
 
-`recon3d/camera.py` implements the model. Projection is the formula above. Going back from a pixel to a ray needs $\theta$ from $\theta_d$, which has no closed form, so `unproject` runs 20 Newton steps. The tests check it against hand-worked values on and off the axis, against the pure equidistant case, and by a round trip over the whole image (agreement within $10^{-8}$ px).
+Assume the lens is symmetric about its axis. Then a ray at angle $\theta$ from the axis, in the direction $\varphi$ around it, lands in the same direction $\varphi$ from the principal point, at a distance $r(\theta)$ that depends on $\theta$ alone, so one curve describes the lens.
 
-Unprojected, the corners of cam0 are between 79° and 84° from the axis. The field is 124° wide and 91° tall. To show the image as a pinhole would, each pixel of a new image is traced back through `project` and sampled from the fisheye image. With a focal length of 0.75 $f$ the result keeps most of the field:
+The pinhole's curve is $f\tan\theta$. Three others describe wide lenses well [@kannala2006generic, eqs. 2 to 4]. *Equidistant*, $r = f\theta$, gives every degree the same number of pixels. *Equisolid*, $r = 2f\sin(\theta/2)$, gives every piece of the sphere an area in proportion to its size. *Stereographic*, $r = 2f\tan(\theta/2)$, keeps small shapes undistorted. For small angles all four are $f\theta$, so near the axis every camera is a pinhole.
 
-<figure class="plate">
-<img src="../assets/ch07/undistort.webp" alt="Left: a fisheye image of a Gothic Revival brick building at Keble College, with the roofline and the steps visibly bowed. Right: the same image undistorted to a pinhole view, in which the roofline, string courses and steps are straight; a white crescent at the bottom edge lies outside the fisheye's field. Orange lines mark the 40 straightest edge chains in both." loading="lazy">
-<figcaption><b>Figure 7.1.</b> One image of cam0, raw (left) and undistorted to a pinhole of focal length 0.75 <i>f</i> (right). The 40 straightest edge chains of the image are drawn in orange in both. Code: <code>labs/ch07/lines.py</code>.</figcaption>
-</figure>
+A real lens follows none of them exactly, so @kannala2006generic made the curve a polynomial with fitted coefficients (their eq. 6). It has only odd powers, because a ray tilted to the other side of the axis must land equally far on the other side, $r(-\theta) = -r(\theta)$. With the focal length taken out,
 
-The building's roofline is bowed in the raw image and straight after undistortion. The steps, at the bottom of the field, show the largest change. The white crescent at the bottom is outside the lens's field.
+$$
+r = f\,\theta_d, \qquad \theta_d = \theta\,(1 + k_1\theta^2 + k_2\theta^4 + k_3\theta^6 + k_4\theta^8) .
+$$ {#eq-ch07-equidistant}
+
+This is OpenCV's fisheye model [@opencv-fisheye], Kalibr's `equidistant` distortion [@kalibr-wiki] and COLMAP's `OPENCV_FISHEYE` [@colmap-docs]. The dataset's calibration files use it. The four numbers $k$ describe the departure from the equidistant lens. The $k_1, k_2$ of an ordinary lens are something else: they multiply powers of $r$ in a pinhole image, and two more terms account for lens elements that do not share one axis [@brown1971close; @opencv-calib]. Code that reads a calibration file therefore has to check the name of the model.
+
+```{python}
+# recon3d/camera.py
+def theta_d(t, k):
+    """The polynomial of the equation above, in nested form."""
+    s = t * t
+    return t * (1 + s * (k[0] + s * (k[1] + s * (k[2] + s * k[3]))))
+```
+
+```{python}
+#| label: fig-ch07-families
+#| fig-cap: "Distance from the principal point against the angle from the axis: this camera's calibrated curve, a pinhole and an ideal equidistant lens of the same focal length. The grey line is the left edge of the image."
+#| fig-alt: "Three curves that leave zero together. The pinhole's turns upwards and passes the image edge at 46 degrees. The equidistant one is a straight line and passes it at 58 degrees. The calibrated curve stays just below the straight line and passes the edge at 61 degrees."
+import yaml
+
+file = yaml.safe_load((SP.ROOT / "calibration/cam0.yaml").read_text())
+K = np.reshape(file["camera_matrix"]["data"], (3, 3))
+k = np.array(file["distortion_coefficients"]["data"])
+print("model named in the file:", file["distortion_model"])
+print("K =\n", K, "\nk =", k)
+
+t = np.radians(np.linspace(0, 80, 161))
+fx = K[0, 0]
+narrow = t < np.radians(60)
+plt.plot(np.degrees(t), fx * theta_d(t, k), label="this camera")
+plt.plot(np.degrees(t[narrow]), fx * np.tan(t[narrow]), label="pinhole")
+plt.plot(np.degrees(t), fx * t, label="equidistant")
+plt.axhline(K[0, 2], color="#8a8780", lw=1)
+plt.xlabel("angle from the optical axis (deg)")
+plt.ylabel("distance from the principal point (px)")
+plt.legend()
+plt.show()
+```
+
+## From a point to a pixel {#ch07-project}
+
+Let $\rho = \sqrt{X^2 + Y^2}$ be the distance of the point from the axis. Its angle is $\theta = \operatorname{atan2}(\rho, Z)$. The unit vector around the axis is $(X, Y)/\rho$, and the point lands $\theta_d$ along it:
+
+$$
+u = f_x\,\theta_d\,\frac{X}{\rho} + c_x, \qquad v = f_y\,\theta_d\,\frac{Y}{\rho} + c_y .
+$$ {#eq-ch07-project}
+
+On the axis $\rho = 0$, so the code replaces $\theta_d/\rho$ by zero there. `atan2` also gives the right angle beyond 90°, where $\tan\theta$ has changed sign.
+
+For example, take $f = 700$, $(c_x, c_y) = (720, 540)$, $k = (-0.04, 0, 0, 0)$ and the point $(1, 0, 1)$. The angle is $\pi/4 = 0.7854$. $\theta_d = 0.7854\,(1 - 0.04 \cdot 0.6169) = 0.7660$, so $u = 720 + 536.2 = 1256.2$. A pinhole would have said 1420.
+
+```{python}
+# recon3d/camera.py: project
+def project(K, k, X):
+    """Points (n, 3) in the camera's axes to pixels (n, 2)."""
+    rho = np.hypot(X[:, 0], X[:, 1])
+    td = theta_d(np.arctan2(rho, X[:, 2]), k)
+    s = np.where(rho > 0, td / np.where(rho > 0, rho, 1), 0.0)
+    return s[:, None] * X[:, :2] * [K[0, 0], K[1, 1]] + K[:2, 2]
+
+K_hand = np.array([[700.0, 0, 720], [0, 700, 540], [0, 0, 1]])
+k_hand = np.array([-0.04, 0, 0, 0])
+print(project(K_hand, k_hand, np.array([[1.0, 0, 1], [0, 0, 5]])))
+```
+
+## From a pixel to a ray {#ch07-unproject}
+
+Going back, the pixel gives $\mathbf m = ((u - c_x)/f_x,\ (v - c_y)/f_y)$, whose length is $\theta_d$ and whose direction is the direction around the axis. The angle $\theta$ is then the root of a polynomial of ninth degree, which has no closed form. Newton's method finds it by replacing the curve with its tangent at the present guess:
+
+$$
+\theta \leftarrow \theta - \frac{\theta_d(\theta) - |\mathbf m|}{\theta_d'(\theta)}, \qquad
+\theta_d' = 1 + 3k_1\theta^2 + 5k_2\theta^4 + 7k_3\theta^6 + 9k_4\theta^8 .
+$$
+
+The start is $\theta = |\mathbf m|$, the answer for an ideal equidistant lens.
+
+```{python}
+# recon3d/camera.py: slope, angle
+def slope(t, k):
+    """How fast theta_d grows at the angle t."""
+    s = t * t
+    return 1 + s * (3 * k[0] + s * (5 * k[1] + s * (7 * k[2] + s * 9 * k[3])))
+
+def angle(td, k, steps=20):
+    """The angle from the axis whose theta_d is td, by Newton's method."""
+    t = np.array(td, dtype=float)
+    for _ in range(steps):
+        t = t - (theta_d(t, k) - td) / slope(t, k)
+    return t
+
+wanted = np.radians([20.0, 60, 82])
+print("steps   error of the angle (deg), for rays at 20, 60 and 82 deg")
+for n in range(6):
+    e = np.degrees(angle(theta_d(wanted, k), k, n) - wanted)
+    print(f"{n:5d}  ", "  ".join(f"{x:9.1e}" for x in e))
+```
+
+The error is roughly squared at every step, and four steps are enough here. The function takes 20, for lenses with larger coefficients. The unit ray is then $(\sin\theta\,\mathbf m/|\mathbf m|,\ \cos\theta)$.
+
+The polynomial was fitted only where the target was seen. Further out nothing holds it, and at some angle it stops growing and turns back. From there on, two different angles share one radius. The angle at which $\theta_d' = 0$ is the last one with a radius of its own:
+
+```{python}
+# recon3d/camera.py: last_angle, unproject
+def last_angle(k):
+    """Where theta_d stops growing (rad), or infinity if it never does."""
+    s = np.roots([9 * k[3], 7 * k[2], 5 * k[1], 3 * k[0], 1])  # s is theta squared
+    s = s[np.abs(s.imag) < 1e-12].real
+    return np.sqrt(s[s > 0].min()) if (s > 0).any() else np.inf
+
+def unproject(K, k, uv, steps=20):
+    """Pixels (n, 2) to unit rays (n, 3)."""
+    m = (uv - K[:2, 2]) / [K[0, 0], K[1, 1]]
+    td = np.hypot(*m.T)
+    t = angle(td, k, steps)
+    s = np.where(td > 0, np.sin(t) / np.where(td > 0, td, 1), 0.0)
+    return np.c_[s[:, None] * m, np.cos(t)]
+
+end = last_angle(k)
+print(f"theta_d grows up to {np.degrees(end):.1f} deg, {fx * theta_d(end, k):.0f} px")
+corners = np.array([[0.0, 0], [1439, 0], [0, 1079], [1439, 1079]])
+off = np.degrees(np.arccos(unproject(K, k, corners)[:, 2]))
+print("the corners of the image are", off.round(1), "deg from the axis")
+sides = np.array([[0, K[1, 2]], [1439, K[1, 2]], [K[0, 2], 0], [K[0, 2], 1079]])
+out = np.degrees(np.arccos(unproject(K, k, sides)[:, 2]))
+print(f"field of view {out[:2].sum():.1f} by {out[2:].sum():.1f} deg")
+```
+
+All pixels lie inside the limit. The field comes out at 124.3° by 90.9°, against 126° by 92.4° in the paper, which does not say how it was measured.
+
+## One object for one camera {#ch07-class}
+
+The rig has three cameras, and every function so far needs the numbers of one of them. A class keeps them together, so that later pages can write `camera.project(X)`:
+
+```{python}
+# recon3d/camera.py
+from pathlib import Path
+import yaml
+
+class Fisheye:
+    """One camera with the equidistant model: focal lengths, principal point, k, size."""
+
+    def __init__(self, fx, fy, cx, cy, k, w=1440, h=1080):
+        self.fx, self.fy, self.cx, self.cy = fx, fy, cx, cy
+        self.k, self.w, self.h = np.asarray(k, float), w, h
+        self.K = np.array([[fx, 0, cx], [0, fy, cy], [0, 0, 1.0]])
+
+    @classmethod
+    def from_yaml(cls, path):
+        """Read a calibration file of the dataset."""
+        d = yaml.safe_load(Path(path).read_text())
+        if d["distortion_model"] != "equidistant":
+            raise ValueError(f"{path}: the model is {d['distortion_model']!r}")
+        K, k = d["camera_matrix"]["data"], d["distortion_coefficients"]["data"]
+        return cls(K[0], K[4], K[2], K[5], k, d["image_width"], d["image_height"])
+
+    def with_k(self, k):
+        """The same camera with other coefficients."""
+        return Fisheye(self.fx, self.fy, self.cx, self.cy, k, self.w, self.h)
+
+    def theta_d(self, t):
+        return theta_d(t, self.k)
+
+    def project(self, X):
+        return project(self.K, self.k, np.asarray(X, float))
+
+    def unproject(self, uv, iters=20, nan_outside=False):
+        """Pixels to unit rays. nan_outside: NaN for pixels beyond the last radius."""
+        uv = np.asarray(uv, float)
+        r = unproject(self.K, self.k, uv, iters)
+        if nan_outside:  # there Newton's method has nothing to find
+            back = np.abs(self.project(r) - uv).max(axis=1)
+            r[~(back < 1e-6)] = np.nan
+        return r
+```
+
+## Points that no pixel records {#ch07-seen}
+
+A pixel always has a ray, but a point of a map may lie behind the camera, and `project` returns a pixel for it all the same. Take a point 120° from the axis and one a metre ahead:
+
+```{python}
+camera = Fisheye.from_yaml(SP.ROOT / "calibration/cam0.yaml")
+behind = np.array([[np.sin(np.radians(120)), 0, np.cos(np.radians(120))], [0, 0, 1]])
+print("drawn at", camera.project(behind).round(1).tolist())
+away = np.hypot(*(camera.project(behind)[0] - [camera.cx, camera.cy]))
+print(f"{away:.0f} px from the principal point")
+```
+
+The point behind the camera would be painted well inside the image. `seen` returns a pixel only for points inside the last angle and on the sensor, and NaN for all others, so a mistake cannot pass as a measurement:
+
+```{python}
+# recon3d/camera.py: seen
+def seen(camera, X):
+    """Pixels (n, 2) of the points X (n, 3), NaN for those that no pixel records."""
+    uv = camera.project(X)
+    angle = np.arctan2(np.hypot(X[:, 0], X[:, 1]), X[:, 2])
+    ok = angle < min(last_angle(camera.k), np.pi)
+    ok &= (uv[:, 0] > -0.5) & (uv[:, 0] < camera.w - 0.5)  # the first pixel's edge
+    ok &= (uv[:, 1] > -0.5) & (uv[:, 1] < camera.h - 0.5)
+    return np.where(ok[:, None], uv, np.nan)
+
+print(seen(camera, behind).round(1).tolist())
+```
+
+## Comparison with COLMAP {#ch07-checks}
+
+A round trip from pixel to ray and back shows that the two functions are inverse to each other. An error made in both would pass. COLMAP has its own implementation of this model in C++, which can be called from Python. Its pixels count from the corner, so the principal point is passed with one half added and one half is taken off the result. Both differences should be below $10^{-6}$ px.
+
+```{python}
+import pycolmap
+
+u, v = np.meshgrid(np.arange(0, 1440, 10), np.arange(0, 1080, 10))
+grid = np.c_[u.ravel(), v.ravel()].astype(float)
+rays = camera.unproject(grid)
+print(f"round trip: {np.abs(camera.project(rays) - grid).max():.0e} px")
+
+for half in (0.5, 0.0):
+    param = [K[0, 0], K[1, 1], K[0, 2] + half, K[1, 2] + half, *k]
+    colmap = pycolmap.Camera(
+        model="OPENCV_FISHEYE", width=1440, height=1080, params=param
+    )
+    theirs = np.array([colmap.img_from_cam(r) for r in rays]) - 0.5
+    gap = np.abs(theirs - camera.project(rays)).max()
+    print(f"against COLMAP, principal point + {half}: {gap:.0e} px")
+```
+
+Without the half pixel, in the last line, the comparison is off by exactly that half.
+
+## The ridge as rays {#ch07-ridge-straight}
+
+COLMAP shares our formula, so it cannot tell whether the formula describes this lens. The straight ridge can. The ridge and the camera's centre span a plane, so its rays lie in one plane through the centre, whatever the lens did to them afterwards. The next cell turns the ridge's pixels into rays, fits the plane through the origin and measures how far the rays stand off it. For a unit ray that distance is the sine of an angle, and multiplied by $f$ it is in pixels again.
+
+```{python}
+# recon3d/camera.py: off_plane
+def off_plane(rays):
+    """Sine of each unit ray's angle from the plane through the centre that fits best."""
+    return rays @ np.linalg.svd(rays, full_matrices=False)[2][-1]
+```
+
+```{python}
+import zipfile
+from recon3d.camera import image_array, off_line  # Section 7.1
+
+archive = zipfile.ZipFile(SP.seq_dir("kb04") / "raw/images.zip")
+names = sorted(
+    n for n in archive.namelist() if n.startswith("cam0/") and n.endswith(".jpg")
+)
+image = image_array(archive.read(names[len(names) // 2]))
+grey = image @ [0.299, 0.587, 0.114]
+
+def skyline(grey, columns, level=200):  # Section 7.1
+    rows = []
+    for u in columns:
+        c = grey[:, u]
+        v = np.argmax(c < level)
+        rows.append(v - 1 + (c[v - 1] - level) / (c[v - 1] - c[v]))
+    return np.c_[columns, rows].astype(float)
+
+def rms(x):
+    return np.sqrt(np.mean(np.square(x)))
+
+ridge = skyline(grey, np.r_[215:520, 920:1050])
+along = camera.unproject(ridge)
+flat = fx * off_plane(along)
+print(f"pixels against a straight line: RMS {rms(off_line(ridge)):.2f} px")
+print(f"rays against a plane:           RMS {rms(flat):.2f} px")
+none = camera.with_k(0 * k).unproject(ridge)
+print(f"the same with all k = 0:        RMS {rms(fx * off_plane(none)):.2f} px")
+```
+
+In the recorded image the ridge is 14 px RMS off a straight line. As rays it is flat to a quarter of a pixel, which is about as well as the ridge can be located. With all $k$ set to zero it is eight times worse, so the polynomial is needed.
+
+How far does this confirm the coefficients? Change $k_1$ and look again:
+
+```{python}
+deg = np.degrees(np.arccos(along[:, 2]))
+print(f"the ridge lies {deg.min():.0f} to {deg.max():.0f} deg from the axis")
+print("change of k1   RMS off a plane (px)")
+for d in (-0.02, -0.01, -0.005, 0, 0.005, 0.01, 0.02):
+    other = camera.with_k(k + [d, 0, 0, 0])
+    print(f"{d:+12.3f} {rms(fx * off_plane(other.unproject(ridge))):12.2f}")
+```
+
+Lowering $k_1$ by 0.005 leaves the ridge as flat as before, but raising it by 0.005 takes the RMS from 0.25 to 0.44 px, and lowering it by 0.01 to 0.47 px. The ridge therefore fixes $k_1$ to somewhat better than 0.01, and only between 35° and 50° from the axis. It cannot say anything about the corners of the image, at 80°.
+
+## A pinhole image from a fisheye image {#ch07-undistort}
+
+Stereo along image rows, line detectors and many neural networks expect a pinhole image. To *undistort* an image, take each pixel of a new pinhole camera with the same centre and look up the fisheye pixel that saw the same ray. Moving the fisheye pixels forwards instead would leave holes where the picture is stretched.
+
+The position looked up usually falls between pixels. *Bilinear* interpolation weights the four neighbours by how near they are. At the position $(a + s,\ b + t)$ with whole $a, b$ and $0 \le s, t < 1$,
+
+$$
+I = (1-t)\big[(1-s)\,I_{b,a} + s\,I_{b,a+1}\big] + t\,\big[(1-s)\,I_{b+1,a} + s\,I_{b+1,a+1}\big] .
+$$
+
+```{python}
+# recon3d/camera.py
+def bilinear(image, uv):
+    """The image, (h, w) or (h, w, 3), at the positions uv (n, 2), NaN outside it."""
+    h, w = image.shape[:2]
+    u, v = uv.T
+    ok = (u >= 0) & (u <= w - 1) & (v >= 0) & (v <= h - 1)
+    a = np.clip(np.floor(np.where(ok, u, 0)).astype(int), 0, w - 2)  # left column
+    b = np.clip(np.floor(np.where(ok, v, 0)).astype(int), 0, h - 2)  # upper row
+    s, t = np.where(ok, u - a, np.nan), np.where(ok, v - b, np.nan)
+    if image.ndim == 3:
+        s, t = s[:, None], t[:, None]  # the same weights for all three colours
+    upper = (1 - s) * image[b, a] + s * image[b, a + 1]
+    lower = (1 - s) * image[b + 1, a] + s * image[b + 1, a + 1]
+    return (1 - t) * upper + t * lower
+
+def undistort(image, camera, f, w, h):
+    """What a pinhole of focal length f and w by h pixels would see from the same place."""
+    u, v = np.meshgrid(np.arange(w) - (w - 1) / 2, np.arange(h) - (h - 1) / 2)
+    X = np.c_[u.ravel() / f, v.ravel() / f, np.ones(u.size)]
+    return bilinear(image, camera.project(X)).reshape((h, w) + image.shape[2:])
+```
+
+The `clip` lets the last column and row, which have no neighbour beyond them, use the pair before.
+
+```{python}
+#| label: fig-ch07-undistorted
+#| fig-cap: "The same image seen by a pinhole with a focal length of 420 px, 1440 by 900 px. Blue: the straight line through the ridge. The white arc at the bottom edge has no source pixel."
+#| fig-alt: "The college front after undistortion. The roof ridge is straight along its whole length and lies on the blue line. The path and the lawn's edges are straight too. The buildings at both sides are stretched outwards, and a white arc in the middle of the bottom edge shows ground that the fisheye never saw."
+f, w, h = 420.0, 1440, 900
+view = undistort(image, camera, f, w, h)
+at = f * along[:, :2] / along[:, 2:] + [(w - 1) / 2, (h - 1) / 2]
+print(f"the ridge in the new image: {rms(off_line(at)):.2f} px off a line")
+print(f"pixels without a source: {np.isnan(view[..., 0]).mean():.1%}")
+print(f"field: {2 * np.degrees(np.arctan(w / 2 / f)):.0f} deg wide")
+
+plt.imshow(np.nan_to_num(view, nan=255) / 255)
+g, c = np.polyfit(*at.T, 1)
+ends = np.array([at[:, 0].min() - 60, at[:, 0].max() + 60])
+plt.plot(ends, g * ends + c, color="#257de0", lw=1)
+plt.xlabel("column (px)")
+plt.ylabel("row (px)")
+plt.grid(False)
+plt.show()
+```
+
+At the centre this view has 420 px per radian and the original 698, so detail is lost there. At the sides it has more pixels than the lens recorded, and the interpolation adds no information. The course therefore projects into the fisheye images and leaves them as they are wherever it can, in the calibration checks of [Chapter 9](../09-calibration-and-time-synchronisation/index.qmd), in triangulation ([Chapter 32](../32-multi-view-geometry/index.qmd)) and in colouring the map ([Chapter 37](../37-fusing-lidar-and-cameras/index.qmd)).
+
+Your `recon3d/camera.py` now holds the camera model, and the pages that follow import it from there.

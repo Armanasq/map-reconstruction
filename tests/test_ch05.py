@@ -81,6 +81,10 @@ def test_components_and_edges():
     assert (ncomp, boundary, nonmanifold, nedges) == (2, 7, 0, 8)
     fan = np.array([[0, 1, 2], [0, 1, 3], [0, 1, 4]])                # three triangles on one edge
     assert components(fan)[2] == 1 and components(fan)[0] == 1
+    assert geom.mesh_components(f).tolist() == [0, 0, 1]
+    chain = np.array([[0, 1, 2], [5, 6, 7], [3, 4, 5], [2, 1, 3], [3, 4, 2], [4, 5, 6]])     # all joined, listed out of order
+    assert geom.mesh_components(chain).max() == 0
+    bow = np.array([[0, 1, 2], [2, 3, 4]]); assert geom.mesh_components(bow).max() == 1     # a shared corner is no shared edge
 
 
 def test_point_triangle_without_area():
