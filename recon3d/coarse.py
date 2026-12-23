@@ -2,7 +2,7 @@
 import numpy as np
 from scipy.spatial import cKDTree
 
-from recon3d.register import kabsch
+from recon3d.register import kabsch, transform
 
 
 def features(P, cell=0.5, fine=0.2):
@@ -29,8 +29,17 @@ def kabsch_batch(P, Q):
     return R, q[:, 0] - np.einsum("bij,bj->bi", R, p[:, 0])
 
 
-def ransac(P, Q, seed=0, samples=100_000, batch=5_000, within=0.75):
-    """The rigid motion most of the matched rows agree on, refitted on them, and how many they are."""
+def draws_needed(share, sure=0.99):
+    """How many triples to draw so that one of them is all right with probability `sure`, if `share` of the pairs is right."""
+    return int(np.ceil(np.log(1 - sure) / np.log(1 - share ** 3)))
+
+
+def ransac(P, Q, seed=0, samples=100_000, batch=5_000, within=0.75, refits=50):
+    """The rigid motion most of the matched rows agree on, and how many they are.
+
+    The best triple's motion is refitted on the pairs within reach of it, those pairs are counted again, and so on until
+    their set stays the same. Each round lowers sum min(d^2, within^2), so it cannot go in circles. refits=1 is the earlier
+    behaviour: one refit, on the pairs that the triple happened to reach."""
     rng, best, most = np.random.default_rng(seed), None, -1
     for _ in range(samples // batch):
         k = rng.integers(0, len(P), (batch, 3)); A, B = P[k], Q[k]
@@ -45,7 +54,12 @@ def ransac(P, Q, seed=0, samples=100_000, batch=5_000, within=0.75):
     if most < 3:
         raise ValueError("no motion explains three matches")
     inliers = np.linalg.norm(P @ best[0].T + best[1] - Q, axis=1) < within
-    return kabsch(P[inliers], Q[inliers]), int(inliers.sum())
+    for _ in range(refits):
+        T = kabsch(P[inliers], Q[inliers]); before = inliers
+        inliers = np.linalg.norm(transform(T, P) - Q, axis=1) < within
+        if (inliers == before).all():
+            break
+    return T, int(before.sum())
 
 
 def coarse(source, target, seed=0):

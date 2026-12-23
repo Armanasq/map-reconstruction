@@ -29,6 +29,9 @@ from recon3d.cloud import thin
 # written in 27.1 and 27.2
 from recon3d.register import kabsch, transform, difference, normals, plane_system, exp
 
+# written in 27.3
+from recon3d.register import observability
+
 ts, T_ref = SP.tum(SP.seq_dir("kb04") / "processed/trajectory/gt-tum.txt")
 sweeps = SP.Sweeps("kb04")
 i = len(sweeps) // 2
@@ -43,7 +46,7 @@ def cloud(k):
 What does a caller need? An odometry calls this ten times a second and has to decide, each time, whether to believe the answer. So the function promises more than a pose:
 
 - in: two `(n, 3)` arrays in metres and a `4 x 4` guess, target from source. The guess may be missing, which means the identity
-- out: the pose and the three numbers of Section 27.3, computed at that pose
+- out: the pose and the three numbers of Section 27.3, computed at that pose, and the matrix the third one comes from, because the caller of the caller will ask how certain the pose is
 - it raises an error when it cannot do its job, and never returns a pose it did not compute
 
 ```{python}
@@ -52,11 +55,14 @@ class Fit:
     T: np.ndarray  # 4 x 4, target from source
     rms: float  # m, over the matched points
     overlap: float  # share of the source points with a partner
-    # smallest eigenvalue of the translation information, 0 to 1/3
-    weakest: float
-    direction: np.ndarray  # the direction it belongs to, target frame
     iterations: int
-    converged: bool
+    converged: bool  # the last step was below the tolerance
+    step: float  # length of that step, rad + m
+    least: float  # smallest eigenvalue of the scaled 6 x 6 information, per pair
+    motion: np.ndarray  # the motion it belongs to: turn about centre, then shift
+    arm: float  # m, what the turn in `motion` is measured at
+    centre: np.ndarray  # centre of the matched points, target frame
+    information: np.ndarray  # (6, 6), A^T A of a (turn, shift) on the left
 
 def icp(
     source,
@@ -87,21 +93,26 @@ def icp(
         r, A = plane_system(S, Q, Nq)
         x = np.linalg.solve(A.T @ A, -A.T @ r)
         T = exp(x) @ T
-        if np.linalg.norm(x[:3]) + np.linalg.norm(x[3:]) < tolerance:
+        step = np.linalg.norm(x[:3]) + np.linalg.norm(x[3:])
+        if step < tolerance:
             converged = True
             break
 
     S, Q, Nq, overlap = match(T)  # <4>
-    r, _ = plane_system(S, Q, Nq)
-    size, axis = np.linalg.eigh(Nq.T @ Nq / len(Nq))
+    r, A = plane_system(S, Q, Nq)
+    size, motions, centre, arm = observability(S, Nq)
     return Fit(
-        T,
-        float(np.sqrt(np.mean(r**2))),
-        float(overlap),
-        float(size[0]),
-        axis[:, 0],
-        it,
-        converged,
+        T=T,
+        rms=float(np.sqrt(np.mean(r**2))),
+        overlap=float(overlap),
+        iterations=it,
+        converged=converged,
+        step=float(step),
+        least=float(size[0]),
+        motion=motions[:, 0],
+        arm=float(arm),
+        centre=centre,
+        information=A.T @ A,
     )
 ```
 1. A copy. Without `np.array`, a later in-place change would alter the caller's guess
@@ -116,7 +127,7 @@ T_true = np.linalg.inv(G_t) @ G_s
 fit = icp(source, target)
 print(
     f"{fit.iterations} iterations, converged {fit.converged}; RMS {fit.rms * 100:.1f}"
-    f" cm, overlap {fit.overlap:.0%}, weakest {fit.weakest:.2f}"
+    f" cm, overlap {fit.overlap:.0%}, least {fit.least:.3f}"
 )
 print("from the reference: %.3f m, %.2f deg" % difference(T_true, fit.T))
 
@@ -126,15 +137,15 @@ f2 = course.icp(source, target)
 print(
     "same as the course's recon3d/register.py:",
     np.abs(fit.T - f2.T).max() < 1e-12,
-    abs(fit.weakest - f2.weakest) < 1e-12,
+    abs(fit.least - f2.least) < 1e-12,
 )
 ```
 
-The identity was the guess, 1.25 m and 6.5° from the answer. These are Section 27.3's numbers for the good case. If yours differ in the third digit, check first that `thin` uses 0.2 m and `normals` 20 neighbours.
+The identity was the guess, 1.25 m and 6.5° from the answer. These are Section 27.3's numbers for the good case. If yours differ in the third digit, check first that `thin` uses 0.2 m and `normals` 20 neighbours. The repository's `Fit` has two fields more, `weakest` and `direction`: the eigenvalue and the axis of the translation block $M$ alone, which Section 27.3 found blind to turns. Pages written before that was known print them.
 
-## Step 2. Three tests worth keeping {#ch27-step-tests}
+## Step 2. Four tests worth keeping {#ch27-step-tests}
 
-A comparison with the course's code shows that two programs agree. These tests check the function against facts that do not depend on anybody's program. Put them in `tests/test_register.py` and run them with `python -m pytest tests/test_register.py`; the second and third need no data at all.
+A comparison with the course's code shows that two programs agree. These tests check the function against facts that do not depend on anybody's program. Put them in `tests/test_register.py` and run them with `python -m pytest tests/test_register.py`. None of them needs data.
 
 ```{python}
 def room(n=6000, seed=0):
@@ -175,7 +186,21 @@ def test_flat_ground_reports_that_it_can_slide():
         0, 1e-3, (len(ground), 3)
     )  # <2>
     f = icp(ground, ground, target_normals=N / np.linalg.norm(N, axis=1, keepdims=True))
-    assert f.weakest < 1e-3 and abs(f.direction[2]) < 0.05, (f.weakest, f.direction)
+    assert f.least < 1e-3, f.least
+
+def test_round_room_reports_that_it_can_turn():
+    def wall_and_floor(seed, n=6000, radius=5.0):
+        g = np.random.default_rng(seed)
+        a, h = g.uniform(0, 2 * np.pi, n), g.uniform(-1.5, 2.5, n)
+        r = np.where(g.random(n) < 0.75, radius, radius * np.sqrt(g.random(n)))
+        h[r < radius] = -1.5  # <3>
+        return np.c_[r * np.cos(a), r * np.sin(a), h] + g.normal(0, 0.01, (n, 3))
+
+    true = exp(np.r_[0, 0, np.radians(10), 0.3, -0.1, 0])
+    f = icp(transform(np.linalg.inv(true), wall_and_floor(1)), wall_and_floor(2))
+    assert difference(true, f.T)[1] > 5  # the pose is wrong
+    assert f.rms < 0.03 and f.overlap > 0.99  # and looks perfect
+    assert f.least < 0.005 and abs(f.motion[2]) > 0.99, (f.least, f.motion)
 
 def test_refuses_a_guess_that_matches_nothing():
     far = np.eye(4)
@@ -190,6 +215,7 @@ def test_refuses_a_guess_that_matches_nothing():
 for test in (
     test_recovers_a_known_motion,
     test_flat_ground_reports_that_it_can_slide,
+    test_round_room_reports_that_it_can_turn,
     test_refuses_a_guess_that_matches_nothing,
 ):
     test()
@@ -197,6 +223,9 @@ for test in (
 ```
 1. The source is made from the target with a motion we choose, so the true answer is known exactly. Noise is added to both, independently. Without noise the test would pass for reasons that never occur in practice
 2. Normals of a perfect plane are all identical and make $A^\top A$ singular, so `solve` would raise an error. A milliradian of scatter is still a flat ground, and closer to what real normals look like
+3. Three quarters of the points on the wall, the rest on the floor
+
+The third test expects a wrong pose. That is its point: in a round room no program can find the turn, and the one promise the function can keep is to say so. An earlier version of this page had no such test and measured the translation block alone, which passes every round room there is.
 
 One of these can mislead you. A program with a wrong Jacobian may still pass the first test, because the motion is small. The [engineering page](01-the-registration-step.qmd) builds four such mistakes and shows which test catches each.
 
@@ -241,7 +270,9 @@ The poses agree to the last digits of double precision: with the same normals, l
 
 ## Step 4. Use the evidence as a gate {#ch27-step-gate}
 
-Now the real use. Take 30 places along the walk and register each sweep to the one 1, 3 and 10 s later, always starting from the identity, as if nothing were known about the motion. Some of these guesses are metres off, so some registrations must fail. The rule has to be fixed before looking at the result. Section 27.3 suggests it: believe a registration if it converged, more than 70 % of the points found partners, and the weakest direction holds more than 0.05 of the information.
+Now the real use. Take 30 places along the walk and register each sweep to the one 1, 3 and 10 s later, always starting from the identity, as if nothing were known about the motion. Some of these guesses are metres off, so some registrations must fail. A rule has to say which, and it has to be fixed before looking at the result.
+
+The first rule of this page was the obvious one after Section 27.3. Believe a registration if it converged, more than 70 % of the points found partners, and the weakest direction of the translation block $M$ holds more than 0.05 of the information. It is kept here as it was, because its mistakes teach more than its successes.
 
 ::: {.callout-tip appearance="simple"}
 ## Predict before you run it
@@ -250,69 +281,128 @@ How many of the 90 will be right, within 10 cm and 1° of the reference? Of the 
 :::
 
 ```{python}
-accept = lambda f: f.converged and f.overlap > 0.70 and f.weakest > 0.05
-table = []
-for a in np.linspace(200, len(sweeps) - 400, 30).astype(int):
-    S, Gs = cloud(a)
+from concurrent.futures import ProcessPoolExecutor
+
+def open_walk(key):
+    global walk
+    ts, T_ref = SP.tum(SP.seq_dir(key) / "processed/trajectory/gt-tum.txt")
+    walk = SP.Sweeps(key), ts, T_ref  # <1>
+
+def one_place(a):
+    P, Gs = SP.sweep_in_lidar_frame(walk[0], a, *walk[1:])
+    rows = []
     for gap in (10, 30, 100):
-        T, Gt = cloud(a + gap)
-        if S is None or T is None:
+        Q, Gt = SP.sweep_in_lidar_frame(walk[0], a + gap, *walk[1:])
+        if P is None or Q is None:
             continue
         truth = np.linalg.inv(Gt) @ Gs
         try:
-            f = icp(S, T)
+            f = icp(thin(P), thin(Q))
         except ValueError:
             continue
-        m, deg = difference(truth, f.T)
-        table.append((
+        M = f.information[3:, 3:] / np.trace(f.information[3:, 3:])  # <2>
+        size, axis = np.linalg.eigh(M)
+        slip = (np.linalg.inv(truth) @ f.T)[:3, 3]
+        rows.append((
             gap / 10,
-            difference(truth, np.eye(4))[0],
-            m,
-            deg,
+            *difference(truth, f.T),
             f.rms,
             f.overlap,
-            f.weakest,
-            accept(f),
-            m < 0.10 and deg < 1,
+            f.least,
+            f.converged,
+            f.step,
+            size[0],
+            abs(axis[:, 0] @ slip) / np.linalg.norm(slip),
         ))
-table = np.array(table)
-right, passed = table[:, 8] == 1, table[:, 7] == 1
-print("gap   guess off by (median)   right    accepted")
+    return rows
+
+def many_places(key, shift=0):
+    places = np.linspace(200, len(SP.Sweeps(key)) - 400, 30).astype(int) + shift
+    with ProcessPoolExecutor(2, initializer=open_walk, initargs=(key,)) as pool:
+        return np.array([r for rows in pool.map(one_place, places) for r in rows])
+
+SECONDS, METRES, DEGREES, RMS, SHARE, LEAST, DONE, STEP, WEAKEST, ALONG = range(10)
+right = lambda t: (t[:, METRES] < 0.10) & (t[:, DEGREES] < 1)
+first_rule = lambda t: (
+    (t[:, DONE] == 1) & (t[:, SHARE] > 0.70) & (t[:, WEAKEST] > 0.05)
+)
+
+def score(rule, t):
+    ok, yes = right(t), rule(t)
+    return f"{np.sum(yes & ~ok):3d} wrong accepted, {np.sum(~yes & ok):3d} right refused"
+
+seen = many_places("kb04")
 for g in (1, 3, 10):
-    k = table[:, 0] == g
-    print(
-        f"{g:3.0f} s {np.median(table[k, 1]):12.2f} m {right[k].sum():13d}/{k.sum()}"
-        f" {passed[k].sum():8d}/{k.sum()}"
-    )
-print(
-    f"\nright and accepted {np.sum(right & passed)},  right but refused"
-    f" {np.sum(right & ~passed)}"
-)
-print(
-    f"wrong and refused  {np.sum(~right & ~passed)},  wrong but accepted"
-    f" {np.sum(~right & passed)}"
-)
+    k = seen[:, SECONDS] == g
+    print(f"{g:3d} s apart: {right(seen[k]).sum():2d} of {k.sum()} right")
+print(f"first rule on these {len(seen)}:", score(first_rule, seen))
 print("\nthe disagreements between rule and truth:")
-for g, start, m, deg, rms, over, weak, acc, ok in table[right != passed]:
+for r in seen[first_rule(seen) != right(seen)]:
     print(
-        f"  {g:2.0f} s  {'accepted' if acc else 'refused '}  true error {m:5.2f} m"
-        f" {deg:6.2f} deg   RMS {rms * 100:4.1f} cm  matched {over:.0%}  weakest"
-        f" {weak:.3f}"
+        f"  {r[SECONDS]:2.0f} s  {'accepted' if first_rule(r[None])[0] else 'refused '}"
+        f"  off by {r[METRES]:5.2f} m {r[DEGREES]:5.2f} deg   RMS {r[RMS] * 100:4.1f} cm"
+        f"  matched {r[SHARE]:.0%}  M {r[WEAKEST]:.3f}  G {r[LEAST]:.3f}"
+        f"  error along M's weakest {r[ALONG]:.2f}"
     )
+```
+1. Every worker process opens the sweeps itself. Processes that share one open archive disturb each other's reading position
+2. The first measure of Section 27.3, the translation block alone. Its trace is the number of pairs, since every normal has length 1
+
+With a guess a second old, ICP is right 29 times in 30. After three seconds it is right about half the time, after ten seconds once. The rule agrees with the truth in 84 of the 90 cases. The six disagreements are worth more than the 84, and they come in two kinds.
+
+Three right answers were refused although their overlap passes easily. They failed on `converged`: after 60 iterations the step was still above the tolerance. Running the three on to 200 iterations shows why. One to four points keep switching between two partners at nearly the same distance, no point crosses the 1 m limit any more, and the pose jumps back and forth by less than a tenth of a millimetre. Refusing them costs an odometry a sweep it could have used.
+
+Three wrong answers were accepted, and that costs far more: errors of 3 to 11 m, while the rotation is right to 2°. They slid along the weakest direction of $M$, as the last column says. Their numbers are all just inside the rule: 71 to 78 % matched, an eigenvalue of 0.055 to 0.062.
+
+Would the whole matrix have caught them? No. Their eigenvalue of $G$ is 0.054 to 0.061, and the right answers of this table have 0.055 in the middle case. The two failures of Section 27.3 must not be confused. In the round room the data allow more than one pose and $G$ says so. Here the data do not. The sweeps are full of walls, the correct pose exists, and ICP settled somewhere else, with pairs that are wrong and hold it there firmly. $G$ describes how firmly. Whether the pairs are the right ones is a question for the residual and the matched share, and the first rule set 70 % where every right answer has 91 % or more, and never looked at residuals of 20 to 30 cm, three times those of the right ones.
+
+A replacement needs numbers, and numbers chosen on these 90 cannot be judged on them. So choose them here, write them down, and judge on registrations nobody has looked at. On the 90, the right poses matched at least 91 % and left at most 13.5 cm of residual, the wrong ones at most 90 % and at least 17.9 cm. The limits go in between. For the least eigenvalue the walk offers no example of a free motion, so its limit comes from Section 27.3: the ground alone and the round room lie below it, every right sweep above. @zhang2016degeneracy [sec. IV.B, fig. 4] set theirs in the same way, halfway between places known to be good and places known to be degenerate.
+
+- the last step was shorter than a millimetre, which forgives the few points that keep changing partners
+- more than 90 % matched
+- a residual below 15 cm
+- a least eigenvalue of $G$ above 0.01
+
+Two predictions were written before the new pairs were opened. The new rule accepts at most one wrong pose in every 90 and refuses at most five right ones. And replacing $M$'s eigenvalue by $G$'s in the first rule, with nothing else changed, helps not at all on these walks.
+
+```{python}
+swapped = lambda t: (t[:, DONE] == 1) & (t[:, SHARE] > 0.70) & (t[:, LEAST] > 0.01)
+new_rule = lambda t: (
+    (t[:, STEP] < 1e-3)
+    & (t[:, SHARE] > 0.90)
+    & (t[:, RMS] < 0.15)
+    & (t[:, LEAST] > 0.01)
+)
+fresh = {
+    "this walk, 10 s later": many_places("kb04", 100),
+    "another walk": many_places("kb03"),
+    "another walk, 10 s later": many_places("kb03", 100),
+}
+both = np.concatenate(list(fresh.values()))
+for name, t in {**fresh, "all new pairs": both}.items():
+    print(f"{name}: {len(t)} pairs, {right(t).sum()} right")
+    for label, rule in (
+        ("first rule", first_rule),
+        ("G for M", swapped),
+        ("new rule", new_rule),
+    ):
+        print(f"    {label:10s} {score(rule, t)}")
 ```
 
 ```{python}
 #| label: fig-ch27-gate
-#| fig-cap: "All registrations of Step 4. Left: residual against true error; right: matched share against true error. Blue circles are right (within 10 cm and 1°), orange crosses are wrong. The dashed line is the rule's 70 %."
-#| fig-alt: "Two scatter plots with true error on a logarithmic horizontal axis. In the left plot the residuals of right and wrong registrations overlap. In the right plot almost all right ones lie above the 70 percent line and the wrong ones spread below it."
+#| fig-cap: "The 270 new registrations. Left: residual against true error. Right: matched share against true error. Blue circles are right (within 10 cm and 1°), orange crosses are wrong. Dashed: the limits of the new rule. Dotted: the 70 % of the first one."
+#| fig-alt: "Two scatter plots with the true error on a logarithmic horizontal axis. Right registrations lie below 15 cm of residual and mostly above 90 percent matched. Wrong ones lie above 15 cm and below 90 percent, a group of them between 70 and 80 percent."
 fig, ax = plt.subplots(1, 2, figsize=(9, 3.6))
 for k, c, mk, name in (
-    (right, "#257de0", "o", "right"),
-    (~right, "#d9541e", "x", "wrong"),
+    (right(both), "#257de0", "o", "right"),
+    (~right(both), "#d9541e", "x", "wrong"),
 ):
-    ax[0].plot(table[k, 2], table[k, 4] * 100, mk, color=c, ms=5, label=name)
-    ax[1].plot(table[k, 2], table[k, 5] * 100, mk, color=c, ms=5)
-ax[1].axhline(70, ls="--", lw=1, color="#4a4741")
+    ax[0].plot(both[k, METRES], both[k, RMS] * 100, mk, color=c, ms=4, label=name)
+    ax[1].plot(both[k, METRES], both[k, SHARE] * 100, mk, color=c, ms=4)
+ax[0].axhline(15, ls="--", lw=1, color="#4a4741")
+ax[1].axhline(90, ls="--", lw=1, color="#4a4741")
+ax[1].axhline(70, ls=":", lw=1, color="#4a4741")
 ax[0].set_ylabel("residual RMS (cm)")
 ax[1].set_ylabel("matched share (%)")
 ax[0].legend()
@@ -321,13 +411,11 @@ plt.tight_layout()
 plt.show()
 ```
 
-With a guess a second old, ICP is right 29 times in 30. After three seconds it is right about half the time, after ten seconds once. The rule agrees with the truth in 84 of the 90 cases. The six disagreements are worth more than the 84, and they come in two kinds.
+Both predictions held. On the 270 new pairs the first rule lets 14 wrong poses through and refuses 15 right ones. The new one lets none through and refuses 9. It was close once: a pose 11 cm off matched 91 % and was refused for a residual of 15.1 cm. All nine matched between 78 and 90 % of their points, less than any right one of the first 90, and were right all the same. That is the price of the 90 %, and a caller who would rather risk a wrong pose than lose a right one can move it.
 
-Three right answers were refused although their overlap and weakest direction pass easily. So they failed on `converged`: after 60 iterations the step was still above the tolerance. Running the three on to 200 iterations shows why: one to four points keep switching between two partners at nearly the same distance, no point crosses the 1 m limit any more, and the pose jumps back and forth by less than a tenth of a millimetre. Refusing them costs an odometry a sweep it could have used.
+The middle line is the lesson of this step. Correcting the eigenvalue changed not one of the 270 decisions. It was still right to correct it. These two walks have no round room and no bare field in them, so nothing here tests that limit, and a gate that has never seen a case is not a gate that works. The limit is supported by two examples in Section 27.3 and by no statistics. Exercise 7 makes the data for it.
 
-Three wrong answers were accepted, and that costs far more: errors of 3 to 11 m, while the rotation is right to 2°. They slid: in all three the error points along the `direction` that `Fit` returned as the weakest, to within 3°. Their numbers are all just inside the rule: 71 to 78 % matched, a weakest direction of 0.055 to 0.062. Their residuals, 20 to 30 cm, are also three times those of the right ones, which the rule never looks at.
-
-It is tempting to raise the thresholds until the three disappear. That would be fitting the rule to the 90 cases it is judged on, and the count of errors would stop meaning anything. Choose new values on these 90, write them down, and judge them on places along the walk that were not used here. Exercise 7 asks for that.
+What the 270 do not show either is another kind of place. All four sets come from one college, and 15 cm of residual belongs to its surfaces and to this thinning. For another site, look at the residuals of registrations you know to be right before you copy the number.
 
 ## Step 5. Your turn: people walk through sweeps {#ch27-step-huber}
 
@@ -458,10 +546,28 @@ print(
 )
 ```
 
-The RANSAC loop. Each of 100,000 hypotheses comes from three random pairs. Before Kabsch, a cheap test throws most bad triples away: a rigid motion keeps distances, so the three edge lengths of the source triangle must match those of the target triangle (ratio at least 0.9, as in Open3D's `CorrespondenceCheckerBasedOnEdgeLength`). A hypothesis is scored by how many pairs it brings within 0.75 m (1.5 voxels); the best is refitted on all of its inliers.
+How many triples have to be drawn? If a share $w$ of the pairs is right, a triple is all right with probability $w^3$, and all of $k$ triples are spoiled with probability $(1 - w^3)^k$. To have at least one good triple with probability $z$,
+
+$$
+k = \frac{\log(1 - z)}{\log(1 - w^3)}
+$$ {#eq-ch27-draws}
+
+[@fischler1981random, sec. II.B].
 
 ```{python}
-def ransac(P, Q, seed=2701, iters=100000, batch=5000, th=1.5 * VOX_G):
+def draws_needed(share, sure=0.99):
+    return int(np.ceil(np.log(1 - sure) / np.log(1 - share**3)))
+
+for share in (0.5, 0.2, 0.05, 0.01):
+    print(f"{share:4.0%} right: {draws_needed(share):9,} draws")
+```
+
+At the 20 % of this pair a few hundred draws would do for one good triple. One is not enough here. The points are 0.5 m apart and a right pair may be off by most of that, so three right pairs still give a poor motion, and the more good triples there are, the better the best of them. The loop below draws 100,000, about 800 good ones. The third power is what to remember. At a loop closure between two places that share only a corner, 1 % of the pairs may be right, and then 100,000 draws are too few.
+
+The RANSAC loop. Each of 100,000 hypotheses comes from three random pairs. Before Kabsch, a cheap test throws most bad triples away: a rigid motion keeps distances, so the three edge lengths of the source triangle must match those of the target triangle (ratio at least 0.9, as in Open3D's `CorrespondenceCheckerBasedOnEdgeLength`). A hypothesis is scored by how many pairs it brings within 0.75 m (1.5 voxels); the best is refitted on the pairs it reaches, and the refit is repeated until the set of those pairs no longer changes.
+
+```{python}
+def ransac(P, Q, seed=2701, iters=100000, batch=5000, th=1.5 * VOX_G, refits=50):
     rng_ = np.random.default_rng(seed)
     best, bestn = None, -1
     for _ in range(iters // batch):  # <1>
@@ -480,15 +586,22 @@ def ransac(P, Q, seed=2701, iters=100000, batch=5000, th=1.5 * VOX_G):
         j = int(np.argmax(n))
         if n[j] > bestn:
             bestn, best = int(n[j]), (R[j], t_[j])
-    R, t_ = best
-    inl = np.linalg.norm(P @ R.T + t_ - Q, axis=1) < th
-    return kabsch(P[inl], Q[inl]), int(inl.sum())  # <5>
+    if best is None:
+        raise ValueError("no triple of pairs keeps its edge lengths")  # <5>
+    inl = np.linalg.norm(P @ best[0].T + best[1] - Q, axis=1) < th
+    for _ in range(refits):  # <6>
+        T, before = kabsch(P[inl], Q[inl]), inl
+        inl = np.linalg.norm(transform(T, P) - Q, axis=1) < th
+        if (inl == before).all():
+            break
+    return T, int(before.sum())
 ```
 1. 20 batches of 5,000 hypotheses: one Python iteration per batch, the rest in NumPy. A loop over 100,000 single hypotheses would spend most of its time in the interpreter
 2. The three edges of each triangle: point 0 to 1, 1 to 2, 2 to 0
 3. All three edge pairs within 10 % of each other, and no degenerate triangle with two equal points
 4. Every hypothesis that passed the edge test applied to every pair: an array of hypotheses by pairs by 3. If all 5,000 passed, the 2,381 pairs of this page would need 290 MB, which is what sets the batch size
-5. The refit uses every inlier, so the answer no longer depends on which three pairs happened to be drawn
+5. It can happen that no triple passes the edge test, with few pairs or with none right. Then there is no motion to return
+6. A refit moves the pose, a moved pose reaches other pairs, and those deserve a refit too. Each round can only lower $\sum_i \min(d_i^2, t^2)$, with $d_i$ the distance of pair $i$ and $t$ the limit, and there are finitely many sets of pairs, so it cannot go in circles
 
 A known answer first: 300 pairs moved by Step 2's known motion, 60 % of them replaced by random points.
 
@@ -515,10 +628,11 @@ t_g = time.time() - t0
 refined = icp(source, target, Tg)
 Tgr = refined.T
 e_raw, e_ref = err(Tref, Tg), err(base, Tgr)
+once = ransac(ps_[ia], pt_[ib], refits=1)[0]
 print(
-    f"yours vs the lab's fpfh: {np.abs(Tg - RG.fpfh(Sc, Tc)).max():.1e}; {n_in}"
-    f" inliers; {t_g:.1f} s"
+    f"with a single refit, against the lab's fpfh: {np.abs(once - RG.fpfh(Sc, Tc)).max():.1e}"
 )
+print(f"refitted until nothing changes: {n_in} pairs reached, {t_g:.1f} s")
 print(f"FPFH + RANSAC: {e_raw[0] * 100:.1f} cm, {e_raw[1]:.2f} deg from the reference")
 print(
     f"after ICP: {e_ref[0] * 1000:.3f} mm, {e_ref[1]:.5f} deg from ICP's optimum"
@@ -526,26 +640,111 @@ print(
 )
 ```
 
-A fifth of the matches is right, and RANSAC finds the motion from them without any guess. The refinement then lands on the same optimum that ICP reached in Step 1 from the identity.
+A fifth of the matches is right, and RANSAC finds the motion from them without any guess. The first line compares with the lab, which refits once. The refinement then lands on the same optimum that ICP reached in Step 1 from the identity.
 
 A seed makes a random result repeatable. It does not make it representative: this one draw could be a lucky or an unlucky one. So run the same search with ten seeds and look at the spread:
 
 ```{python}
-draws = np.array(
-    [difference(T_true, ransac(ps_[ia], pt_[ib], seed=s)[0]) for s in range(10)]
-)
-print(
-    "coarse pose, ten seeds, distance from the reference (cm):",
-    np.sort(draws[:, 0] * 100).round(1),
-)
-print("rotation (deg):", np.sort(draws[:, 1]).round(2))
+for refits in (1, 50):
+    draws = np.array([
+        difference(T_true, ransac(ps_[ia], pt_[ib], seed=s, refits=refits)[0])
+        for s in range(10)
+    ])
+    print(
+        f"at most {refits:2d} refits, ten seeds: cm from the reference",
+        np.sort(draws[:, 0] * 100).round(1),
+    )
+    print(f"{'':31s} degrees", np.sort(draws[:, 1]).round(2))
 ```
 
-The coarse pose lies between 3 and 11 cm from the reference, depending on nothing but the draw, and the single run above happened to be better than all ten. An earlier version of this page printed 14.1 cm for the same pair and the same seed. The cause was tested: moving the input points by $10^{-13}$ m changes one feature match, the list of pairs shifts by one place, and the same random numbers then pick different triples. Report a randomised method by its spread. What makes it usable here is that every one of these poses is well inside ICP's basin.
+With a single refit the coarse pose lies between 3 and 11 cm from the reference, depending on nothing but the draw. An earlier version of this page had that single refit and claimed that it made the answer independent of the draw. The ten numbers below the claim said otherwise. Repeating the refit until the pairs stay the same brings all ten seeds to within half a centimetre of each other, at about 2 cm from the reference, for a few more calls of `kabsch`. What is left of the spread comes from different sets of pairs that each reproduce themselves.
+
+The draw still matters for one thing, whether a good triple turns up at all. And small causes still have effects: moving the input points by $10^{-13}$ m changes one feature match, the list of pairs shifts by one place, and the same random numbers then pick different triples. So report a randomised method by its spread over seeds, not by one run.
+
+## Step 7. When a motion is free, and how certain the rest is {#ch27-step-handover}
+
+The gate refuses a registration whose least eigenvalue is too small. Refusing is wasteful. The round room of Step 2 says nothing about the turn and everything about the shift, and the turn is often known from elsewhere: from a gyroscope, or from the motion of the last second. So solve for what the sweep can see and leave the rest as the guess has it. @zhang2016degeneracy [sec. IV.B] call this solution remapping.
+
+The eigenvectors of $G$ are six independent motions. Written in them, the least squares problem falls apart into six problems of one unknown each, and the step along motion $k$ is $-\mathbf v_k\cdot\mathbf g/e_k$, with $\mathbf g$ the mean of the rows times their residuals. A free motion is the one with a tiny $e_k$ in the denominator. Drop it from the sum:
+
+```{python}
+def observable_step(r, S, N, limit):
+    size, motions, centre, arm = observability(S, N)
+    B = np.hstack([np.cross(S - centre, N) / arm, N])
+    see = size > limit
+    V = motions[:, see]
+    y = -V @ (V.T @ (B.T @ r / len(B)) / size[see])
+    turn = y[:3] / arm  # <1>
+    return np.r_[turn, y[3:] - np.cross(turn, centre)]  # <2>
+
+def wall_and_floor(seed, n=6000, radius=5.0):  # the round room of Step 2
+    g = np.random.default_rng(seed)
+    a, h = g.uniform(0, 2 * np.pi, n), g.uniform(-1.5, 2.5, n)
+    r = np.where(g.random(n) < 0.75, radius, radius * np.sqrt(g.random(n)))
+    h[r < radius] = -1.5
+    return np.c_[r * np.cos(a), r * np.sin(a), h] + g.normal(0, 0.01, (n, 3))
+
+true = exp(np.r_[0, 0, np.radians(10), 0.3, -0.1, 0])
+P, Q = transform(np.linalg.inv(true), wall_and_floor(1)), wall_and_floor(2)
+S, Nq = Q + [0.1, 0, 0], normals(Q)
+r, A = plane_system(S, Q, Nq)
+print(
+    "no limit gives the plain step:",
+    np.allclose(observable_step(r, S, Nq, 0), np.linalg.solve(A.T @ A, -A.T @ r)),
+)
+guess = exp(np.r_[0, 0, np.radians(9.5), 0, 0, 0])  # <3>
+for name, limit in (("every motion", None), ("only what G sees", 0.01)):
+    f = course.icp(P, Q, guess, observable=limit)
+    print(f"{name:17s} off by %.3f m, %.2f deg" % difference(true, f.T))
+```
+1. Back from metres to radians
+2. $G$ turns about the centre of the points, a pose is turned about the origin. The difference is a shift
+3. The turn as a gyroscope might give it, half a degree off. Of the shift the guess knows nothing. `course.icp` is the function of Step 1 with one line changed: where it solves the normal equations it calls `observable_step` if a limit is given
+
+Solving for every motion leaves the turn 1.5° wrong, three times worse than the guess it was given. The optimiser had nothing to go by there except noise, and it followed the noise. With the limit the turn stays where the gyroscope put it, half a degree off, and the shift comes out to 3 mm. The guess is not improved in the direction nobody measured, and that is the honest result.
+
+Use this with care. A direction that is left out looks finished, because its step is zero. So hand the caller the least eigenvalue and its motion as before, and let the caller know which part of the pose is the guess.
+
+Now the poses that pass. The pose graph of [Chapter 30](../30-loop-closure-and-pose-graph-optimisation/index.qmd) weighs every registration by its uncertainty, so a registration has to come with one. For least squares it is $\sigma^2(A^\top A)^{-1}$, and `Fit` carries $A^\top A$. One translation is needed. Our step acts on the left of the pose, in the target's frame, while the graph describes an error on the right, $T\exp(\mathbf x)$, in the source's. A turn $\boldsymbol\omega$ and shift $\mathbf v$ on the right move a point to $R(\mathbf p + \boldsymbol\omega\times\mathbf p + \mathbf v) + \mathbf t$. That is the turn $R\boldsymbol\omega$ and the shift $R\mathbf v + \mathbf t\times R\boldsymbol\omega$ on the left. The matrix that turns one into the other is the adjoint of $T$ ([Chapter 4](../04-rotations-and-frames/01-the-pose-library.qmd)):
+
+```{python}
+def covariance(fit):
+    R, t = fit.T[:3, :3], fit.T[:3, 3]
+    Ad = np.zeros((6, 6))
+    Ad[:3, :3] = Ad[3:, 3:] = R
+    Ad[3:, :3] = np.cross(t, R.T).T  # <1>
+    return fit.rms**2 * np.linalg.inv(Ad.T @ fit.information @ Ad)
+
+C = covariance(fit)
+print("the same as the course's:", np.allclose(C, course.covariance(fit)))
+sd = np.sqrt(np.diag(C))
+print("the pair of Step 1: turn (deg)", np.degrees(sd[:3]).round(4), end=" ")
+print("shift (mm)", (sd[3:] * 1000).round(2))
+room_fit = course.icp(P, Q, guess)
+sd = np.sqrt(np.diag(covariance(room_fit)))
+print("the round room:     turn (deg)", np.degrees(sd[:3]).round(4), end=" ")
+print("shift (mm)", (sd[3:] * 1000).round(2))
+```
+1. Column $k$ is $\mathbf t \times (R\mathbf e_k)$, the shift that belongs to a turn about axis $k$
+
+The room shows what a covariance is good for. Its turn about the vertical is nine times less certain than the other two, so a graph will take that turn from its other edges.
+
+It also shows what a covariance is not. The formula promises 0.10° for that turn, and the pose two outputs above is wrong by 1.5°. The formula assumes that every pair is right and that residuals are independent, and neither holds. How far off is it? Take loops of three registrations of real sweeps one second apart, each sweep de-skewed in two ways so that errors of the de-skewing count too, and divide each loop's failure to close by the standard deviation the formula predicts for it. If the formula were right, the quotients would have a spread of 1. Over 40 places it is 2 to 5 for the shift, about 4 for the turns about the two horizontal axes of the sensor, and 10 to 12 for the turn about its vertical one (`diag_whose.py` in the chapter's lab). At a tenth of a second it runs from 3 to 12. So before a covariance of this kind goes into a graph, multiply its standard deviations by a factor measured on your own data. A factor of 1 tells the solver that a registration is good to a millimetre, and it will bend the odometry to keep it.
+
+```{python}
+def edge_sigma(fit, factor):
+    """Six standard deviations for a pose graph's edge: shift (m), then turn (rad)."""
+    return (factor * np.sqrt(np.diag(covariance(fit))))[[3, 4, 5, 0, 1, 2]]
+
+measured = np.array([4, 4, 12, 5, 5, 5])  # turns about x, y, z, then shifts
+print("sigma for the pair of Step 1:", edge_sigma(fit, measured).round(5))
+```
+
+The six factors are those of this walk, for sweeps a second apart, rounded up. They are not constants of ICP. Another sensor, another thinning or another rule for the normals has its own.
 
 ## What to keep {#ch27-step-keep}
 
-`recon3d/register.py` now holds `kabsch`, `transform`, `difference`, `normals`, `plane_system`, `exp`, `Fit` and `icp`, `recon3d/coarse.py` the functions of Step 6 with one more, `coarse`, that calls them in order, and `tests/test_register.py` the three tests. [Chapter 28](../28-lidar-odometry/index.qmd) calls `icp`-like steps ten times per second and has no reference to start from, so it will need exactly the numbers that `Fit` carries.
+`recon3d/register.py` now holds `kabsch`, `transform`, `difference`, `normals`, `plane_system`, `exp`, `observability`, `observable_step`, `covariance`, `Fit` and `icp`, `recon3d/coarse.py` the functions of Step 6 with one more, `coarse`, that calls them in order, and `tests/test_register.py` the tests. [Chapter 28](../28-lidar-odometry/index.qmd) calls `icp`-like steps ten times per second and has no reference to start from, so it will need the numbers that `Fit` carries.
 
 The published measurements of this chapter come from a separate program, `labs/ch27/register.py`, which registers with Open3D and with three other methods. To run it yourself:
 

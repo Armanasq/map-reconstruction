@@ -142,7 +142,7 @@ print(
 ```
 1. Every source point against every target point: 2,000 x 13,504 squared distances. Its matches are the yardstick for the kd-tree's
 
-The normals cost more than everything else in a registration from a good start, because the NumPy version builds a 3 x 3 scatter matrix and an eigen-decomposition for every target point. The matching per iteration is the next largest; the Jacobian and the solve of a 6 x 6 system take a third of its time. A brute-force search gives the same matches and costs hundreds of times the query of a k-d tree [@bentley1975multidimensional], so the tree is not optional at this size. The design consequence is that normals and tree belong to the target cloud, built once when it arrives and never inside the iteration loop; a scan-to-map design pays for them once per map update instead of once per sweep. The NumPy normals alone take about the whole 100 ms budget. Open3D's registration, the same algorithm in compiled code with the normals computed beforehand, took less time than the NumPy one in every run of this cell, by a factor that varied widely between runs on a machine shared with other jobs.
+The normals cost more than everything else in a registration from a good start, because the NumPy version builds a 3 x 3 scatter matrix and an eigen-decomposition for every target point. The matching per iteration is the next largest; the Jacobian and the solve of a 6 x 6 system take less than half of its time. A brute-force search gives the same matches and costs hundreds of times the query of a k-d tree [@bentley1975multidimensional], so the tree is not optional at this size. The design consequence is that normals and tree belong to the target cloud, built once when it arrives and never inside the iteration loop; a scan-to-map design pays for them once per map update instead of once per sweep. The NumPy normals alone overran the 100 ms budget in this run, on a machine that was also doing other work. Open3D's registration, the same algorithm in compiled code with the normals computed beforehand, took less time than the NumPy one in every run of this cell, by a factor that varied widely between runs on a machine shared with other jobs.
 
 ## The Jacobian, checked where it is used {#ch27-eng-jacobian}
 
@@ -535,13 +535,13 @@ plt.show()
 
 N1 held: the two rules differ by 0.154°, and the uncapped rule is the better one, 0.137° from the reference against 0.291°. N2 held: the uncapped rule is also the more self-consistent, with a triangle of 0.108° against 0.252°. The third row is a cause test, with its rule written before it ran: if dropping the target points with fewer than 10 neighbours within 1 m brings the capped rule within 0.03° of the uncapped one, the few-neighbour points are the cause of the gap. It lands 0.019° away, so the sparse capped neighbourhoods are the cause. Open3D's own normals, the lab's, behave like the capped rule: 0.320° from the reference and a triangle of 0.345°. The figure shows that the gap is not a few bad pairs: the two capped rules without a minimum count are worse across the whole distribution, and their triangles have a long tail that the other two do not.
 
-This changes how the lab's K2 should be read. The arithmetic of Section 27.7 first gave most of point-to-plane's 0.285° disagreement with the reference (Open3D's ICP, 60 pairs) to the reference itself. On these 40 pairs, the NumPy ICP with Open3D's normals lands 0.320° from the reference and with the uncapped normals 0.137°, and its triangle shrinks by a factor of three. The registration's own error, and its normals in particular, is a larger part of the lab's disagreement than that arithmetic gave, and Section 27.7 now says so. This page did not rerun the lab with other normals, so the lab's numbers stand as measured; what they measure is Open3D's point-to-plane with its 1 m normals on 0.2 m voxels, not point-to-plane as such.
+This changes how the lab's K2 should be read. An earlier version of Section 27.7 gave most of point-to-plane's 0.285° disagreement with the reference (Open3D's ICP, 60 pairs) to the reference itself. On these 40 pairs, the NumPy ICP with Open3D's normals lands 0.320° from the reference and with the uncapped normals 0.137°, and its triangle shrinks by a factor of three. The registration's own error, and its normals in particular, is a larger part of the lab's disagreement than that arithmetic gave. Section 27.7 confirms it with a gyroscope as a third witness. The lab's numbers stand as measured; what they measure is Open3D's point-to-plane with its 1 m normals on 0.2 m voxels, not point-to-plane as such. Its trials of point-to-plane were later run again with the uncapped normals, and [Section 27.6](27-06-the-lab.qmd#same-trials-other-normals) shows what became of the basins.
 
 The tilted far-ground normals of the uncapped rule did not hurt here. Why a normal from a neighbourhood several metres wide registers better than one from three close points was not tested beyond the count rule above.
 
 ## A limit: how much vertical structure point-to-plane needs {#ch27-eng-limit}
 
-Point-to-plane constrains a direction only through normals that have a component along it. On flat ground alone, horizontal translation and rotation about the vertical change no residual, and Section 27.3 named this degeneracy. Keble is not a corridor, and the lab found that the smallest eigenvalue of the information predicts failures only weakly. @gelfand2003geometrically [secs. 2.2 and 3] read the eigen-decomposition of the same 6 x 6 matrix to choose the points that constrain its weakest directions. Here, construct the limit instead: keep the horizontal surfaces of a real sweep and only a share $f$ of the rest, register the K1 copy (0.3 m and 3° away, 1 cm noise, 10 noise seeds per $f$), and watch the error along the weakest direction. The target normals are computed on the whole target before thinning, so that a wall point keeps the normal of its wall, with both rules of the previous section that did well on real pairs: the course's uncapped $k = 20$ and the capped rule with at least 10 neighbours.
+Point-to-plane constrains a direction only through normals that have a component along it. On flat ground alone, horizontal translation and rotation about the vertical change no residual, and Section 27.3 named this degeneracy. Keble is not a corridor, and the lab found that the smallest eigenvalue of the translation block predicts failures only weakly. This experiment looks at translation too. Its geometry leaves the turn about the vertical as weak as the horizontal shift, and the block cannot say so. @gelfand2003geometrically [secs. 2.2 and 3] read the eigen-decomposition of the same 6 x 6 matrix to choose the points that constrain its weakest directions. Here, construct the limit instead: keep the horizontal surfaces of a real sweep and only a share $f$ of the rest, register the K1 copy (0.3 m and 3° away, 1 cm noise, 10 noise seeds per $f$), and watch the error along the weakest direction. The target normals are computed on the whole target before thinning, so that a wall point keeps the normal of its wall, with both rules of the previous section that did well on real pairs: the course's uncapped $k = 20$ and the capped rule with at least 10 neighbours.
 
 ```{python}
 print(
@@ -574,7 +574,7 @@ for rule, nf in (
     ("within 1 m, at least 10", lambda Q: normals_capped(Q, kmin=10)),
 ):
     for f in (0.0, 0.003, 0.01, 0.03, 0.1, 1.0):
-        E, CR, Wd, nv = [], [], [], []
+        E, CR, FULL, Wd, EX, nv = [], [], [], [], [], []
         for seed in range(10):
             rng = np.random.default_rng(100 + seed)
             cs = RG.cloud(
@@ -592,18 +592,25 @@ for rule, nf in (
             )  # <1>
             X, A, r = icp_info(Sl[ks], Tl[kt], nf(Tl)[kt])
             e = (np.linalg.inv(Tk) @ X)[:3, 3]
-            w, V = np.linalg.eigh((A.T @ A)[3:, 3:])
+            H, rms = A.T @ A, np.sqrt(np.mean(r**2))
+            w, V = np.linalg.eigh(H[3:, 3:])
+            v = V[:, 0]
             E.append(np.linalg.norm(e))
-            CR.append(np.sqrt(np.mean(r**2)) / np.sqrt(w[0]))
-            Wd.append(V[:, 0] @ e)
+            CR.append(rms / np.sqrt(w[0]))
+            FULL.append(rms * np.sqrt(v @ np.linalg.inv(H)[3:, 3:] @ v))  # <2>
+            Wd.append(v @ e)
+            noise = rng.normal(0, rms, (len(r), 50))
+            EX.append(v @ np.linalg.solve(H, -A.T @ noise)[3:] / FULL[-1])  # <3>
             nv.append(int((~hs[ks]).sum()))
         limit[rule, f] = (np.median(E), np.std(Wd) / np.median(CR))
         print(
             f"{rule:24s} f = {f:5.3f}: {np.median(nv):5.0f} non-horizontal source"
             f" points, error median {np.median(E) * 100:5.2f} cm (largest"
-            f" {np.max(E) * 100:4.2f}), Cramer-Rao sd {np.median(CR) * 1000:4.2f} mm,"
-            f" spread along the weak direction {np.std(Wd) * 1000:5.2f} mm, ratio"
-            f" {np.std(Wd) / np.median(CR):.1f}"
+            f" {np.max(E) * 100:4.2f})\n{'':24s} spread along the weak direction"
+            f" {np.std(Wd) * 1000:5.2f} mm; over the block's sd"
+            f" {np.std(Wd) / np.median(CR):.1f}, over the full inverse's"
+            f" {np.std(Wd) / np.median(FULL):.1f}, with exact partners"
+            f" {np.std(EX):.2f}"
         )
     L = {f: v for (r_, f), v in limit.items() if r_ == rule}
     print(
@@ -625,6 +632,8 @@ for rule, nf in (
     )
 ```
 1. Source and target are thinned with independent draws, as two real sweeps would see different parts of a wall
+2. The variance along the weak direction from the inverse of the whole matrix. The prediction L3 was written for the line above it, the inverse of the translation block alone, and is judged with that
+3. A control. The same points, normals and matrix, but partners that are exactly right and independent noise of the same size on every residual, 50 draws for each seed
 
 L1 failed for both rules: with no wall at all, ICP recovers the 0.3 m motion to 2.5 mm with the course's normals and to 1.2 cm with the capped ones. A first run of this experiment in a scratch script, with the course's normals computed after thinning, failed L1 too. The test for why, with its rule written before it ran: if the points of the horizontal set whose normals tilt by more than about 8° ($|n_z| < 0.99$) supply more than half of the information along the weakest direction, the tilt of the ground is the constraint.
 
@@ -648,11 +657,17 @@ for rule, Nm in (
     )
 ```
 
-The tilted part of the ground supplies 75 % and 58 % of that information for the two rules, so the rule calls tilt the constraint. Lawns that slope, kerbs, steps and the camber of paths give the "horizontal" set enough horizontal normal to pin the motion, although along the weakest direction one wall point facing it is worth hundreds of ground points. True degeneracy needs a flatter world than this college; the walk gives no case of it, and this page did not construct one.
+The tilted part of the ground supplies 75 % and 58 % of that information for the two rules, so the rule calls tilt the constraint. Lawns that slope, kerbs, steps and the camber of paths give the "horizontal" set some horizontal normal, although along the weakest direction one wall point facing it is worth hundreds of ground points.
 
-The other two predictions split by normal rule. With the course's normals L2 and L3 held: the error stays below half a centimetre at every share, and the spread along the weak direction stays within 2.3 times the Cramér-Rao value. With the capped rule both failed. Its median error is above a centimetre at shares of 1 % and 3 %, the spread is about four times the Cramér-Rao value at shares of 1 to 10 %, and even with every wall kept it ends 0.77 cm from the known motion, where the course's normals end 0.04 cm from it. The same rule did nearly as well as the course's on the 40 real pairs, so the moved-copy test is sensitive to something the real pairs are not. The cause was not tested. One candidate: the capped rule removes the target points that lack 10 neighbours, while their counterparts in the source stay and find some other target point within 1 m.
+This result does not carry over to two real sweeps. In [Section 27.3](27-03-basins-degeneracy-and-the-precision-of-one-regis.qmd#ch27-ground-cause) the same ground, seen from two places a metre apart, registers 13 cm wrong, and the cause is false tilts of the far normals. A copy has the same false tilts as its original, in the same places, so they agree and hold the pose as well as true ones. That is the weakness of the moved copy which this page began with, and here it hides the very failure the experiment was looking for.
 
-What the experiment says about the method is narrower than the question it set out with. It did not find the amount of wall point-to-plane needs, because the ground of Keble alone was enough. It found that the Cramér-Rao spread $\sigma/\sqrt{\lambda_{\min}}$ from the Hessian can be four times too small once the correspondences are imperfect. That covariance assumes the matches are right. @censi2007accurate also finds the bound too optimistic for matching one scan to another (p. 3168), and derives a covariance from the cost function that ICP minimises, in which one measurement may serve in several correspondences.
+The other two predictions split by normal rule. With the course's normals L2 and L3 held: the error stays below half a centimetre at every share, and the spread along the weak direction stays within 2.3 times the predicted one. With the capped rule both failed. Its median error is above a centimetre at shares of 1 % and 3 %, the spread is about four times the predicted one at shares of 1 to 10 %, and even with every wall kept it ends 0.77 cm from the known motion, where the course's normals end 0.04 cm from it. The same rule did nearly as well as the course's on the 40 real pairs, so the moved-copy test is sensitive to something the real pairs are not. The cause was not tested. One candidate: the capped rule removes the target points that lack 10 neighbours, while their counterparts in the source stay and find some other target point within 1 m.
+
+L3 was judged as it was written, with $\sigma/\sqrt{\lambda_{\min}}$ from the translation block. That is not the Cramér-Rao spread of the shift. Inverting the block alone answers how well the shift would be known if the turn were given, and the turn is estimated from the same points. The variance along the weak direction $\mathbf v$ is $\sigma^2\,\mathbf v^\top (H^{-1})_{\text{shift}}\,\mathbf v$, with the whole $6\times6$ matrix inverted first. How much the two differ depends on the geometry. In a room seen from its corner, or on ground that rises and falls over a hundred metres, turn and shift get mixed up and the block can be two or three times too small although every match is exact. An earlier version of this page overlooked that, and so could not say how much of its factor of four belonged to imperfect partners.
+
+The last two columns can. Here the right formula is 1.0 to 1.3 times the block's, a small correction. With partners that are exact and noise that is independent, the spread is what the right formula says, to within a few per cent. With the partners ICP really found it is up to 2.1 times larger for the course's normals and up to 4.1 times for the capped ones. That remainder is the price of imperfect partners, and the earlier conclusion stands with a better reason. A spread from ten seeds is itself uncertain by a quarter, so the second digit means nothing.
+
+What the experiment says about the method is narrower than the question it set out with. It did not find the amount of wall point-to-plane needs, because the ground of Keble alone was enough for a copy. The covariance assumes that the matches are right, and it can be four times too small when they are not. @censi2007accurate also finds the bound too optimistic for matching one scan to another (p. 3168), and derives a covariance from the cost function that ICP minimises, in which one measurement may serve in several correspondences. The [build page](00-hands-on.qmd#ch27-step-handover) measures the factor on real sweeps, where it is larger still.
 
 ## How de-skewing reaches the registration {#ch27-eng-deskew}
 

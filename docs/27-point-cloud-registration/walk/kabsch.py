@@ -28,6 +28,8 @@ FULL = HEAD + '''def kabsch(P, Q):
     P0, Q0 = P - p, Q - q
     H = P0.T @ Q0
     U, s, Vt = np.linalg.svd(H)
+    if s[1] <= 1e-6 * s[0]:
+        raise ValueError("the matched points lie on one line")
     sign = np.sign(np.linalg.det(Vt.T @ U.T))
     R = Vt.T @ np.diag([1, 1, sign]) @ U.T
     T = np.eye(4)
@@ -95,14 +97,15 @@ STEPS = [
   hints=[("np.shape(Rw) == (3, 3) and np.isclose(np.linalg.det(Rw), 1) and np.allclose(Rw, Vw.T @ np.diag([sign, 1, 1]) @ Uw.T)", "This flips the direction the points know best. The singular values are sorted from large to small, so the last place is the cheap one."), ("np.shape(Rw) == (3, 3) and np.allclose(Rw, sign * Vw.T @ Uw.T)", "Multiplying everything by −1 also gives determinant +1, and turns every axis round. Only one direction should flip.")],
   wrong=[("sign = np.sign(np.linalg.det(Vw.T @ Uw.T))\nRw = Vw.T @ np.diag([sign, 1, 1]) @ Uw.T", "know best"), ("sign = np.sign(np.linalg.det(Vw.T @ Uw.T))\nRw = Vw.T @ (sign * np.eye(3)) @ Uw.T", "Only one direction"), ("sign = np.sign(np.linalg.det(Vw.T @ Uw.T))\nRw = Vw.T @ np.diag([1, 1, -1]) @ Uw.T", "always there")],
   show="ang = np.degrees(np.arccos(np.clip((np.trace(Rw) - 1) / 2, -1, 1)))\nprint(f'determinant {np.linalg.det(Rw):.6f}, turned by {ang:.1f} deg; the truth is 0')", done="A rotation again. It is still 1.8° off, and that is honest: 20 noisy points on a 2 m patch do not know better. The sign fixes the kind of answer, not its accuracy.", file=F6),
- dict(title="Close the box", say="<p>Collect the lines into one function. It takes two <code>(n, 3)</code> arrays and returns one <code>4 x 4</code> matrix, so that motions can be chained with <code>@</code>. It refuses fewer than three points, because two leave a turn about their own line undecided and NumPy would not complain.</p>",
-  start='def kabsch(P, Q):\n    if ...:\n        raise ValueError(\n            "need at least three matched points, "\n            f"got {P.shape} and {Q.shape}")\n    p, q = P.mean(axis=0), Q.mean(axis=0)\n    U, s, Vt = np.linalg.svd((P - p).T @ (Q - q))\n    sign = np.sign(np.linalg.det(Vt.T @ U.T))\n    R = Vt.T @ np.diag([1, 1, sign]) @ U.T\n    T = np.eye(4)\n    T[:3, :3] = ...\n    T[:3, 3] = ...\n    return T',
-  solution='def kabsch(P, Q):\n    if P.shape != Q.shape or len(P) < 3:\n        raise ValueError(\n            "need at least three matched points, "\n            f"got {P.shape} and {Q.shape}")\n    p, q = P.mean(axis=0), Q.mean(axis=0)\n    U, s, Vt = np.linalg.svd((P - p).T @ (Q - q))\n    sign = np.sign(np.linalg.det(Vt.T @ U.T))\n    R = Vt.T @ np.diag([1, 1, sign]) @ U.T\n    T = np.eye(4)\n    T[:3, :3] = R\n    T[:3, 3] = q - R @ p\n    return T', look=["T1"],
-  checks=[("_t_hand(kabsch)", "Test 1, the hand example, fails: expected a quarter turn about z and the shift (1, 1, 0)."), ("_t_known(kabsch)", "Test 2 fails: a known motion of 50 random points does not come back."), ("_t_mirror(kabsch)", "Test 3 fails: one of 200 noisy wall patches comes back as a mirror image."), ("_t_two(kabsch)", "Test 4 fails: two points were accepted. The condition should refuse them, and also arrays of different shape.")],
+ dict(title="Close the box", say="<p>Collect the lines into one function. It takes two <code>(n, 3)</code> arrays and returns one <code>4 x 4</code> matrix, so that motions can be chained with <code>@</code>. It has to refuse what it cannot decide, because NumPy will not complain. Two points leave a turn about their own line open, and so do fifty points on one line. Counting is not enough: the singular values in <code>s</code> say in how many directions the points spread, and the second one must not vanish next to the first.</p>",
+  start='def kabsch(P, Q):\n    if ...:\n        raise ValueError(\n            "need at least three matched points, "\n            f"got {P.shape} and {Q.shape}")\n    p, q = P.mean(axis=0), Q.mean(axis=0)\n    U, s, Vt = np.linalg.svd((P - p).T @ (Q - q))\n    if ... <= 1e-6 * s[0]:\n        raise ValueError("the matched points lie on one line")\n    sign = np.sign(np.linalg.det(Vt.T @ U.T))\n    R = Vt.T @ np.diag([1, 1, sign]) @ U.T\n    T = np.eye(4)\n    T[:3, :3] = ...\n    T[:3, 3] = ...\n    return T',
+  solution='def kabsch(P, Q):\n    if P.shape != Q.shape or len(P) < 3:\n        raise ValueError(\n            "need at least three matched points, "\n            f"got {P.shape} and {Q.shape}")\n    p, q = P.mean(axis=0), Q.mean(axis=0)\n    U, s, Vt = np.linalg.svd((P - p).T @ (Q - q))\n    if s[1] <= 1e-6 * s[0]:\n        raise ValueError("the matched points lie on one line")\n    sign = np.sign(np.linalg.det(Vt.T @ U.T))\n    R = Vt.T @ np.diag([1, 1, sign]) @ U.T\n    T = np.eye(4)\n    T[:3, :3] = R\n    T[:3, 3] = q - R @ p\n    return T', look=["T1"],
+  checks=[("_t_hand(kabsch)", "Test 1, the hand example, fails: expected a quarter turn about z and the shift (1, 1, 0)."), ("_t_known(kabsch)", "Test 2 fails: a known motion of 50 random points does not come back."), ("_t_mirror(kabsch)", "Test 3 fails: one of 200 noisy wall patches comes back as a mirror image."), ("_t_two(kabsch)", "Test 4 fails: two points were accepted. The condition should refuse them, and also arrays of different shape."), ("_t_line(kabsch)", "Test 5 fails: fifty points on one line were accepted. They fix two of the three turns. Which singular value tells?")],
   wrong=[('def kabsch(P, Q):\n    if len(P) < 2:\n        raise ValueError("x")\n    p, q = P.mean(axis=0), Q.mean(axis=0)\n    U, s, Vt = np.linalg.svd((P - p).T @ (Q - q))\n    R = Vt.T @ np.diag([1, 1, np.sign(np.linalg.det(Vt.T @ U.T))]) @ U.T\n    T = np.eye(4); T[:3, :3] = R; T[:3, 3] = q - R @ p\n    return T', "Test 4"),
          ('def kabsch(P, Q):\n    if len(P) < 3:\n        raise ValueError("x")\n    p, q = P.mean(axis=0), Q.mean(axis=0)\n    U, s, Vt = np.linalg.svd((P - p).T @ (Q - q))\n    R = Vt.T @ U.T\n    T = np.eye(4); T[:3, :3] = R; T[:3, 3] = q - R @ p\n    return T', "Test 3"),
-         ('def kabsch(P, Q):\n    if len(P) < 3:\n        raise ValueError("x")\n    p, q = P.mean(axis=0), Q.mean(axis=0)\n    U, s, Vt = np.linalg.svd((P - p).T @ (Q - q))\n    R = Vt.T @ np.diag([1, 1, np.sign(np.linalg.det(Vt.T @ U.T))]) @ U.T\n    T = np.eye(4); T[:3, :3] = R; T[:3, 3] = q - p\n    return T', "Test 1")],
-  show="T1 = kabsch(P, Q)\nprint('4 of 4 tests pass')\nprint(T1.round(6) + 0.0)", done="Four tests, one for each way this function could fail you. Download the file and put it in <code>recon3d/</code>: the next section calls it.", file=FULL),
+         ('def kabsch(P, Q):\n    if len(P) < 3:\n        raise ValueError("x")\n    p, q = P.mean(axis=0), Q.mean(axis=0)\n    U, s, Vt = np.linalg.svd((P - p).T @ (Q - q))\n    R = Vt.T @ np.diag([1, 1, np.sign(np.linalg.det(Vt.T @ U.T))]) @ U.T\n    T = np.eye(4); T[:3, :3] = R; T[:3, 3] = q - p\n    return T', "Test 1"),
+         ('def kabsch(P, Q):\n    if P.shape != Q.shape or len(P) < 3:\n        raise ValueError("x")\n    p, q = P.mean(axis=0), Q.mean(axis=0)\n    U, s, Vt = np.linalg.svd((P - p).T @ (Q - q))\n    if s[0] <= 1e-6 * s[0]:\n        raise ValueError("line")\n    R = Vt.T @ np.diag([1, 1, np.sign(np.linalg.det(Vt.T @ U.T))]) @ U.T\n    T = np.eye(4); T[:3, :3] = R; T[:3, 3] = q - R @ p\n    return T', "Test 5")],
+  show="T1 = kabsch(P, Q)\nprint('5 of 5 tests pass')\nprint(T1.round(6) + 0.0)", done="Five tests, one for each way this function could fail you. Download the file and put it in <code>recon3d/</code>: the next section calls it.", file=FULL),
 ]
 SETUP += '''
 def _try(code):
@@ -133,4 +136,11 @@ def _t_two(f):
             continue
         return False
     return True
+def _t_line(f):
+    g = np.random.default_rng(0); A = g.normal(size=(50, 1)) * [[1.0, 2.0, 0.5]]
+    try:
+        f(A, A + [1.0, 0, 0])
+    except ValueError:
+        return True
+    return False
 '''

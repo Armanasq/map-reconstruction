@@ -120,7 +120,7 @@ All points lie in one plane, so $R$ is a turn by $\theta$ about $z$, and writing
 
 ## Build it {#ch27-build-kabsch}
 
-Six equations, one function. Before writing any of it, decide what the function promises. In: two arrays of shape `(n, 3)` in metres, row `i` of one matching row `i` of the other. Out: one `4 x 4` matrix that takes source coordinates to target coordinates.
+Six equations, one function. Before writing any of it, decide what the function promises. In: two arrays of shape `(n, 3)` in metres, row `i` of one matching row `i` of the other. Out: one `4 x 4` matrix that takes source coordinates to target coordinates. And an error instead of a matrix when the points do not decide one, which happens when they all lie on one line. [Below](#ch27-line) is what the formula does with such points if nobody stops it.
 
 You write it here, a line or two at a time, on the three points of the hand calculation. The code runs in this page, on your machine, and nothing is sent anywhere. If you prefer your own Python, copy each step there and open the expected result to compare.
 
@@ -156,6 +156,33 @@ print(
     f" {np.abs(H - H_loop).max() / np.abs(H).max():.0e}"
 )
 ```
+
+## Points that do not decide {#ch27-line}
+
+Two matched points fix a motion up to a turn about the line through them. It is tempting to guard against that by counting, and to refuse fewer than three. Fifty points along the edge of a roof are more than three. Move them by a known motion, without any noise, and give them to the formula without its guard:
+
+```{python}
+from recon3d.register import difference
+
+edge = rng.normal(size=(50, 1)) * np.array([[1.0, 2.0, 0.5]])
+moved = edge @ T_true[:3, :3].T + T_true[:3, 3]
+U, s, Vt = np.linalg.svd((edge - edge.mean(0)).T @ (moved - moved.mean(0)))
+X = np.eye(4)
+X[:3, :3] = Vt.T @ np.diag([1, 1, np.sign(np.linalg.det(Vt.T @ U.T))]) @ U.T
+X[:3, 3] = moved.mean(0) - X[:3, :3] @ edge.mean(0)
+gap = np.linalg.norm(edge @ X[:3, :3].T + X[:3, 3] - moved, axis=1)
+print(f"largest distance left {gap.max():.0e} m")
+print("from the true motion: %.2f m, %.0f deg" % difference(T_true, X))
+print("singular values of H, over the first:", (s / s[0]).round(9))
+try:
+    kabsch(edge, moved)
+except ValueError as e:
+    print("with the guard:", e)
+```
+
+A perfect fit and a wrong motion. The turn about the line is whatever the decomposition happened to return for directions in which it saw nothing. The singular values say so: $\sigma_1$ measures how far the points spread along their longest direction, $\sigma_2$ how far along the next, and here the second is zero next to the first. That is the test the function makes, $\sigma_2 \le 10^{-6}\,\sigma_1$. The entries of $H$ are products of two lengths, so the limit corresponds to a line a thousand times longer than it is wide: 1 cm of width, about the sensor's noise, on 10 m. The third singular value may vanish, as it does for every wall. Two directions fix all three turns.
+
+One use does not need the turn. If only the distances left over are wanted, as for the error of a trajectory after alignment in [Section 28.4](../28-lidar-odometry/28-04-measuring-drift.qmd#ch28-ate), every turn about the line leaves the same ones, and a straight walk is a legitimate input. The library's function takes `any_turn=True` for that. The default stays the refusal, because a registration hands its turn on to everything that follows.
 
 ## How often would the mirror have struck? {#ch27-reflection}
 

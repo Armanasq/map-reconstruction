@@ -100,7 +100,7 @@ def register_to_map(source, world, guess, huber=0.1, iterations=30, hold=10, tol
 def ate(X, G):
     """Absolute trajectory error (m): the root mean square distance between the positions of X and of the reference G, after
     the one rigid motion that brings them closest (Section 28.4). Both are (n, 4, 4), pose by pose at the same times."""
-    A = kabsch(X[:, :3, 3], G[:, :3, 3])
+    A = kabsch(X[:, :3, 3], G[:, :3, 3], any_turn=True)                    # on a straight walk every turn about it is as good
     return float(np.sqrt(np.mean(np.sum((transform(A, X[:, :3, 3]) - G[:, :3, 3]) ** 2, axis=1))))
 
 

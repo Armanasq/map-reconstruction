@@ -134,7 +134,7 @@ The turned pose under the strictest limit scores 6.9 cm. The correct pose under 
 
 ## A smaller residual, further off {#ch27-ground}
 
-The second failure needs no bad guess. Keep only the ground, the points whose surface is within about 26° of horizontal, and start from the reference pose itself. An open field, a car park or a long tunnel gives a sensor data like this.
+The second failure needs no bad guess. Keep only the ground, the points whose surface is within about 26° of horizontal, and start from the reference pose itself. An open field or an empty car park gives a sensor data like this.
 
 ```{python}
 flat_s, flat_t = np.abs(normals(source)[:, 2]) > 0.9, np.abs(N[:, 2]) > 0.9
@@ -178,7 +178,7 @@ for name, (T, r, A, ok) in cases.items():
     )
 ```
 
-The whole sweep constrains its weakest direction with 25 % of the information, not far from the ideal third. The ground alone leaves 0.2 % for its weakest direction and 0.4 % for the next, and both are horizontal. That is the 13 cm, visible before any reference is consulted. In the picture, the ground lets the pose slide for free.
+The whole sweep constrains its weakest direction with 25 % of the information, not far from the ideal third. The ground alone leaves 0.2 % for its weakest direction and 0.4 % for the next, and both are horizontal. The picture agrees: on the ground the pose can slide almost for free.
 
 The same slide, seen in the cost. Push each result sideways along its weakest direction and add up the squared residuals again, with the partners held fixed:
 
@@ -197,27 +197,173 @@ plt.legend()
 plt.show()
 ```
 
-The number describes the pairs that were used. It cannot say whether they were the right pairs, and for a wrong pose it describes the wrong pairs:
+## Weak is not the same as wrong by 13 cm {#ch27-ground-cause}
+
+It is tempting to stop here and say that the eigenvalue explains the 13 cm. An earlier version of this page did. But the same matrix also says how large the error should be. If the residuals are independent with standard deviation $\sigma$, the pose that minimises them has the covariance $\sigma^2 (A^\top A)^{-1}$, the result of [Section 3.2](../03-mathematical-toolkit/03-02-least-squares.qmd) for any least squares problem. Take $\sigma$ from the residuals themselves:
+
+```{python}
+def predicted_spread(r, A):
+    """Standard deviation (m) of the translation in its worst direction."""
+    C = np.mean(r**2) * np.linalg.inv(A.T @ A)  # <1>
+    return np.sqrt(np.linalg.eigvalsh(C[3:, 3:])[-1])
+
+for name, (T, r, A, ok) in cases.items():
+    print(
+        f"{name:12s} predicted {predicted_spread(r, A) * 100:4.1f} cm, found"
+        f" {difference(T_true, T)[0] * 100:4.1f} cm"
+    )
+```
+1. Invert first, cut out the translation block afterwards. The inverse of the block alone would answer another question, how well the shift is known when the turn is given. [The engineering page](01-the-registration-step.qmd#ch27-eng-limit) measures the difference
+
+The weak geometry accounts for a centimetre and a half. The error is nine times that. So the formula's assumptions fail on this ground, and they can be tested one by one. There are two suspects besides the geometry: the heights, which carry the sensor's noise, and the normals, which are fitted to 20 neighbours of one sweep. Far from the sensor two rings on the ground lie metres apart, 20 neighbours fill a patch several metres wide or a thin arc of one ring, and either gives a poor normal. A wrong tilt matters in this cost. If the partner is 20 cm away along the ground and its normal leans by 5°, the residual contains $20\sin 5° = 1.7$ cm of height that does not exist, and the optimiser moves the sweep to get rid of it.
+
+Both can be replaced by something better. Put 27 sweeps from around this place on top of one another with the reference poses. Their ground is dense, its mean heights are good to a few millimetres, and a normal from 20 neighbours comes from a patch half a metre wide. This map serves for the test only. Exchange the normals, or the heights, or both, and register the same points again:
+
+```{python}
+def ground(P):
+    n = normals(P)
+    level = np.abs(n[:, 2]) > 0.9
+    return P[level], n[level]
+
+def exchange(k):
+    """The ground of sweeps k and k + 10, registered five ways. Error (m) of each,
+    and the tilt error of the sweep's own normals (deg) with their range (m)."""
+    (P, Gp), (Q, Gq) = cloud(k), cloud(k + 10)
+    truth = np.linalg.inv(Gq) @ Gp
+    (p, _), (q, n) = ground(P), ground(Q)
+    around = [cloud(j) for j in range(k - 60, k + 75, 5)]
+    W = thin(np.vstack([transform(G, ground(X)[0]) for X, G in around if G is not None]))
+    W_tree, W_n = cKDTree(W), normals(W)
+
+    def on_map(X, G):  # <1>
+        d, j = W_tree.query(transform(G, X))
+        h = np.einsum("ij,ij->i", transform(G, X) - W[j], W_n[j])
+        near = (d < 0.5) & (np.abs(h) < 0.2)
+        flat = transform(np.linalg.inv(G), transform(G, X) - h[:, None] * W_n[j])
+        return near, flat[near], (W_n[j] @ G[:3, :3])[near]
+
+    a, p_flat, _ = on_map(p, Gp)
+    b, q_flat, q_n = on_map(q, Gq)
+    err = lambda s, t, m: difference(truth, register(s, t, m, cKDTree(t), truth)[0])[0]
+    tilt = np.degrees(np.arccos(np.clip(np.abs((n[b] * q_n).sum(1)), 0, 1)))
+    reach = np.linalg.norm(q[b], axis=1)
+    far_only = np.where(reach[:, None] > 10, q_n, n[b])
+    return (
+        err(p, q, n),
+        err(p[a], q[b], q_n),
+        err(p[a], q[b], far_only),
+        err(p_flat, q_flat, normals(q_flat)),
+        err(p_flat, q_flat, q_n),
+    ), np.c_[reach, tilt]
+
+places = [i, *np.linspace(300, len(sweeps) - 400, 12).astype(int)]
+found, tilts = zip(*(exchange(k) for k in places))
+found = np.array(found) * 100
+print("error on the ground alone (cm)      this pair   median of 13 pairs")
+for name, c in zip(
+    (
+        "as measured",
+        "better normals",
+        "better normals beyond 10 m only",
+        "exact heights",
+        "both",
+    ),
+    found.T,
+):
+    print(f"  {name:32s} {c[0]:6.1f} {np.median(c):14.1f}")
+far, tilt = np.vstack(tilts).T
+for lo, hi in ((0, 10), (10, 20), (20, 60)):
+    k = (far >= lo) & (far < hi)
+    print(f"normals {lo:2d} to {hi} m away lean wrongly by {np.median(tilt[k]):.1f} deg")
+```
+1. For points of one sweep: which of them lie on the map's ground, where they would be with an exact height, and the map's normal under each
+
+The normals did it. With better ones this pair comes back to 1.7 cm, and exchanging only those more than 10 m away is enough. Exact heights change nothing for the better: the error stays where it was or grows. Over the 13 pairs the median falls from 6.2 to 2.5 cm with the better normals. The last lines show why distance decides. Within 10 m half of the sweep's own normals lean wrongly by more than one degree, from 10 to 20 m by more than two, and beyond 20 m by more than eighteen. The weak geometry is what lets such false slopes win. With walls in the sweep they are outvoted, as the 0.8 cm of the full sweep shows.
+
+So the 13 cm is a bias, made by a fault of the input and let through by the geometry. A covariance formula can see the second and not the first. What remains with the better normals, 2.5 cm in the middle case, is still about five times the spread the formula predicts there. Where that comes from was not tested. The sweeps' partners are still not the same points of the ground, and the reference itself is good to one or two centimetres.
+
+## A room in which nothing slides and one thing turns {#ch27-round}
+
+$M$ is one corner of $A^\top A$. The three rows and columns that belong to rotation were left out, on the grounds that translation is easier to picture. Here is what that costs. A round room, a silo or a stair tower: a wall 5 m from its axis and a flat floor, 1 cm of noise, two sets of points taken independently. The source is turned by 10° and shifted by 0.3 m, and the registration starts from the identity.
+
+```{python}
+def round_room(n, seed, radius=5.0):
+    """Wall and floor of a round room, 4 m high, sensor 1.5 m above the floor."""
+    g = np.random.default_rng(seed)
+    m = int(0.75 * n)
+    a, b = g.uniform(0, 2 * np.pi, m), g.uniform(0, 2 * np.pi, n - m)
+    r = radius * np.sqrt(g.random(n - m))
+    wall = np.c_[radius * np.cos(a), radius * np.sin(a), g.uniform(-1.5, 2.5, m)]
+    floor = np.c_[r * np.cos(b), r * np.sin(b), np.full(n - m, -1.5)]
+    return np.r_[wall, floor] + g.normal(0, 0.01, (n, 3))
+
+T_room = exp(np.r_[0, 0, np.radians(10), 0.3, -0.1, 0])
+r_source = transform(np.linalg.inv(T_room), round_room(6000, 1))
+r_target = round_room(6000, 2)
+r_N = normals(r_target)
+T, r, A, ok = register(r_source, r_target, r_N, cKDTree(r_target), np.eye(4))
+print("off by %.2f m, %.1f deg" % difference(T_room, T))
+print(f"residual {np.sqrt(np.mean(r ** 2)) * 100:.1f} cm, matched {ok.mean():.0%}")
+M = A[:, 3:].T @ A[:, 3:] / len(A)
+print("eigenvalues of M", np.linalg.eigvalsh(M).round(3))
+```
+
+A residual at the level of the noise, every point matched, a weakest eigenvalue of 0.25, as good as that of the whole Keble sweep, and the pose is turned wrongly by 7°. It started 10° off. The wall is the same after any turn about its axis, so the data had nothing to say about it, and none of the three numbers noticed. @censi2007accurate [fig. 3] names the round room next to the corridor as the second place where a pose stays free. In a corridor something slides, and $M$ sees it. Here something turns.
+
+The repair is to take the whole matrix. There is one obstacle: its unknowns have different units. The first three of $\mathbf x$ are radians, the last three metres, and an eigenvalue of a matrix that mixes them depends on whether you count in metres or in kilometres. So turn the turn into metres. A turn $\boldsymbol\omega$ about a centre $\mathbf c$ moves a point at $\mathbf s$ by $\boldsymbol\omega \times (\mathbf s - \mathbf c)$. Take $\mathbf c$ to be the centre of the matched points and $\ell$ their root mean square distance from it, and describe the turn by $\mathbf u = \ell\,\boldsymbol\omega$, the shift it gives to a point at that typical distance. The row of $A$ from [Section 27.2](27-02-iterating-icp-and-its-variants.qmd#ch27-p2l) becomes
+
+$$
+\mathbf b_i^\top = \begin{bmatrix} \big((\mathbf s_i - \mathbf c)\times\mathbf n_i\big)^\top\!/\ell & \mathbf n_i^\top \end{bmatrix},
+\qquad
+G = \frac1n\sum_i \mathbf b_i\,\mathbf b_i^\top \quad (6\times6,\ \text{no units}).
+$$ {#eq-ch27-g}
+
+@gelfand2003geometrically [sec. 3.1] scale the points in the same way, by their average distance from the centre. An eigenvalue $e$ of $G$ now has one meaning for every direction: move the pose by 1 cm along that motion, and the mean squared residual rises by $e$ cm². The centre matters as much as the length. About the origin of a map 100 m away, every turn is mostly a shift, and the numbers would change with the choice of the map's origin.
+
+```{python}
+def observability(S, N):
+    centre = S.mean(0)
+    arm = np.sqrt(((S - centre) ** 2).sum(1).mean())
+    B = np.hstack([np.cross(S - centre, N) / arm, N])  # <1>
+    size, motions = np.linalg.eigh(B.T @ B / len(B))
+    return size, motions, centre, arm
+
+cases["round room"] = register(r_source, r_target, r_N, cKDTree(r_target), np.eye(4))
+sources = {"everything": source, "ground only": g_source, "round room": r_source}
+for name, (T, r, A, ok) in cases.items():
+    size, motions, centre, arm = observability(
+        transform(T, sources[name])[ok], A[:, 3:]  # <2>
+    )
+    print(f"{name:12s} eigenvalues of G {size.round(4)}, arm {arm:.1f} m")
+    print(f"{'':12s} weakest motion: turn {motions[:3, 0].round(2)},", end=" ")
+    print(f"shift {motions[3:, 0].round(2)}")
+```
+1. The rows of $A$, taken about the centre and with the turn in metres
+2. The matched points where the final pose puts them. Columns 3 to 5 of $A$ are their partners' normals
+
+Now the round room stands out. Its least eigenvalue is 0.0013, against 0.045 for the full sweep, and the motion that belongs to it is a turn about the vertical and nothing else. The ground alone has 0.002. The whole sweep looks less comfortable than before too: 0.045, not 0.25. Its weakest motion is also a turn, and $M$ had never said so.
+
+How small is too small? There is no natural limit. Between the two bad cases here and the good one lies a factor of twenty, and the [build page](00-hands-on.qmd#ch27-step-gate) puts its limit in the gap.
+
+The number describes the pairs that were used. It cannot say whether they were the right pairs. For a wrong pose it describes the wrong pairs:
 
 ```{python}
 T, r, A, ok = register(source, target, N, tree, T_true @ turn(180))
-print(
-    "half a turn off: eigenvalues",
-    np.linalg.eigvalsh(A[:, 3:].T @ A[:, 3:] / len(A)).round(3),
-)
+size, _, _, _ = observability(transform(T, source)[ok], A[:, 3:])
+print("half a turn off: eigenvalues of G", size.round(3))
 ```
 
-Here it happens to look bad too, 1.4 %, because what the turned sweep could match was mostly ground. That is luck and not a test: a wrong pose that lines up two different corners would score well.
+Its least eigenvalue is 0.008, near that of the ground alone, and here it would have given the wrong pose away. That is luck. Half a turn off, few walls find a partner, and the pairs that are left are mostly ground. A wrong pose that lines up two different corners has walls on two sides and would score well.
 
 ## Three numbers, three failures {#ch27-evidence}
 
 | | residual | matched share | smallest eigenvalue |
 |---|---|---|---|
 | answers | how well do the matched points agree? | how much of the sweep took part? | could the data have shown an error? |
-| exposes | noise, moving things, a bad calibration | a wrong basin | a direction nobody measured |
-| blind to | whatever was not matched, and sliding | sliding | what a different set of partners would say |
+| exposes | noise, moving things, a bad calibration | a wrong basin | a motion nobody measured, a shift or a turn |
+| blind to | whatever was not matched, and free motions | free motions | whether the partners are the right ones, and errors they share |
 
-No one of them is enough, and all three cost nothing, since the loop has already computed them. So the function that goes into the library returns them with the pose:
+The eigenvalue in the last column is that of $G$. No one of the three is enough, and all three cost nothing, since the loop has already computed what they need. So the function that goes into the library returns them with the pose:
 
 ```{python}
 from dataclasses import dataclass
@@ -227,10 +373,14 @@ class Fit:
     T: np.ndarray  # 4 x 4, target from source
     rms: float  # m
     overlap: float  # share of the source points with a partner
-    weakest: float  # smallest eigenvalue of M: 0 free to slide, 1/3 at best
-    direction: np.ndarray  # the unit vector that belongs to it, target frame
     iterations: int
-    converged: bool
+    converged: bool  # the last step was below the tolerance
+    step: float  # length of that step, rad + m
+    least: float  # smallest eigenvalue of G: 0 if some motion is free
+    motion: np.ndarray  # that motion: turn about the centre, then shift
+    arm: float  # m, the length that turns are measured with
+    centre: np.ndarray  # centre of the matched points, target frame
+    information: np.ndarray  # (6, 6), A^T A, what a covariance is made from
 ```
 
 You write the function that fills it on the [build page](00-hands-on.qmd).
@@ -273,8 +423,36 @@ print(
 )
 ```
 
-The loop closes to 1.0 cm and 0.04°, while the direct registration differs from the reference by 1.7 cm and 0.11°. If the three errors in the loop were independent and equal, each would be smaller than the loop's by $\sqrt3$: about 0.6 cm and 0.02°. So most of the 0.11° is more likely the reference's than the registration's, and scoring this method against the reference at this level measures the reference.
+The loop closes to 1.0 cm and 0.04°, while the direct registration differs from the reference by 1.7 cm and 0.11°. If the three errors in the loop were independent and equal, each would be smaller than the loop's by $\sqrt3$: about 0.6 cm and 0.02°. It is tempting to go on and give the rest of the 0.11° to the reference. That step is wrong, and the next cell shows why. Give every sweep a small error of its own, a turn of 0.2° and a shift of 2 cm, different for each, and register again:
 
-Two cautions. Errors that the three registrations share, such as a biased range or the same moving person, cancel in the loop and stay invisible, so the triangle gives a lower bound. And the result belongs to this code. On 40 triangles of sweeps 0.1 to 0.2 s apart, the [engineering page](01-the-registration-step.qmd#ch27-eng-normals) measures 0.108° with normals from the 20 nearest points, as here, and 0.345° with Open3D's rule of up to 20 points within 1 m. How the normals are made changes the precision by a factor of three.
+```{python}
+g = np.random.default_rng(0)
+rows = []
+for k in np.linspace(300, len(sweeps) - 400, 12).astype(int):
+    (c0, g0), (c1, g1), (c2, g2) = cloud(k), cloud(k + 10), cloud(k + 20)
+    if any(x is None for x in (g0, g1, g2)):
+        continue
+    e = g.normal(size=(3, 6))
+    e[:, :3] *= np.radians(0.2) / np.linalg.norm(e[:, :3], axis=1)[:, None]
+    e[:, 3:] *= 0.02 / np.linalg.norm(e[:, 3:], axis=1)[:, None]
+    c0, c1, c2 = (transform(exp(x), c) for x, c in zip(e, (c0, c1, c2)))
+    T01, T12, T02 = fit(c0, c1, g0, g1), fit(c1, c2, g1, g2), fit(c0, c2, g0, g2)
+    rows.append(difference(T02, T12 @ T01) + difference(np.linalg.inv(g2) @ g0, T02))
+m = np.median(rows, axis=0)
+print(f"the loop fails to close by {m[0] * 100:.1f} cm, {m[1]:.2f} deg")
+print(f"the registration is {m[2] * 100:.1f} cm, {m[3]:.2f} deg from the reference")
+```
+
+The registrations are visibly worse, and the loop has not noticed. It could not. Let sweep $k$ carry the rigid error $E_k$. Then the registration finds $T_{ij} = E_j\,T^*_{ij}\,E_i^{-1}$, with $T^*$ the true motion, and round the triangle
+
+$$
+T_{02}^{-1}\,T_{12}\,T_{01} = \big(E_0\,T^{*-1}_{02}\,E_2^{-1}\big)\big(E_2\,T^*_{12}\,E_1^{-1}\big)\big(E_1\,T^*_{01}\,E_0^{-1}\big) = E_0\,E_0^{-1} = I .
+$$ {#eq-ch27-blind}
+
+The triangle shows the errors that belong to a pair of sweeps, and hides those that belong to a sweep. Real sweeps have the second kind too. The motion inside a sweep is taken out with an estimated trajectory, and what that estimate gets wrong bends and shifts the whole cloud. De-skewed once with the reference and once with the gyroscope, one and the same sweep differs by a median 0.5 cm and 0.045° as a rigid body. If each sweep enters its two registrations in different versions, the errors no longer cancel, and the loops of one-second steps fail to close by 0.12° instead of 0.05°.
+
+Who, then, is 0.11° wrong? Two parties cannot settle that, a third can. The gyroscope measures the turn between two sweeps with neither LiDAR nor reference. From the three differences, taking the errors as independent, registration and reference come out equal at this separation, about 0.07° each about every axis. The triangle had shown a quarter of the registration's share. The [last section](27-07-when-your-numbers-disagree.qmd#disagrees-with-the-reference) of this chapter tells how often the answer changed on the way.
+
+The result also belongs to this code. With Open3D's rule for normals, up to 20 points within 1 m, the registrations of sweeps 0.1 s apart err three times as much. No other setting that was tried, iterations, matching distance, voxel size or de-skewing, moved the precision as much as the rule for the normals.
 
 This check needs no ground truth, which makes it more than a curiosity. [Chapter 30](../30-loop-closure-and-pose-graph-optimisation/index.qmd) uses the same idea on loops hundreds of metres long to decide which constraints to believe.
