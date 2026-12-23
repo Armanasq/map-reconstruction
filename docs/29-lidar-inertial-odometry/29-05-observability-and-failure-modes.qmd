@@ -3,7 +3,83 @@ title: "29.5 Observability and failure modes"
 subtitle: "Chapter 29 · LiDAR–inertial odometry"
 ---
 
-Some directions of the state cannot be recovered from the measurements however many there are. For inertial navigation aided by a sensor that sees only relative geometry, there are four: the three coordinates of the starting position and the rotation about gravity, the yaw [@carlone2026slam, sec. 11.3.2, pp. 324 and 325]. Gravity makes roll and pitch observable. An odometry fixes the four by convention, at the first state, and they drift from there. The lab's first state has yaw 0 and position 0 in a frame whose $z$ is along the mean specific force of the first 0.5 s.
+```{python}
+#| include: false
+exec(open("../_setup.py").read())
+```
+
+Some directions of the state cannot be recovered from the measurements however many there are. For inertial navigation aided by a sensor that sees only relative geometry, there are four: the three coordinates of the starting position and the rotation about gravity, the yaw [@carlone2026slam, sec. 11.3.2, pp. 324 and 325]. Gravity makes roll and pitch observable. An odometry fixes the four by convention, at the first state, and they drift from there.
+
+The reason fits in a line. Move the whole walk by a vector and turn it by an angle about the vertical. Every relative pose is the same as before. In [the motion equations](29-01-imu-preintegration.qmd#eq-ch29-relate) all of $\mathbf p$, $\mathbf v$ and $R$ turn together, and $\mathbf g$ is not changed by a turn about itself. No measurement notices. A turn about a horizontal axis would tip $\mathbf g$, and the accelerometer notices that.
+
+## Count the free directions {#ch29-count}
+
+[Section 26.4](../26-state-estimation/26-04-what-no-data-can-tell-you.qmd) gave the test: stack all measurements into one matrix $A$ and look for directions $\mathbf v$ with $A\mathbf v = \mathbf 0$. It needs no readings, only the walk. Take a made-up one of a few seconds, with 18 unknown errors per sweep. Gravity is among them ([Section 29.2](29-02-error-state-kalman-filtering.qmd#ch29-start)); to ask the question of the paragraph above, it can be declared known. The inertial factor says that the error at sweep $k+1$ is the carried error of sweep $k$. The LiDAR sees how the pose of sweep $k+1$ lies relative to that of sweep $k$, and nothing else.
+
+Start Python in the repository root, in the environment from [Setup](../setup/index.qmd), with these three lines. Every cell below assumes them.
+
+```python
+import numpy as np
+import matplotlib.pyplot as plt
+from pathlib import Path
+```
+
+```{python}
+from recon3d.inertial import carry, made_up_walk, predict, preintegrate, steps
+from recon3d.se3 import skew
+
+def walk_rows(seconds, sway=1.0, known=True, seed=0):
+    """All measurements of a made-up walk as rows A (m, 18 n), each divided by its
+    standard deviation: the IMU between sweeps and relative LiDAR poses."""
+    stream, truth = made_up_walk(seconds, seed, sway)
+    n = len(truth)
+    rows, x = [], truth[0]
+
+    def add(k, A, C):
+        """A block of rows about states k and k + 1, with noise covariance C."""
+        wide = np.zeros((len(A), 18 * n))
+        wide[:, 18 * k : 18 * k + 36] = np.linalg.solve(np.linalg.cholesky(C), A)  # <1>
+        rows.append(wide)
+
+    for k in range(n - 1):
+        s = preintegrate(*steps(*stream, 0.1 * k, 0.1 * (k + 1))[1:], x.bg, x.ba)
+        y, Q = predict(x, np.zeros((18, 18)), s)  # <2>
+        Q[15:, 15:] = 1e-12 * np.eye(3)  # <3>
+        add(k, np.hstack([-carry(x, s), np.eye(18)]), Q)  # <4>
+        L = np.zeros((6, 36))
+        L[:3, :3], L[:3, 18:21] = -(x.R.T @ y.R).T, np.eye(3)  # <5>
+        L[3:, :3] = skew(x.R.T @ (y.p - x.p))
+        L[3:, 6:9], L[3:, 24:27] = -x.R.T, x.R.T
+        add(k, L, np.diag([np.radians(0.2) ** 2] * 3 + [0.02**2] * 3))
+        x = y
+    if known:
+        g = np.zeros((3, 36))
+        g[:, 15:18] = np.eye(3)
+        add(0, g, 1e-8 * np.eye(3))
+    return np.vstack(rows), truth[0], x
+
+for name, sway, known in (
+    ("gravity known, turning", 1.0, True),
+    ("gravity known, no turning", 0.0, True),
+    ("gravity unknown, turning", 1.0, False),
+    ("gravity unknown, no turning", 0.0, False),
+):
+    A, _, _ = walk_rows(3.0, sway, known)
+    size = np.linalg.svd(A / np.linalg.norm(A, axis=0), compute_uv=False)[::-1]  # <6>
+    print(f"{name:28s}", " ".join(f"{v:.0e}" for v in size[:11]))
+```
+1. With $C = LL^\top$, the rows $L^{-1}A$ have independent errors of size 1. It is the division by $\sigma$ for several numbers at once
+2. The states are chained by the samples themselves. With the true states, which differ from the samples by their noise, neighbouring rows would disagree about where the free directions lie, and the heading would seem to be observed a little. A filter that linearises at ever changing estimates suffers from just that [@hesch2014consistency]
+3. Gravity does not change. A millionth of a metre per second squared of freedom keeps $Q$ invertible
+4. The residual of the inertial factor is the error of $k+1$ minus the carried error of $k$
+5. The derivative of $R_k^\top R_{k+1}$ and of $R_k^\top(\mathbf p_{k+1} - \mathbf p_k)$ with errors on the right of the rotations
+6. A free direction gives $A\mathbf v = \mathbf 0$, a singular value of zero. The eigenvalues of $A^\top A$ are the squares of these, and with an IMU this good the smallest honest ones sink into the rounding errors. The columns are scaled first, so that radians, metres and biases can share a matrix
+
+The gap leaves no doubt about what counts as zero: from $10^{-16}$, which is rounding, to $10^{-9}$ at least.
+
+With gravity known and a sensor that turns, there are four, the ones named above. Let gravity be unknown, and there are six: the world may now be turned about any axis, if gravity turns with it. That is no loss. The world is the first sweep's frame by decision, and what one really wants to know, how the sensor lies relative to gravity, is not among the free directions.
+
+The rows without turning have two and three more values of about $10^{-9}$, thousands of times smaller than their neighbours in the rows with it. A trace of turning is left in the stream, the noise of the gyroscope, and only that keeps them from being zero. They are the horizontal parts of the accelerometer bias, traded against tilt, and in the last row its vertical part as well, traded against the size of gravity.
 
 ## How sure is the estimator, and of what? {#how-sure-is-the-estimator}
 
@@ -23,11 +99,45 @@ Why? A registration to the map says where the sweep is, whatever the estimator b
 
 So use the lab's poses, and do not use its covariance as the uncertainty of a position on the site. What it describes is how well a sweep is placed in the current map. A system that needs both keeps the map's anchor in the estimate, for example by making the poses that built the map part of the problem. Chapter 30 does that with keyframes, and there the uncertainty of a loop decides how far the map is bent.
 
-The start tilt was another suspect. The estimator assumes that it knows roll and pitch to 0.06°, while the mean specific force of someone walking is off by degrees. Loosening it to 3° changes nothing that matters here.
+The start tilt was another suspect. The lab's estimator assumes that it knows roll and pitch to 0.06°, while the mean specific force of someone walking is off by degrees ([Section 29.2](29-02-error-state-kalman-filtering.qmd#ch29-start)). Loosening it to 3° changes nothing that matters here.
 
 ## What the biases need {#what-the-biases-need}
 
-The biases need a motion that excites them: without rotation, an accelerometer bias is confused with gravity [@carlone2026slam, sec. 11.3.3]. A horizontal accelerometer bias $b$ changes the predicted specific force exactly as a tilt error of $b/g$ radians does, so the two separate only when the sensor rotates. A handheld sensor rotates all the time, and this one turns at a median 17.8°/s. The gyroscope biases are easier: any rotation measured by the LiDAR registration exposes them. In the smoke run, after 500 sweeps, the graph's gyroscope bias was $(0.0042, 0.0015, 0.0003)$ rad/s. Chapter 8 measured $(0.0044, 0.0016, 0.0003)$ against the reference trajectory, which the lab never reads.
+The second line of the count shows what a walk without turning costs. A horizontal accelerometer bias $b$ and a tilt of $b/g$ radians change the reading in the same way, and as long as the sensor keeps its orientation nothing separates them [@carlone2026slam, sec. 11.3.3]. When it turns, the bias turns with the sensor and gravity does not.
+
+Between "free" and "known" there is a slope. Settle the four free directions by decision, give the biases the weak prior of the lab, 0.2 m/s² and 0.01 rad/s, and ask how sure one can be after so many seconds:
+
+```{python}
+def certainty(seconds, sway):
+    """Standard deviations at the last state: tilt (deg), gyroscope bias (deg/s),
+    accelerometer bias (m/s^2), horizontal components."""
+    A, first, last = walk_rows(seconds, sway)
+    H = A.T @ A
+    prior = np.r_[[1.0] * 3, [1.0] * 3, [1e-3] * 3, [0.01] * 3, [0.2] * 3, [1.0] * 3]
+    P0 = np.diag(1 / prior**2)
+    up = first.R.T @ [0, 0, 1.0]  # <1>
+    P0[:3, :3] += np.outer(up, up) / 1e-3**2
+    H[:18, :18] += P0
+    C = np.linalg.inv(H)[-18:, -18:]
+    R = last.R
+    level = lambda j: np.sqrt((R @ C[j : j + 3, j : j + 3] @ R.T)[0, 0])
+    return np.degrees(level(0)), np.degrees(level(9)), level(12)
+
+print("sway  seconds   tilt      gyroscope bias   accelerometer bias")
+for sway in (0.0, 0.3, 1.0):
+    for seconds in (1.0, 3.0, 8.0):
+        a, b, c = certainty(seconds, sway)
+        print(
+            f"{sway:4.1f} {seconds:6.0f} s {a:7.2f} deg {b:9.3f} deg/s {c:11.3f} m/s^2"
+        )
+```
+1. The heading is a rotation about the vertical, which in the sensor's axes is the third row of $R$
+
+The gyroscope bias does not care about turning. Any two poses expose it, and its uncertainty falls from 0.42 to 0.05 degrees per second in eight seconds. The accelerometer bias without turning stays exactly where the prior put it, at 0.2 m/s², for as long as one likes, and the tilt with it: 0.2/9.81 rad is 1.2°. Turning helps, slowly. Eight seconds of a strong sway bring it to 0.14 m/s² and the tilt to 0.9°.
+
+These numbers are for a LiDAR that only compares neighbouring sweeps, each to 2 cm and 0.2°. A map ties a sweep to all sweeps of the last half minute and does much better. The order in which things become known stays the same.
+
+On the real walk the sensor turns at a median 17.8°/s, and it shows. In the lab's smoke run the graph's gyroscope bias was $(0.0042, 0.0015, 0.0003)$ rad/s after 500 sweeps. Chapter 8 measured $(0.0044, 0.0016, 0.0003)$ against the reference trajectory, which the lab never reads.
 
 ## When the IMU earns its place {#when-the-imu-earns-its-place}
 

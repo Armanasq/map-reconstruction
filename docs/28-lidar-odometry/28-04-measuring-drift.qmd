@@ -3,10 +3,219 @@ title: "28.4 Measuring drift"
 subtitle: "Chapter 28 · LiDAR odometry"
 ---
 
-Two numbers describe a trajectory's error, and they answer different questions.
+```{python}
+#| include: false
+exec(open("../_setup.py").read())
+```
 
-The absolute trajectory error aligns the whole estimate to the reference with one rigid transformation and reports the root mean square of the remaining position errors [@sturm2012benchmark, sec. VII.B]. They align with the closed form of @horn1987closed; the lab uses the least-squares solution of @umeyama1991least, the same SVD as Section 27.1 with positions as the points, without scale because a LiDAR measures metres. One number for the whole walk, it is dominated by the largest errors, usually far from wherever the alignment anchors the estimate.
+Two trajectories of the same walk, one estimated and one trusted. How far apart are they? The question has several honest answers, because an odometry chose its own origin and its own north, and because an error made early is carried by everything after it. This section builds the two measures in use, checks them on errors whose size is known, and says how certain a difference between two odometries is.
 
-Drift, or relative error, compares the estimate and the reference over segments of fixed path length. For a segment from pose $a$ to pose $b$, the error is $E = (T^{\text{ref}}_{a}{}^{-1} T^{\text{ref}}_{b})^{-1} (T^{\text{est}}_{a}{}^{-1} T^{\text{est}}_{b})$, reported as its translation in percent of the segment length and its rotation per metre. The KITTI benchmark introduced errors as a function of path length [@geiger2012we, sec. 2.5], and its ranking averages them over segments of 100 to 800 m [@kitti-odometry]. Keble's walk is 783 m, so the lab uses 10, 50, 100 and 200 m, starting a segment every 10 m. Segments that start 10 m apart overlap, so their errors are not independent, and the lab compares variants with a bootstrap that resamples blocks of 10 consecutive segments [@kunsch1989jackknife].
+Start Python in the repository root, in the environment from [Setup](../setup/index.qmd), with these three lines. Every cell below assumes them.
 
-The scoring code is checked against a published number before it scores anything. The dataset ships the trajectory of VILENS-SLAM, the odometry VILENS [@wisth2023vilens] run on LiDAR and inertial data with loop closure, and Table 3 of @tao2025oxford gives its absolute trajectory error on this sequence as 0.16 m. Chapter 10 reproduced that table; check O1 reproduces it again with this chapter's code.
+```python
+import numpy as np
+import matplotlib.pyplot as plt
+from pathlib import Path
+```
+
+## The whole trajectory at once {#ch28-ate}
+
+The estimate starts at zero, facing along the first sweep. The reference lives in the frame of the survey. Before they can be compared, one rigid motion $A$ has to bring them together, and the fairest one is the one that makes them agree best. @sturm2012benchmark [sec. VII.B] take the positions $\mathbf x_i$ and $\mathbf g_i$ of the two at the same times and define the absolute trajectory error as
+
+$$
+\text{ATE} = \min_{A}\ \sqrt{\frac1n\sum_{i=1}^{n} \lVert A\,\mathbf x_i - \mathbf g_i \rVert^2} .
+$$ {#eq-ch28-ate}
+
+They use the closed form of @horn1987closed for $A$. It is the problem of [Section 27.1](../27-point-cloud-registration/27-01-the-problem-and-its-cost-functions.qmd) with positions as the points, so `kabsch` solves it. Chapter 27's version has no scale, which is right for a LiDAR: it measures metres. A single camera does not, and there the scale is fitted too [@umeyama1991least].
+
+```{python}
+from recon3d.register import difference, exp, kabsch, transform
+
+def ate(X, G):
+    """Root mean square distance (m) between the positions of the poses X and G after
+    the best rigid alignment."""
+    A = kabsch(X[:, :3, 3], G[:, :3, 3])
+    d = transform(A, X[:, :3, 3]) - G[:, :3, 3]
+    return float(np.sqrt(np.mean(np.sum(d**2, axis=1))))
+```
+
+The alignment makes the number fair, and it also hides things. Build a straight walk of 100 m, bend it at one place, and see where the error appears:
+
+```{python}
+#| label: fig-ch28-align
+#| fig-cap: "A straight walk of 100 m with one mistake of 5° in heading after 50 m. Left: from above, before and after the alignment. Right: the distance between the aligned estimate and the truth."
+#| fig-alt: "The bent path is turned by the alignment so that it crosses the true line; the error curve is largest at the start, the bend and the end, and zero at two places between them."
+G = np.tile(np.eye(4), (101, 1, 1))
+G[:, 0, 3] = np.arange(101)
+X = G.copy()
+bend = G[50] @ exp(np.r_[0, 0, np.radians(5), 0, 0, 0]) @ np.linalg.inv(G[50])
+X[51:] = bend @ G[51:]
+A = kabsch(X[:, :3, 3], G[:, :3, 3])
+fig, ax = plt.subplots(1, 2, figsize=(9, 3))
+ax[0].plot(G[:, 0, 3], G[:, 1, 3], color="#8a8780", lw=4, alpha=0.5, label="truth")
+ax[0].plot(X[:, 0, 3], X[:, 1, 3], color="#d9541e", label="estimate")
+Y = transform(A, X[:, :3, 3])
+ax[0].plot(Y[:, 0], Y[:, 1], color="#257de0", label="aligned")
+ax[0].set_xlabel("x (m)")
+ax[0].set_ylabel("y (m), stretched")
+ax[0].legend()
+ax[1].plot(np.linalg.norm(Y - G[:, :3, 3], axis=1), color="#257de0")
+ax[1].set_xlabel("metres walked")
+ax[1].set_ylabel("error after alignment (m)")
+plt.tight_layout()
+plt.show()
+end = np.linalg.norm(X[-1, :3, 3] - G[-1, :3, 3])
+print(f"the end is off by {end:.2f} m, the ATE is {ate(X, G):.2f} m")
+```
+
+There was one mistake, at 50 m, and every pose before it was perfect. After the alignment the first pose is off by about 1.1 m, and two places halfway along have no error at all. So an error curve after alignment does not say where something went wrong. What the ATE says is how well the shape of the whole trajectory fits. It is dominated by the largest errors, and the end of the walk, 4.36 m off, is not visible in 0.64 m.
+
+## Piece by piece {#ch28-drift}
+
+The second measure asks a question that does not need an alignment: over the next $L$ metres, how much do the two motions differ? For a stretch from pose $a$ to pose $b$ of the walk, the motion of the reference is $G_a^{-1}G_b$ and that of the estimate $X_a^{-1}X_b$. What is left of one after undoing the other is
+
+$$
+E = (G_a^{-1}G_b)^{-1}\,(X_a^{-1}X_b) ,
+$$ {#eq-ch28-rel}
+
+whose translation, in percent of $L$, is called drift. Neither origin appears. The KITTI benchmark introduced errors as a function of the length of the path [@geiger2012we, sec. 2.5] and ranks odometries by their mean over stretches of 100 to 800 m [@kitti-odometry]. The walk through Keble is 783 m long, so the lab uses shorter ones: 10, 50, 100 and 200 m, one starting every 10 m.
+
+```{python}
+def drift(X, G, length, every=10.0):
+    """For stretches of `length` metres of the reference path: (start in m, error in
+    percent of the length, rotation error in degrees), one row each."""
+    step = np.linalg.norm(np.diff(G[:, :3, 3], axis=0), axis=1)
+    s = np.r_[0, np.cumsum(step)]  # <1>
+    rows = []
+    for a in np.searchsorted(s, np.arange(0, s[-1] - length, every)):
+        b = np.searchsorted(s, s[a] + length)  # <2>
+        if b == len(s):
+            break
+        metres, degrees = difference(
+            np.linalg.inv(G[a]) @ G[b], np.linalg.inv(X[a]) @ X[b]
+        )
+        rows.append((s[a], 100 * metres / length, degrees))
+    return np.array(rows).reshape(-1, 3)
+
+print("bent walk, stretches of 20 m:")
+print(drift(X, G, 20.0).round(1).T)
+```
+1. Metres walked up to each pose, always along the reference. Measured along the estimate, a jittery odometry would seem to have walked further and would get longer stretches to be judged on
+2. The first pose at least `length` further along
+
+Now the mistake has a place. The stretches from 40 to 60 m and from 50 to 70 m contain the bend, and both report its 5°. The second reports twice the drift, 8.7 % or 1.74 m, which is $20\,\text{m}\times 2\sin 2.5°$: the bend is at its beginning and 20 m follow. Every other stretch is perfect.
+
+## What the length does {#ch28-length}
+
+A drift in percent suggests that the error grows in proportion to the path. That depends on the kind of error. Take three odometries with one fault each: every step 1 % too long; the same small turn too much at every step; and an independent random turn at every step.
+
+```{python}
+#| label: fig-ch28-length
+#| fig-cap: "Drift in percent against the length of the stretch for three faults on a straight walk of 800 m."
+#| fig-alt: "On logarithmic axes: scale error flat at one percent; constant turn rising in proportion to length; random turns rising with the square root of the length."
+steps = 6600
+straight = np.tile(np.eye(4), (steps + 1, 1, 1))
+straight[:, 0, 3] = 0.12 * np.arange(steps + 1)
+
+def build(scale=1.0, turns=0.0):
+    """A trajectory of 12 cm steps ahead, each with a scale and a turn (rad)."""
+    heading = np.cumsum(np.broadcast_to(turns, steps))
+    X = np.tile(np.eye(4), (steps + 1, 1, 1))
+    c, s = np.cos(heading), np.sin(heading)
+    X[1:, 0, 0] = X[1:, 1, 1] = c
+    X[1:, 1, 0], X[1:, 0, 1] = s, -s
+    move = 0.12 * scale * np.stack([c, s], 1)
+    X[1:, :2, 3] = np.cumsum(move, axis=0)
+    return X
+
+rng = np.random.default_rng(0)
+faults = {
+    "1 % too long": [build(scale=1.01)],
+    "always 0.001 deg": [build(turns=np.radians(0.001))],
+    "random 0.02 deg": [
+        build(turns=np.radians(0.02) * rng.normal(size=steps)) for _ in range(20)
+    ],
+}
+lengths = np.array([10, 20, 50, 100, 200, 400])
+for (name, Xs), c in zip(faults.items(), ("#8a8780", "#d9541e", "#257de0")):
+    y = [
+        np.mean([drift(X, straight, L, every=40.0)[:, 1].mean() for X in Xs])
+        for L in lengths
+    ]
+    slope = np.polyfit(np.log(lengths), np.log(y), 1)[0]
+    print(f"{name:17s} " + " ".join(f"{v:6.2f}" for v in y) + f"   slope {slope:.2f}")
+    plt.loglog(lengths, y, "o-", color=c, label=name)
+plt.xlabel("length of the stretch (m)")
+plt.ylabel("drift (% of length)")
+plt.legend()
+plt.show()
+```
+
+A scale error is the only one of the three that has a drift in percent. The constant turn looks harmless over 10 m, 0.07 %, and costs 2.9 % over 400. The random turns lie in between.
+
+So a percentage without its length says little, and the curve over several lengths says what kind of error to look for. The slopes follow from [Section 28.1](28-01-scan-to-scan-and-scan-to-map.qmd#ch28-chain): random turns push the end of a stretch sideways as $L^{3/2}$, a constant turn as $L^2$, and dividing by $L$ takes one power away.
+
+## Against a published number {#ch28-o1}
+
+Code that scores others should first be scored itself. The dataset ships the trajectory of VILENS-SLAM, the odometry VILENS [@wisth2023vilens] run on LiDAR and inertial data with loop closure, and Table 3 of @tao2025oxford gives its ATE on this sequence: 0.16 m.
+
+```{python}
+from recon3d import spires as SP
+
+where = SP.seq_dir("kb04") / "processed/trajectory"
+ts, T_ref = SP.tum(where / "gt-tum.txt")
+
+def score(file):
+    """Estimate and reference at the times of a trajectory file that the reference
+    covers."""
+    t, X = SP.tum(file)
+    G = SP.interp(ts, T_ref, t)
+    ok = np.isfinite(G[:, 0, 0])
+    return X[ok], G[ok]
+
+X, G = score(where / "vilens-slam-tum.txt")
+print(f"VILENS-SLAM: ATE {ate(X, G):.3f} m over {len(X):,} poses")
+for L in (10, 50, 100, 200):
+    e = drift(X, G, L)
+    print(
+        f"  {L:3d} m: {e[:, 1].mean():.2f} % and {e[:, 2].mean():.2f} deg,"
+        f" {len(e)} stretches"
+    )
+```
+
+0.155 m, against 0.16 in the paper. The percentages fall with the length. None of the three faults above does that. An error that does not accumulate does: 4 cm of jitter in each end pose makes about 6 cm together, 0.6 % of 10 m and 0.03 % of 200 m. That is what loop closures are for, and it means that the 10 m column says something about the noise of single poses and not about drift.
+
+## Is one better than the other? {#ch28-bootstrap}
+
+Suppose one odometry drifts 0.45 % and another 0.40 %. Are they different? The mean over 68 stretches has an uncertainty, and the obvious formula, standard deviation over $\sqrt{68}$, is too optimistic here. Stretches of 100 m that start 10 m apart share 90 m of path. Ten neighbours have nearly the same error, and they do not count as ten.
+
+[Chapter 13](../13-experiments-statistics-and-reproducibility/index.qmd) dealt with such data by the block bootstrap [@kunsch1989jackknife]: draw whole blocks of neighbours with replacement, take the mean, repeat, and look at the spread of the means. With 100 m stretches every 10 m, a block of ten covers the length over which neighbours share path.
+
+```{python}
+def block_bootstrap(x, block=10, draws=2000, seed=0):
+    """Standard error of the mean of x when neighbours are related."""
+    rng = np.random.default_rng(seed)
+    n = len(x)
+    starts = np.arange(n - block + 1)
+    pick = rng.choice(starts, (draws, int(np.ceil(n / block))))  # <1>
+    pick = pick[..., None] + np.arange(block)  # <2>
+    return float(x[pick.reshape(draws, -1)[:, :n]].mean(axis=1).std())
+
+R = Path("results")
+lio, _g = score(R / "ch29/full/lio-tum.txt")
+cv, _h = score(R / "ch29/full/lio_cv-tum.txt")
+a, b = drift(lio, _g, 100.0)[:, 1], drift(cv, _h, 100.0)[:, 1]
+d = a - b
+print(f"{len(d)} stretches; mean drift {a.mean():.3f} % and {b.mean():.3f} %")
+print(f"difference {d.mean():+.3f} %")
+print(f"standard error as if independent {d.std(ddof=1) / np.sqrt(len(d)):.3f} %")
+print(f"standard error by blocks         {block_bootstrap(d):.3f} %")
+```
+1. One row per draw, one column per block: where each block starts
+2. Adding `np.arange(block)` along a new last axis turns every start into the ten places of its block
+
+The blocks double the standard error. Taken as independent, the difference would be nearly four of its standard errors and look settled. By blocks it is less than two, and it stays open which of the two drifts less.
+
+The two trajectories are those of [Chapter 29's lab](../29-lidar-inertial-odometry/29-06-the-lab.qmd). The difference is taken stretch by stretch before averaging, because both walked the same path and a hard corner is hard for both.
+
+One walk is one draw. No bootstrap over its stretches can say how the two would compare in another building.

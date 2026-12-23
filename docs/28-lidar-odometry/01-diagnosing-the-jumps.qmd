@@ -22,13 +22,13 @@ from pathlib import Path
 
 ## The pieces you already have
 
-The odometry's own parts are the ones you wrote on [the hands-on page](00-hands-on.qmd): `register`, `deskew`, the capped voxel map and the sweep loader. They are imported here from the lab, which holds the same code, because this page is about the loop around them, not about them. Four small functions are new: the reference pose at any time, two error measures, and a loader that returns a sweep with the time its pose belongs to. The last line checks the error measures on a case whose answer is known.
+The odometry's own parts are the ones you wrote in [Section 28.1](28-01-scan-to-scan-and-scan-to-map.qmd), [Section 28.3](28-03-de-skewing-without-a-reference.qmd) and on [the hands-on page](00-hands-on.qmd). They are imported here from the lab, whose `register`, `deskew`, `Map` and `sweep_points` do the same steps under other names, because this page takes apart the odometry whose full run failed. Four small functions are new: the reference pose at any time, two error measures, and a loader that returns a sweep with the time its pose belongs to. The last line checks the error measures on a case whose answer is known.
 
 ```{python}
 from scipy.spatial.transform import Rotation
 from recon3d import spires as SP
 
-# register, deskew, Map, sweep_points, voxel_down: written on the hands-on page
+# register, deskew, Map, sweep_points, voxel_down: the lab's names for 28.1 and 28.3
 from labs.ch28 import odom as O
 
 ts_ref, T_ref = SP.tum(SP.seq_dir("kb04") / "processed/trajectory/gt-tum.txt")
@@ -60,7 +60,7 @@ print(
 ```
 1. The reference pose of the LiDAR at any time: the trajectory gives the base frame, `T_BASE_LIDAR` moves it to the sensor, which on this rig is turned by 180° about the vertical and sits 12.4 cm above the base
 2. The angle of the rotation that takes the reference to the estimate. Comparing the two matrices entry by entry would mix rotation and frame conventions; the angle of $G^{-1}X$ does not
-3. A sweep with its points, their times, and the time of its pose (the median return time, as in the hands-on page). Sweeps with fewer than 1,000 points are skipped there too
+3. A sweep with its points, their times, and the time of its pose (the median return time). Sweeps with fewer than 1,000 points are skipped, as in the lab
 
 ## A seam for every input
 
@@ -103,13 +103,13 @@ def reference_map(i_from, i_to):
 ```
 1. Each point moved from the sensor pose at its own time to the pose at the sweep's time: de-skewing with the reference instead of with an estimated twist
 
-Now the loop. It is the hands-on page's odometry with four keywords added. With all four left at `"own"` it is exactly that odometry, started from a perfect state; each keyword set to `"ref"` replaces one input with the reference. Nothing inside `register`, `deskew` or the map changes. That is the design rule behind it: a stage that takes all its inputs as arguments can be tested inside the loop, while a stage that reaches for global state or computes its own inputs cannot.
+Now the loop. It is the lab's `cv` odometry with four keywords added. With all four left at `"own"` it is exactly that odometry, started from a perfect state; each keyword set to `"ref"` replaces one input with the reference. Nothing inside `register`, `deskew` or the map changes. That is the design rule behind it: a stage that takes all its inputs as arguments can be tested inside the loop, while a stage that reaches for global state or computes its own inputs cannot.
 
 ```{python}
 def replay(
     i_from, i_to, guess="own", start="own", twist="own", map_from="own", warm=30
 ):
-    """The odometry of the hands-on page from sweep i_from to i_to, started from the reference.
+    """The lab's odometry from sweep i_from to i_to, started from the reference.
     Each keyword picks where one input of each step comes from: "own" (the odometry's) or "ref".
     """
     M, (t_prev, X_prev) = reference_map(i_from - warm, i_from)
@@ -304,12 +304,12 @@ for name, (a, b) in (
         + f" (n {n}); radius {radius} deg"
     )
     print(
-        f"   perfect-history guess: heading error median {np.median(g):.2f}, 99th"
+        f"   perfect-history guess: rotation error median {np.median(g):.2f}, 99th"
         f" {np.percentile(g, 99):.2f} deg; beyond the radius {np.mean(g > radius):.1%}"
         f" of {len(g)}"
     )
 ```
-1. The constant-velocity guess built from the two previous reference poses: the best history the odometry could ever have. Its error is the whole rotation angle, about any axis, although the line below prints it as a heading error; the basin was measured for turns about the vertical only
+1. The constant-velocity guess built from the two previous reference poses: the best history the odometry could ever have. Its error is the whole rotation angle, about any axis; the basin was measured for turns about the vertical only
 2. Start turned by $d$ degrees about the vertical, alternating sign. Converged means within 0.5° and 10 cm of the reference
 
 The registration converges from 5° in both windows and fails from 8°, completely in the jump window. A perfect-history guess is 1.42° off in the median early and 1.73° in the jump window, because a walking rig sways and its motion over 0.1 s is not constant. It lies beyond the basin for 2.0 % of sweeps, against 0.4 % early: the rule asked for 5 %, so the explanation is refuted (the first run found 2.4 % and 0.4 %).
@@ -346,6 +346,8 @@ Each cuts the sweeps over 2° from 100 to 21, a 79 % cut, and neither reaches 90
 The reading consistent with all five, not tested as a single hypothesis, is an amplifying loop. In a harder scene the registration leaves errors of a few tenths of a degree. They enter the next guess twice, through the pose it starts from and the twist it extrapolates with, and the twist also de-skews the sweep. Each error alone stays inside the basin; together, over a few sweeps, they push the registration into a wrong minimum, and its wrong pose feeds the next guess. What breaks the loop is a guess that does not come from the registration's own output. [Chapter 29](../29-lidar-inertial-odometry/index.qmd) supplies one from the IMU, and its trajectory has no jumps; which of its inputs does that work was not separated there either.
 
 A test that would confirm the loop rather than only fit it: add rotation noise of 0.14° to each registration in the early window, where the scene is easy, and see whether the jumps appear. It has not been run.
+
+What has been run since is the repair. On [the hands-on page](00-hands-on.qmd#ch28-step-gyro) the course's odometry gets a gyroscope's turn as its guess, and nothing else, and passes the twenty seconds from 255 s on.
 
 For building one of these yourself, three things carry over. Give a feedback system seams from the start, so a test can feed any stage from the truth; here that is a few keywords around unchanged code. Measure the floor, with every input replaced, before writing any threshold. And expect component tests to pass on a failing system: the failure lives in the coupling, and only a test that puts the coupling back can see it.
 

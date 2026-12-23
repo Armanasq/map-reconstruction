@@ -3,8 +3,357 @@ title: "28.1 Scan-to-scan and scan-to-map"
 subtitle: "Chapter 28 · LiDAR odometry"
 ---
 
-The obvious design registers each sweep to the one before. Chapter 27 measured why that is a poor one: a single registration of two consecutive sweeps has a random rotation error of about 0.08° per axis, from the triangle test. Over the walk's 6,800 sweeps, independent errors of that size add up like a random walk to about $0.08° \times \sqrt{6800} \approx 7°$ about each axis, and a heading error turns every later metre of travel into sideways error.
+```{python}
+#| include: false
+exec(open("../_setup.py").read())
+```
 
-Registering to a map instead, built from many earlier sweeps, helps for two reasons. The map has more points on each surface than one sweep, so the nearest neighbour of a source point lies closer to the true surface. And the map changes slowly, so an error made at one sweep is not inherited in full by the next: the next sweep registers to mostly the same map, not to the erroneous sweep alone. LOAM does both: it registers sweep to sweep at about 10 Hz, and once a second it registers a sweep to the map [@zhang2014loam, sec. IV.B; @zhang2017low]. Later systems register every sweep directly to a local map, which has been seen to reduce drift [@behley2026lidar, p. 235]. KISS-ICP does this with point-to-point ICP and no feature extraction, and performed on par with the best systems of its time [@vizzo2023kiss].
+Chapter 27 ended with a function that says how one sweep lies relative to another. Call it for every pair of neighbours, multiply the answers together, and you have a trajectory: an odometry in ten lines. This section shows why nobody stops there, what a map of the last few sweeps changes, and how to keep such a map.
 
-The map has to stay local and bounded. The lab's map has the form of KISS-ICP's [@vizzo2023kiss, sec. III.C]: a hash of 1 m voxels holding at most 20 points each, fed with every registered sweep and trimmed to 80 m around the sensor. A cap per voxel keeps dense near surfaces from outvoting far ones, and the trim keeps the nearest-neighbour search fast. @behley2018efficient keep surfels instead of points, small discs with a normal and a score for how often they were confirmed, at the cost of a more complex update.
+Start Python in the repository root, in the environment from [Setup](../setup/index.qmd), with these three lines. Every cell below assumes them.
+
+```python
+import numpy as np
+import matplotlib.pyplot as plt
+from pathlib import Path
+```
+
+## What a chain does with small errors {#ch28-chain}
+
+Let $D_k$ be the true motion from sweep $k-1$ to sweep $k$. The registration returns it with a small error on the right, $\hat D_k = D_k \exp(\boldsymbol\epsilon_k)$, and the trajectory is the product
+
+$$
+\hat X_n = \hat D_1\,\hat D_2 \cdots \hat D_n .
+$$
+
+Think of the walk from above, where an error has a heading part $\epsilon_k$. Headings in the plane add up, so after $n$ sweeps the heading is off by $\psi_n = \epsilon_1 + \dots + \epsilon_n$. If the errors have mean zero, the same standard deviation $\sigma$ and nothing to do with each other, their variances add:
+
+$$
+\operatorname{sd}(\psi_n) = \sigma\sqrt n .
+$$
+
+Position is worse. Every later step of length $d$ is laid down in the direction the chain believes in, so the error $\epsilon_j$ of sweep $j$ pushes all $n - j$ steps after it sideways. On a straight path the sideways error is $d\sum_j (n-j)\,\epsilon_j$, and with $\sum_j (n-j)^2 \approx n^3/3$
+
+$$
+\operatorname{sd}(\text{sideways}) \approx d\,\sigma\,\sqrt{n^3/3} .
+$$ {#eq-ch28-chain}
+
+Double the length of the walk and this error grows by 2.8. Put in numbers: a heading error of 0.05° per sweep, 12 cm of path per sweep.
+
+```{python}
+sigma, d = np.radians(0.05), 0.12
+for n in (300, 6800):
+    print(
+        f"{n:5d} sweeps: heading off by {np.degrees(sigma * np.sqrt(n)):4.1f} deg, "
+        f"{n * d:4.0f} m of straight path off by {d * sigma * np.sqrt(n**3 / 3):5.2f} m"
+    )
+```
+
+An error of 0.05° cannot be seen in any picture of two clouds: at 20 m it is 2 cm. Over the length of this walk it becomes tens of metres.
+
+## What a map changes {#ch28-map-model}
+
+Register the new sweep to the last $m$ sweeps together instead. Take the simplest case that still shows the effect: a single coordinate, for example the heading. Sweep $k$ lands where the average of the last $m$ sweeps tells it to, plus its own registration error:
+
+$$
+e_k = \frac1m\sum_{j=1}^{m} e_{k-j} + \epsilon_k .
+$$ {#eq-ch28-map}
+
+How fast does $e$ wander off? Add up the last $m$ errors with weights $m, m-1, \dots, 1$, the newest weighted most: $S_k = \sum_{j=0}^{m-1}(m-j)\,e_{k-j}$. One sweep later every old error has lost one unit of weight and the newest has come in with $m$, so
+
+$$
+S_k - S_{k-1} = m\,e_k - \sum_{j=1}^{m} e_{k-j} = m\,\epsilon_k .
+$$
+
+$S$ is a sum of independent errors, and the weights add up to $m(m+1)/2$. A slow drift $\bar e$ of the whole group gives $S \approx \tfrac{m(m+1)}2\,\bar e$. The group therefore wanders with steps of
+
+$$
+\frac{2}{m+1}\,\epsilon_k
+$$ {#eq-ch28-gain}
+
+instead of $\epsilon_k$. With $m = 1$ that is the chain. With twenty sweeps in the map the drift is ten times smaller, although no single registration got better. The reason is that an error is no longer handed on in full. It is one voice among $m$.
+
+A dozen lines check the algebra:
+
+```{python}
+def wander(m, n=2000, runs=300, seed=0):
+    """The error e after n sweeps, each registered to the mean of the last m."""
+    rng = np.random.default_rng(seed)
+    e = np.zeros((runs, n + m))
+    for k in range(m, n + m):
+        e[:, k] = e[:, k - m : k].mean(axis=1) + rng.normal(size=runs)
+    return e[:, -1]
+
+print(" m   spread after 2,000 sweeps   2 / (m + 1) times sqrt(2,000)")
+for m in (1, 5, 20, 50):
+    print(f"{m:2d} {wander(m).std():15.1f} {2 / (m + 1) * np.sqrt(2000):27.1f}")
+```
+
+Try it on a real path. The grey line is the reference of the whole walk; the orange one is what an odometry would draw with the heading errors you choose. The same random draws are used every time.
+
+```{python}
+#| echo: false
+#| output: asis
+import json
+from recon3d import spires as SP
+
+_t, _T = SP.tum(SP.seq_dir("kb04") / "processed/trajectory/gt-tum.txt")
+_q = np.arange(_t[0], _t[-1], 0.5)
+_p = SP.interp(_t, _T, _q, max_gap=1.0)[:, :2, 3]
+_p = (_p[np.isfinite(_p[:, 0])] - _p[0]).round(2).tolist()
+_fence = "`" * 3
+print(
+    f'\n{_fence}{{=html}}\n<div class="viz-chain"><script type="application/json">'
+    + json.dumps(_p, separators=(",", ":"))
+    + "</script><noscript>This figure needs JavaScript. The two formulas above and"
+    " the table say the same.</noscript></div>\n"
+    '<link rel="stylesheet" href="../assets/bench/bench.css">'
+    f'<script src="../assets/viz/chain.js" defer></script>\n{_fence}\n'
+)
+```
+
+Two things in this model are too kind. Real registration errors are not independent: a moving person or a wrong twist spoils several sweeps in the same way, and errors of one sign add like $n$ and not like $\sqrt n$. And a real map does not hold the last $m$ sweeps with equal weight. What it holds is a decision you make when you write it, which is the rest of this section.
+
+Existing systems made different decisions. LOAM registers sweep to sweep at about 10 Hz and corrects the result against a map once a second [@zhang2014loam, sec. IV.B; @zhang2017low]. Later systems register every sweep directly to a local map, which has been seen to reduce drift [@behley2026lidar, p. 235]. KISS-ICP does this with point-to-point ICP and no feature extraction, and performed on par with the best systems of its time [@vizzo2023kiss].
+
+## The sweep as the odometry reads it {#ch28-read}
+
+An odometry has no trajectory to lean on, so it cannot use Chapter 14's de-skewed clouds. It starts from the raw file and keeps, next to every point, the time it was measured.
+
+```{python}
+from recon3d import spires as SP
+from recon3d.pcd import xyz
+
+def read_sweep(a, near=1.0, far=60.0):
+    """Points (n, 3) and times (n,) of one raw sweep."""
+    a = a[~SP.dual_duplicate_mask(a)]
+    P = xyz(a).astype(np.float64)
+    r = np.linalg.norm(P, axis=1)
+    use = np.isfinite(r) & (r >= near) & (r <= far)  # <1>
+    return P[use], a["timestamp"][use].astype(np.float64)
+
+sweeps = SP.Sweeps("kb04")
+P, t = read_sweep(sweeps[1040])
+print(f"{len(P):,} points in {t.max() - t.min():.3f} s, from {t.min():.3f} s")
+```
+1. A missing return is NaN and fails the first test. Closer than 1 m is mostly the person who carries the rig, and beyond 60 m there is little left. The two limits are choices
+
+## Three questions a map has to answer {#ch28-local-map}
+
+Which points are kept? A wall that stays in view for ten seconds is seen by a hundred sweeps. A hundred copies of it add nothing after the first few, they make every search slower, and they pull the registration towards whatever stood nearest for longest. So the space is cut into cubes, and a cube stops accepting points when it has enough. KISS-ICP's map has this form [@vizzo2023kiss, sec. III.C], with cubes of about a metre and 20 points. Points are not the only choice. @behley2018efficient keep small discs with a normal and a score for how often they were confirmed, at the price of a more complicated update.
+
+Finding the cube of a point is one division. Finding out whether two points share a cube is easier when the cube has one number instead of three, so pack the three counts into the bits of one integer:
+
+```{python}
+def cube_number(P, cell):
+    """One integer for the cube of side `cell` that holds each point."""
+    x, y, z = (np.floor(P / cell).astype(np.int64) + (1 << 20)).T  # <1>
+    return (x << 42) | (y << 21) | z  # <2>
+
+few = np.array([[0.2, 0.2, 0.2], [0.9, 0.1, 0.3], [1.1, 0.2, 0.2], [-0.1, 0, 0]])
+n = cube_number(few, 1.0)
+print("same cube as the first point:", n == n[0])
+```
+1. Adding $2^{20}$ makes the counts positive for every coordinate within a thousand kilometres. `<<` shifts the bits of an integer to the left, `|` puts the pieces together
+2. Three fields of 21 bits fill 63 of the 64
+
+Points 1 and 2 share a cube. Point 4 does not, although it is only 0.4 m from the first: `floor` sends −0.1 to −1, while a conversion with `astype(int)` alone would have sent it to 0 and merged the two cubes at every zero crossing.
+
+The same number thins a sweep. One point per cube of 0.5 m is enough to place it, and it stops the near ground, which holds a large share of all returns, from outvoting everything else:
+
+```{python}
+def first_per_cell(P, cell):
+    """Index of the first point in every occupied cube, in the order of P."""
+    return np.sort(np.unique(cube_number(P, cell), return_index=True)[1])
+
+print("kept of the four:", first_per_cell(few, 1.0))
+thin = P[first_per_cell(P, 0.5)]
+near = np.linalg.norm(P, axis=1) < 5
+print(
+    f"sweep 1040: {len(P):,} points become {len(thin):,};"
+    f" closer than 5 m: {near.mean():.0%} before,"
+    f" {np.mean(np.linalg.norm(thin, axis=1) < 5):.0%} after"
+)
+```
+
+Which points are forgotten? Those further than 80 m from the sensor. A sweep that ends at 60 m cannot meet them. There is a second reason to forget, and it is easy to miss: when the walker returns to a place after minutes, the drifted trajectory no longer fits the old points there, and a sweep registered to both would be torn between them. Chapter 30 deals with that moment on purpose. A local map avoids it by being local, but only as far as 80 m are few enough.
+
+What does the registration ask? For a point of the new sweep: the plane it should lie on. The plane comes from the 8 nearest map points, by the eigenvectors of Section 27.2. It is only used if they really are flat.
+
+```{python}
+from scipy.spatial import cKDTree
+
+class LocalMap:
+    """The points of past sweeps near the sensor, at most `limit` per cube."""
+
+    def __init__(self, cell=1.0, limit=20, radius=80.0):
+        self.cell, self.limit, self.radius = cell, limit, radius
+        self.points = np.zeros((0, 3))
+        self.tree = None
+
+    def add(self, P, centre):
+        """Add world points P, then forget what is further than `radius` from
+        `centre`."""
+        everything = np.vstack([self.points, P])  # <1>
+        cube = cube_number(everything, self.cell)
+        order = np.argsort(cube, kind="stable")  # <2>
+        c = cube[order]
+        start = np.searchsorted(c, c)  # <3>
+        keep = np.zeros(len(c), bool)
+        keep[order] = np.arange(len(c)) - start < self.limit
+        keep &= np.linalg.norm(everything - centre, axis=1) <= self.radius
+        self.points = everything[keep]
+        self.tree = cKDTree(self.points)
+
+    def planes(self, Q, k=8, reach=1.0, flat=0.1):
+        """The plane under each point of Q: (indices of the points that have one,
+        a point on it, its normal)."""
+        d, j = self.tree.query(Q, k, distance_upper_bound=reach)
+        near = np.flatnonzero(np.isfinite(d[:, -1]))  # <4>
+        X = self.points[j[near]]
+        middle = X.mean(axis=1)
+        X = X - middle[:, None]
+        size, axis = np.linalg.eigh(np.einsum("nki,nkj->nij", X, X))
+        good = size[:, 0] < flat * size[:, 1]  # <5>
+        return near[good], middle[good], axis[good, :, 0]
+```
+1. Old points first. Together with the stable sort this decides who stays when a cube is full: whoever came first
+2. A stable sort puts the points of one cube next to each other and leaves them in their old order. `order[i]` is the place in `everything` of the i-th sorted point
+3. For each point, where its cube begins in the sorted list. Its own position minus that is its rank within the cube
+4. `query` fills missing neighbours with an infinite distance, so the eighth is finite only if all eight are within `reach`
+5. Eigenvalues come in rising order. For points on a plane the first is near zero and the second is not. Along an edge or a thin pole the first two are alike, and such a neighbourhood has no usable normal
+
+Each promise gets a case that can be checked by hand:
+
+```{python}
+m = LocalMap()
+m.add(np.full((25, 3), 0.5) + np.arange(25)[:, None] * 1e-3, np.zeros(3))
+print("25 points into one cube:", len(m.points), "stay, the last is", m.points[-1])
+m.add(np.array([[0.1, 0.1, 0.1], [90.0, 0, 0]]), np.zeros(3))
+print("one more there and one 90 m away:", len(m.points))
+m.add(np.zeros((0, 3)), np.array([200.0, 0, 0]))
+print("after a walk of 200 m:", len(m.points))
+
+rng = np.random.default_rng(0)
+floor = np.c_[rng.uniform(-3, 3, (2000, 2)), rng.normal(0, 0.01, 2000)]
+m.add(floor, np.zeros(3))
+i, middle, normal = m.planes(np.array([[0.0, 0.0, 0.2], [0.0, 0.0, 5.0]]))
+print(f"points with a plane: {i}, normal {np.abs(normal[0]).round(2)}")
+```
+
+## Registering to it {#ch28-register}
+
+The registration is the point-to-plane step of [Section 27.2](../27-point-cloud-registration/27-02-iterating-icp-and-its-variants.qmd#ch27-p2l), with two additions that a stream of sweeps needs.
+
+Something is always in the way: a passer-by, a tree that has moved, a plane fitted across a corner. Such a point has a residual of half a metre, and in a sum of squares it counts a hundred times as much as an honest one of 5 cm. Huber's weight [@huber1964robust] gives every residual beyond $\delta$ the influence of one of size $\delta$: the row is multiplied by $w = \min(1, \delta/|r|)$. $\delta = 10$ cm here.
+
+The second is about stopping. The planes are looked up again after every step, and with real points the lookup can alternate between two sets of neighbours for ever, each step undoing the last. After ten rounds the planes are therefore held, and the remaining steps solve one fixed problem, which converges. The lab found this the hard way: most sweeps of its first run ended at the limit of 30 iterations ([Section 28.5](28-05-the-lab.qmd)).
+
+```{python}
+from recon3d.register import Fit, exp, plane_system, transform, difference
+
+def register_to_map(
+    source, world, guess, huber=0.1, iterations=30, hold=10, tolerance=1e-4
+):
+    """Point-to-plane registration of a sweep to a LocalMap; returns a Fit."""
+    T, converged = np.array(guess, float), False
+    for it in range(1, iterations + 1):
+        if it <= hold:
+            i, middle, N = world.planes(transform(T, source))
+            if len(i) < 50:
+                raise ValueError(f"only {len(i)} points lie on a plane of the map")
+        r, A = plane_system(transform(T, source[i]), middle, N)
+        w = np.minimum(1.0, huber / np.maximum(np.abs(r), 1e-12))
+        x = np.linalg.solve(A.T @ (w[:, None] * A), -A.T @ (w * r))  # <1>
+        T = exp(x) @ T
+        if np.linalg.norm(x) < tolerance:
+            converged = True
+            break
+    r, _ = plane_system(transform(T, source[i]), middle, N)
+    size, axis = np.linalg.eigh(N.T @ N / len(N))
+    share = len(i) / len(source)
+    rms = float(np.sqrt(np.mean(r**2)))
+    return Fit(T, rms, share, float(size[0]), axis[:, 0], it, converged)
+```
+1. The weighted normal equations: each row of the plain ones, and its residual, counted $w$ times
+
+## The two on the real walk {#ch28-two-ways}
+
+Thirty seconds of the walk, registered both ways with the same function. The only difference is what the map holds: everything so far, or only the sweep before. No motion inside the sweep is removed yet, which is the subject of [Section 28.3](28-03-de-skewing-without-a-reference.qmd). The guess for each sweep is that the last motion repeats.
+
+::: {.callout-tip appearance="simple"}
+## Predict before you read on
+
+The formula says that a map of $m$ sweeps drifts $(m+1)/2$ times less. A wall stays in view for many seconds here. How much better than the chain do you expect the map to be after 30 s: twice, ten times, fifty times?
+:::
+
+```{python}
+first, count = 1040, 300
+data = [read_sweep(sweeps[k]) for k in range(first, first + count)]
+
+def follow(data, remember=True):
+    """Poses of the sweeps in `data`; the first sweep is the world."""
+    X, world, fits = [np.eye(4)], LocalMap(), []
+    P, _ = data[0]
+    world.add(P[first_per_cell(P, 0.5)], np.zeros(3))
+    motion = np.eye(4)
+    for P, _ in data[1:]:
+        source = P[first_per_cell(P, 0.5)]
+        fit = register_to_map(source, world, X[-1] @ motion)
+        motion = np.linalg.inv(X[-1]) @ fit.T
+        X.append(fit.T)
+        fits.append(fit)
+        if not remember:
+            world = LocalMap()
+        world.add(transform(fit.T, source), fit.T[:3, 3])
+    return np.array(X), fits
+
+times = np.array([np.median(t) for _, t in data])
+ts, T_ref = SP.tum(SP.seq_dir("kb04") / "processed/trajectory/gt-tum.txt")
+G = SP.interp(ts, T_ref, times) @ SP.T_BASE_LIDAR  # <1>
+G = np.linalg.inv(G[0]) @ G
+runs = {}
+for name, remember in (("sweep to sweep", False), ("sweep to map", True)):
+    X, fits = runs[name] = follow(data, remember)
+    end = difference(G[-1], X[-1])
+    step = [
+        difference(np.linalg.inv(G[k - 1]) @ G[k], np.linalg.inv(X[k - 1]) @ X[k])
+        for k in range(1, len(X))
+    ]
+    print(
+        f"{name:15s} after {count} sweeps off by {end[0]:.2f} m, {end[1]:.1f} deg;"
+        f" one step typically by {np.median(step, axis=0)[1]:.2f} deg"
+    )
+```
+1. The reference is read here, after the poses are made, to judge them. It is brought into the frame of the first sweep, which is the world of the odometry
+
+After thirty seconds the map is eight times better. Now look at the last column. The single step is not better with the map, it is slightly worse. Nothing about the registration improved. The errors stopped adding up, as @eq-ch28-gain said they would.
+
+```{python}
+#| label: fig-ch28-chain
+#| fig-cap: "Where the error lies: along the direction of the walk (left) and across it (right), for the 30 s. A negative value along the walk means that the odometry has not gone far enough."
+#| fig-alt: "Along the walk the sweep-to-sweep error falls almost steadily to about minus one and a half metres, the sweep-to-map error stays near zero. Across the walk both stay small."
+ahead = G[-1, :2, 3] / np.linalg.norm(G[-1, :2, 3])
+across = np.array([-ahead[1], ahead[0]])
+walked = np.r_[0, np.cumsum(np.linalg.norm(np.diff(G[:, :3, 3], axis=0), axis=1))]
+fig, ax = plt.subplots(1, 2, figsize=(9, 3.3), sharey=True)
+for (name, (X, _)), c in zip(runs.items(), ("#d9541e", "#257de0")):
+    e = X[:, :2, 3] - G[:, :2, 3]
+    ax[0].plot(walked, e @ ahead, color=c, label=name)
+    ax[1].plot(walked, e @ across, color=c)
+    print(
+        f"{name:15s} at the end {e[-1] @ ahead:+.2f} m along, {e[-1] @ across:+.2f} m"
+        " across"
+    )
+ax[0].set_ylabel("error (m)")
+for a, name in zip(ax, ("along the walk", "across the walk")):
+    a.set_title(name, fontsize=10)
+    a.set_xlabel("metres walked")
+ax[0].legend()
+plt.tight_layout()
+plt.show()
+```
+
+The other half of the forecast failed. The formula for a chain promised a sideways error of about 0.3 m for a heading error of 0.05° per sweep, and across the walk that is the right size. But most of the 1.50 m lies along the walk, and the rest, about 0.8 m, in height. The chain falls short: it has walked 1.25 m less than the person did, and it does so from the first metres on, in one direction. That is no random walk. It is a small error with a preferred sign, and those add up like $n$.
+
+A plausible source is the ground. The lasers draw rings on it that travel with the sensor, and the nearest neighbour of a point on a ring is a point on the same ring one sweep earlier, which says "you have not moved". In a map of many sweeps the ground is filled and the rings are gone. This was not tested here; to test it, leave out the ground and see whether the shortfall disappears.

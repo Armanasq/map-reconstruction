@@ -8,7 +8,7 @@ subtitle: "Chapter 29 · LiDAR–inertial odometry"
 exec(open("../_setup.py").read())
 ```
 
-The hands-on page integrated the IMU samples between two sweeps, checked the sum against gtsam [@dellaert2012factor] and ran the lab's estimator on a short stretch of the walk. This page is about the inertial half of that estimator as a piece of engineering: what it has to deliver over one sweep, in numbers; the derivatives an optimiser needs from it and how far they can be trusted; what a time stamp means to an integration rule; which mistakes the lab's checks would and would not see; how a small calibration error travels into the trajectory and the map; and how long the IMU can carry the state when the LiDAR has nothing to say. The graph around it, Gauss–Newton on poses, the gauge and sparsity, is the subject of [Chapter 30's engineering page](../30-loop-closure-and-pose-graph-optimisation/01-building-the-solver.qmd) and is not repeated here.
+[Section 29.1](29-01-imu-preintegration.qmd) integrated the IMU samples between two sweeps and checked the sum against gtsam [@dellaert2012factor]. The estimator on this page is the lab's, which fuses the registered poses in a graph ([Section 29.3](29-03-factor-graph-formulations.qmd#ch29-lab-graph)). This page is about its inertial half as a piece of engineering: what it has to deliver over one sweep, in numbers; the derivatives an optimiser needs from it and how far they can be trusted; what a time stamp means to an integration rule; which mistakes the lab's checks would and would not see; how a small calibration error travels into the trajectory and the map; and how long the IMU can carry the state when the LiDAR has nothing to say. The graph around it, Gauss–Newton on poses, the gauge and sparsity, is the subject of [Chapter 30's engineering page](../30-loop-closure-and-pose-graph-optimisation/01-building-the-solver.qmd) and is not repeated here.
 
 Every experiment had its prediction written before it ran. The ones that failed are reported as failed.
 
@@ -170,7 +170,7 @@ Both parts held. The median, 1.18 mm, is at the low end of the band, and removin
 
 ## Bias Jacobians, and how far first order goes {#ch29-eng-jac}
 
-An optimiser that changes the bias estimate needs to know how the preintegrated $\Delta R$, $\Delta\mathbf v$, $\Delta\mathbf p$ change with it. Integrating the samples again at every iteration would be exact and expensive; @forster2017manifold [sec. VI.C] carry five $3\times3$ Jacobians alongside the sums instead and correct to first order. Here they are, written into the hands-on page's `preintegrate`. The test does not trust the algebra: it differentiates a re-integration numerically, which shares none of the Jacobian code.
+An optimiser that changes the bias estimate needs to know how the preintegrated $\Delta R$, $\Delta\mathbf v$, $\Delta\mathbf p$ change with it. Integrating the samples again at every iteration would be exact and expensive; @forster2017manifold [sec. VI.C] carry five $3\times3$ Jacobians alongside the sums instead and correct to first order. [Section 29.1](29-01-imu-preintegration.qmd#ch29-covariance) got them all at once from a matrix recursion. Here they are one by one, so that each can be read. The test does not trust the algebra: it differentiates a re-integration numerically, which shares none of the Jacobian code.
 
 ```{python}
 def hat(x):
@@ -205,7 +205,7 @@ def preint(acc, gyr, dt, ba=np.zeros(3), bg=np.zeros(3)):
     return R, v, p, dict(R_bg=JR, v_bg=Jvg, v_ba=Jva, p_bg=Jpg, p_ba=Jpa)
 
 Log = lambda R: Rotation.from_matrix(R).as_rotvec()
-# the hands-on page's interval
+# the interval of Section 29.1
 t0 = t[0] + 100.0
 _, aa, ww, dt = L.samples(t, a, w, t0, t0 + 0.1)
 R0, v0, p0, J = preint(aa, ww, dt)
@@ -452,11 +452,11 @@ No single test sees every mistake. The comparison with a second implementation i
 
 ## How calibration error reaches the trajectory and the map {#ch29-eng-system}
 
-The estimator trusts two calibrations it cannot see: the offset between the IMU clock and the LiDAR clock, and the rotation between the two sensors. Each was perturbed on the hands-on page's 15 s, with the lab's estimator unchanged, and scored by ATE against the reference and by the lab's map sharpness (median thickness of 0.5 m voxels, Section 29.6). The scale for both: at the median rate of 19.8°/s a 5 ms offset turns the predicted rotation by 0.1°, half the noise the lab gives its LiDAR pose factor; a 1° tilt of the extrinsic puts 0.17 m/s² of gravity into the horizontal, comparable to Chapter 8's accelerometer bias of 0.218 m/s². Prediction, written before the run: a 5 ms offset changes ATE by less than 1 cm and thickness by less than 2 mm; 20 ms thickens the map by more than 3 mm; a 1° error about the IMU's $x$ axis changes ATE by less than 1 cm and thickness by less than 1 mm, because the bias states absorb it. The 1° error about $z$ was run alongside without a written prediction.
+The estimator trusts two calibrations it cannot see: the offset between the IMU clock and the LiDAR clock, and the rotation between the two sensors. Each was perturbed on 15 s of the walk, with the lab's estimator unchanged, and scored by ATE against the reference and by the lab's map sharpness (median thickness of 0.5 m voxels, Section 29.6). The scale for both: at the median rate of 19.8°/s a 5 ms offset turns the predicted rotation by 0.1°, half the noise the lab gives its LiDAR pose factor; a 1° tilt of the extrinsic puts 0.17 m/s² of gravity into the horizontal, comparable to Chapter 8's accelerometer bias of 0.218 m/s². Prediction, written before the run: a 5 ms offset changes ATE by less than 1 cm and thickness by less than 2 mm; 20 ms thickens the map by more than 3 mm; a 1° error about the IMU's $x$ axis changes ATE by less than 1 cm and thickness by less than 1 mm, because the bias states absorb it. The 1° error about $z$ was run alongside without a written prediction.
 
 ```{python}
 ref = (ts, T)
-# the hands-on page's 15 s
+# 15 s from 100 s after the first scored sweep
 idx15 = list(range(ok[0] + 1000, ok[0] + 1150))
 
 def lio_15s(imu):
@@ -568,7 +568,7 @@ The short gaps went as predicted: 3.1 cm after 1 s, 6.5 cm after 2 s, and the re
 
 The predictions were built from Chapter 8's curves, which start from the reference's differentiated velocity and the walk's mean biases. Whether the graph's velocity and bias estimates explain the smaller errors here was not tested. A larger caveat: this is one gap at one place in the walk. Chapter 8 took medians over many starts; here a single start decides each row, and the numbers bound nothing outside this stretch. What they do show is the shape of the limit. The IMU carries the state far longer than the 0.1 s it is asked for in normal running. Even after 10 s its error, 0.90 m, was inside the registration's 1 m correspondence radius, and the registration pulled the pose back to within 6.6 cm. A gap whose error crosses that radius was not run, so where the registration stops recovering is not known from this page.
 
-Section 29.6 states that the IMU removed the jumps that wrecked Chapter 28's odometry, and that the `lio_cv` variant, which keeps constant-velocity de-skewing, removed them too. Whether the prediction for the registration or the inertial factors in the graph do that work is not separated by this page either. The test would run a variant that predicts with the gyroscope and never adds an inertial factor, from the start of the walk past the place where Chapter 28 jumped; Chapter 28's LiDAR-only odometry needed hours for the whole walk, which is beyond what a page can execute. It is left as an open test.
+Section 29.6 states that the IMU removed the jumps that wrecked Chapter 28's odometry, and that the `lio_cv` variant, which keeps constant-velocity de-skewing, removed them too. Whether the prediction for the registration or the inertial factors in the graph do that work is not separated by this page either. [Chapter 28's hands-on page](../28-lidar-odometry/00-hands-on.qmd#ch28-step-gyro) ran a small version of the test on the twenty seconds from 255 s on: an odometry that takes only its turn from the gyroscope and has no inertial factor passes the place where the LiDAR-only one is lost. For the whole walk the test is still open.
 
 ## Testing it {#ch29-eng-tests}
 

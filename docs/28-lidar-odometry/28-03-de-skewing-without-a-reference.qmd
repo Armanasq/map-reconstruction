@@ -3,10 +3,180 @@ title: "28.3 De-skewing without a reference"
 subtitle: "Chapter 28 · LiDAR odometry"
 ---
 
-A sweep takes 0.1 s [@tao2025oxford, p. 844]. At the walk's median 1.22 m/s and 17.8°/s (Chapter 1), the sensor moves 12 cm and turns 1.8° during it. Chapter 14 de-skewed each point with the reference pose at its own timestamp. Without the reference, the motion during the sweep has to be guessed from the estimate itself.
+```{python}
+#| include: false
+exec(open("../_setup.py").read())
+```
 
-A common guess is constant velocity [@vizzo2023kiss, sec. III.A; @behley2026lidar, p. 232]. Take the motion between the last two estimated poses, divide by the time between them to get a twist $\boldsymbol\xi$ per second, and move a point measured at time $\tau$ by $\exp(\boldsymbol\xi\,(\tau - t_0))$ into the sensor frame at the sweep's median time $t_0$. The guess is wrong whenever the motion changes, and a handheld sensor's motion changes at every step.
+A sweep takes 0.1 s [@tao2025oxford, p. 844]. At the walk's median speed the sensor moves 12 cm and turns 1.8° meanwhile ([Chapter 1](../01-what-3d-map-reconstruction-is/index.qmd)). [Chapter 14](../14-motion-distortion-and-de-skewing/index.qmd) removed that motion with a pose for every return, taken from the reference. An odometry has no such trajectory. It has to know the motion to place the sweep, and to place the sweep to know the motion. The way out is to guess, and this section measures how good the usual guess is for a person walking.
 
-Iterating helps. After the de-skewed sweep is registered, the motion between the previous pose and the new one is a better estimate of this sweep's own twist than the previous sweep's was. De-skew again with it and register again. The lab runs both: `cv` (one pass) and `cvi` (two). A third option estimates the motion during the sweep as part of the registration itself, with a pose at the start and at the end of each sweep and the points interpolated between them, which is the idea of CT-ICP [@dellenbach2022ct]. It is not in the lab.
+Start Python in the repository root, in the environment from [Setup](../setup/index.qmd), with these three lines. Every cell below assumes them.
 
-The lab also runs two controls. `none` registers raw sweeps with no de-skewing. `oracle` de-skews with the reference trajectory. It reads the reference, so it is not an odometry; it shows how much of the remaining drift the de-skewing still causes.
+```python
+import numpy as np
+import matplotlib.pyplot as plt
+from pathlib import Path
+```
+
+## Moving the points {#ch28-twist}
+
+Suppose the sensor turns with a constant rate $\boldsymbol\omega$ and moves with a constant velocity $\mathbf v$ during the sweep, both in its own axes. Six numbers per second, called a twist. Let $t_0$ be the time the pose of the sweep stands for. At the time $\tau$ of some return, the sensor has turned by $\boldsymbol\omega(\tau - t_0)$ and moved by $\mathbf v(\tau - t_0)$ relative to where it was at $t_0$. So the return, measured as $\mathbf p$ in the axes of time $\tau$, lies in the axes of time $t_0$ at
+
+$$
+\mathbf p' = \operatorname{Exp}\big(\boldsymbol\omega(\tau - t_0)\big)\,\mathbf p + \mathbf v\,(\tau - t_0) .
+$$ {#eq-ch28-deskew}
+
+Rotation and translation are treated apart here. A body that moves with constant $\mathbf v$ in its own turning axes really follows a slight curve, and the two differ by about $\tfrac12\,\omega v\,(\tau-t_0)^2$. With 0.3 rad/s, 1.2 m/s and 0.05 s that is half a millimetre.
+
+$t_0$ is a choice. At the start of the sweep, the last return is 0.1 s of motion away. At the median return nobody is further than about 0.06 s, so an error in the twist does half the harm. What is more, a wrong $\mathbf v$ then pushes half of the points one way and half the other, and the pose, which is a kind of average over the points, hardly moves.
+
+```{python}
+from scipy.spatial.transform import Rotation
+
+def deskew(P, t, t0, twist):
+    """Points measured at times t by a sensor with a constant twist, as seen from
+    its pose at t0."""
+    dt = t - t0
+    turn = Rotation.from_rotvec(np.outer(dt, twist[:3]))  # <1>
+    return turn.apply(P) + np.outer(dt, twist[3:])
+
+def twist_between(A, B, seconds):
+    """The constant twist that takes pose A to pose B in the given time."""
+    D = np.linalg.inv(A) @ B
+    turn = Rotation.from_matrix(D[:3, :3]).as_rotvec()
+    return np.r_[turn, D[:3, 3]] / seconds
+```
+1. `np.outer(dt, w)` has one rotation vector per point. SciPy turns the whole list into rotations at once, and `apply` uses the first on the first point, the second on the second, and so on
+
+By hand first. A sensor that turns left at 90° per second sees a post straight ahead, 10 m away, a tenth of a second after $t_0$. By then the sensor has turned by 9°. From the pose at $t_0$ the post stood 9° to the left, at $y = 10\sin 9° = 1.56$ m:
+
+```{python}
+spin = np.r_[0, 0, np.radians(90), 0, 0, 0]
+print(deskew(np.array([[10.0, 0, 0]]), np.array([0.1]), 0.0, spin).round(2))
+walk = np.r_[0, 0, 0, 1.2, 0, 0]
+print(deskew(np.array([[10.0, 0, 0]]), np.array([0.1]), 0.0, walk).round(2))
+```
+
+The second line walks forward at 1.2 m/s instead. The post was 10 m ahead after 12 cm of walking, so it was 10.12 m ahead before. If your version gives 9.88, the sign of the time or the direction of the motion is turned round.
+
+A harder check, on real geometry. Take one sweep as if it were the world, and compute what a sensor with a known twist would have recorded: each point seen from the pose at its own time. That is @eq-ch28-deskew solved for $\mathbf p$. De-skewing must bring the world back.
+
+```{python}
+from recon3d import spires as SP
+from recon3d.odometry import read_sweep  # Section 28.1
+
+sweeps = SP.Sweeps("kb04")
+World, t = read_sweep(sweeps[1040])
+t0 = np.median(t)
+true = np.r_[np.radians([5, -8, 40]), 1.2, 0.1, -0.05]
+seen = (
+    Rotation.from_rotvec(np.outer(t - t0, true[:3]))
+    .inv()
+    .apply(World - np.outer(t - t0, true[3:]))
+)
+off = lambda P: np.linalg.norm(P - World, axis=1)
+print(f"as recorded: off by up to {off(seen).max():.2f} m")
+print(f"de-skewed:   off by up to {off(deskew(seen, t, t0, true)).max():.1e} m")
+```
+
+## Which twist? {#ch28-which}
+
+Two are at hand. Before the sweep is registered, the only motion known is the last one, from sweep $k-2$ to sweep $k-1$. Using it again is the constant-velocity guess, which many systems make [@vizzo2023kiss, sec. III.A; @behley2026lidar, p. 232]. After the sweep is registered there is a better one: from sweep $k-1$ to sweep $k$. The lab registers, takes that newer twist, de-skews again and registers again, and calls the variant `cvi`.
+
+How good are they for a walker? Think of one component of the turning rate as a sway, $\omega(t) = a\sin(2\pi f t)$. The guess uses the rate from $T = 0.1$ s earlier, so it errs by
+
+$$
+\omega(t) - \omega(t-T) = 2a\,\sin(\pi f T)\,\cos\big(2\pi f(t - \tfrac T2)\big) .
+$$ {#eq-ch28-sway}
+
+Its size is $2\,|\sin \pi f T|$ times the size of the sway. Not de-skewing at all errs by the whole sway, 1 times $a$. The guess is better than doing nothing only while $2\sin(\pi f T) < 1$, that is
+
+$$
+f < \frac{1}{6T} = 1.7\ \text{Hz} .
+$$
+
+A steady turn is far below that limit. A sway that repeats with every step is not, or barely. Everything above the limit is made worse by a constant-velocity guess. Chapter 8's gyroscope shows where this walker's rotation lies on the scale. The odometry does not use it; we only look.
+
+```{python}
+#| label: fig-ch28-sway
+#| fig-cap: "How much of the walker's turning lies at which frequency: each axis' variance in bands of 0.25 Hz, over the whole walk. Dashed: 1.7 Hz, beyond which last motion is a worse guess than none."
+#| fig-alt: "The vertical axis has its largest share near zero and a second peak at 1 Hz. The x axis peaks at 1.75 Hz, just beyond the dashed line, the y axis at 2.75 Hz."
+ti, _, w = SP.imu("kb04")
+w = np.degrees(w - w.mean(0))
+n = 1600  # <1>
+blocks = w[: len(w) // n * n].reshape(-1, n, 3) * np.hanning(n)[:, None]
+power = (np.abs(np.fft.rfft(blocks, axis=1)) ** 2).mean(0)
+f = np.fft.rfftfreq(n, np.median(np.diff(ti)))
+share = power / power.sum(0)
+for c, (axis, colour) in enumerate(zip("xyz", ("#257de0", "#00b894", "#d9541e"))):
+    plt.plot(f, 100 * share[:, c], color=colour, label=f"about {axis}")
+plt.axvline(1 / 0.6, color="#4a4741", ls="--", lw=1)
+plt.xlim(0, 6)
+plt.xlabel("frequency (Hz)")
+plt.ylabel("share of the variance (%)")
+plt.legend()
+plt.show()
+late = 2 * np.abs(np.sin(np.pi * f * 0.1))
+print("axis   sway (deg/s)   above 1.7 Hz   last motion, error relative to none")
+for c, axis in enumerate("xyz"):
+    print(
+        f"{axis:>4} {w[:, c].std():13.1f} {share[f > 1 / 0.6, c].sum():14.0%}"
+        f" {np.sqrt(np.sum(share[:, c] * late**2)):20.2f}"
+    )
+```
+1. Blocks of four seconds, 1,600 samples, so the frequencies are 0.25 Hz apart. The Hann window fades each block in and out, which keeps a strong slow turn from leaking into all other bands
+
+Two fifths of the variance lies beyond the limit on every axis. The last column adds up @eq-ch28-sway over all frequencies: repeating the last motion leaves an error as large as the sway itself about $x$ and $y$, and 15 % larger about the vertical. For this walker, at ten sweeps a second, the constant-velocity guess is not worth making.
+
+The motion from sweep $k-1$ to sweep $k$ does better, because the first half of the sweep lies inside it. It is still an average over 0.1 s that ends at the middle of the sweep, so it lags behind by half a sweep.
+
+## The guess, measured in centimetres {#ch28-guess-cost}
+
+Rates are hard to feel. What matters for a map is how far a point ends up from where it belongs. Take the poses of the reference, for judging only, and place every return of a sweep four ways: without de-skewing, with the last motion, with the motion that ends at this sweep, and with the reference at the return's own time, which serves as the truth.
+
+This is generous to the two guesses. They are given perfect poses, while an odometry would have to use its own.
+
+```{python}
+ts, T_ref = SP.tum(SP.seq_dir("kb04") / "processed/trajectory/gt-tum.txt")
+lidar = lambda q: SP.interp(ts, T_ref, q) @ SP.T_BASE_LIDAR
+
+ranges, miss = [], {"none": [], "last motion": [], "this motion": []}
+for k in range(1000, 6000, 50):
+    P, t = read_sweep(sweeps[k])
+    t0 = np.median(t)
+    G = lidar([t0 - 0.2, t0 - 0.1, t0])
+    each = lidar(t)
+    if not (np.isfinite(G).all() and np.isfinite(each).all()):
+        continue
+    D = np.linalg.inv(G[2]) @ each
+    truth = np.einsum("nij,nj->ni", D[:, :3, :3], P) + D[:, :3, 3]
+    ranges.append(np.linalg.norm(P, axis=1))
+    for name, Q in (
+        ("none", P),
+        ("last motion", deskew(P, t, t0, twist_between(G[0], G[1], 0.1))),
+        ("this motion", deskew(P, t, t0, twist_between(G[1], G[2], 0.1))),
+    ):
+        miss[name].append(np.linalg.norm(Q - truth, axis=1))
+r = np.concatenate(ranges)
+print(f"median error (cm) over {len(ranges)} sweeps, by range")
+bands = ((1, 5), (5, 10), (10, 20), (20, 40))
+print(" " * 12 + "".join(f"{f'{a}-{b} m':>9}" for a, b in bands))
+for name, x in miss.items():
+    x = np.concatenate(x)
+    print(
+        f"{name:12s}"
+        + "".join(f"{100 * np.median(x[(r >= a) & (r < b)]):9.1f}" for a, b in bands)
+    )
+```
+
+The first two rows are the forecast of the spectrum: beyond 5 m the last motion places the points no better than no correction at all, and from 10 m on worse. Close to the sensor it helps, because there the walking matters more than the turning, and a walk is steady. The motion that ends at the sweep itself cuts the error roughly in half at every range, and still leaves 12 cm at 20 to 40 m.
+
+It also makes sense of a result that went against a prediction. The lab's variant without de-skewing drifted less than the one with the constant-velocity guess ([Section 28.5](28-05-the-lab.qmd)). Before that run the opposite had been written down.
+
+## What it does to the pose {#ch28-feedback}
+
+The twist comes from poses, and those have errors. If each of two consecutive poses is off by an independent error of size $\sigma$, the twist between them is off by $\sqrt2\,\sigma/T$. The guess for the next pose repeats that motion once more, $X_{k-1}(X_{k-2}^{-1}X_{k-1})$. In one coordinate this is $2x_{k-1} - x_{k-2}$, with error $\sqrt{4+1}\,\sigma = 2.2\,\sigma$. As long as the guess lands inside the basin of the registration, this costs nothing, because the registration starts afresh from the map. But the same twist also bends the sweep, and that is not corrected afterwards. The error of one pose changes the shape of the next sweep, whose pose changes the next twist.
+
+An odometry is therefore a loop, with its own output as one of its inputs. The [diagnosis page](01-diagnosing-the-jumps.qmd) opens that loop at each of its inputs in turn, to find out how it can come apart.
+
+A third way avoids the guess. Give each sweep two unknown poses, one at its start and one at its end, interpolate the points between them, and let the registration find both. That is the idea of CT-ICP [@dellenbach2022ct]. It doubles the unknowns, still assumes a uniform motion within the sweep, and is not built here. The fourth way is to measure the motion instead of guessing it, and needs another sensor: [Chapter 29](../29-lidar-inertial-odometry/index.qmd).

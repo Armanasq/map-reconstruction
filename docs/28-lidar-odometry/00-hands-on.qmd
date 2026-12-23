@@ -1,5 +1,5 @@
 ---
-title: "Hands-on: LiDAR odometry from raw sweeps"
+title: "Hands-on: an odometry, tested, compared and driven to failure"
 subtitle: "Chapter 28 · LiDAR odometry"
 ---
 
@@ -8,19 +8,7 @@ subtitle: "Chapter 28 · LiDAR odometry"
 exec(open("../_setup.py").read())
 ```
 
-Up to Chapter 27 every map in this course was placed with the reference trajectory. This page drops it. A sweep is registered to a map built from the sweeps before it, the pose found becomes the next part of the trajectory, and the trajectory is compared with the reference only at the end. You write every part yourself: the score, the sweep reader and the voxel filter, the pose increments, the map, the scan-to-map registration, the de-skewing, the loop that chains them, the drift measure and the gyroscope check. Each is checked against the lab's `labs/ch28/odom.py` on the same input. The [engineering page](01-diagnosing-the-jumps.qmd) takes the full walk's jumps apart, as far as its tests reach. Every output below was printed by the cell above it on the course machine.
-
-```{mermaid}
-flowchart LR
-  S["sweep i<br/>(raw, timed points)"] --> D["de-skew<br/>(none or constant twist)"]
-  D --> R["point-to-plane<br/>registration"]
-  M["local map"] --> R
-  P["prediction<br/>(constant velocity)"] --> R
-  R --> X["pose X_i"]
-  X --> M
-  X --> P
-  X --> E["score against<br/>the reference"]
-```
+The four sections built the parts: a map that remembers and forgets, a registration to it, the motion taken out of a sweep, and two ways to measure what comes out. On this page you put them into one class, test it on a walk whose every pose is known, see what four small mistakes do to it, and run it next to a published odometry. Then you take it to the place in Keble College where it breaks, and find out what it was missing.
 
 Start Python in the repository root, in the environment from [Setup](../setup/index.qmd), with these three lines. Every cell below assumes them.
 
@@ -30,540 +18,414 @@ import matplotlib.pyplot as plt
 from pathlib import Path
 ```
 
-## Step 1. Write the score and check it first {#ch28-step-o1}
-
-A drift number is only as good as the code that computes it, so the score comes first. The absolute trajectory error [ATE, @sturm2012benchmark, sec. VII.B] interpolates the reference at the estimate's times, moves the estimated positions onto the reference positions with the one rigid motion that fits best, and takes the root mean square of the distances that remain:
-
-$$
-\begin{aligned}
-\text{ATE} &= \sqrt{\frac1N\sum_i \lVert \mathbf g_i - (R\,\mathbf x_i + \mathbf t)\rVert^2}, \\
-(R, \mathbf t) &= \arg\min \sum_i \lVert \mathbf g_i - (R\,\mathbf x_i + \mathbf t)\rVert^2 .
-\end{aligned}
-$$
-
-The alignment is Chapter 27's closed form [@umeyama1991least], here with the arguments in the order "reference, estimate": `umeyama(a, b)` returns the motion that takes `b` onto `a`.
-
 ```{python}
+import time
+from scipy.spatial.transform import Rotation
 from recon3d import spires as SP
 
-def umeyama(a, b):
-    ma, mb = a.mean(0), b.mean(0)
-    U, _, Vt = np.linalg.svd((a - ma).T @ (b - mb) / len(a))  # <1>
-    D = np.diag([1, 1, np.sign(np.linalg.det(U @ Vt))])  # <2>
-    R = U @ D @ Vt
-    return R, ma - R @ mb
-
-def ate(te, Te, ref):
-    G = SP.interp(ref[0], ref[1], te)
-    ok = np.isfinite(G[:, 0, 0])  # <3>
-    R, t = umeyama(G[ok, :3, 3], Te[ok, :3, 3])
-    e = G[ok, :3, 3] - (Te[ok, :3, 3] @ R.T + t)
-    return float(np.sqrt((e**2).sum(1).mean()))
-
-a0 = np.array([[0, 0, 0], [1, 0, 0], [0, 2, 0.0]])
-b0 = a0 @ np.array([[0, -1, 0], [1, 0, 0], [0, 0, 1.0]]).T + 5
-R0, t0_ = umeyama(a0, b0)
-print(
-    "a triangle turned by 90 deg and shifted by 5: residual after alignment",
-    np.abs(b0 @ R0.T + t0_ - a0).max(),
+# written in 27.2, 28.1, 28.3 and 28.4
+from recon3d.register import difference, exp, transform
+from recon3d.odometry import (
+    LocalMap,
+    ate,
+    deskew,
+    drift,
+    first_per_cell,
+    read_sweep,
+    register_to_map,
+    twist_between,
 )
-```
-1. The cross-covariance of the centred points, $H = \frac1N\sum (\mathbf a_i - \bar{\mathbf a})(\mathbf b_i - \bar{\mathbf b})^\top = U\Sigma V^\top$; the best rotation taking $\mathbf b$ to $\mathbf a$ is $UV^\top$
-2. The sign correction that keeps $R$ a rotation and not a reflection, as in Chapter 27
-3. Outside the span of the reference the interpolation returns NaN; those poses are left out rather than scored against nothing
 
-Spires publishes the ATE of its own VILENS-SLAM trajectory on this sequence: 0.16 m [@tao2025oxford, Table 3]. Your score must reproduce it before it scores anything of yours. This is check O1:
+sweeps = SP.Sweeps("kb04")
+```
+
+## Step 1. One class, one sweep at a time {#ch28-step-one}
+
+A robot does not hand over a finished recording. Sweeps arrive one after the other, and after each the pose is wanted at once. So the interface is a single method, `step`, that takes a sweep and returns its pose, and whatever has to survive until the next sweep lives in the object: the map, the last pose and its time, and the twist.
 
 ```{python}
-from labs.ch28 import odom as O
+class Odometry:
+    """Feed sweeps in order with step(); read .times, .poses and .fits.
+    passes=0: no de-skewing. 1: de-skewed with the last motion. 2: then once more
+    with the motion just found."""
 
-ref = SP.tum(SP.seq_dir("kb04") / "processed/trajectory/gt-tum.txt")
-tv, V = SP.tum(SP.seq_dir("kb04") / "processed/trajectory/vilens-slam-tum.txt")
-r = O.score(tv, V, ref)
-print(
-    f"VILENS-SLAM: ATE {ate(tv, V, ref):.3f} m over {r['poses']} poses and"
-    f" {r['path_m']:.0f} m of path (published: 0.16 m; the lab's score"
-    f" {r['ate_m']:.3f} m)"
-)
+    def __init__(self, cell=0.5, passes=2, enough=1500):
+        self.cell, self.passes, self.enough = cell, passes, enough
+        self.map = LocalMap()
+        self.times, self.poses, self.fits = [], [], []
+        self.twist = np.zeros(6)
+
+    def step(self, P, t, turn=None):
+        t0 = float(np.median(t))
+        X = np.eye(4)  # <1>
+        if self.poses:
+            dt = t0 - self.times[-1]  # <2>
+            if turn is not None:  # <3>
+                self.twist[:3] = Rotation.from_matrix(turn).as_rotvec() / dt
+            X = self.place(P, t, t0, self.poses[-1] @ exp(self.twist * dt))
+        self.map.add(transform(X, self.ready(P, t, t0)), X[:3, 3])  # <4>
+        self.times.append(t0)
+        self.poses.append(X)
+        return X
+
+    def place(self, P, t, t0, X):
+        """Register the sweep from the guess X; the twist follows from the pose."""
+        for _ in range(max(self.passes, 1)):
+            S = self.ready(P, t, t0)
+            fit = register_to_map(S[:: max(1, len(S) // self.enough)], self.map, X)
+            X = fit.T
+            self.twist = twist_between(self.poses[-1], X, t0 - self.times[-1])
+        self.fits = self.fits[: len(self.poses) - 1] + [fit]  # <5>
+        return X
+
+    def ready(self, P, t, t0):
+        """The sweep as the map and the registration get it."""
+        Q = deskew(P, t, t0, self.twist) if self.passes else P
+        return Q[first_per_cell(Q, self.cell)]
 ```
+1. The first sweep defines the world
+2. The time between two medians is not always 0.1 s. Where a part of the turn sees only sky there are no returns, and the median shifts
+3. A seam: the rotation of the guess can come from outside. Step 5 uses it
+4. `ready` is called again, because the twist has changed since the registration. The map gets the best version of the sweep there is, since every later sweep will be measured against it. It also gets all points, while the registration makes do with about 1,500 of them, evenly picked, which [Section 28.2](28-02-features-or-dense-points.qmd#ch28-floor) found to be enough
+5. One entry per registered sweep. The slice does nothing now; it will replace an entry when a sweep is placed a second time, in Step 2
 
-## Step 2. Write the scan-to-map registration {#ch28-step-one}
+Nothing in it checks the evidence that `register_to_map` returns. It is kept in `fits`, and you will look at it when things go wrong.
 
-Odometry needs four small pieces before the registration: reading a sweep's points, thinning them, a pose from six numbers and back, and the map.
+## Step 2. A walk whose answer is known {#ch28-step-known}
 
-A sweep is read by Chapter 11's reader (`sw[i]`, a structured array), the doubled returns of dual-return mode are dropped (`SP.dual_duplicate_mask`, [Chapter 1](../01-what-3d-map-reconstruction-is/00-hands-on.qmd)), and returns closer than 1 m (the walker and the rig) or further than 60 m (sparse and noisy) are cut. Each point keeps its own time stamp, which de-skewing needs.
+Take one real sweep as the world, so that the geometry is realistic, and let a sensor fly through it with a constant twist: 1.2 m/s ahead and 18° per second to the left. For each of its sweeps, every point is seen from the pose at its own time. Whatever the odometry returns can be compared with the twist you chose.
 
 ```{python}
-from scipy.spatial import cKDTree
-from scipy.spatial.transform import Rotation
+World, stamp = read_sweep(sweeps[3000])
+stamp = stamp - stamp.min()
+flight = np.r_[0, 0, np.radians(18), 1.2, 0, 0]
 
-sw = SP.Sweeps("kb04")
+def recorded(k):
+    """Sweep k of the flight: points in the sensor frame, and their times."""
+    t = 0.1 * k + stamp
+    turn = Rotation.from_rotvec(np.outer(t, flight[:3]))
+    return turn.inv().apply(World - np.outer(t, flight[3:])), t
 
-def sweep_points(a_):
-    a_ = a_[~SP.dual_duplicate_mask(a_)]
-    p_ = np.stack([a_["x"], a_["y"], a_["z"]], 1).astype(np.float64)  # <1>
-    t_ = a_["timestamp"].astype(np.float64)
-    r_ = np.linalg.norm(p_, axis=1)
-    k_ = np.isfinite(r_) & (r_ >= 1) & (r_ <= 60)  # <2>
-    return p_[k_], t_[k_]
+def flown(odometry, count=30):
+    """Errors of all poses of the flight, (count, 2): metres and degrees."""
+    for k in range(count):
+        odometry.step(*recorded(k))
+    true = [exp(flight * t) for t in odometry.times]
+    return np.array([
+        difference(np.linalg.inv(true[0]) @ T, X) for T, X in zip(true, odometry.poses)
+    ])
 
-def voxel_down(p_, v):
-    k_ = np.floor(p_ / v).astype(np.int64)
-    _, i_ = np.unique(k_, axis=0, return_index=True)  # <3>
-    return p_[np.sort(i_)]  # <4>
-
-print(
-    "voxel_down of (0.1, 0.2, 0.6) m on 0.5 m voxels keeps:",
-    voxel_down(np.array([[0.1, 0, 0], [0.2, 0, 0], [0.6, 0, 0]]), 0.5)[:, 0],
-    "(by hand: 0.1, 0.6)",
-)
-p, tau = sweep_points(sw[3000])
-p_l, tau_l = O.sweep_points(sw[3000])
-print(
-    f"sweep 3000: {len(p):,} points over {tau.max() - tau.min():.3f} s; yours vs the"
-    f" lab's: {np.abs(p - p_l).max():.1e} m, {np.abs(tau - tau_l).max():.1e} s; thinned"
-    f" to 0.5 m: {len(voxel_down(p, 0.5)):,} (lab {len(O.voxel_down(p, 0.5)):,})"
-)
+e = flown(Odometry())
+print("sweep       ", np.arange(0, 30, 4))
+print("off by (cm) ", (100 * e[::4, 0]).round(1))
+print("off by (deg)", e[::4, 1].round(2))
 ```
-1. The coordinates are stored as float32; the arithmetic of registration is done in float64
-2. NaN ranges (no return) fail `isfinite` and are dropped with the near and far ones
-3. `return_index` gives the index of the first point of each occupied voxel. Keeping a real point, not the voxel's centroid, means every map point is a measured one
-4. `np.unique` sorts by voxel; sorting the indices back keeps the points in their original order, which keeps the result identical to the lab's down to the order of the map
 
-A pose increment is six numbers, a rotation vector and a translation. `exp6` makes a 4×4 pose of them, `log6` takes them back. These are the split forms, rotation and translation each on its own, not the $SE(3)$ exponential of Chapter 30; for the small steps of one Gauss-Newton iteration or one 0.1 s interval the two differ by far less than the registration's noise, and the split form is what the lab uses.
+Five centimetres and a tenth of a degree. One could live with that. But look at the shape of the error. It is there at the fifth sweep and does not grow for the rest of the flight. An error that adds up would grow. This one was made once, at the beginning.
+
+What is special about the beginning? The first sweep has no motion before it, so its twist was taken to be zero and it went into the map bent. All later sweeps are measured against it. If that is the reason, telling the odometry its motion before the first sweep must make the offset disappear:
 
 ```{python}
-def exp6(x):
-    T = np.eye(4)
-    T[:3, :3] = Rotation.from_rotvec(x[:3]).as_matrix()
-    T[:3, 3] = x[3:]
-    return T
-
-def log6(T):
-    return np.r_[Rotation.from_matrix(T[:3, :3]).as_rotvec(), T[:3, 3]]
-
-x6 = np.array([0.1, -0.2, 0.3, 1.0, 2.0, 3.0])
-print(
-    f"log6(exp6(x)) - x: {np.abs(log6(exp6(x6)) - x6).max():.1e}; vs the lab's exp6:"
-    f" {np.abs(exp6(x6) - O.exp6(x6)).max():.1e}"
-)
+told = Odometry()
+told.twist = flight.copy()
+e = flown(told)
+print("with the true twist from the start:")
+print("off by (cm) ", (100 * e[::4, 0]).round(1))
+print("off by (deg)", e[::4, 1].round(2))
 ```
 
-The map holds the points of past sweeps in the world frame. Two rules keep it small and even: at most 20 points per 1 m voxel (a wall seen by 100 sweeps would otherwise hold 100 copies of itself, and the nearest-neighbour search would get slower with every sweep), and only points within 80 m of the sensor (what lies further cannot match a sweep cut at 60 m). Each voxel gets one 64-bit key, 21 bits per axis:
+It does. So the first sweep needs a second chance. When the second sweep has been placed, the motion is known:
 
 ```{python}
-VOX_M, MAXPTS, RMAX_MAP = 1.0, 20, 80.0
+def step(self, P, t, turn=None):
+    t0 = float(np.median(t))
+    X = np.eye(4)
+    if self.poses:
+        dt = t0 - self.times[-1]
+        if turn is not None:
+            self.twist[:3] = Rotation.from_matrix(turn).as_rotvec() / dt
+        X = self.place(P, t, t0, self.poses[-1] @ exp(self.twist * dt))
+        if len(self.poses) == 1 and self.passes:  # <1>
+            self.map = LocalMap()
+            self.map.add(self.ready(*self.first, self.times[0]), np.zeros(3))
+            X = self.place(P, t, t0, X)
+    else:
+        self.first = P, t
+    self.map.add(transform(X, self.ready(P, t, t0)), X[:3, 3])
+    self.times.append(t0)
+    self.poses.append(X)
+    return X
 
-def vhash(p_):
-    k_ = np.floor(p_ / VOX_M).astype(np.int64) + (1 << 20)  # <1>
-    return (k_[:, 0] << 42) | (k_[:, 1] << 21) | k_[:, 2]  # <2>
-
-class Map:
-    def __init__(self):
-        self.pts = np.zeros((0, 3))
-        self.key = np.zeros(0, np.int64)
-        self.count = {}
-        self.tree = None
-
-    def add(self, pw, centre):
-        keep = np.zeros(len(pw), bool)
-        c = self.count
-        for n, k_ in enumerate(vhash(pw).tolist()):  # <3>
-            if c.get(k_, 0) < MAXPTS:
-                c[k_] = c.get(k_, 0) + 1
-                keep[n] = True
-        self.pts = np.vstack([self.pts, pw[keep]])
-        self.key = np.r_[self.key, vhash(pw[keep])]
-        near = np.linalg.norm(self.pts - centre, axis=1) <= RMAX_MAP
-        if not near.all():  # <4>
-            self.pts, self.key = self.pts[near], self.key[near]
-            u, n_ = np.unique(self.key, return_counts=True)
-            self.count = dict(zip(u.tolist(), n_.tolist()))
-        self.tree = cKDTree(self.pts)  # <5>
+Odometry.step = step  # <2>
+e = flown(Odometry())
+print("off by (cm) ", (100 * e[::4, 0]).round(1))
+print("off by (deg)", e[::4, 1].round(2))
 ```
-1. Shifting by $2^{20}$ makes every voxel index non-negative for coordinates within ±1,000 km, so it fits in 21 bits without a sign
-2. Three 21-bit fields packed into one integer: a dictionary keyed by one integer is much faster than one keyed by a tuple of three
-3. A loop in arrival order: the first 20 points to reach a voxel stay, later ones are dropped. A sweep adds a few thousand points, so this loop is cheap
-4. Points beyond 80 m are dropped and the counts rebuilt from what is left, so that a voxel the walker comes back to can fill again
-5. The tree is rebuilt after every sweep; the registration queries it
+1. When the second sweep has been placed, the motion during the first is known. Its map is thrown away, the first sweep goes in again without its distortion, and the second is placed once more
+2. A function assigned to a class becomes a method of it. In your file, simply write the new version in the place of the old
 
-A known answer: 25 points into one voxel keep 20, and a point 100 m from the sensor does not stay. Then the map of 20 real sweeps against the lab's `O.Map`:
+The offset falls from 5 cm to little more than one. The world of this test is one sweep of a real courtyard, with a few points on many of its surfaces, and a centimetre is about what planes from such points allow.
 
-```{python}
-Mt = Map()
-Mt.add(
-    np.c_[np.linspace(0.1, 0.9, 25), np.full(25, 0.5), np.full(25, 0.5)], np.zeros(3)
-)
-Mt.add(np.array([[100.0, 0, 0]]), np.zeros(3))
-print(
-    f"25 points in one voxel, then one at 100 m: {len(Mt.pts)} points kept (by"
-    " hand: 20)"
-)
-```
-
-The registration itself is point-to-plane Gauss-Newton as in Chapter 27, with three changes for real data.
-
-1. The plane of a sweep point comes from its 8 nearest map points: their mean $\boldsymbol\mu$ and the eigenvector $\mathbf n$ of the smallest eigenvalue of their scatter. Only flat neighbourhoods are used, those whose smallest eigenvalue is below a tenth of the middle one
-2. Each residual $r = (\mathbf q - \boldsymbol\mu)\cdot\mathbf n$ gets a Huber weight [@huber1964robust], 1 up to 10 cm and $0.1/|r|$ beyond, so that a few wrong matches cannot pull the step
-3. After 10 iterations the matches are held fixed, so that the last iterations refine one problem instead of switching between two
-
-```{python}
-KNN, MAXD, HUBER, ITERS, HOLD = 8, 1.0, 0.1, 30, 10
-
-def local_planes(q, M):
-    d, j = M.tree.query(q, k=KNN, distance_upper_bound=MAXD)
-    ok = np.isfinite(d).all(1)  # <1>
-    nb = M.pts[j[ok]]
-    mu = nb.mean(1)
-    lam, vec = np.linalg.eigh(
-        np.einsum("nki,nkj->nij", nb - mu[:, None], nb - mu[:, None])
-    )
-    flat = lam[:, 0] < 0.1 * lam[:, 1]
-    return np.nonzero(ok)[0][flat], vec[:, :, 0][flat], mu[flat], ok.sum()
-```
-1. A point is matched only if all 8 neighbours lie within 1 m
-
-```{python}
-def register(src, M, X0):
-    X = X0.copy()
-    held = None
-    for it in range(ITERS):
-        q = src @ X[:3, :3].T + X[:3, 3]
-        if held is None:
-            sel, n, mu, n_ok = local_planes(q, M)
-            if n_ok < 50:  # <1>
-                break
-            if it + 1 >= HOLD:
-                held = (sel, n, mu)
-        else:
-            sel, n, mu = held
-        qo = q[sel]
-        r = np.einsum("ni,ni->n", qo - mu, n)
-        A = np.hstack([np.cross(qo, n), n])
-        w = np.where(np.abs(r) <= HUBER, 1.0, HUBER / np.abs(r))  # <2>
-        dx = -np.linalg.solve(
-            A.T @ (A * w[:, None]) + 1e-9 * np.eye(6), A.T @ (w * r)
-        )  # <3>
-        X = exp6(dx) @ X
-        if np.linalg.norm(dx) < 1e-4:
-            break
-    return X, it + 1
-```
-1. Too few matches to trust a step: keep the current estimate
-2. The Huber weights, recomputed at every iteration from the current residuals
-3. Weighted normal equations. The tiny `1e-9` on the diagonal keeps the solve defined if a direction has no constraint at all
-
-Build a local map from 20 sweeps placed with the reference (this step only, to have a map to register to), then register the next sweep to it from a prediction that is 30 cm and 2° off, with your function and with the lab's:
-
-```{python}
-# RG.err: position and angle between two poses (Chapter 27's err)
-from labs.ch27 import register as RG
-
-VOX_S = 0.5
-ok = np.nonzero(np.isfinite(SP.interp(ref[0], ref[1], sw.t)[:, 0, 0]))[0]
-i0 = ok[0] + 1000
-M = Map()
-M_lab = O.Map()
-G = {}
-for i in range(i0 - 20, i0 + 1):
-    p, tau = sweep_points(sw[i])
-    t0 = float(np.median(tau))
-    G[i] = SP.interp(ref[0], ref[1], [t0])[0] @ SP.T_BASE_LIDAR
-    if i < i0:
-        q = voxel_down(p, VOX_S)
-        M.add(q @ G[i][:3, :3].T + G[i][:3, 3], G[i][:3, 3])
-        M_lab.add(q @ G[i][:3, :3].T + G[i][:3, 3], G[i][:3, 3])
-print(
-    f"local map: {len(M.pts):,} points from 20 sweeps (the lab's Map:"
-    f" {len(M_lab.pts):,}, same points: {np.array_equal(M.pts, M_lab.pts)})"
-)
-X0 = G[i0].copy()
-X0[:3, 3] += [0.3, 0, 0]
-X0[:3, :3] = Rotation.from_euler("z", 2, degrees=True).as_matrix() @ X0[:3, :3]
-src = voxel_down(p, VOX_S)
-X, its = register(src, M, X0)
-X_lab, its_lab = O.register(src, M, X0)
-print("start  %.3f m %.2f deg off the reference" % RG.err(G[i0], X0))
-print(
-    "result %.3f m %.2f deg off the reference, after %d iterations"
-    % (*RG.err(G[i0], X), its)
-)
-print(
-    f"the lab's register: {its_lab} iterations; largest difference from yours"
-    f" {np.abs(X - X_lab).max():.1e}"
-)
-```
-
-Your registration and the lab's take the same 11 iterations to the same matrix, bit for bit. The result lands 5.6 cm and 0.13° from the reference pose, from a start 30 cm and 2° away. Chapter 27 showed that point-to-plane registration converges from much further than that; odometry needs it only for the motion of one sweep, about 12 cm at walking speed.
-
-## Step 3. Write the odometry loop {#ch28-step-run}
-
-A sweep takes 0.1 s, and the walker moves during it. With a constant twist $\boldsymbol\xi = (\boldsymbol\omega, \mathbf v)$ per second, a point measured at time $\tau$ is moved to the sensor frame at the sweep's middle time $t_0$ by the rotation $\exp\big((\tau - t_0)\,\boldsymbol\omega\big)$ and the shift $(\tau - t_0)\,\mathbf v$:
-
-```{python}
-def deskew(p, tau, t0, xi):
-    if xi is None:
-        return p
-    dt = tau - t0
-    R = Rotation.from_rotvec(np.outer(dt, xi[:3])).as_matrix()  # <1>
-    return np.einsum("nij,nj->ni", R, p) + np.outer(dt, xi[3:])
-```
-1. One rotation per point: `np.outer(dt, xi[:3])` is an (n, 3) array of rotation vectors
-
-The loop: de-skew the sweep with the twist of the previous interval (variant `cv`) or not at all (`none`), predict its pose by carrying that twist on from the last pose, register, measure the new twist from the last two poses, and add the sweep to the map. No reference enters.
-
-```{python}
-def odometry(variant, idx):
-    M = Map()
-    Xs, ts = [], []
-    xi = None
-    for i in idx:
-        p, tau = sweep_points(sw[i])
-        if len(p) < 1000:
-            continue
-        t0 = float(np.median(tau))
-        src = voxel_down(deskew(p, tau, t0, xi if variant == "cv" else None), VOX_S)
-        if not Xs:
-            X = np.eye(4)  # <1>
-        else:
-            X0 = Xs[-1] @ (
-                exp6(xi * (t0 - ts[-1])) if xi is not None else np.eye(4)
-            )  # <2>
-            X, _ = register(src, M, X0)
-            xi = log6(np.linalg.inv(Xs[-1]) @ X) / (t0 - ts[-1])  # <3>
-            if variant == "cv":
-                src = voxel_down(deskew(p, tau, t0, xi), VOX_S)  # <4>
-        M.add(src @ X[:3, :3].T + X[:3, 3], X[:3, 3])
-        Xs.append(X)
-        ts.append(t0)
-    return np.array(ts), np.array(Xs)
-```
-1. The first sweep defines the world frame
-2. The constant-velocity prediction, used by both variants. Only the de-skewing differs between them
-3. The twist of the interval just registered, per second
-4. The map receives the sweep de-skewed with that newer twist
+Is that good enough to catch a mistake? A test that everything passes is no test. Here are four mistakes that are easy to make and leave a program that runs. Each is one changed line:
 
 ::: {.callout-tip appearance="simple"}
-## Predict before you run it
+## Predict before you read on
 
-Without de-skewing, every point of a sweep is placed as if the walker had stood still for 0.1 s. How much worse do you expect 30 seconds of odometry to be without it, at 1.2 m/s?
+Which of the four does the test catch, by the pose at the end or by the residual?
 :::
 
-Run 300 sweeps, 30 s, with each variant, and check the `cv` run against the lab's `O.run` on the same sweeps:
-
 ```{python}
-#| label: fig-ch28-hands-run
-#| fig-cap: "Thirty seconds of LiDAR odometry from top, after one rigid alignment to the reference: without de-skewing and with constant-velocity de-skewing."
-# LiDAR poses to base poses, as the reference gives them
-to_base = lambda X: X @ np.linalg.inv(SP.T_BASE_LIDAR)
-idx = list(range(i0, i0 + 300))
-runs = {}
-for v in ("none", "cv"):
-    ts, Xs = odometry(v, idx)
-    runs[v] = (ts, Xs)
-    Gq = SP.interp(ref[0], ref[1], ts)[:, :3, 3]
+class Backwards(Odometry):  # the time difference with the wrong sign
+    def ready(self, P, t, t0):
+        Q = deskew(P, 2 * t0 - t, t0, self.twist)
+        return Q[first_per_cell(Q, self.cell)]
+
+class WrongSide(Odometry):  # the motion applied in the world, not in the sensor
+    def step(self, P, t):
+        t0 = float(np.median(t))
+        if len(self.poses) > 1:
+            dt = t0 - self.times[-1]
+            wrong = exp(self.twist * dt) @ self.poses[-1]
+            self.twist = twist_between(self.poses[-1], wrong, dt)
+        return super().step(P, t)
+
+class RawMap(Odometry):  # the map gets the sweep as it was recorded
+    def step(self, P, t):
+        X = super().step(P, t)
+        if len(self.poses) == 1:
+            self.raw = LocalMap()
+        self.raw.add(transform(X, P[first_per_cell(P, self.cell)]), X[:3, 3])
+        self.map = self.raw
+        return X
+
+class FileTime(Odometry):  # the pose is given the time of the first return
+    def step(self, P, t):
+        X = super().step(P, t)
+        self.times[-1] = float(t.min())
+        return X
+
+print("version        end off by            walls: residual")
+for version in (Odometry, Backwards, WrongSide, RawMap, FileTime):
+    o = version()
+    try:
+        e = flown(o)
+    except ValueError as problem:
+        print(f"{version.__name__:12s} stopped: {problem}")
+        continue
+    rms = np.median([f.rms for f in o.fits])
     print(
-        f"{v:5s} {len(ts)} poses,"
-        f" {np.linalg.norm(np.diff(Gq, axis=0), axis=1).sum():.1f} m of path, ATE"
-        f" {ate(ts, to_base(Xs), ref):.3f} m"
+        f"{version.__name__:12s} {100 * e[-1, 0]:6.1f} cm {e[-1, 1]:6.2f} deg"
+        f" {100 * rms:12.1f} cm"
     )
-ts_lab, Xs_lab = O.run("cv", idx, sw, log=lambda *a, **k: None)
-dpos = np.linalg.norm(runs["cv"][1][:, :3, 3] - Xs_lab[:, :3, 3], axis=1)
-print(
-    f"your cv run and the lab's: {len(ts_lab)} poses each, same times"
-    f" {np.array_equal(runs['cv'][0], ts_lab)}, largest position difference"
-    f" {dpos.max():.1e} m"
-)
-Gp = SP.interp(ref[0], ref[1], runs["cv"][0])[:, :3, 3]
-plt.plot(Gp[:, 0], Gp[:, 1], color="0.6", lw=4, label="reference")
-for v, (ts, Xs) in runs.items():
-    Tb = to_base(Xs)
-    R, t = umeyama(Gp, Tb[:, :3, 3])
-    q = Tb[:, :3, 3] @ R.T + t
-    plt.plot(q[:, 0], q[:, 1], lw=1.5, label=v)
-plt.axis("equal")
-plt.xlabel("x (m)")
-plt.ylabel("y (m)")
-plt.legend()
-plt.show()
 ```
 
-Your `cv` run and the lab's give the same 300 poses, to the last bit. Over these 30 s and 37.1 m, de-skewing does not help: the run without it is closer to the reference (0.077 m against 0.100 m). The course predicted the opposite, and the full walk below repeats the surprise.
+It catches two. A map of bent sweeps costs 4.6 cm, and a wrong time stamp 0.6°. The other two pass, and it is worth knowing why.
 
-## Step 4. Your turn: drift over 100 m {#ch28-step-ate}
+Applying the motion on the wrong side makes no difference here. The whole flight is one steady motion, every pose is $\exp(t\,\boldsymbol\xi)$ with the same $\boldsymbol\xi$, and two such poses can be multiplied in either order. Time running backwards bends every sweep twice instead of straightening it. But it bends all of them in the same way, and equally bent sweeps fit each other well.
 
-The ATE has a weakness: the alignment removes one rigid motion, so a trajectory that is right in shape but placed or turned wrongly as a whole scores as perfect, and the ATE says nothing about when an error happened. The lab therefore also reports drift, in the manner of the KITTI benchmark [@geiger2012we, sec. 2.5]: cut the reference path into segments of 100 m of travel, starting every 10 m, compare the estimate's relative pose over each segment with the reference's, $E = (G_a^{-1}G_b)^{-1}(X_a^{-1}X_b)$, and report the mean of $\lVert\mathbf t(E)\rVert / 100$ m in percent. No alignment enters: a relative pose does not depend on where the trajectory starts.
+A test with a constant motion is blind to every mistake that a constant motion hides. The tests in `tests/test_odometry.py` therefore fly three times as fast through a hall that is sampled anew for every sweep, and look at the residual: with time running backwards the walls come out more than twice as thick. The wrong side is harder to catch than one would think (Exercise 8).
 
-Predict first: your 30 s cv run of Step 3 covers less than 100 m. How many segments will it have?
+## Step 3. Twenty seconds of the real walk {#ch28-step-run}
 
-```python
-def drift(te, Te, ref, L=100.0):
-    G = SP.interp(ref[0], ref[1], te)
-    ok = np.isfinite(G[:, 0, 0])
-    G, Te = G[ok], Te[ok]
-    # distance along the reference path
-    s_ = np.r_[0, np.cumsum(np.linalg.norm(np.diff(G[:, :3, 3], axis=0), axis=1))]
-    rows = []
-    for a_ in np.searchsorted(s_, np.arange(0, s_[-1] - L, 10.0)):
-        # gap 1: the first pose at least L further along the path
-        b_ = ...
-        if b_ >= len(s_):
-            break
-        # gap 2: the relative-pose error over the segment
-        E = ...
-        rows.append(100 * np.linalg.norm(E[:3, 3]) / L)
-    return len(rows), float(np.mean(rows)) if rows else None
-
-print(drift(tv, V, ref), O.score(tv, V, ref)["drift"]["100"]["mean_t_pct"])
-```
-
-::: {.callout-note collapse="true"}
-## Solution and its output
+Run it on 200 sweeps, once without de-skewing and once with two passes. Next to it runs KISS-ICP [@vizzo2023kiss], from its published package. It gets exactly the same points and times and keeps its own settings, which include constant-velocity de-skewing. It moves each sweep to the time of its last return, so that is the time of its pose.
 
 ```{python}
-def drift(te, Te, ref, L=100.0):
-    G = SP.interp(ref[0], ref[1], te)
-    ok = np.isfinite(G[:, 0, 0])
-    G, Te = G[ok], Te[ok]
-    s_ = np.r_[0, np.cumsum(np.linalg.norm(np.diff(G[:, :3, 3], axis=0), axis=1))]
-    rows = []
-    for a_ in np.searchsorted(s_, np.arange(0, s_[-1] - L, 10.0)):
-        b_ = np.searchsorted(s_, s_[a_] + L)
-        if b_ >= len(s_):
-            break
-        E = np.linalg.inv(np.linalg.inv(G[a_]) @ G[b_]) @ (
-            np.linalg.inv(Te[a_]) @ Te[b_]
-        )
-        rows.append(100 * np.linalg.norm(E[:3, 3]) / L)
-    return len(rows), float(np.mean(rows)) if rows else None
+from kiss_icp.config import KISSConfig
+from kiss_icp.kiss_icp import KissICP
 
-n_v, d_v = drift(tv, V, ref)
-lab_v = O.score(tv, V, ref)["drift"]["100"]
-print(
-    f"VILENS-SLAM: {n_v} segments, mean drift {d_v:.3f} % (the lab's score:"
-    f" {lab_v['n']} segments, {lab_v['mean_t_pct']:.3f} %)"
-)
-print(f"your 30 s cv run: {drift(runs['cv'][0], to_base(runs['cv'][1]), ref)}")
-```
+class Kiss:
+    """KISS-ICP behind the same interface."""
 
-Your drift gives the lab's 0.292 % over the same 68 segments of VILENS-SLAM. Your 30 s run has no segment at all: 37.1 m of path is less than one 100 m segment, so the measure returns nothing, and a run that short can only be judged by its ATE. That is why Step 5 scores the full walk.
+    def __init__(self):
+        c = KISSConfig()
+        c.data.max_range, c.data.min_range = 60.0, 1.0
+        c.mapping.voxel_size = 0.6
+        c.registration.max_num_threads = 2
+        self.kiss, self.times, self.poses = KissICP(c), [], []
 
-:::
+    def step(self, P, t):
+        self.kiss.register_frame(P, t)
+        self.times.append(float(t.max()))
+        self.poses.append(self.kiss.last_pose.copy())
 
-## Step 5. What the full walk did {#ch28-step-full}
+ts, T_ref = SP.tum(SP.seq_dir("kb04") / "processed/trajectory/gt-tum.txt")
 
-The lab ran the same code on all 6,827 sweeps, one variant per run, and saved each trajectory (`results/ch28/full/*-tum.txt`). Running the odometry over the whole walk takes hours; scoring its output takes seconds. Score the saved trajectories with your own `ate` and `drift`, next to the numbers the lab recorded:
+def against_reference(odometry):
+    """Its poses and the reference's, both of the LiDAR, at the same times."""
+    G = SP.interp(ts, T_ref, odometry.times) @ SP.T_BASE_LIDAR
+    return np.array(odometry.poses), G
 
-```{python}
-import json
-from pathlib import Path
+def drive(odometry, first, count, turn=None):
+    begin = time.perf_counter()
+    for k in range(first, first + count):
+        P, t = read_sweep(sweeps[k])
+        if turn is not None and odometry.poses:
+            odometry.step(P, t, turn(odometry.times[-1], float(np.median(t))))
+        else:
+            odometry.step(P, t)
+    odometry.seconds = time.perf_counter() - begin
+    return odometry
 
-R28 = Path("results/ch28")
-print(
-    f"{'variant':10s} {'poses':>6s} {'ATE (m)':>8s} {'lab':>7s}"
-    f" {'drift per 100 m (%)':>20s} {'lab':>6s}"
-)
-for v in ("none", "cv", "cvi", "oracle", "kiss"):
-    te, Te = SP.tum(R28 / "full" / f"{v}-tum.txt")
-    rec = json.loads(
-        (R28 / "full" / ("kiss.json" if v == "kiss" else f"odom_{v}.json")).read_text()
-    )
-    sc = rec["score"] if v == "kiss" else rec[v]["score"]
+runs = {
+    "no de-skewing": drive(Odometry(passes=0), 1040, 200),
+    "two passes": drive(Odometry(passes=2), 1040, 200),
+    "KISS-ICP": drive(Kiss(), 1040, 200),
+}
+_, G = against_reference(runs["two passes"])
+print(f"{np.linalg.norm(np.diff(G[:, :3, 3], axis=0), axis=1).sum():.0f} m of path")
+for name, o in runs.items():
+    X, G = against_reference(o)
+    d = drift(X, G, 10.0, every=2.0)
     print(
-        f"{'KISS-ICP' if v == 'kiss' else v:10s} {len(te):6,} {ate(te, Te, ref):8.2f}"
-        f" {sc['ate_m']:7.2f} {drift(te, Te, ref)[1]:20.1f}"
-        f" {sc['drift']['100']['mean_t_pct']:6.1f}"
+        f"{name:14s} ATE {ate(X, G) * 100:5.1f} cm, drift over 10 m"
+        f" {d[:, 1].mean():.2f} % and {d[:, 2].mean():.2f} deg"
     )
 ```
 
-Every variant ends metres off, even the oracle, which de-skews with the reference itself. The position error along the walk shows when it happens. Chapter 29's LiDAR–inertial trajectory is drawn for comparison:
+Both variants of yours follow the reference to about 5 cm over 24 m. De-skewing with two passes makes the drift over 10 m smaller, 0.39 % against 0.71, and leaves the ATE where it was.
+
+KISS-ICP does worse on this stretch, 23 cm. That is no verdict on it. It runs with its default settings, it registers points to points, and it corrects every sweep with the last motion, which [Section 28.3](28-03-de-skewing-without-a-reference.qmd#ch28-which) found useless for this walker. Which of these matters was not tested. Over the whole walk it is the best of the LiDAR-only odometries (Step 6).
+
+## Step 4. Where it comes apart {#ch28-step-hard}
+
+The lab ran its version of this odometry over the whole walk, 6,827 sweeps in several hours ([Section 28.5](28-05-the-lab.qmd)). All variants went well for about four minutes and then lost the building. Go straight to that place and start fresh there, at 255 s.
 
 ```{python}
-#| label: fig-ch28-hands-error-time
-#| fig-cap: "Position error along the walk after one rigid alignment of each whole trajectory to the reference."
-for name, f in (
-    ("cv", R28 / "full" / "cv-tum.txt"),
-    ("oracle", R28 / "full" / "oracle-tum.txt"),
-    ("KISS-ICP", R28 / "full" / "kiss-tum.txt"),
-    ("LiDAR + IMU (Chapter 29)", Path("results/ch29/full/lio-tum.txt")),
+hard = drive(Odometry(passes=2), 2550, 200)
+X, G = against_reference(hard)
+start = np.linalg.inv(G[0]) @ G
+off = np.array([difference(g, x) for g, x in zip(start, X)])
+lost = np.argmax(off[:, 0] > 1.0) if (off[:, 0] > 1.0).any() else None
+print(
+    f"after 20 s off by {off[-1, 0]:.1f} m and {off[-1, 1]:.0f} deg;"
+    f" first beyond 1 m at sweep {lost}"
+)
+evidence = np.array([(f.rms, f.overlap, f.weakest) for f in hard.fits])
+```
+
+```{python}
+#| label: fig-ch28-hands-hard
+#| fig-cap: "Twenty seconds from 255 s on. Top: how far the pose is off. Below: the three numbers the registration returned with every pose."
+#| fig-alt: "Four curves over time. Up to 266.5 s the rotation error stays below one degree, the residual near 5 cm, the matched share above 50 percent and the weakest eigenvalue near 0.27. Within half a second the error jumps to 25 degrees, the residual to 33 cm, the matched share falls to 34 percent and the eigenvalue to 0.11; none of them recovers for long."
+fig, ax = plt.subplots(4, 1, figsize=(7.5, 6.4), sharex=True)
+clock = 255 + np.arange(len(off)) * 0.1
+ax[0].semilogy(clock, np.maximum(off[:, 1], 0.01), color="#d9541e")
+ax[0].set_ylabel("off by (deg)")
+for a, y, name in zip(
+    ax[1:],
+    (evidence[:, 0] * 100, evidence[:, 1] * 100, evidence[:, 2]),
+    ("residual (cm)", "matched (%)", "weakest"),
 ):
-    te, Te = SP.tum(f)
-    Gq = SP.interp(ref[0], ref[1], te)[:, :3, 3]
-    ok_ = np.isfinite(Gq[:, 0])
-    R, t = umeyama(Gq[ok_], Te[ok_, :3, 3])
-    e = np.linalg.norm(Gq[ok_] - (Te[ok_, :3, 3] @ R.T + t), axis=1)
-    plt.plot(te[ok_] - ref[0][0], e, lw=1.2, label=name)
-    print(f"{name:26s} median error {np.median(e):6.2f} m, worst {e.max():6.2f} m")
-plt.yscale("log")
-plt.xlabel("time since the start of the reference (s)")
-plt.ylabel("position error (m)")
-plt.legend(fontsize=8)
+    a.plot(clock[1:], y, color="#257de0")
+    a.set_ylabel(name)
+ax[3].set_ylim(0, 0.34)
+ax[3].set_xlabel("time in the walk (s)")
+plt.tight_layout()
 plt.show()
 ```
 
-Your score reproduces every recorded ATE and drift to the printed digits. The LiDAR-only trajectories have median errors of 7.61 to 25.90 m along the walk; Chapter 29's LiDAR–inertial one 0.11 m.
+For almost twelve seconds nothing is wrong. Then, within half a second, the pose is 25° off and stays there. This is no drift.
 
-## Step 6. Whose rotation is wrong? {#ch28-step-gyro}
+All three numbers saw it. The residual rose from 5 cm to more than 30, the matched share fell from 54 to 34 %, and the weakest direction lost more than half of its support. The odometry had this information and did not use it. A gate on the residual and the matched share, like the one Chapter 27 built, would have stopped it here.
 
-Measured against the reference, the odometry is wrong. But the reference is itself an estimate, so the first question is which of the two is wrong. The gyroscope is a third, independent witness: integrate it over each interval between consecutive odometry poses and compare the rotation angle with the reference's and with the odometry's. Angles do not depend on the frame they are measured in, so no calibration between the IMU and the LiDAR enters. Each gyroscope sample's rate holds until the next sample:
+The curves also say what it was not. The weakest eigenvalue was 0.27 right up to the jump, close to the ideal third. The geometry was not poor and no direction was free. The registration was asked from the wrong place. According to the reference the sensor turns at about 50° per second in the two seconds from 266 s on, after some 20° per second before. The guess repeats a motion that is already over.
 
-$$\Delta R = \prod_k \operatorname{Exp}(\tilde{\boldsymbol\omega}_k\,\Delta t_k), \qquad \text{angle} = \lVert \operatorname{Log}\Delta R\rVert .$$
+## Step 5. A guess from outside {#ch28-step-gyro}
+
+[Section 28.3](28-03-de-skewing-without-a-reference.qmd#ch28-which) showed that the last motion is a poor guess for this walker's rotation. If that is what breaks the odometry here, then a good rotation should repair it, with nothing else changed. A gyroscope measures it. Integrate its rate between two sweeps, turned into the axes of the LiDAR by the calibration ([Section 8.3](../08-inertial-sensing/08-03-integrating-and-why-it-drifts.qmd)):
 
 ```{python}
-x_imu = np.loadtxt(SP.seq_dir("kb04") / "raw/imu.csv", delimiter=",", skiprows=1)
-# time, angular rate (Chapter 29 reads this file in full)
-tg, wg = x_imu[:, 0] + 1e-9 * x_imu[:, 1], x_imu[:, 5:8]
+ti, _, rate = SP.imu("kb04")
+R_lidar_imu = (np.linalg.inv(SP.T_BASE_LIDAR) @ SP.T_BASE_IMU)[:3, :3]
 
-def gyro_angle(a_, b_):
-    k_ = (tg >= a_) & (tg < b_)
-    R = Rotation.identity()
-    for wi, dt in zip(wg[k_], np.diff(np.r_[tg[k_], b_])):  # <1>
-        R = R * Rotation.from_rotvec(wi * dt)
-    return np.degrees(R.magnitude())
+def gyro_turn(t0, t1):
+    """Rotation of the LiDAR from t0 to t1: its axes at t1 seen in its axes at t0."""
+    k = (ti >= t0) & (ti < t1)
+    R = np.eye(3)
+    for w, h in zip(rate[k], np.diff(np.r_[ti[k], t1])):
+        R = R @ Rotation.from_rotvec(R_lidar_imu @ w * h).as_matrix()
+    return R
+```
 
-ang = lambda A_, B_: np.degrees(
-    Rotation.from_matrix((np.linalg.inv(A_) @ B_)[:3, :3]).magnitude()
+::: {.callout-tip appearance="simple"}
+## Write a rule before you run it
+
+The gyroscope only replaces three of the six numbers of the guess. The map, the registration and the translation stay the odometry's own. The lab never separated the two things its inertial odometry changed, the guess and the fusion. This run does. Decide now what result would convince you that the guess was the cause. Here: the error stays below 0.5 m for the 20 s.
+:::
+
+```{python}
+helped = drive(Odometry(passes=1), 2550, 200, turn=gyro_turn)
+X, G = against_reference(helped)
+start = np.linalg.inv(G[0]) @ G
+off2 = np.array([difference(g, x) for g, x in zip(start, X)])
+print(
+    f"with the gyroscope's turn: after 20 s off by {off2[-1, 0]:.2f} m and"
+    f" {off2[-1, 1]:.1f} deg, at worst {off2[:, 0].max():.2f} m;"
+    f" ATE {ate(X, G) * 100:.1f} cm"
 )
-tc, Ec = SP.tum(R28 / "full" / "cv-tum.txt")
-Gc = SP.interp(ref[0], ref[1], tc)
-# 300 intervals before, 300 after 240 s
-for lo in (100.0, 400.0):
-    i_ = np.searchsorted(tc - tc[0], lo)
-    rows = []
-    for i in range(i_, i_ + 300):
-        if np.isfinite(Gc[i : i + 2, 0, 0]).all():
-            g_ = gyro_angle(tc[i], tc[i + 1])
-            rows.append((ang(Gc[i], Gc[i + 1]) - g_, ang(Ec[i], Ec[i + 1]) - g_))
-    d = np.abs(np.array(rows))
-    print(
-        f"{lo:.0f}-{lo + 30:.0f} s ({len(d)} intervals): reference vs gyro median"
-        f" {np.median(d[:, 0]):.3f} deg, cv vs gyro median {np.median(d[:, 1]):.3f} deg"
-    )
+step = lambda X, G: np.array([
+    difference(np.linalg.inv(G[k - 1]) @ G[k], np.linalg.inv(X[k - 1]) @ X[k])[1]
+    for k in range(1, len(X))
+])
+a, b = step(*against_reference(hard)), step(X, G)
+print(
+    f"turn of one step off by more than 1 deg: {np.sum(a > 1)} without, {np.sum(b > 1)}"
+    " with"
+)
 ```
-1. Each step lasts from one sample to the next, and the last one to the end of the interval
 
-The lab's `diag_gyro.py` did the same over every interval of the walk:
+By the rule the guess was the cause. With three numbers per sweep from a gyroscope, and everything else as before, the odometry passes the place: 10 cm off at the end instead of 2.1 m, and never more than 17 cm.
+
+The last line keeps one from celebrating too much. The turn of a single step is still wrong by more than a degree 29 times in 200. The gyroscope repaired the guess and the shape of the sweep before registration. After it the twist is computed from the poses again, noise included, and the registration remains free to turn the sweep as it likes. [Chapter 29](../29-lidar-inertial-odometry/index.qmd) keeps what the gyroscope said until the end.
+
+## Step 6. The whole walk {#ch28-step-ate}
+
+[]{#ch28-step-full}
+
+The lab saved the trajectories of its full runs. Your `ate` and `drift` score them in seconds:
 
 ```{python}
-g = json.loads((R28 / "diag_gyro.json").read_text())
-for w_, r_ in g.items():
-    print(
-        f"{w_:>9s} ({r_['n']:,} sweeps): reference vs gyro median"
-        f" {r_['ref_minus_gyro_median']:.3f} deg (90th pct"
-        f" {r_['ref_minus_gyro_p90']:.3f}),  cv vs gyro median"
-        f" {r_['cv_minus_gyro_median']:.3f} deg (90th pct"
-        f" {r_['cv_minus_gyro_p90']:.3f})"
-    )
+def score(file):
+    t, X = SP.tum(file)
+    G = SP.interp(ts, T_ref, t)
+    ok = np.isfinite(G[:, 0, 0])
+    e = drift(X[ok], G[ok], 100.0)
+    return ate(X[ok], G[ok]), e[:, 1].mean(), e[:, 2].mean()
+
+print("variant                 ATE (m)   drift over 100 m")
+for name, file in (
+    ("no de-skewing", "ch28/full/none-tum.txt"),
+    ("last motion", "ch28/full/cv-tum.txt"),
+    ("two passes", "ch28/full/cvi-tum.txt"),
+    ("reference de-skewing", "ch28/full/oracle-tum.txt"),
+    ("KISS-ICP", "ch28/full/kiss-tum.txt"),
+    ("with the IMU (Ch. 29)", "ch29/full/lio-tum.txt"),
+):
+    print(f"{name:22s} %8.2f %8.1f %% %5.1f deg" % score(Path("results") / file))
 ```
 
-On your two 30 s slices the reference agrees with the gyroscope to a median of 0.068° and 0.083° per interval, and the odometry to 0.166° before 240 s and 0.602° after. The lab's run over every interval gives the same picture: the reference within 0.060° and 0.064°, the odometry 0.185° before 240 s and 0.591° after, three times worse. The error is the odometry's. The [engineering page](01-diagnosing-the-jumps.qmd) tests where it comes from.
+These are the numbers of [Section 28.5](28-05-the-lab.qmd), found with your own functions. The whole walk contains several places like the one of Step 4, and an odometry that loses the building once has lost it for the rest of the walk. The table is a list of accidents more than a ranking of methods. The last row shows the order of magnitude that is possible with the same LiDAR and an IMU.
 
-## Run the full lab {#ch28-step-full-run}
+## What to save {#ch28-step-save}
+
+Put `read_sweep`, `cube_number`, `first_per_cell`, `LocalMap`, `register_to_map`, `deskew`, `twist_between`, `Odometry`, `ate`, `drift` and `block_bootstrap` into `recon3d/odometry.py`. Compare your class with the one that is there:
+
+```{python}
+import recon3d.odometry as course
+
+mine, theirs = Odometry(), course.Odometry()
+for k in range(10):
+    P, t = read_sweep(sweeps[1040 + k])
+    mine.step(P, t)
+    theirs.step(P, t)
+print("same poses:", np.array_equal(mine.poses, theirs.poses))
+```
+
+`tests/test_odometry.py` keeps the flight of Step 2, the promises of the map from Section 28.1 and the known errors of Section 28.4. None of them needs the dataset. Chapter 29 uses the map as it is and replaces everything that was guessed here.
+
+The full runs of the lab, for whoever has an evening:
 
 ```bash
-python -W error -m labs.ch28.odom runs/ch28 --smoke                     # 600 sweeps, all variants, O1-O3
-python -W error -m labs.ch28.odom runs/ch28 --variant cv                # the full walk, one variant per call
-python -W error -m labs.ch28.diag_gyro runs/ch28/full runs/ch28/diag_gyro.json
+python -W error -m labs.ch28.odom runs/ch28 --smoke          # 600 sweeps, all variants, O1-O3
+python -W error -m labs.ch28.odom runs/ch28 --variant cv     # the full walk, one variant per call
 ```
-
-Section 28.5 has the results and the cause tests.

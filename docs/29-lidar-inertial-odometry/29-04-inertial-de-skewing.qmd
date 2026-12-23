@@ -3,36 +3,183 @@ title: "29.4 Inertial de-skewing"
 subtitle: "Chapter 29 · LiDAR–inertial odometry"
 ---
 
-A sweep of the Hesai sensor takes 0.1 s [@tao2025oxford, p. 844], and every return carries its own time (Chapter 14). To place the sweep as one rigid cloud, each point is moved into the sensor frame of a single instant, the sweep's median time $t_0$:
+```{python}
+#| include: false
+exec(open("../_setup.py").read())
+```
+
+[Section 28.3](../28-lidar-odometry/28-03-de-skewing-without-a-reference.qmd#ch28-guess-cost) took the motion out of a sweep with a guess, and for a walking person the guess was no better than doing nothing. Points 20 to 40 m away stayed 12 to 21 cm from where they belong. The IMU was there during every one of those sweeps. This section uses it, and finds which of its errors still matter over a tenth of a second.
+
+Start Python in the repository root, in the environment from [Setup](../setup/index.qmd), with these three lines. Every cell below assumes them.
+
+```python
+import numpy as np
+import matplotlib.pyplot as plt
+from pathlib import Path
+```
+
+## A path through the sweep {#ch29-path}
+
+A sweep has one pose, at its median time $t_0$. A point measured at time $\tau$ belongs at
 
 $$
-\mathbf p^{(t_0)} = T(t_0)^{-1}\, T(\tau)\, \mathbf p^{(\tau)},
+\mathbf p^{(t_0)} = T(t_0)^{-1}\, T(\tau)\, \mathbf p^{(\tau)} ,
 $$ {#eq-ch29-deskew}
 
-where $T(\tau)$ is the sensor pose at the point's time $\tau$. Chapter 14 took $T(\tau)$ from the reference trajectory, to isolate the effect. Chapter 28 had no reference and assumed that the sweep moves with the constant twist of the previous interval. The assumption costs most where the sensor turns fast: 14.5 cm on a constructed sequence (Section 29.5). On the walk it thickens the map (Section 29.6), but it is not what made Chapter 28's odometry jump: de-skewing with the reference did not stop the jumps ([Section 28.5](../28-lidar-odometry/28-05-the-lab.qmd)).
+with $T(\tau)$ the pose of the sensor at that moment. Those poses come from the state at the previous sweep, moved forward sample by sample with [the step of Section 29.1](29-01-imu-preintegration.qmd#eq-ch29-step). Some sixty samples lead from the last median to the end of the present sweep. Between two of them the pose is interpolated, the rotation along the shortest turn [@shoemake1985animating] and the position on a straight line.
 
-## Poses within the sweep from the IMU
+Only the product $T(t_0)^{-1}T(\tau)$ is used. If the state is wrong about where the sensor is or which way is north, both factors are wrong in the same way and it cancels. What does not cancel is the velocity, and an error in the direction of gravity.
 
-The IMU gives about 40 samples within one sweep. Starting from the current estimate of the state at the previous sweep (pose, velocity and biases), the same integration as [the sums of Section 29.1](29-01-imu-preintegration.qmd#eq-ch29-preint), carried in the world frame, gives a pose at every sample:
+```{python}
+from scipy.spatial.transform import Rotation, Slerp
+from recon3d import spires as SP
+from recon3d.inertial import State, steps  # 29.1, 29.2
+from recon3d.odometry import deskew, read_sweep, twist_between  # 28.1, 28.3
+from recon3d.se3 import exp_so3
 
-$$
-\begin{aligned}
-R_{k+1} &= R_k \operatorname{Exp}\big((\tilde{\boldsymbol\omega}_k - \mathbf b_g)\Delta t\big), \\
-\mathbf v_{k+1} &= \mathbf v_k + \big(\mathbf g + R_k(\tilde{\mathbf a}_k - \mathbf b_a)\big)\Delta t, \\
-\mathbf p_{k+1} &= \mathbf p_k + \mathbf v_k\Delta t + \tfrac12\big(\mathbf g + R_k(\tilde{\mathbf a}_k - \mathbf b_a)\big)\Delta t^2 .
-\end{aligned}
-$$
+def path(x, begin, a, w, dt):
+    """Where the IMU is at the start of every sample and at the end of the last."""
+    R, v, p = x.R, x.v, x.p
+    Rs, ps = [R], [p]
+    for a_k, w_k, h in zip(a, w, dt):
+        f = R @ (a_k - x.ba) + x.g
+        p = p + v * h + f * h * h / 2
+        v = v + f * h
+        R = R @ exp_so3((w_k - x.bg) * h)
+        Rs.append(R)
+        ps.append(p)
+    return np.r_[begin, begin[-1] + dt[-1]], np.array(Rs), np.array(ps)
 
-The poses are carried into the LiDAR frame with the calibration (Chapter 9) and interpolated at each point's time. `deskew_imu` in `labs/ch29/lio.py` does exactly this. Only relative poses within the sweep enter @eq-ch29-deskew, so an error in the absolute pose at the start cancels. What remains is the change of the integrated motion over 0.1 s, and the IMU measures that.
+def deskew_along(P, t, t0, times, R, p):
+    """Points measured at times t, moved into the frame the sensor had at t0."""
+    turn = Slerp(times, Rotation.from_matrix(R))
+    where = lambda s: np.stack([np.interp(s, times, p[:, c]) for c in range(3)], 1)
+    s = np.clip(t, times[0], times[-1])  # <1>
+    world = turn(s).apply(P) + where(s)
+    return turn(t0).inv().apply(world - where([t0]))
+```
+1. `Slerp` refuses times outside its range. The path is made to end at the last return, so this only removes rounding
 
-## What decides the quality
+A case by hand: level, at rest at the start, pushed forward with 2 m/s², no rotation. After 0.1 s the sensor is 1 cm further. A point 5 m ahead, measured then, lay 5.01 m ahead at the start:
 
-Three things enter, in decreasing size for a handheld sensor:
+```{python}
+n = 40
+push = np.tile([2.0, 0, 9.81], (n, 1))
+begin, dt = np.arange(n) * 0.0025, np.full(n, 0.0025)
+still = State(np.eye(3), np.zeros(3), np.zeros(3))
+way = path(still, begin, push, np.zeros((n, 3)), dt)
+print(deskew_along(np.array([[5.0, 0, 0]]), np.array([0.1]), 0.0, *way).round(4))
+```
 
-1. The rotation within the sweep. The gyroscope measures it directly. With a bias of the size Chapter 8 measured, $4.4 \times 10^{-3}$ rad/s on one axis, a point 0.05 s from the median time, the furthest any point is, is turned by $2.2 \times 10^{-4}$ rad: 1.3 cm at 60 m. The estimator tracks that bias as it goes (Section 29.3)
-2. The translation within the sweep. At 1.2 m/s that is 12 cm over a sweep, and it depends on the velocity estimate, which only the LiDAR updates keep honest. An error of 0.1 m/s moves the points at the two ends of the sweep by 0.5 cm
-3. The time offset between the IMU and the LiDAR clock. Shifting the gyroscope in time against Chapter 28's constant-velocity odometry found the best agreement at zero shift, and against KISS-ICP [@vizzo2023kiss] at −0.05 s (`labs/ch28/diag_offset.py`)
+## The same table, with one more row {#ch29-deskew-table}
 
-## Inertial against constant-velocity de-skewing
+The same hundred sweeps and the same judge as in Section 28.3: each return is compared with where the reference puts it. The state one sweep earlier is taken from the reference too, as in that section, so that all methods get perfect poses. The IMU also needs a velocity, which the reference has only as a difference of positions, and biases, which are left at zero.
 
-The lab separates the two effects of the IMU: its use as a motion prediction for the registration, and its use for de-skewing. Variant `lio` uses the IMU for both. Variant `lio_cv` uses the IMU's prediction for the registration but de-skews with a constant twist, the one implied by the predicted motion between the previous and the current sweep. Any difference between them is the IMU's de-skewing alone. Section 29.6 gives the numbers on the whole walk.
+```{python}
+imu = SP.imu("kb04")
+sweeps = SP.Sweeps("kb04")
+ts, T_ref = SP.tum(SP.seq_dir("kb04") / "processed/trajectory/gt-tum.txt")
+T_imu_lidar = np.linalg.inv(SP.T_BASE_IMU) @ SP.T_BASE_LIDAR
+C, c = T_imu_lidar[:3, :3], T_imu_lidar[:3, 3]
+
+def reference_state(t):
+    """State of the IMU at time t from the reference; velocity from two positions."""
+    G = SP.interp(ts, T_ref, [t - 0.05, t, t + 0.05]) @ SP.T_BASE_IMU
+    return State(G[1, :3, :3], (G[2] - G[0])[:3, 3] / 0.1, G[1, :3, 3])
+
+def by_imu(P, t, t0, change=lambda x: x):
+    """The sweep de-skewed with the IMU; `change` spoils the state on purpose."""
+    x = change(reference_state(t0 - 0.1))
+    way = path(x, *steps(*imu, t0 - 0.1, t.max()))
+    return (deskew_along(P @ C.T + c, t, t0, *way) - c) @ C  # <1>
+
+data = []
+for k in range(1000, 6000, 50):
+    P, t = read_sweep(sweeps[k])
+    t0 = float(np.median(t))
+    G = SP.interp(ts, T_ref, [t0 - 0.2, t0 - 0.1, t0]) @ SP.T_BASE_LIDAR
+    each = SP.interp(ts, T_ref, t) @ SP.T_BASE_LIDAR
+    if np.isfinite(G).all() and np.isfinite(each).all():
+        D = np.linalg.inv(G[2]) @ each
+        truth = np.einsum("nij,nj->ni", D[:, :3, :3], P) + D[:, :3, 3]
+        data.append((P, t, t0, G, truth))
+r = np.concatenate([np.linalg.norm(P, axis=1) for P, *_ in data])
+bands = ((1, 5), (5, 10), (10, 20), (20, 40))
+
+def row(name, method):
+    d = [np.linalg.norm(method(*sweep) - sweep[4], axis=1) for sweep in data]
+    d = 100 * np.concatenate(d)
+    m = [np.median(d[(r >= a) & (r < b)]) for a, b in bands]
+    print(f"{name:28s}" + "".join(f"{x:9.2f}" for x in m))
+    return m
+
+print(
+    f"{f'median error (cm), {len(data)} sweeps':28s}"
+    + "".join(f"{f'{a}-{b} m':>9}" for a, b in bands)
+)
+twist = lambda G, i: twist_between(G[i], G[i + 1], 0.1)
+row("none", lambda P, t, t0, G, _: P)
+row("last motion", lambda P, t, t0, G, _: deskew(P, t, t0, twist(G, 0)))
+row("this motion", lambda P, t, t0, G, _: deskew(P, t, t0, twist(G, 1)))
+best = row("IMU", lambda P, t, t0, G, _: by_imu(P, t, t0))
+```
+1. The path is the IMU's, so the points go into its axes and come back. `(q - c) @ C` is the inverse of `P @ C.T + c` for a rotation `C`
+
+The IMU places the points eight to nine times better than the last motion does, and about four to five times better than the best that poses alone can give. At 20 to 40 m, 21 cm have become 2.3. Part of what is left is probably not the IMU's. The judge has a pose only every 50 ms and assumes a uniform turn between them, and [Chapter 14](../14-motion-distortion-and-de-skewing/01-a-pose-for-every-return.qmd#ch14-eng-between) found that this alone moves a point at 20 m by 3.6 cm halfway between two poses.
+
+## What is left to go wrong {#ch29-deskew-errors}
+
+The IMU itself is not the weak point over such a time. The state it starts from is. Spoil it on purpose, one quantity at a time, by an amount an estimator might be wrong by. By hand, at the ends of a sweep, 0.05 s from the middle: a velocity error of 0.1 m/s moves a point by 5 mm, wherever it is. A gyroscope bias of $4.7\times10^{-3}$ rad/s, the size [Chapter 8](../08-inertial-sensing/08-02-error-models.qmd#bias-against-the-reference) found, turns it by $2.3\times10^{-4}$ rad, 7 mm at 30 m. A tilt error of 1° lets in 0.17 m/s² of gravity, which over the path from the last sweep to this one is under 2 mm.
+
+```{python}
+from dataclasses import replace
+
+spoiled = {
+    "velocity off by 0.1 m/s": lambda x: replace(x, v=x.v + [0.1, 0, 0]),
+    "gyroscope bias of Chapter 8": lambda x: replace(
+        x, bg=np.array([0.0044, 0.0016, 0.0003])
+    ),
+    "tilt off by 1 deg": lambda x: replace(x, R=x.R @ exp_so3([np.radians(1), 0, 0])),
+    "velocity zero": lambda x: replace(x, v=np.zeros(3)),
+}
+print(f"{'':28s}" + "".join(f"{f'{a}-{b} m':>9}" for a, b in bands))
+row("IMU", lambda P, t, t0, G, _: by_imu(P, t, t0))
+for name, change in spoiled.items():
+    row(name, lambda P, t, t0, G, _, change=change: by_imu(P, t, t0, change))
+```
+
+The predictions hold, and the table is almost boring, which is good news. A velocity error of 0.1 m/s costs a millimetre in the median close to the sensor and is lost in the rest at long range. The bias and the tilt do nothing that one can see. Only a velocity of zero, off by 1.2 m/s, does real damage. An estimator that knows its velocity to a few centimetres per second can use its own state for this without a second thought, and no second pass is needed.
+
+One more source of error is not a number in the state. If the clocks of the IMU and the LiDAR differ by $\delta$, the path is the right one at the wrong time. The error is the change of the rotation rate within $\delta$, times half a sweep, times the range. The [engineering page](01-building-the-inertial-path.qmd#ch29-eng-system) shifts the clock on purpose and watches the map get thicker while the trajectory stays as it is.
+
+## Does it make a cleaner wall? {#ch29-deskew-wall}
+
+Numbers hide what the error looks like. Take the sweep in which the sensor turned fastest among the hundred and look at a piece of it from above.
+
+```{python}
+#| label: fig-ch29-wall
+#| fig-cap: "The sweep of the hundred with the largest turn, from above, points between 1.5 m below and 1.5 m above the sensor. Left without de-skewing, right with the IMU; the reference in grey underneath."
+#| fig-alt: "Left, the orange walls are turned against the grey ones, more on one side of the sensor than on the other, by up to a metre. Right, orange lies inside grey everywhere."
+turns = [np.linalg.norm(twist(G, 1)[:3]) for *_, G, _ in data]
+P, t, t0, G, truth = data[int(np.argmax(turns))]
+print(f"turning at {np.degrees(max(turns)):.0f} deg/s")
+fig, ax = plt.subplots(1, 2, figsize=(9, 4.4), sharex=True, sharey=True)
+level = lambda Q: Q @ G[2][:3, :3].T  # <1>
+band = np.abs(level(truth)[:, 2]) < 1.5
+for a_, Q, name in ((ax[0], P, "none"), (ax[1], by_imu(P, t, t0), "IMU")):
+    a_.plot(*level(truth)[band, :2].T, ".", ms=5, color="#c9c6bf")
+    a_.plot(*level(Q)[band, :2].T, ".", ms=1.5, color="#d9541e")
+    a_.set_aspect("equal")
+    a_.set_title(name, fontsize=10)
+    a_.set_xlabel("x (m)")
+ax[0].set_xlim(-25, 25)
+ax[0].set_ylim(-25, 25)
+ax[0].set_ylabel("y (m)")
+plt.tight_layout()
+plt.show()
+```
+1. Turned level with the reference's rotation, so that a slice by height is horizontal
+
+Without de-skewing the walls on the left of the picture and at the top are turned against where they belong, while those at the bottom are nearly right: they were measured in the middle of the sweep. A registration has no single pose to offer that would repair all of them.
+
+The lab measures the same effect on the whole walk, as the thickness of walls in the finished map: 57.4 mm with the guess, 38.9 mm with the IMU ([Section 29.6](29-06-the-lab.qmd)).
