@@ -181,4 +181,6 @@ From the same program: the returns of a sweep fall on 0.63 % of the pixels at th
 
 `chart_colours.py`, smoke and full PASS: as many points and coloured points as in `diag_cell`, the published medians again to 0.01 levels on the same number of points, and the orientation by hand. Of 611 candidate places the one with the largest share of changed pixels is drawn (98.9 %, median 20 %). Output in `chart_colours/`. In the smoke run's place, a facade, the median difference from the survey rises with the tests: 16.8 levels without one, 17.4 with the cells, 19.0 with the corrected rule. The reason was not tested.
 
-Not done: a re-run of this chapter from a clean clone.
+## Repeated from a clean clone
+
+Commit `971cc11`, all runs of this chapter with a record of their own except `smoke_1`: every number the same. `smoke_1` in `colour/` and `diag_colour/` is from older versions of the code.

@@ -62,4 +62,9 @@ On cv without false loops least squares has a lower ATE than GNC (26.9 against 2
 ## Not done
 
 - Sequences 02 and 05
-- The re-run from a clean clone
+
+## Repeated from a clean clone
+
+Commit `971cc11`: the loops, the loop errors and the trajectory errors of both odometries, on 300 s and on the whole walk, agree with the first runs to 1e-9 m or better. So do the two-session runs.
+
+One stored score was wrong. The two-session run on the reference trajectories compared its transform (S1) with the alignment of the VILENS trajectories and gave 9.12 m and 101°. Against the reference trajectories themselves the error is 1.3 cm and 0.06°, within the criterion. Its loops were not affected, and no page used the score.

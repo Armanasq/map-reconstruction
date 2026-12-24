@@ -14,7 +14,7 @@ All values are in the JSON files of this folder.
 - An earlier start crashed on an empty set of agreeing points. Since then a failed PnP counts as an infinite error
 - The full run took 3.0 hours and printed no warnings. PnP failed on 13 of the 60 pairs
 - The geometry functions moved from `mvg.py` to `labs/ch32/geom.py` during the full run. The small run gives the same digits with the moved code
-- Not run again from a clean clone
+- Repeated from a clean clone of commit `971cc11`, small and full run: every number the same
 
 ## Cause of the M4 failure (`diag_m4.json`, `diag_m4_h1h2.json`, `diag_pnp2.json`)
 - Five pairs. The triangulated points and the implementation are ruled out as causes; at 12 px no pair failed, at 2 px two did

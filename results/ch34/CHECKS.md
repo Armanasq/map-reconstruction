@@ -57,4 +57,5 @@ An explanation tried first, that few pixels of the band are seen by two neighbou
 - An earlier version of Section 34.6 said that the threshold on the score keeps uniform windows out of the lab's depth maps. That holds for white windows, which score exactly 0. For two uniform windows of another grey value, the rounding of 32-bit numbers divided by the limit gives scores as large as 119 (the lab's formula on the CPU, 23 Dec). In the images tried, 0 to 18 % of the windows are uniform, nearly all of them of grey value 255 or 254. How many wrong depths this made in the full run, before and after the vote, was not measured
 - The lab's sweep runs in an environment of its own with PyTorch 2.11 and CUDA 12.8. The hands-on page uses NumPy in the course's environment
 - An earlier version of the hands-on page reduced the images with a principal point wrong by an eighth of a small pixel. The lab was not affected: it counts from the corner throughout and adds 0.5 to every pixel index
-- The fused cloud of 155 million points was not kept. Not run again from a clean clone
+- The fused cloud of 155 million points was not kept
+- Repeated from a clean clone of commit `971cc11`, small and full run: every score the same
