@@ -80,7 +80,7 @@ GROUPS = [
         ("LiDAR map of the same stretch, every fifth sweep", "LiDAR", (0, 8, "center"), "points", 34, "ch34/mvs.full.json", "lidar_map/precision_5cm", "lidar_map/recall_5cm", None),
         ("Plane-sweep stereo", "stereo", (0, 8, "center"), "image", 34, "ch34/mvs.full.json", "mvs/precision_5cm", "mvs/recall_5cm", None),
         ("Radiance field", "radiance field", (8, -4, "left"), "image", 35, "ch35/nerf.full.json", "geometry/precision_5cm", "geometry/recall_5cm", None),
-        ("Gaussian splats", "Gaussian splats", (8, 5, "left"), "image", 36, "ch36/splat.full.json", "geometry/precision_5cm", "geometry/recall_5cm", None),
+        ("Gaussian splats", "Gaussian splats", (8, 5, "left"), "image", 36, "ch36/full_runs.json", "mean/geometry/precision_5cm", "mean/geometry/recall_5cm", None),
      ]),
     ("sample", "A sample of returns, no map",
      "The share of single returns within 5 cm of the survey. Recall is not defined for it.", [
