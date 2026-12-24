@@ -95,4 +95,4 @@ Corrected version on Chapter 30's loop-closed trajectory, 6,827 poses, five roun
 
 - The injected-error study with all sweeps
 - Plane adjustment beyond 20 sweeps, and with edges
-- The re-run from a clean clone
+- The whole walk of `lio_cv` from a clean clone. The small runs of `inject.py` and `refine.py` were repeated from one (commit `971cc11`) and gave the same numbers

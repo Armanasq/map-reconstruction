@@ -48,4 +48,5 @@ Corrected on 23 December: Section 28.3 had put the last motion 0.1 s before the 
 ## Runs
 
 - The oracle de-skews 2 sweeps at the ends of the walk with `cv`, because the reference does not cover them. Its first full run had stopped there.
-- Times: `cv` 3.6 h, oracle 2.0 h, KISS-ICP 3.1 h. Not repeated from a clean clone.
+- Times: `cv` 3.6 h, oracle 2.0 h, KISS-ICP 3.1 h.
+- Repeated from a clean clone of commit `971cc11`, all five odometries: on the whole walk the trajectories are the same byte for byte, on the first 60 s the scores to 1e-12.
