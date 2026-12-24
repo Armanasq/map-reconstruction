@@ -12,6 +12,7 @@ import html, json, os, re, sys, urllib.parse
 from html.parser import HTMLParser
 from pathlib import Path
 
+import fold                                                        # printed tables folded for a phone
 import phone                                                       # charts laid out again for a phone
 
 DOCS = Path(__file__).resolve().parents[1]; SITE = DOCS / "_site"
@@ -340,7 +341,18 @@ def outputs(t):
         lines = m[2].split("\n")
         while lines and not lines[-1].strip():
             lines.pop()
-        own = columns([html.unescape(re.sub(r"<[^>]+>", "", l)) for l in lines]); return m[0] if "<span" in m[2] else m[1] + "".join(f'<span class="cn-l{" cn-row" if row else ""}">{l}\n</span>' for l, row in zip(lines, own)) + m[3]
+        if "<span" in m[2]:
+            return m[0]
+        text = [html.unescape(re.sub(r"<[^>]+>", "", l)) for l in lines]; own = columns(text); out, i = "", 0
+        while i < len(lines):
+            j = i + 1
+            while j < len(lines) and own[j] == own[i]:
+                j += 1
+            rows = "".join(f'<span class="cn-l{" cn-row" if own[i] else ""}">{l}\n</span>' for l in lines[i:j])
+            small = fold.fold(text[i:j]) if own[i] and max(len(l.rstrip()) for l in text[i:j]) > fold.WIDTH else None      # the same rows for a phone; the style sheet shows one of the two
+            out += rows if small is None else f'<span class="cn-asis">{rows}</span><span class="cn-fold">' + "".join(f'<span class="cn-l cn-row">{html.escape(l, False)}\n</span>' for l in small) + "</span>"
+            i = j
+        return m[1] + out + m[3]
     return re.sub(r'(<div class="cell-output[^"]*"[^>]*>\s*<pre[^>]*><code>)(.*?)(</code></pre>)', fix, t, flags=re.S)
 
 
