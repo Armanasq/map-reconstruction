@@ -11,7 +11,15 @@ All values are in the JSON files of this folder.
 
 - Neither run printed a warning. The small run has 119 frames instead of 120, because one camera had no image within 10 ms of one frame
 - When a model registers no image of a camera together with cam0, `sfm.py` counts this as a failure of S2 instead of stopping. After this change the small run was repeated with 6 threads instead of 8 (`sfm.smoke_rerun.json`): ATE 0.0788 against 0.0798 m, points 54,549 against 54,523, cam0-cam1 baseline 102.4 against 99.9 mm. Whether the threads or COLMAP's scheduling cause the difference was not tested
-- The full run's database (1.8 GB) is not published. Not run again from a clean clone
+- The full run's database (1.8 GB) is not published
+- Both runs were repeated from a clean clone on 24 Dec with the corrected scoring (`clean/`). COLMAP does not repeat to the last digit, so the first records stay and the new ones stand beside them. S1, S2 and S3 pass in both, and the full run again puts 983 of 1,005 images in its largest model
+
+| Corrected scores | Small, first | Small, repeated | Full, first | Full, repeated |
+|---|---|---|---|---|
+| ATE | 0.0215 m | 0.0214 m | 0.0368 m | 0.0360 m |
+| Points, median distance to the survey | 4.5 cm | 4.5 cm | 3.8 cm | 3.9 cm |
+| Points within 5 and 10 cm | 55.3 %, 79.5 % | 55.3 %, 79.6 % | 57.8 %, 74.7 % | 57.6 %, 74.7 % |
+| Baselines cam0-cam1, cam0-cam2 | 99.8, 75.7 mm | 103.0, 75.7 mm | 86.5, 71.2 mm | 86.7, 71.5 mm |
 
 ## Predictions before the full run
 - ATE below 0.5 m: **failed** as recorded, 0.603 m

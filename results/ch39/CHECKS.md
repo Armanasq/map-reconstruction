@@ -72,4 +72,4 @@ The first criteria for cycles and frontier, in the table of predictions, stay wi
 | merged less precise than walk 05, by less than 0.05 | **failed**, -0.059 ± 0.009 | **failed**, -0.104 ± 0.010 |
 | each walk placed by its reference: more precise by 0 to 0.05 | held | **failed**, +0.053 ± 0.011 |
 
-Not re-run from a clean clone.
+The runs of `placement/` and `precision/`, small and full, were repeated from a clean clone on 24 Dec. Same results.
