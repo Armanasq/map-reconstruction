@@ -61,6 +61,7 @@ GROUPS = [
         ("The same, loops closed, Keble 04", "loops closed", (0, 8, "center"), "keble", 30, "ch30/full/lio/loops.json", "map/gnc/precision_0.05", "map/gnc/recall_0.05", "scores/gnc/ate_m"),
         ("LiDAR-inertial odometry de-skewed at constant velocity, Keble 04", "Chapter 31", (-8, 0, "right"), "keble", 31, "ch31/refine/full/lio_cv/refine.json", "before/map/precision_0.05", "before/map/recall_0.05", "before/ate_m"),
         ("The same, refined against its map, Keble 04", None, None, "keble", 31, "ch31/refine/full/lio_cv/refine.json", "after/map/precision_0.05", "after/map/recall_0.05", "after/ate_m"),
+        ("Loops closed, then refined by the corrected method, Keble 04", None, None, "keble", 31, "ch31/refine/full/gnc_fixed/refine.json", "after/map/precision_0.05", "after/map/recall_0.05", "after/ate_m"),
         ("Reference trajectory, Observatory 01", "reference", (0, 8, "center"), "obs", 40, C40, "oq01/stages/reference/precision_0.05", "oq01/stages/reference/recall_0.05", None),
         ("LiDAR-inertial odometry, Observatory 01", "with IMU", (0, -9, "center"), "obs", 40, C40, "oq01/stages/odometry/precision_0.05", "oq01/stages/odometry/recall_0.05", "oq01/stages/odometry/ate_m"),
         ("The same, loops closed, Observatory 01", "loops closed", (8, 0, "left"), "obs", 40, C40, "oq01/stages/loop_closure/precision_0.05", "oq01/stages/loop_closure/recall_0.05", "oq01/stages/loop_closure/ate_m"),

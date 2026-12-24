@@ -79,11 +79,17 @@ First version on Chapter 29's `lio_cv`, 6,827 poses, three rounds, 5 h 27 min, m
 
 The run was made from a working copy with uncommitted changes (`dirty: true` in `run.json`). Records: `refine/{smoke,full}/lio_cv/`.
 
-Corrected version on Chapter 30's loop-closed trajectory, still running. Predictions made before it started:
+Corrected version on Chapter 30's loop-closed trajectory, 6,827 poses, five rounds, 38 h from start to end on a shared machine, with several pauses. Median step 1.6, 1.0, 0.8, 0.6 and 0.6 cm. The predictions were made before it started:
 
-- the median thickness falls below the 30.6 mm of the reference poses
-- precision at 5 cm is higher than before the refinement
-- the ATE stays within 10 % of 0.125 m
+| Prediction | Result |
+|---|---|
+| The median thickness falls below the 30.6 mm of the reference poses | failed, 39.0 to 31.6 mm |
+| Precision at 5 cm is higher than before the refinement | held, 0.255 to 0.270 |
+| The ATE stays within 10 % of 0.125 m | held, 0.126 m |
+
+- The scores before the refinement are those of Chapter 30's record (`ch30/full/lio/loops.json`, `gnc`), to 1e-6 in precision and recall
+- `thickness_reference_full.py`: the reference poses with sweeps straightened by the gyroscope give 31.1 mm, so the first prediction fails on this scale too. Known answers met: 38.96 and 31.64 mm again
+- Records: `refine/full/gnc_fixed/`, made from a clean working copy
 
 ## Not done
 
