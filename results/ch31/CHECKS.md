@@ -77,7 +77,7 @@ First version on Chapter 29's `lio_cv`, 6,827 poses, three rounds, 5 h 27 min, m
 | The thickness falls by more than half of the difference to the reference, 13.4 mm (57.4 against 30.6 mm) | failed, 8.0 mm |
 | The ATE changes by less than 10 % | held, +1.2 % |
 
-The run was made from a working copy with uncommitted changes (`dirty: true` in `run.json`). Records: `refine/{smoke,full}/lio_cv/`.
+The run was made from a working copy with uncommitted changes (`dirty: true` in `run.json`). On 25 December it was repeated from a clean clone (`refine/full/lio_cv_clean/`). All 6,827 refined poses equal those of the first run to the last bit, and so do all scores. It took 7 h 26 min. Records: `refine/{smoke,full}/lio_cv/`.
 
 Corrected version on Chapter 30's loop-closed trajectory, 6,827 poses, five rounds, 38 h from start to end on a shared machine, with several pauses. Median step 1.6, 1.0, 0.8, 0.6 and 0.6 cm. The predictions were made before it started:
 
@@ -95,4 +95,3 @@ Corrected version on Chapter 30's loop-closed trajectory, 6,827 poses, five roun
 
 - The injected-error study with all sweeps
 - Plane adjustment beyond 20 sweeps, and with edges
-- The whole walk of `lio_cv` from a clean clone. The small runs of `inject.py` and `refine.py` were repeated from one (commit `971cc11`) and gave the same numbers
