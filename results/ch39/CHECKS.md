@@ -37,7 +37,7 @@ All of these held. The recall of walk 04 with every cloud had been measured befo
 - The first smoke run reported cycle closures of 1.7 to 15.4 m while every pair lay within 0.18 m of the reference. The transforms of the cycle had been multiplied in the wrong order
 - The global step for 03 > 04 landed 16.6 cm from the reference in the first run and 1.34 m in the second. Why was not tested
 - Clouds lost in the first run: 5 of 805 (walk 02), 9 of 769 (03), 66 of 724 (04), 57 of 646 (05). `spires.interp` returned NaN at a stored time that ends an interval longer than 1 s. `keep_exact=True` repairs it
-- Not re-run from a clean clone. Walks of other sites were not tried
+- All runs but `smoke_1/` were repeated from a clean clone (commit `971cc11`), with the same results to the last digits. The records of `full/` and `smoke/` now hold K3b too, which fails there. Walks of other sites were not tried
 
 ## What the measures measure
 

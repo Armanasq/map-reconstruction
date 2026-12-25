@@ -21,7 +21,7 @@
 - Frame of that survey: the reference poses had to lie a median of less than 3 m from it in the right frame and more than 10 m in the wrong one. As stored 1.67 m (90th percentile 1.74 m), with the header's VIEWPOINT rotation applied 7.22 m (24.27 m). The second half of the criterion was **not met**
 - Smoke run of the odometry there: ATE 0.287 m over the first 60 s
 - The first smoke run of loop closure there exceeded its memory limit of 14 GB while scoring the map, after C1 to C4 had passed. With 24 GB it finished
-- Not re-run from a clean clone
+- Odometry and loop closure at Observatory Quarter and the scoring of both sites were repeated from a clean clone (commit `971cc11`): the odometry is equal byte for byte, the rest to the last digits
 
 ## The system of the pages
 

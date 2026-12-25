@@ -19,7 +19,7 @@
 - With `sigma` between 1 and 30 cm the ATE at the hard place stays between 0.6 and 1.7 cm. We had expected it to matter
 - An earlier `InertialOdometry` with gravity fixed at the start was sensitive to `sigma`: over forty seconds around the hard place its ATE was 3 cm with 3 cm, and with 30 cm it ended 2.3 m away
 - Hands-on page, Step 6: joined at one of the nine poses after the first, the last pose is 13 to 58 mm off instead of 44 mm
-- Not re-run from a clean clone
+- Both full runs were repeated from a clean clone (commit `971cc11`): both trajectories are equal byte for byte, every score is equal
 
 ## Engineering page
 
