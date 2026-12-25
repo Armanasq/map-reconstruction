@@ -43,7 +43,7 @@ Criteria written before each run, in the docstrings.
 ## Runs
 
 - The first full run (`full_v1`) used Open3D's RANSAC, which does not repeat. The global method was rewritten with a seeded generator and all runs were repeated. The local results were identical, except that the errors of point-to-plane and generalised ICP in K1 differed in the twelfth digit (threaded reductions in Open3D).
-- A run from a clean clone on 19 December gave the same three verdicts. Its per-pair records were not kept, so they could not be compared.
+- The full run was repeated from a clean clone on 24 December (`clean/full/`). All 115,200 trials and 300 global registrations give the same poses and verdicts, only the times differ: a global registration took a median of 12.3 s one sweep apart, with other programs running, against 9.5 s. K1 differs in the twelfth digit.
 - The lab (Section 27.6) was not run again after Sections 27.1 to 27.3 were rewritten.
 - Exercises 4, 5 and 7 were worked through on 23 December with the code printed in their solutions. No prediction was written for 4 and 7.
   - Exercise 4 (NDT with 2 m cells, then 1 m; 60 consecutive pairs, two starts of each size). Known answer, written before the run: 1 m cells alone return as in the full run (3 to 5 % from 2 m, 22 to 26 % from 20 deg), within three binomial standard errors. Pass: 3 and 30 of 120. The run used a vectorised copy of `NDT.score`, equal to the original in score, gradient and matrix to 1e-10. Returns from 2 m, 4 m, 20 deg, 45 deg of 120: 2 m cells 117, 18, 101, 9; both passes 117, 34, 109, 21. Median distance from the reference 0.70 cm and 0.090 deg (1 m), 1.06 cm and 0.082 deg (2 m), 0.75 cm and 0.090 deg (both).

@@ -21,7 +21,7 @@ from recon3d import pipeline as L, spires as SP
 def one(job):
     q, out, smoke = job; s = L.Settings(sequence=q, count=60 if smoke else 0); z = L.track(s, SP.Sweeps(q), SP.imu(q), log=lambda *x: None); was = np.load(f"results/ch40/system/{q}/track.npz"); n = len(z["t"])
     same = lambda a, b: bool(np.array_equal(a, b, equal_nan=True)); e = z["evidence"]
-    r = {"poses": n, "same_times": same(z["t"], was["t"][:n]), "same_evidence": same(e[:, :3], was["evidence"][:n]), "same_poses": None if smoke else same(z["X"], was["X"])}
+    r = {"poses": n, "same_times": same(z["t"], was["t"][:n]), "same_evidence": same(e[:, :3], was["evidence"][:n, :3]), "same_poses": None if smoke else same(z["X"], was["X"])}
     r["G1"] = all(v for v in (r["same_times"], r["same_evidence"], r["same_poses"]) if v is not None) and (smoke or n == len(was["t"])); r["G2"] = bool(np.nanmin(e[:, 3]) >= 0 and np.nanmax(e[:, 3]) <= 1 / 3)
     r |= {name: dict(least=float(np.nanmin(c)), median=float(np.nanmedian(c)), most=float(np.nanmax(c))) for name, c in zip(("rms_m", "overlap", "weakest", "least"), e.T)}; L.write(Path(out) / f"{q}.npz", t=z["t"], evidence=e); return q, r
 

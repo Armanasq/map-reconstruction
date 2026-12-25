@@ -9,7 +9,8 @@ odometry included; precision and recall of the point maps when a voxel must hold
 point per 10 cm voxel can reach at all; what the points are that lie off the survey.
 Checks, written before the run:
   R1 (known answer) precision and recall of the four maps equal those in RUN_DIR/result.json within 1e-9
-  R2 (known answer) the standard errors with squares of 10 m equal those stored there within 1e-9
+  R2 (known answer) the standard errors with squares of 40 m equal those stored there within 1e-9. (First judged with 10 m, the squares
+     of version 1 of recon3d/pipeline.py, against the records of that version. Version 2 stores 40 m)
   R3 (known answer) the survey reduced to one mean per voxel has a recall of at least 0.999 at 10 cm. In a voxel of 10 cm a point is at
      most 17 cm from the mean, so this holds for surfaces and not by construction; below it the ceiling at 5 cm would mean nothing
 The choice, fixed before Observatory Quarter was scored with any k but 1 (the precisions of Keble for k up to 10 were known from a review):
@@ -75,7 +76,7 @@ def site(out, q, run):
             row = T[str(k)]; row["F 0.1"] = f(row["precision 0.1"], row["recall 0.1"]); P, R, d = (boot[2 * ok.index(k)], boot[2 * ok.index(k) + 1], F1[k] - F1[1]) if k in ok else [np.full(2, np.nan)] * 3
             row["se precision 0.1"], row["se recall 0.1"], row["se of F - F(1)"] = float(np.std(P)), float(np.std(R)), float(np.std(d))
     was = stored["maps"]; r["R1"] = bool(max(abs(r["maps"][n][m] - was[n][m]) for n in maps for m in r["maps"][n]) < 1e-9)
-    r["R2"] = bool(max(abs(r["differences"][f"{n} - reference poses"][m]["se"]["10"] - was[n][f"se of {m}"]) for n in list(maps)[1:] for m in r["maps"][n]) < 1e-9); r["R3"] = ceiling["0.1"] >= 0.999
+    r["R2"] = bool(max(abs(r["differences"][f"{n} - reference poses"][m]["se"]["40"] - was[n][f"se of {m}"]) for n in list(maps)[1:] for m in r["maps"][n]) < 1e-9); r["R3"] = ceiling["0.1"] >= 0.999
     (Path(out) / f"{q}-maps.json").write_text(json.dumps(r, indent=1)); print(json.dumps(r, indent=1))
 
 

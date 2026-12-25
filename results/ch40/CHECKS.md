@@ -50,7 +50,9 @@
 
 ## Added after a review of the chapter
 
-`recon3d/pipeline.py` changed in three places, and `VERSION` is 2, so stored stages of version 1 are not used again. `check_sensors` refuses to judge when the sensor turns by less than 3 deg/s about a second axis, `score` takes its standard errors from squares of 40 m where it had taken 10 m, and the evidence of every pose holds the least eigenvalue of Section 27.3. No pose and no score changed, only the standard errors: the 20 s of Keble were run again and are equal in every other number. The whole walks were not run again; the files in `system/` are those of version 1.
+`recon3d/pipeline.py` changed in three places, and `VERSION` is 2, so stored stages of version 1 are not used again. `check_sensors` refuses to judge when the sensor turns by less than 3 deg/s about a second axis, `score` takes its standard errors from squares of 40 m where it had taken 10 m, and the evidence of every pose holds the least eigenvalue of Section 27.3. No pose and no score changed, only the standard errors: the 20 s of Keble were run again and are equal in every other number. The files in `system/` are those of version 1.
+
+Both whole walks were run again with version 2 from a clean clone on 24 December (`system/clean/`). Every pose, loop, map point and mesh vertex equals the first run to the last bit, and so do all scores. The standard errors, now from squares of 40 m, equal those of `rescore/`. The runs took longer, with other programs on the computer, so the times on the page are those of the first run. On these new runs `rescore.py` gives the numbers of `rescore/` again. Its R2 and the G1 of `evidence.py` were written for the files of version 1 and would have failed on those of version 2, so R2 now compares squares of 40 m and G1 the three columns that both versions have. Both pass.
 
 | Program and record | Check | Demanded | Result | |
 |---|---|---|---|---|
