@@ -20,7 +20,7 @@ Decision rule, written before any region was scored: the passes improve on the c
 - R1 on region 1, the curves agree with Chapter 18's weights run to 0.003: passes. A1 and A2 pass on both regions
 - Region 1 had been scored in Chapters 18 and 20 before, region 2 had not been scored with a least count. No setting was changed after either
 
-The two region runs were made with the code before it was committed. Room, curtain and block were repeated from a clean copy of the commit with the same values.
+All runs were repeated from a clean copy of commit dd0a98b, and every score and difference came out the same in every digit. The records here are those of the repeat. The commit after it changes only which threading library starts the count, and the block gives the same values with it.
 
 ## Not carried out
 The fit of Chapter 22's full model to the walk. It rested on Chapter 23's B3 and B4, which failed.
