@@ -25,7 +25,7 @@ G14 every heading of the second order has the same room above it, the one under 
 G15 in a line of steps each arrow leads to the next box
 G16 no page uses more than seven sizes of letters, drawings and formulas apart
 G17 links in the text have one look; only citations go without a line, and a named author belongs to the link
-G18 a column of numbers is set to the right
+G18 a column of numbers is set to the right (rows that a phone sets as blocks have no columns)
 G19 the head of the page on a phone cuts no name
 G20 the navigator lists every bench, and marks no heading that is still below the reader
 G21 a page of more than 10,000 px and three steps has the step bar, a shorter one has not
@@ -156,7 +156,7 @@ READ = r"""frameOnly => {
   all('span.citation').forEach(e => { if (/^[^(]+\([^()]*\)$/.test(e.textContent) && e.firstChild.nodeType === 3 && e.querySelectorAll('a').length === 1) out.push(['G17', 'only the year is linked: ' + e.textContent]); });
   const one = '[-\u2212+±<>≈~≤≥]?\\s*\\d[\\d,. \u00a0]*(?:%|°|cm|mm|m|s|ms|px|GB|MB)?', num = new RegExp(`^${one}(?:\\s*[,/±]\\s*${one})*$`);
   all('thead > tr').forEach(r => { if (!vis(r) || r.querySelector('[rowspan]')) return; const y = [...r.cells].filter(vis).map(q => Math.round(R(q).top)); if (Math.max(...y) - Math.min(...y) > 2) out.push(['G23', `${Math.max(...y) - Math.min(...y)} px apart, ${name(r)}`]); });
-  all('table').forEach(t => { if (!vis(t) || t.closest('.bench') || t.querySelector('[colspan], [rowspan]')) return; const b = [...t.rows].filter(r => r.cells[0] && r.cells[0].tagName === 'TD'); if (!b.length) return; for (let k = 1; k < b[0].cells.length; k++) { const v = b.map(r => r.cells[k]).filter(q => q && !/^[-\u2013\u2014\u2212]?$/.test(q.textContent.trim())); if (v.length && v.every(q => num.test(q.textContent.trim())) && getComputedStyle(v[0]).textAlign !== 'right') out.push(['G18', `column ${k + 1} of ${name(t)}`]); } });
+  all('table').forEach(t => { if (!vis(t) || t.closest('.bench') || t.querySelector('[colspan], [rowspan]')) return; const b = [...t.rows].filter(r => r.cells[0] && r.cells[0].tagName === 'TD'); if (!b.length || getComputedStyle(b[0].cells[0]).display === 'block') return; for (let k = 1; k < b[0].cells.length; k++) { const v = b.map(r => r.cells[k]).filter(q => q && !/^[-\u2013\u2014\u2212]?$/.test(q.textContent.trim())); if (v.length && v.every(q => num.test(q.textContent.trim())) && getComputedStyle(v[0]).textAlign !== 'right') out.push(['G18', `column ${k + 1} of ${name(t)}`]); } });
   const nav = document.getElementById('cn'); all('.bench [id].bench-title').forEach(b => { if (!nav.querySelector(`#TOC a[data-scroll-target="#${b.id}"]`)) out.push(['G20', 'not listed: ' + b.textContent.trim()]); });
   all('#TOC a.active, #TOC a[aria-current]', nav).forEach(a => { const h = document.getElementById(decodeURIComponent(a.hash.slice(1))); if (h && scrollY < 2 && R(h).top > 200) out.push(['G20', `at the top of the page "${a.textContent.trim().slice(0, 40)}" is marked, ${Math.round(R(h).top)} px below`]); });
   const s = document.querySelector('.cn-steps'), n = nav.querySelectorAll('#TOC > ul > li').length, tall = m.scrollHeight; if (Math.abs(tall - 10000) > 150 && (tall > 10000 && n > 2) !== !!vis(s)) out.push(['G21', `${tall} px, ${n} headings, step bar: ${!!vis(s)}`]);

@@ -119,7 +119,7 @@ def contents(toc, t):
 
 def navigator(top, parts, here, toc):
     chapters, k = find(parts, here); phone = ""; crumb, o = [], ['<div class="cn" id="cn"><nav aria-label="Course">', '<a class="cn-back" hidden></a>',
-                '<p class="cn-quick">' + " ".join(f'<a href="{esc(h)}">{esc(t_)}</a>' for t_, h in top) + "</p>"]
+                '<p class="cn-quick">' + " ".join(f'<a href="{esc(h)}">{esc(t_)}</a>' for t_, h in top[:5]) + "</p>"]  # the reference pages are in the full list below
     if k is not None:
         name, href, pages = chapters[k]; cur = here.endswith("/index.html"); n_, title = name.split(". ", 1)
         o.append(f'<a class="cn-title" href="{esc(href)}"{" aria-current=page" if cur else ""}><span class="cn-n">{n_}</span> <span>{esc(title)}</span></a>'

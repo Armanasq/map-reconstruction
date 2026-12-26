@@ -100,6 +100,15 @@ better de-skewing.
 The site has
 [every method, its scoring rules and the checks that failed](https://armanasq.github.io/map-reconstruction/toc/results.html).
 
+## Look things up
+
+| | |
+|---|---|
+| [Setup and troubleshooting](https://armanasq.github.io/map-reconstruction/setup/) | the environment, and what error messages mean |
+| [Data files](https://armanasq.github.io/map-reconstruction/toc/data.html) | what each chapter reads, with size and SHA-256. `python -m recon3d.datafiles` checks your copies |
+| [Run every chapter](https://armanasq.github.io/map-reconstruction/toc/run.html) | `python -m labs.run 18` runs the lab of Chapter 18 on a small piece of the data and compares the result with ours |
+| [Notation and glossary](https://armanasq.github.io/map-reconstruction/toc/notation.html) | symbols, frames, terms and abbreviations |
+
 ## Start
 
 To read the course and run the exercises that work in the browser, open the [site](https://armanasq.github.io/map-reconstruction/).

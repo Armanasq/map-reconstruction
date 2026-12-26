@@ -12,13 +12,17 @@
 - `oracle` <= `cvi`: the oracle drifts more.
 - ATE of `cvi` below 1 m: 14.6 m.
 
+## Dependence on the start (hands-on Step 5)
+
+One pass, no gyroscope, 200 sweeps: the end error is 5.87 m from sweep 2550 and 0.92 m from sweep 2560 (worst error on the way 2.82 m). With the gyroscope it is 0.10 m and 0.15 m. The 5.87 m is not a typical error.
+
 ## Iteration limit (first smoke run, `diag_iters*.json`, `diag_freeze.json`)
 
 Most registrations stopped at 30 iterations. Converged but jittering: refuted, 49.7 % of 163 sweeps moved as little as asked, 90 % needed. Limit too low: refuted, 40 % still at a limit of 100. Partners that keep switching: supported, all 300 sweeps stopped by themselves with the matches held after 10 iterations. The odometry holds them since, and the smoke was run again.
 
 ## Causes of the jumps
 
-- Fast turns (`diag_turns.json`): refuted. For `cv` 54 % of the bad windows contain a turn above 45 deg/s, 80 % needed; such turns are in 38 % of all windows, 48 % of these are bad against 25 % of the others.
+- Fast turns (`diag_turns.json`): refuted. For `cv` 54 % of the bad windows contain a turn above 45 deg/s, 80 % needed; such turns are in 38 % of all windows, 48 % of these are bad against 25 % of the others. This is about all jumps of the walk. The one at 266.5 s does come from a fast swing (hands-on Step 4).
 - Clock offset (`diag_offset.json`): refuted, best shift of `cv` zero.
 - Error of the reference (`diag_gyro.json`): refuted. Gyroscope against reference 0.060 deg per sweep before 240 s and 0.064 deg after; `cv` against the gyroscope 0.185 and 0.591 deg.
 - De-skewing: refuted, the oracle ends at 16.38 m.

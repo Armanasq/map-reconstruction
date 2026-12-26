@@ -13,7 +13,7 @@ NAME = r"[A-ZÀ-Þ][\w’'\-]+(?: (?:and|&) [A-ZÀ-Þ][\w’'\-]+| et al\.| and 
 HAND = re.compile(rf"{NAME},? \((?:19|20)\d\d[a-z]?(?:[,;)])|\([^()@]*?{NAME},? (?:19|20)\d\d[a-z]?(?:[,;)])")
 MONTH = re.compile(r"\b(January|February|March|April|May|June|July|August|September|October|November|December|Edition|Version|Python|Ubuntu|In|Since|Section|Chapter|Figure|Table)\b")
 bad, used = [], collections.Counter()
-pages = [p for p in sorted(DOCS.glob("**/*.qmd")) if not any(x.startswith((".", "_")) for x in p.relative_to(DOCS).parts) and "26-a-streaming" not in str(p)]
+pages = [p for p in sorted(DOCS.glob("**/*.qmd")) if not any(x.startswith((".", "_")) for x in p.relative_to(DOCS).parts)]
 chapter = collections.defaultdict(lambda: (set(), set()))
 for p in pages:
     name = p.relative_to(DOCS); text = CODE.sub(lambda m: "\n" * m.group(0).count("\n"), p.read_text())

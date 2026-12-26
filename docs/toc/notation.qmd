@@ -1,0 +1,543 @@
+---
+title: "Notation and glossary"
+toc: true
+toc-depth: 2
+---
+
+The first part lists the conventions and symbols of the text and the code. The second is the [glossary](#glossary), and the third the [abbreviations](#abbreviations). Each entry names the section that defines it.
+
+## Frames {#frames}
+
+A frame is an origin and three axes. The rig's frames all have fixed places on it, and $x$ forward means the direction in which the rig is carried. All frames are right-handed.
+
+| Frame | $x$, $y$, $z$ | Origin |
+|:-------------|:------------------|:-------------------|
+| $W$, world | level, level, up | the survey's own, also used by the reference trajectory |
+| $B$, base | forward, left, up | the point whose path the trajectories describe |
+| $L$, LiDAR | backward, right, up | 12.4 cm above $B$ |
+| $I$, IMU | left, backward, up | 3.9 cm above $B$ |
+| $C_0$, front camera | right, down, forward | 5.3 cm in front of $B$, 4.4 cm above |
+| $C_1$, left camera | forward, down, left | 5.6 cm to the left, 4.4 cm above |
+| $C_2$, right camera | backward, down, right | 5.5 cm to the right, 4.4 cm above |
+
+The directions are rounded. The IMU's axes and those of the cameras differ from them by up to a degree. [Section 9.1](../09-calibration-and-time-synchronisation/09-01-what-an-extrinsic-calibration-estimates.qmd#ch09-frames) derives the table from the calibration, and [Section 4.6](../04-rotations-and-frames/04-06-frame-graphs.qmd#ch04-graph) draws the frames as a graph. In every camera $x$ runs to the right of the image, $y$ down and $z$ along the optical axis. The poses that come with the dataset's undistorted images use other camera axes, $y$ up and the view along $-z$ ([Chapter 34, hands-on](../34-multi-view-stereo/00-hands-on.qmd)).
+
+Points are stored in the *site frame*, which has the axes of $W$ and its origin at a corner of the survey, (−129.44, −133.29, −14.27) m in $W$. [Section 3.6](../03-mathematical-toolkit/03-06-floating-point-arithmetic-at-map-scale.qmd) gives the reason.
+
+## Transforms {#transforms}
+
+$T_{AB}$ takes the coordinates of a point in frame $B$ to its coordinates in frame $A$. Its translation $\mathbf t_{AB}$ is the place of $B$'s origin, in $A$'s axes. The product $T_{AC} = T_{AB}\,T_{BC}$ is read from right to left, and equal letters meet in the middle ([Section 4.3](../04-rotations-and-frames/04-03-rigid-transforms-in-se3.qmd#ch04-homogeneous)). In code the target also comes first, so $T_{BL}$ is `T_BASE_LIDAR`.
+
+A return at $\mathbf p^L = (3, 4, 1)$ m, 3 m behind the rig and 4 m to its right, is an example. The rig stands at (10, 0, 0) and faces along the world's $y$ axis.
+
+| Step | Transform | Result (m) |
+|:----------|:---------------|:----------|
+| LiDAR to base | $T_{BL}$: half a turn about $z$, then 0.124 up | $\mathbf p^B = (-3, -4, 1.124)$ |
+| base to world | $T_{WB}$: a quarter turn to the left, then 10 along $x$ | $\mathbf p^W = (14, -3, 1.124)$ |
+
+With $T_{LB}$ in place of $T_{BL}$ the first step gives $(-3, -4, 0.876)$. The rotation is its own inverse and hides the mistake, and only the height is wrong, by 24.8 cm.
+
+Three places depart from the rule:
+
+- Registrations between numbered clouds. In Section 27.3 $T_{01}$ takes sweep 0 to sweep 1, and in Section 39.3 $T_{ab}$ takes session $a$ to session $b$, from the first letter to the second
+- Poses of cameras in Chapters 32 to 36. $\mathbf x_\text{cam} = R\,\mathbf x + \mathbf t$ takes the world to the camera, against the direction of the rig's poses. The camera stands at $-R^\top\mathbf t$ ([Section 32.4](../32-multi-view-geometry/32-04-camera-pose-from-known-points.qmd))
+- Chapters 1 and 14 set $\mathbf T$ and $\mathbf R$ in bold, with the same meaning as $T$ and $R$ elsewhere
+
+### Quaternions {#quaternions}
+
+The trajectory files store a rotation as $(x, y, z, w)$, with the scalar $w$ last and Hamilton's rules of multiplication ([Section 4.2](../04-rotations-and-frames/04-02-quaternion-conventions.qmd#ch04-jpl)). The LiDAR's rotation on the rig is stored as $(0, 0, 1, 0)$. Read in this order it is half a turn about $z$ and takes $(3, 4, 1)$ to $(-3, -4, 1)$. Read with the scalar first it is half a turn about $y$ and gives $(-3, 4, -1)$. SciPy also puts the scalar last. COLMAP and many papers put it first, and `quat_to_rot(q, order="wxyz")` reads those.
+
+### Small motions {#small-motions}
+
+A small motion has six numbers, and both the order of its halves and the side on which it is applied differ:
+
+| Where | Order | Applied |
+|:--------------|:------------------|:---------------|
+| Chapters 4, 30 and 31, `se3.py`, `graph.py` | translation $\boldsymbol\rho$, rotation $\boldsymbol\phi$ | on the right, $T\exp(\boldsymbol\xi)$ |
+| Chapter 27, `register.py` | rotation $\boldsymbol\omega$, translation $\mathbf v$ | on the left |
+| Chapter 28, `odometry.py` | rotation vector, velocity | in the sensor's frame |
+| Chapter 29, `inertial.py` | rotation, velocity, position, gyroscope bias, accelerometer bias, gravity | rotation on the right |
+| GTSAM | rotation, translation | on the right |
+
+On the right the motion is in the axes of the moved frame, on the left in those of the world ([Section 4.4](../04-rotations-and-frames/04-04-lie-groups-for-practitioners.qmd#ch04-left-right)).
+
+## Text and code {#code}
+
+| Quantity | In the text | In the code |
+|:-----------|:--------------|:-------------------|
+| Point | column $\mathbf p$, metres | row of an array `(n, 3)`, metres. `p @ R.T + t` moves all rows |
+| Pose | $T_{WB}(t)$ | `(4, 4)`, or `(n, 4, 4)` with an array `ts` of times |
+| Time | seconds, ms, ns | Unix time in seconds, `float64`, which resolves 0.24 µs |
+| Angle | degrees, radians inside formulas | radians, unless the name ends in `deg` |
+| Ring | $r = 0 \ldots 63$, channel $r + 1$ | `ring`, 0 to 63 |
+| Pixel | $(u, v)$, right and down | `(n, 2)`, and an image is indexed `[v, u]` |
+| Specific force | $\mathbf f$, +9.81 m/s² upward at rest | accelerometer columns of `imu.csv`, m/s² |
+| Angular rate | °/s | gyroscope columns of `imu.csv`, rad/s |
+| Signed distance | $d$, positive on the sensor's side | the same, in metres |
+
+A line of a trajectory file is `t x y z qx qy qz qw`. `interp` returns NaN between two poses more than 0.15 s apart.
+
+The centre of the first pixel is at (0, 0). COLMAP puts (0, 0) at the pixel's corner, so its $c_x$ and $c_y$ are larger by 0.5 ([Section 7.1](../07-cameras/07-01-the-pinhole-model.qmd#ch07-intrinsics)). With $f = 700$ and $\mathbf c = (720, 540)$, the point $(1.2, -0.4, 5)$ m of a camera's frame falls on $u = 700 \cdot 1.2/5 + 720 = 888$ and $v = 700 \cdot (-0.4)/5 + 540 = 484$.
+
+## Symbols {#symbols}
+
+Bold lower-case letters are vectors, most capitals are matrices, and a hat marks an estimate. A dash in the column of units means a number without one.
+
+### Transforms and motion
+
+| Symbol | Meaning | Unit | Section |
+|:---------|:-----------------|:------|:------|
+| $T_{WB}$ | pose of the rig in the world | m | [4.6](../04-rotations-and-frames/04-06-frame-graphs.qmd#ch04-graph) |
+| $R$, $\mathbf t$ | rotation and translation of a pose | –, m | [4.3](../04-rotations-and-frames/04-03-rigid-transforms-in-se3.qmd#ch04-homogeneous) |
+| $\mathbf a$, $\theta$ | axis and angle of a rotation | –, rad | [4.1](../04-rotations-and-frames/04-01-rotation-matrices-axisangle-and-unit-quaternions.qmd#ch04-rodrigues) |
+| $[\mathbf a]_\times$ | matrix of the cross product with $\mathbf a$ | | [4.1](../04-rotations-and-frames/04-01-rotation-matrices-axisangle-and-unit-quaternions.qmd#ch04-rodrigues) |
+| $\boldsymbol\xi = (\boldsymbol\rho, \boldsymbol\phi)$ | small motion, translation first | m, rad | [4.4](../04-rotations-and-frames/04-04-lie-groups-for-practitioners.qmd#ch04-exp-se3) |
+| $\exp$ | from a small motion to a pose. The way back is the logarithm | | [4.4](../04-rotations-and-frames/04-04-lie-groups-for-practitioners.qmd#ch04-exp-se3) |
+| $\mathrm{Ad}_T$ | adjoint, moves a small motion from one side of $T$ to the other | | [4.4](../04-rotations-and-frames/04-04-lie-groups-for-practitioners.qmd#ch04-left-right) |
+| $\boldsymbol\omega$ | angular rate | rad/s | [8.1](../08-inertial-sensing/08-01-what-an-accelerometer-and-a-gyroscope-measure.qmd#ch08-gyro) |
+| $\mathbf g$ | gravity, $(0, 0, -9.81)$ in $W$ | m/s² | [29.1](../29-lidar-inertial-odometry/29-01-imu-preintegration.qmd#ch29-split) |
+| $\mathbf b_g$, $\mathbf b_a$ | biases of gyroscope and accelerometer | rad/s, m/s² | [29.1](../29-lidar-inertial-odometry/29-01-imu-preintegration.qmd#ch29-split) |
+| $N$ | noise density of a gyroscope | rad/s/√Hz | [8.2](../08-inertial-sensing/08-02-error-models.qmd#ch08-model) |
+
+### Estimation and statistics
+
+| Symbol | Meaning | Unit | Section |
+|:---------|:-----------------|:------|:------|
+| $\sigma$, $\Sigma$ | standard deviation, covariance | | [3.2](../03-mathematical-toolkit/03-02-least-squares.qmd) |
+| $\mathbf r$, $J$ | residuals and their Jacobian | | [3.4](../03-mathematical-toolkit/03-04-nonlinear-optimisation.qmd) |
+| $H$ | information matrix $A^\top A$ | | [26.2](../26-state-estimation/26-02-all-measurements-at-once.qmd) |
+| $\mathcal I(\theta)$ | Fisher information | | [3.3](../03-mathematical-toolkit/03-03-probability-for-measurement.qmd#fisher-information-and-the-cramerrao-bound) |
+| $\kappa$ | condition number of a matrix | – | [3.1](../03-mathematical-toolkit/03-01-linear-algebra-for-geometry.qmd) |
+| $\rho(r)$ | robust loss of a residual | | [3.5](../03-mathematical-toolkit/03-05-robust-estimation.qmd) |
+| $\lambda$ | damping of Levenberg–Marquardt | | [3.4](../03-mathematical-toolkit/03-04-nonlinear-optimisation.qmd) |
+| $\lambda_1 \ge \lambda_2 \ge \lambda_3$ | variances of a neighbourhood along its axes | m² | [5.4](../05-geometry-of-3d-data/05-04-local-geometry.qmd) |
+| $\mathbf m$, $P$ | mean and covariance of a filter's state | | [26.3](../26-state-estimation/26-03-one-measurement-at-a-time.qmd#ch26-predict) |
+| $K$ | gain of a filter | | [26.3](../26-state-estimation/26-03-one-measurement-at-a-time.qmd#ch26-update) |
+| $\sigma_\Delta$ | standard error of a paired difference of scores | – | [13.3](../13-experiments-statistics-and-reproducibility/13-03-the-minimum-detectable-effect-computed-before-bu.qmd) |
+| $r_i$ | responsibility of the wall for reading $i$ | – | [21.2](../21-from-em-to-variational-em/21-02-em-from-a-lower-bound.qmd) |
+
+### LiDAR and the firing model
+
+| Symbol | Meaning | Unit | Section |
+|:---------|:-----------------|:------|:------|
+| $r$ | range | m | [6.1](../06-lidar-as-a-measuring-instrument/06-01-time-of-flight-ranging.qmd) |
+| $\beta$ | full angle of the beam | rad | [6.3](../06-lidar-as-a-measuring-instrument/06-03-beam-divergence-and-the-footprint.qmd) |
+| $\theta_j$ | surface element with a signed distance $d_j$ in metres, existence $e_j$, backscatter $\beta_j$ and transmittance $t_j$ | | [22.2](../22-the-physical-firing-model/22-02-the-map.qmd) |
+| $S_j$ | signal that element $j$ returns | – | [22.3](../22-the-physical-firing-model/22-03-crossings-transmittance-and-returned-signal.qmd) |
+| $\alpha_j$ | angle of incidence on element $j$ | rad | [22.3](../22-the-physical-firing-model/22-03-crossings-transmittance-and-returned-signal.qmd) |
+| $w_{jk}$ | share of sub-ray $k$ that element $j$ covers | – | [22.3](../22-the-physical-firing-model/22-03-crossings-transmittance-and-returned-signal.qmd) |
+| $T_{jk}$ | light left on sub-ray $k$ at element $j$, there and back | – | [22.3](../22-the-physical-firing-model/22-03-crossings-transmittance-and-returned-signal.qmd) |
+| $\sigma_p$ | length of the pulse, as a standard deviation | m | [22.4](../22-the-physical-firing-model/22-04-how-the-receiver-forms-echoes.qmd#ch22-pulse-length) |
+| $S_0$, $s$ | signal detected half of the time, and the width of the transition, $s_D$ in Chapter 23 | – | [22.5](../22-the-physical-firing-model/22-05-detection-and-range-noise.qmd) |
+| $\kappa$, $b$, $c$ | scale, offset and incidence term of the range error | –, m, m | [22.8](../22-the-physical-firing-model/22-08-systematic-range-error.qmd) |
+| $p_f$, $p_c$ | probability of a foreground object, and of clutter | – | [23.4](../23-a-batch-reference-implementation/23-04-step-acceptance.qmd) |
+| $p(E \mid \theta)$ | probability of the reported event $E$ | | [22.7](../22-the-physical-firing-model/22-07-the-probability-of-a-reported-event.qmd#ch22-sum) |
+| $\hat p$, $h$, $m$ | estimated stop probability $h/(h+m)$ of an element, its stops and its passes | – | [25.1](../25-batch-reconstruction-of-the-keble-college-04-sequence/25-01-the-likelihood-of-a-first-echo.qmd#the-maximum) |
+
+### Cameras
+
+| Symbol | Meaning | Unit | Section |
+|:---------|:-----------------|:------|:------|
+| $K$ | camera matrix with $f_x$, $f_y$, $c_x$, $c_y$ | px | [7.1](../07-cameras/07-01-the-pinhole-model.qmd#ch07-intrinsics) |
+| $u$, $v$ | column and row of a pixel | px | [7.1](../07-cameras/07-01-the-pinhole-model.qmd#ch07-pinhole) |
+| $\theta_d$ | distorted angle, the distance from the centre divided by $f$ | rad | [7.2](../07-cameras/07-02-lens-distortion-and-fisheye-models.qmd#ch07-project) |
+| $k_1$, $k_4$ | first and last coefficient of the fisheye model | – | [7.2](../07-cameras/07-02-lens-distortion-and-fisheye-models.qmd#ch07-project) |
+| $V(\theta)$ | vignetting | – | [7.5](../07-cameras/07-05-photometric-effects.qmd#vignetting) |
+| $\mathbf b$ | bearing, unit vector of a pixel's ray | – | [32.1](../32-multi-view-geometry/32-01-projective-geometry-and-homogeneous-coordinates.qmd) |
+| $E = [\mathbf t]_\times R$ | essential matrix | | [32.2](../32-multi-view-geometry/32-02-epipolar-geometry-and-the-essential-matrix.qmd#the-plane) |
+| $B$ | baseline between two cameras | m | [32.3](../32-multi-view-geometry/32-03-triangulation-and-its-uncertainty.qmd#how-large) |
+| $\sigma(\mathbf x)$ | density of a radiance field | 1/m | [35.1](../35-neural-radiance-fields/35-01-the-volume-rendering-equation.qmd#survival) |
+| $T_i$, $w_i$ | light left in front of bin $i$, and the share that stops in it | – | [35.1](../35-neural-radiance-fields/35-01-the-volume-rendering-equation.qmd#sum) |
+| $\boldsymbol\mu$, $\Sigma$, $o$ | centre, covariance and opacity of a cloud in splatting | m, m², – | [36.1](../36-gaussian-splatting/36-01-gaussians-and-differentiable-rasterisation.qmd#one) |
+
+### Surfaces, voxels and scores
+
+| Symbol | Meaning | Unit | Section |
+|:---------|:-----------------|:------|:------|
+| $\mathbf n$ | unit normal, towards the sensor | – | [5.4](../05-geometry-of-3d-data/05-04-local-geometry.qmd) |
+| $d$ | signed distance, positive on the sensor's side | m | [18.2](../18-truncated-signed-distance-fusion/18-02-projective-and-non-projective-distance-along-a-r.qmd) |
+| $\tau$ | half-width of the band, 15 cm in most labs | m | [18.3](../18-truncated-signed-distance-fusion/18-03-truncation-and-weighting.qmd) |
+| $v$ | side of a voxel, 5 cm in most labs | m | [18.3](../18-truncated-signed-distance-fusion/18-03-truncation-and-weighting.qmd) |
+| $D$, $W$ | weighted mean of the distances in a voxel, and the sum of their weights | m, – | [18.4](../18-truncated-signed-distance-fusion/18-04-the-weighted-running-average-as-a-least-squares.qmd) |
+| $P$, $R$ | precision and recall at $\tau$ | – | [12.2](../12-evaluating-a-3d-reconstruction/12-02-the-metrics.qmd) |
+| $\mathcal M$, $\mathcal G$ | map and survey as sets of points | | [12.1](../12-evaluating-a-3d-reconstruction/12-01-distances-between-point-sets.qmd) |
+
+## Symbols with several meanings {#several}
+
+| Symbol | Meanings |
+|:-----|:-----------------------------|
+| $B$ | base frame [4.3](../04-rotations-and-frames/04-03-rigid-transforms-in-se3.qmd), baseline [32.3](../32-multi-view-geometry/32-03-triangulation-and-its-uncertainty.qmd#how-large), density of the walk of a bias [8.2](../08-inertial-sensing/08-02-error-models.qmd#ch08-model) |
+| $d$ | signed distance [18.2](../18-truncated-signed-distance-fusion/18-02-projective-and-non-projective-distance-along-a-r.qmd), distance of a map point from the survey [12.2](../12-evaluating-a-3d-reconstruction/12-02-the-metrics.qmd), offset of a plane [31.1](../31-refining-the-trajectory-against-the-map/31-01-bundle-adjustment-for-lidar.qmd#ch31-plane) |
+| $H$ | information matrix [26.2](../26-state-estimation/26-02-all-measurements-at-once.qmd), measurement matrix in the same chapter [26.3](../26-state-estimation/26-03-one-measurement-at-a-time.qmd#ch26-update), cross-covariance [27.1](../27-point-cloud-registration/27-01-the-problem-and-its-cost-functions.qmd#ch27-closed-form), hidden cases of a firing [22.7](../22-the-physical-firing-model/22-07-the-probability-of-a-reported-event.qmd#ch22-sum) |
+| $K$ | camera matrix [7.1](../07-cameras/07-01-the-pinhole-model.qmd#ch07-intrinsics), gain of a filter [26.3](../26-state-estimation/26-03-one-measurement-at-a-time.qmd#ch26-update), number of sub-rays [22.1](../22-the-physical-firing-model/22-01-the-observation.qmd) |
+| $P$ | precision [12.2](../12-evaluating-a-3d-reconstruction/12-02-the-metrics.qmd), covariance of a state [26.3](../26-state-estimation/26-03-one-measurement-at-a-time.qmd#ch26-predict), probability of an event [25.1](../25-batch-reconstruction-of-the-keble-college-04-sequence/25-01-the-likelihood-of-a-first-echo.qmd#one-number) |
+| $R$ | rotation [4.1](../04-rotations-and-frames/04-01-rotation-matrices-axisangle-and-unit-quaternions.qmd), recall [12.2](../12-evaluating-a-3d-reconstruction/12-02-the-metrics.qmd), covariance of a measurement [26.3](../26-state-estimation/26-03-one-measurement-at-a-time.qmd#ch26-update) |
+| $S$ | signal [22.3](../22-the-physical-firing-model/22-03-crossings-transmittance-and-returned-signal.qmd), Schur complement [33.2](../33-structure-from-motion/33-02-incremental-reconstruction-and-bundle-adjustment.qmd#points-first), covariance of the points of a wall [31.1](../31-refining-the-trajectory-against-the-map/31-01-bundle-adjustment-for-lidar.qmd#ch31-plane) |
+| $s$ | width of the detection's transition [22.5](../22-the-physical-firing-model/22-05-detection-and-range-noise.qmd), translation error per axis [31.3](../31-refining-the-trajectory-against-the-map/31-03-how-trajectory-error-appears-in-a-map.qmd#ch31-thick), scale of a model from images [33.4](../33-structure-from-motion/33-04-scale-and-gauge-freedom.qmd) |
+| $T$ | pose [4.3](../04-rotations-and-frames/04-03-rigid-transforms-in-se3.qmd), light left on a beam or ray [22.3](../22-the-physical-firing-model/22-03-crossings-transmittance-and-returned-signal.qmd) [35.1](../35-neural-radiance-fields/35-01-the-volume-rendering-equation.qmd#survival), thickness of a wall [18.3](../18-truncated-signed-distance-fusion/18-03-truncation-and-weighting.qmd), half-width of the band, called $\tau$ everywhere else [21.1](../21-from-em-to-variational-em/21-01-latent-variable-models.qmd) |
+| $W$ | world frame [4.6](../04-rotations-and-frames/04-06-frame-graphs.qmd), summed weight of a voxel [18.4](../18-truncated-signed-distance-fusion/18-04-the-weighted-running-average-as-a-least-squares.qmd) |
+| $\alpha$ | angle of incidence [22.3](../22-the-physical-firing-model/22-03-crossings-transmittance-and-returned-signal.qmd), azimuth [14.1](../14-motion-distortion-and-de-skewing/14-01-a-sweep-taken-while-walking-is-not-a-snapshot.qmd), angle between two rays [32.3](../32-multi-view-geometry/32-03-triangulation-and-its-uncertainty.qmd#how-large), opacity at a pixel [36.1](../36-gaussian-splatting/36-01-gaussians-and-differentiable-rasterisation.qmd#pixel), weight of the points in Poisson's equation [16.2](../16-surfaces-from-points/16-02-poisson-reconstruction.qmd#the-equation) |
+| $\beta$ | full angle of the beam [6.3](../06-lidar-as-a-measuring-instrument/06-03-beam-divergence-and-the-footprint.qmd), backscatter [22.2](../22-the-physical-firing-model/22-02-the-map.qmd), softness of a choice among depths [34.3](../34-multi-view-stereo/34-03-learned-multi-view-stereo.qmd) |
+| $\theta$ | angle of a rotation [4.1](../04-rotations-and-frames/04-01-rotation-matrices-axisangle-and-unit-quaternions.qmd), angle of incidence [6.3](../06-lidar-as-a-measuring-instrument/06-03-beam-divergence-and-the-footprint.qmd), angle from the optical axis [7.2](../07-cameras/07-02-lens-distortion-and-fisheye-models.qmd), parameters of a surface element [22.2](../22-the-physical-firing-model/22-02-the-map.qmd) |
+| $\kappa$ | condition number [3.1](../03-mathematical-toolkit/03-01-linear-algebra-for-geometry.qmd), scale of the range error [22.8](../22-the-physical-firing-model/22-08-systematic-range-error.qmd) |
+| $\lambda$ | damping [3.4](../03-mathematical-toolkit/03-04-nonlinear-optimisation.qmd), variance along an axis [5.4](../05-geometry-of-3d-data/05-04-local-geometry.qmd) |
+| $\mu$ | place of the surface in a voxel [21.1](../21-from-em-to-variational-em/21-01-latent-variable-models.qmd), step of the graduated weights [30.3](../30-loop-closure-and-pose-graph-optimisation/30-03-robust-optimisation-against-false-loop-closures.qmd#ch30-gnc) |
+| $\nu$ | degrees of freedom of Student's t [21.4](../21-from-em-to-variational-em/21-04-generalised-em-and-conditional-maximisation.qmd), cosine between beam and normal [24.1](../24-range-error-and-identifiability/24-01-what-separates-the-parameters.qmd) |
+| $\rho$ | range that includes the instrument's error [22.8](../22-the-physical-firing-model/22-08-systematic-range-error.qmd), measured range [38.1](../38-dynamic-scenes-and-change/38-01-transient-objects-within-a-session.qmd#question), robust loss [3.5](../03-mathematical-toolkit/03-05-robust-estimation.qmd), translation half of $\boldsymbol\xi$ [4.4](../04-rotations-and-frames/04-04-lie-groups-for-practitioners.qmd), distance from the vertical axis of the sensor [14.1](../14-motion-distortion-and-de-skewing/14-01-a-sweep-taken-while-walking-is-not-a-snapshot.qmd) |
+| $\sigma_p$ | length of the pulse [22.4](../22-the-physical-firing-model/22-04-how-the-receiver-forms-echoes.qmd), position error [38.2](../38-dynamic-scenes-and-change/38-02-comparing-sessions-of-the-same-site.qmd) |
+| $\sigma_r$ | noise of a range [6.8](../06-lidar-as-a-measuring-instrument/06-08-noise-models-for-range.qmd), rotation error per axis [31.3](../31-refining-the-trajectory-against-the-map/31-03-how-trajectory-error-appears-in-a-map.qmd) |
+| $\sigma$ | standard deviation [3.3](../03-mathematical-toolkit/03-03-probability-for-measurement.qmd), density of a radiance field [35.1](../35-neural-radiance-fields/35-01-the-volume-rendering-equation.qmd#survival) |
+| $\tau$ | half-width of the band [18.3](../18-truncated-signed-distance-fusion/18-03-truncation-and-weighting.qmd), threshold of a score [12.2](../12-evaluating-a-3d-reconstruction/12-02-the-metrics.qmd), time until the echo [6.1](../06-lidar-as-a-measuring-instrument/06-01-time-of-flight-ranging.qmd), length of an averaging window [8.2](../08-inertial-sensing/08-02-error-models.qmd#ch08-allan), margin of the comparison with a range image [38.1](../38-dynamic-scenes-and-change/38-01-transient-objects-within-a-session.qmd#question) |
+
+In Chapter 26 the two meanings of $H$ meet. The information matrix is $H = A^\top A$ over all readings, and in the filter $H$ is the one row that predicts a new reading from the state.
+
+## Glossary {#glossary}
+
+[A to C](#g-acceptance-file), [D to F](#g-de-skewing), [G to L](#g-gauge), [M to P](#g-map), [R to S](#g-radiance-field), [T to Z](#g-track)
+
+[Acceptance file]{#g-acceptance-file}
+:   The JSON file a run writes, with `"PASS": true` or `false` and the value of each check. [Section 2.6](../02-tools-and-environment/02-06-smoke-tests-acceptance-files-and-known-answer-te.qmd)
+
+[Accuracy]{#g-accuracy}
+:   Mean distance from the points of the map to the nearest points of the survey, in metres. Lower is better, and gaps in the map do not raise it. [Section 12.2](../12-evaluating-a-3d-reconstruction/12-02-the-metrics.qmd)
+
+[Adjoint]{#g-adjoint}
+:   The 6 × 6 matrix of a pose that rewrites a small motion from the axes of the rig to those of the world. [Section 4.4](../04-rotations-and-frames/04-04-lie-groups-for-practitioners.qmd#ch04-left-right)
+
+[Allan deviation]{#g-allan-deviation}
+:   Spread of the change between neighbouring averages of a still sensor's readings, as a function of the length of the average. It separates white noise from the wandering of the bias. [Section 8.2](../08-inertial-sensing/08-02-error-models.qmd#ch08-allan)
+
+[Angle of incidence]{#g-angle-of-incidence}<!-- also: angle of incidence|incidence -->
+:   Angle between the beam and the surface normal. At 0° the beam meets the surface squarely. [Section 6.8](../06-lidar-as-a-measuring-instrument/06-08-noise-models-for-range.qmd#incidence)
+
+[Backscatter]{#g-backscatter}
+:   Share of the light falling on a surface element that returns to the sensor, with the gain of the receiver included. The recorded intensity depends on it and on the range. [Section 22.2](../22-the-physical-firing-model/22-02-the-map.qmd)
+
+[Band]{#g-band}<!-- also: band -->
+:   The strip around a surface in which a sweep changes the voxels, 15 cm to each side in most labs. The truncation, the truncation band and the truncation distance are the same thing, with the half-width $\tau$. [Section 18.3](../18-truncated-signed-distance-fusion/18-03-truncation-and-weighting.qmd)
+
+[Base frame]{#g-base-frame}<!-- also: base -->
+:   The frame whose path the trajectories describe, 12.4 cm below the LiDAR. [Section 4.6](../04-rotations-and-frames/04-06-frame-graphs.qmd#ch04-graph)
+
+[Baseline]{#g-baseline}
+:   Distance between the centres of two cameras that look at the same point. In a comparison of methods, a baseline is the simple method that the others have to beat. [Section 32.3](../32-multi-view-geometry/32-03-triangulation-and-its-uncertainty.qmd#how-large)
+
+[Basin]{#g-basin}<!-- also: basin of convergence|basin -->
+:   The starts from which an iteration, usually ICP, reaches the right minimum. [Section 27.3](../27-point-cloud-registration/27-03-basins-degeneracy-and-the-precision-of-one-regis.qmd#ch27-half-turn)
+
+[Bearing]{#g-bearing}
+:   Unit vector along the ray of a pixel. Chapters 32 and 33 use it in place of the pixel, because the lenses of the rig are fisheyes. [Section 32.1](../32-multi-view-geometry/32-01-projective-geometry-and-homogeneous-coordinates.qmd)
+
+[Bias]{#g-bias}
+:   Constant or slowly wandering offset of a gyroscope or an accelerometer. [Section 8.2](../08-inertial-sensing/08-02-error-models.qmd#ch08-model)
+
+[Block bootstrap]{#g-block-bootstrap}
+:   Error bar of a score, found by drawing 10 m squares of the ground again and again and scoring each draw. Two maps are compared on the same draws. [Section 13.2](../13-experiments-statistics-and-reproducibility/13-02-spatial-blocks-and-the-block-bootstrap.qmd)
+
+[Bundle adjustment]{#g-bundle-adjustment}
+:   Least squares over all camera poses and all points at once. Chapter 31 does the same with sweeps and walls. [Section 33.2](../33-structure-from-motion/33-02-incremental-reconstruction-and-bundle-adjustment.qmd#bundle-adjustment)
+
+[Carving]{#g-carving}
+:   Removal of map points that later beams passed through. [Section 17.4](../17-occupancy-and-free-space/17-04-free-space-as-evidence-on-keble-college-04.qmd)
+
+[Channel]{#g-channel}
+:   One of the LiDAR's 64 lasers, numbered from 1 as in the manual. Its returns have the ring number one lower. [Section 6.2](../06-lidar-as-a-measuring-instrument/06-02-scanning-architectures.qmd)
+
+[Clutter]{#g-clutter}
+:   An echo without a surface, such as a noise spike. A foreground object, in contrast, is real but missing from the map. [Section 22.6](../22-the-physical-firing-model/22-06-sources-the-map-does-not-hold.qmd)
+
+[Completeness]{#g-completeness}
+:   Mean distance from the points of the survey to the nearest points of the map, in metres. Lower is better. [Section 12.2](../12-evaluating-a-3d-reconstruction/12-02-the-metrics.qmd)
+
+[Condition number]{#g-condition-number}
+:   Ratio of the largest to the smallest singular value of a matrix. A large one means that some combination of the unknowns is hardly determined. [Section 3.1](../03-mathematical-toolkit/03-01-linear-algebra-for-geometry.qmd)
+
+[Cost volume]{#g-cost-volume}
+:   The matching scores of all pixels of an image at all tested depths. [Section 34.3](../34-multi-view-stereo/34-03-learned-multi-view-stereo.qmd#cost-volume)
+
+[Coverage]{#g-coverage}
+:   The share of the survey that lies near the map, which is recall read as a question about the walks. [Section 39.4](../39-mapping-a-whole-site/39-04-coverage-and-planning-what-is-missing.qmd)
+
+[Cycle closure]{#g-cycle-closure}
+:   Check of three or more registrations that lead back to the start. Their product should be the identity. An error that belongs to one session cancels and stays hidden. [Section 39.3](../39-mapping-a-whole-site/39-03-global-consistency-checks.qmd)
+
+[De-skewing]{#g-de-skewing}<!-- also: de-skewing|de-skewed -->
+:   Placing each return of a sweep with the pose at its own time, because the rig moves while the head turns. The same as motion correction. Files and functions are called `deskew`. [Section 14.1](../14-motion-distortion-and-de-skewing/14-01-a-sweep-taken-while-walking-is-not-a-snapshot.qmd)
+
+[Degeneracy]{#g-degeneracy}<!-- also: degenerate|degeneracy -->
+:   A direction in which the data do not determine the pose, for example sliding along a flat ground. [Section 27.3](../27-point-cloud-registration/27-03-basins-degeneracy-and-the-precision-of-one-regis.qmd#ch27-information)
+
+[Depth map]{#g-depth-map}<!-- also: depth map|depth image -->
+:   Image with a depth at each pixel, along the optical axis. A range image holds the length of the ray. [Section 34.1](../34-multi-view-stereo/34-01-plane-sweeping-and-patchmatch-stereo.qmd)
+
+[Drift]{#g-drift}
+:   Error of an odometry that grows with the path. We give it in percent of 10, 50, 100 and 200 m. [Section 28.4](../28-lidar-odometry/28-04-measuring-drift.qmd#ch28-drift)
+
+[Dual return]{#g-dual-return}<!-- also: dual-return|dual return -->
+:   Mode in which the LiDAR reports two echoes per firing, the first and the last. In about 96 % of the pairs both are the same point. [Section 15.2](../15-accumulating-a-point-cloud-map/15-02-counting-a-beam-twice.qmd)
+
+[Echo]{#g-echo}
+:   One pulse of light that came back and was detected. The file stores a single echo twice, so a slot has two returns but often one echo. [Section 6.4](../06-lidar-as-a-measuring-instrument/06-04-multiple-returns.qmd#what-the-two-records-of-a-firing-are)
+
+[Epipolar plane]{#g-epipolar-plane}
+:   Plane through two camera centres and a point. It confines the point's image in the second camera to a curve. [Section 32.2](../32-multi-view-geometry/32-02-epipolar-geometry-and-the-essential-matrix.qmd#the-plane)
+
+[Error-state filter]{#g-error-state-filter}
+:   Kalman filter that keeps a full pose and a covariance of its small error, 18 numbers in Chapter 29. [Section 29.2](../29-lidar-inertial-odometry/29-02-error-state-kalman-filtering.qmd#ch29-error-state)
+
+[Extrinsic calibration]{#g-extrinsic-calibration}<!-- also: extrinsic -->
+:   Rigid transform between two sensors of the rig. [Section 9.1](../09-calibration-and-time-synchronisation/09-01-what-an-extrinsic-calibration-estimates.qmd)
+
+[F-score]{#g-f-score}<!-- also: F-score -->
+:   Harmonic mean $2PR/(P+R)$ of precision and recall, also written $F_1$ or F1. [Section 12.2](../12-evaluating-a-3d-reconstruction/12-02-the-metrics.qmd)
+
+[Factor graph]{#g-factor-graph}
+:   States and the terms of the cost that tie them together. A pose graph is one in which every term is a relative pose. [Section 29.3](../29-lidar-inertial-odometry/29-03-factor-graph-formulations.qmd#ch29-graph)
+
+[Firing]{#g-firing}
+:   One pulse of one laser. A sweep has 600 × 64 = 38,400 of them, and 24 % leave no return. [Section 11.5](../11-reading-the-data-correctly/11-05-firings-and-what-a-slot-can-be.qmd)
+
+[Fisher information]{#g-fisher-information}
+:   Sharpness of the likelihood at its maximum. Its inverse is the smallest covariance that noise allows. [Section 3.3](../03-mathematical-toolkit/03-03-probability-for-measurement.qmd#fisher-information-and-the-cramerrao-bound)
+
+[Footprint]{#g-footprint}
+:   The spot that a beam lights on a surface. It grows with the range and with the angle of incidence. [Section 6.3](../06-lidar-as-a-measuring-instrument/06-03-beam-divergence-and-the-footprint.qmd)
+
+[Foreground object]{#g-foreground-object}<!-- also: foreground -->
+:   Something on the beam that the map does not contain, for example a person walking by. [Section 22.6](../22-the-physical-firing-model/22-06-sources-the-map-does-not-hold.qmd)
+
+[Free space]{#g-free-space}
+:   Volume that beams crossed without stopping. [Section 17.1](../17-occupancy-and-free-space/17-01-occupancy-grids-and-the-log-odds-update.qmd)
+
+[Frontier]{#g-frontier}
+:   Border between cells the walks have seen and cells they have not. [Section 39.4](../39-mapping-a-whole-site/39-04-coverage-and-planning-what-is-missing.qmd)
+
+[Gauge]{#g-gauge}
+:   A change of the unknowns that changes no measurement. In a pose graph it is one rigid motion of the whole walk. With a single camera the scale also belongs to it. [Section 30.2](../30-loop-closure-and-pose-graph-optimisation/30-02-pose-graphs-and-factor-graphs.qmd#ch30-gauge)
+
+[Ghost]{#g-ghost}
+:   Trail that a moving person leaves in a map. [Section 15.4](../15-accumulating-a-point-cloud-map/15-04-ghosts.qmd)
+
+[Huber loss]{#g-huber-loss}<!-- also: Huber -->
+:   Cost that is quadratic for small residuals and linear for large ones. [Section 3.5](../03-mathematical-toolkit/03-05-robust-estimation.qmd)
+
+[ICP]{#g-icp}<!-- also: ICP -->
+:   Iterative closest point. It pairs each point with the nearest one of the other cloud, moves the cloud and repeats. [Section 27.2](../27-point-cloud-registration/27-02-iterating-icp-and-its-variants.qmd)
+
+[Intensity]{#g-intensity}
+:   Number from 0 to 255 that the LiDAR stores with each return. [Section 6.5](../06-lidar-as-a-measuring-instrument/06-05-intensity-and-reflectivity.qmd)
+
+[Intrinsics]{#g-intrinsics}<!-- also: intrinsic|intrinsics -->
+:   Focal lengths, principal point and lens coefficients of a camera. [Section 7.1](../07-cameras/07-01-the-pinhole-model.qmd#ch07-intrinsics)
+
+[Jacobian]{#g-jacobian}
+:   Matrix of the derivatives of the residuals with respect to the unknowns. [Section 3.4](../03-mathematical-toolkit/03-04-nonlinear-optimisation.qmd)
+
+[k-d tree]{#g-k-d-tree}
+:   Structure that finds nearest neighbours by halving the points along one axis at a time. [Section 5.2](../05-geometry-of-3d-data/05-02-spatial-data-structures.qmd#ch05-kdtree)
+
+[Keyframe]{#g-keyframe}
+:   A sweep or image kept because the sensor has moved enough since the last one. The pose graph has one node per keyframe. [Chapter 30, hands-on](../30-loop-closure-and-pose-graph-optimisation/00-hands-on.qmd#ch30-step-kf)
+
+[Known answer]{#g-known-answer}
+:   A result for a check that does not come from the code being checked, such as a file size, a manual or a calculation by hand. [Section 2.6](../02-tools-and-environment/02-06-smoke-tests-acceptance-files-and-known-answer-te.qmd)
+
+[Lever arm]{#g-lever-arm}<!-- also: lever arm|lever -->
+:   Distance between two sensors of the rig, or between the sensor and a point, over which a rotation moves something. [Section 8.4](../08-inertial-sensing/08-04-gravity-earth-rotation-and-what-can-be-ignored.qmd#ch08-lever)
+
+[Local map]{#g-local-map}
+:   The points of recent sweeps near the sensor, to which an odometry registers the next one. [Section 28.1](../28-lidar-odometry/28-01-scan-to-scan-and-scan-to-map.qmd#ch28-local-map)
+
+[Log-odds]{#g-log-odds}
+:   $\ln\bigl(p/(1-p)\bigr)$ of the probability that a cell is occupied. Evidence of independent beams adds up in it. [Section 17.1](../17-occupancy-and-free-space/17-01-occupancy-grids-and-the-log-odds-update.qmd#where-the-sum-comes-from)
+
+[Loop closure]{#g-loop-closure}
+:   A second visit to a place, recognised and registered to the first, which gives the pose graph an edge across the time between them. [Section 30.1](../30-loop-closure-and-pose-graph-optimisation/30-01-place-recognition-for-lidar.qmd)
+
+[Map]{#g-map}
+:   The result of a reconstruction, as points, a mesh or a grid. The scans of the surveyors are called the survey. [Section 1.1](../01-what-3d-map-reconstruction-is/01-01-the-problem-stated-precisely.qmd)
+
+[Marching cubes]{#g-marching-cubes}
+:   Turns a grid of signed distances into triangles where the sign changes. [Section 18.6](../18-truncated-signed-distance-fusion/18-06-extracting-a-mesh-marching-cubes-its-ambiguities.qmd)
+
+[Minimum detectable effect]{#g-minimum-detectable-effect}
+:   The smallest true difference that a comparison finds in 80 % of experiments, $2.8\,\sigma_\Delta$. [Section 13.3](../13-experiments-statistics-and-reproducibility/13-03-the-minimum-detectable-effect-computed-before-bu.qmd)
+
+[Mixed pixel]{#g-mixed-pixel}
+:   A return between two surfaces, from a beam that lit both. [Section 20.4](../20-error-against-the-number-of-observations/20-04-where-the-off-survey-returns-come-from.qmd#the-returns-that-miss)
+
+[Normal]{#g-normal}
+:   Unit vector perpendicular to a surface, here towards the sensor. [Section 5.4](../05-geometry-of-3d-data/05-04-local-geometry.qmd)
+
+[Occupancy grid]{#g-occupancy-grid}
+:   Voxels that each hold the probability of being occupied. [Section 17.1](../17-occupancy-and-free-space/17-01-occupancy-grids-and-the-log-odds-update.qmd)
+
+[Odometry]{#g-odometry}
+:   Path of a sensor from the motion between successive measurements, without recognising places. [Section 28.1](../28-lidar-odometry/28-01-scan-to-scan-and-scan-to-map.qmd)
+
+[Opacity]{#g-opacity}
+:   Share of the light that a bin of a ray or a cloud of a splatting model stops. [Section 36.1](../36-gaussian-splatting/36-01-gaussians-and-differentiable-rasterisation.qmd#pixel)
+
+[Outlier]{#g-outlier}
+:   A measurement that the noise does not explain. [Section 3.5](../03-mathematical-toolkit/03-05-robust-estimation.qmd)
+
+[Point-to-plane]{#g-point-to-plane}
+:   Residual measured along the surface normal only, so that two clouds of a wall can slide along it. [Section 27.2](../27-point-cloud-registration/27-02-iterating-icp-and-its-variants.qmd#ch27-p2l)
+
+[Pose]{#g-pose}
+:   Position and orientation at one time. [Section 4.3](../04-rotations-and-frames/04-03-rigid-transforms-in-se3.qmd#ch04-homogeneous)
+
+[Pose graph]{#g-pose-graph}
+:   One node per pose and one edge per measured relative pose. [Section 30.2](../30-loop-closure-and-pose-graph-optimisation/30-02-pose-graphs-and-factor-graphs.qmd#ch30-se3)
+
+[Precision]{#g-precision}
+:   Share of the map's points that are nearer than $\tau$ to the survey. [Section 12.2](../12-evaluating-a-3d-reconstruction/12-02-the-metrics.qmd) In statistics it is also $1/\sigma^2$, as in Section 3.3.
+
+[Preintegration]{#g-preintegration}<!-- also: preintegrated|preintegration -->
+:   Sum of the IMU samples between two sweeps, arranged so that it does not depend on the pose, velocity and gravity at the start. [Section 29.1](../29-lidar-inertial-odometry/29-01-imu-preintegration.qmd)
+
+[Principal point]{#g-principal-point}
+:   Pixel that the optical axis passes through, $(c_x, c_y)$. [Section 7.1](../07-cameras/07-01-the-pinhole-model.qmd#ch07-intrinsics)
+
+[Radiance field]{#g-radiance-field}
+:   Function that gives a density and a colour at every place, fitted to photographs. [Section 35.1](../35-neural-radiance-fields/35-01-the-volume-rendering-equation.qmd)
+
+[Range]{#g-range}
+:   Distance from the sensor to a return, along the beam. [Section 6.1](../06-lidar-as-a-measuring-instrument/06-01-time-of-flight-ranging.qmd)
+
+[Range image]{#g-range-image}
+:   A sweep as an image of 64 rings by 600 columns whose pixels are ranges. [Section 38.1](../38-dynamic-scenes-and-change/38-01-transient-objects-within-a-session.qmd#image)
+
+[RANSAC]{#g-ransac}
+:   Draws a few pairs at random, computes a motion from them, counts the pairs that agree with it, and keeps the best of many draws. [Section 32.5](../32-multi-view-geometry/32-05-ransac-in-practice.qmd#handful)
+
+[Recall]{#g-recall}
+:   Share of the survey's points that are nearer than $\tau$ to the map. The labs of whole walks count only survey points within 15 m of the path. [Section 12.2](../12-evaluating-a-3d-reconstruction/12-02-the-metrics.qmd)
+
+[Reference trajectory]{#g-reference-trajectory}
+:   The poses `gt-tum.txt` of the dataset, made by registering sweeps to the survey, good to 1 to 2 cm according to its authors. They are no ground truth. [Section 10.4](../10-the-oxford-spires-dataset/10-04-trajectories.qmd)
+
+[Registration]{#g-registration}
+:   The rigid motion that lays one cloud on another. [Section 27.1](../27-point-cloud-registration/27-01-the-problem-and-its-cost-functions.qmd)
+
+[Reprojection error]{#g-reprojection-error}
+:   Distance in pixels between where a point should appear in an image and where it was seen. [Section 7.4](../07-cameras/07-04-intrinsic-calibration-and-how-to-judge-it.qmd#ch07-two-scores)
+
+[Residual]{#g-residual}
+:   Measurement minus prediction. [Section 3.2](../03-mathematical-toolkit/03-02-least-squares.qmd)
+
+[Responsibility]{#g-responsibility}
+:   Probability that a reading belongs to the wall and not to the outliers, given the present fit. [Section 21.1](../21-from-em-to-variational-em/21-01-latent-variable-models.qmd)
+
+[Return]{#g-return}
+:   One stored point of the LiDAR, with range, time, ring and intensity. [Section 1.1](../01-what-3d-map-reconstruction-is/01-01-the-problem-stated-precisely.qmd#the-measurement)
+
+[Ring]{#g-ring}
+:   Number of the laser in the files, from 0 for the lowest to 63 for the highest. [Section 6.2](../06-lidar-as-a-measuring-instrument/06-02-scanning-architectures.qmd)
+
+[Run record]{#g-run-record}
+:   The file `run.json`, with the commit, settings, input files, machine and time of a run. [Section 2.5](../02-tools-and-environment/02-05-run-records.qmd)
+
+[Schur complement]{#g-schur-complement}
+:   The smaller system that remains for the poses once the points have been solved for. [Section 33.2](../33-structure-from-motion/33-02-incremental-reconstruction-and-bundle-adjustment.qmd#points-first)
+
+[Session]{#g-session}
+:   One recording. Chapters 30, 38 and 39 use the word when they compare several walks of the same place. [Section 39.1](../39-mapping-a-whole-site/39-01-merging-sequences.qmd)
+
+[Shelf]{#g-shelf}
+:   Depth behind the surface down to which a reading keeps its full weight. [Section 18.3](../18-truncated-signed-distance-fusion/18-03-truncation-and-weighting.qmd#fading)
+
+[Signed distance]{#g-signed-distance}
+:   Distance to the surface, positive on the sensor's side and negative behind it. [Section 18.1](../18-truncated-signed-distance-fusion/18-01-signed-distance-functions-and-their-zero-level-s.qmd)
+
+[Slerp]{#g-slerp}
+:   Interpolation between two rotations at a constant rate about a fixed axis. [Section 4.5](../04-rotations-and-frames/04-05-interpolating-poses.qmd#ch04-slerp)
+
+[Slot]{#g-slot}
+:   The place of one firing in the grid of 64 rings by 600 columns, empty if nothing came back. [Section 14.6](../14-motion-distortion-and-de-skewing/14-06-one-input-format-for-every-later-method.qmd#ch14-slot)
+
+[Smoke run]{#g-smoke-run}
+:   A run of the full program on a small piece of the real data, to the same kind of output. [Section 2.6](../02-tools-and-environment/02-06-smoke-tests-acceptance-files-and-known-answer-te.qmd)
+
+[Specific force]{#g-specific-force}
+:   What an accelerometer measures, acceleration minus gravity. A sensor at rest reads 9.81 m/s² upward. [Section 8.1](../08-inertial-sensing/08-01-what-an-accelerometer-and-a-gyroscope-measure.qmd#ch08-spring)
+
+[Standard error]{#g-standard-error}
+:   Standard deviation of an estimate over repeated experiments. [Section 13.2](../13-experiments-statistics-and-reproducibility/13-02-spatial-blocks-and-the-block-bootstrap.qmd)
+
+[Structure class]{#g-structure-class}<!-- also: structure class -->
+:   Label of a survey point by the shape around it: planar, edge, vegetated or thin. [Section 5.4](../05-geometry-of-3d-data/05-04-local-geometry.qmd)
+
+[Submap]{#g-submap}
+:   The sweeps around a keyframe, joined into one cloud, five of them in Chapter 30. [Chapter 30, hands-on](../30-loop-closure-and-pose-graph-optimisation/00-hands-on.qmd#ch30-step-submap)
+
+[Surface element]{#g-surface-element}
+:   Piece of surface with one distance, existence, backscatter and transmittance. [Section 22.2](../22-the-physical-firing-model/22-02-the-map.qmd)
+
+[Survey]{#g-survey}
+:   The merged scan of the site by a Leica RTC360 on a tripod. It judges the maps and is never an input of a method, but the reference trajectory was registered to it. [Section 10.3](../10-the-oxford-spires-dataset/10-03-the-reference-survey.qmd)
+
+[Sweep]{#g-sweep}
+:   One turn of the LiDAR, 0.1 s. Other texts and the names scan matching and Scan Context say scan, which here means a scan of the surveyors. [Section 6.2](../06-lidar-as-a-measuring-instrument/06-02-scanning-architectures.qmd)
+
+[Track]{#g-track}
+:   The images of one point in several photographs. [Section 33.2](../33-structure-from-motion/33-02-incremental-reconstruction-and-bundle-adjustment.qmd#tracks)
+
+[Transmittance]{#g-transmittance}
+:   Share of the light that passes through something. [Section 22.3](../22-the-physical-firing-model/22-03-crossings-transmittance-and-returned-signal.qmd)
+
+[Triangulation]{#g-triangulation}
+:   Position of a point from the rays of two or more cameras. [Section 32.3](../32-multi-view-geometry/32-03-triangulation-and-its-uncertainty.qmd)
+
+[Twist]{#g-twist}
+:   Angular rate and velocity of the sensor in its own axes, six numbers per second. [Section 28.3](../28-lidar-odometry/28-03-de-skewing-without-a-reference.qmd#ch28-twist)
+
+[Voxel]{#g-voxel}
+:   Cube of a regular grid, 5 cm in most labs. [Section 5.5](../05-geometry-of-3d-data/05-05-downsampling-and-outlier-removal.qmd)
+
+[Walk]{#g-walk}
+:   One recording made by carrying the rig through a site, for example Keble College 04 with 6,828 sweeps. [Section 1.1](../01-what-3d-map-reconstruction-is/01-01-the-problem-stated-precisely.qmd)
+
+[Watertight]{#g-watertight}
+:   Without any open edge, so that a mesh has an inside. [Section 5.6](../05-geometry-of-3d-data/05-06-surfaces.qmd#triangle-meshes-and-their-topology)
+
+[Z-buffer]{#g-z-buffer}
+:   Smallest depth found so far at each pixel, which decides what hides what. [Section 37.1](../37-fusing-lidar-and-cameras/37-01-colouring-a-lidar-map.qmd#ch37-visibility)
+
+
+## Abbreviations {#abbreviations}
+
+| Short | Long | Section |
+|:--------|:--------------------------|:------|
+| ATE | absolute trajectory error | [28.4](../28-lidar-odometry/28-04-measuring-drift.qmd#ch28-ate) |
+| BA | bundle adjustment | [33.2](../33-structure-from-motion/33-02-incremental-reconstruction-and-bundle-adjustment.qmd#bundle-adjustment) |
+| ELBO | evidence lower bound | [21.2](../21-from-em-to-variational-em/21-02-em-from-a-lower-bound.qmd) |
+| EM, ECM, ECME | expectation maximisation and two variants with a step split up | [21.4](../21-from-em-to-variational-em/21-04-generalised-em-and-conditional-maximisation.qmd) |
+| FPFH | fast point feature histograms | [27.5](../27-point-cloud-registration/27-05-global-registration.qmd) |
+| GNC | graduated non-convexity | [30.3](../30-loop-closure-and-pose-graph-optimisation/30-03-robust-optimisation-against-false-loop-closures.qmd#ch30-gnc) |
+| ICP | iterative closest point | [27.2](../27-point-cloud-registration/27-02-iterating-icp-and-its-variants.qmd) |
+| IMU | inertial measurement unit | [8.1](../08-inertial-sensing/08-01-what-an-accelerometer-and-a-gyroscope-measure.qmd) |
+| KL | Kullback–Leibler divergence | [21.2](../21-from-em-to-variational-em/21-02-em-from-a-lower-bound.qmd) |
+| LPIPS | learned perceptual image patch similarity | [35.5](../35-neural-radiance-fields/35-05-evaluating-geometry-and-appearance-separately.qmd) |
+| MDE | minimum detectable effect | [13.3](../13-experiments-statistics-and-reproducibility/13-03-the-minimum-detectable-effect-computed-before-bu.qmd) |
+| MVS | multi-view stereo | [34.1](../34-multi-view-stereo/34-01-plane-sweeping-and-patchmatch-stereo.qmd) |
+| NDT | normal distributions transform | [27.4](../27-point-cloud-registration/27-04-the-normal-distributions-transform-in-practice.qmd) |
+| NEES | normalised estimation error squared | [29.2](../29-lidar-inertial-odometry/29-02-error-state-kalman-filtering.qmd#ch29-nees) |
+| PCD | point cloud data, the file format of the sweeps | [11.1](../11-reading-the-data-correctly/11-01-what-is-in-a-pcd-file.qmd) |
+| PnP | perspective-n-point, a camera's pose from known points | [32.4](../32-multi-view-geometry/32-04-camera-pose-from-known-points.qmd) |
+| PSNR | peak signal-to-noise ratio | [35.5](../35-neural-radiance-fields/35-05-evaluating-geometry-and-appearance-separately.qmd#psnr) |
+| QT64 | Hesai QT64, the LiDAR of the rig | [6.2](../06-lidar-as-a-measuring-instrument/06-02-scanning-architectures.qmd) |
+| RANSAC | random sample consensus | [32.5](../32-multi-view-geometry/32-05-ransac-in-practice.qmd#handful) |
+| RMS, RMSE | root mean square, and the same of an error | [28.4](../28-lidar-odometry/28-04-measuring-drift.qmd#ch28-ate) |
+| RPE | relative pose error | [28.4](../28-lidar-odometry/28-04-measuring-drift.qmd) |
+| SDF, TSDF | signed distance field, and the truncated one | [18.1](../18-truncated-signed-distance-fusion/18-01-signed-distance-functions-and-their-zero-level-s.qmd) |
+| SE(3), SO(3) | the groups of poses and of rotations | [4.4](../04-rotations-and-frames/04-04-lie-groups-for-practitioners.qmd) |
+| SIFT | scale-invariant feature transform | [32.5](../32-multi-view-geometry/32-05-ransac-in-practice.qmd) |
+| SLAM | simultaneous localisation and mapping | [1.2](../01-what-3d-map-reconstruction-is/01-02-neighbouring-problems.qmd) |
+| SSIM | structural similarity | [35.5](../35-neural-radiance-fields/35-05-evaluating-geometry-and-appearance-separately.qmd#ssim) |
+| SVD | singular value decomposition | [3.1](../03-mathematical-toolkit/03-01-linear-algebra-for-geometry.qmd) |
+| TLS | terrestrial laser scan, the survey. In Chapter 3 total least squares | [41.1](../41-reading-reproducing-and-comparing-published-results/41-01-why-numbers-are-not-comparable.qmd) |
+| TUM | Technical University of Munich, whose text format the trajectories use | [10.4](../10-the-oxford-spires-dataset/10-04-trajectories.qmd) |
+| VDB | tree of voxels with dense leaves | [18.7](../18-truncated-signed-distance-fusion/18-07-sparse-volumes-with-openvdb.qmd) |
+| VILENS | visual, inertial, LiDAR and leg odometry, the software behind the dataset's trajectories | [10.4](../10-the-oxford-spires-dataset/10-04-trajectories.qmd) |
+| ZNCC | zero-mean normalised cross-correlation | [34.1](../34-multi-view-stereo/34-01-plane-sweeping-and-patchmatch-stereo.qmd#zncc) |
