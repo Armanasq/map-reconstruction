@@ -1,6 +1,6 @@
 # Chapter 23: checks and run records
 
-None of the failed checks below has been waived. Chapter 25 depends on B3 and B4 and is not built.
+None of the failed checks below has been waived. Chapter 25 was to depend on B3 and B4 and uses another model instead.
 
 ## Fits to data drawn from the model (generator 1), 150 iterations
 

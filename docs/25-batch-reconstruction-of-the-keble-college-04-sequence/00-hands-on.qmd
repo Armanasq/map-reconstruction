@@ -1,6 +1,6 @@
 ---
-title: "Hands-on: the checks that stop this chapter"
-subtitle: "Chapter 25 · Batch reconstruction of the Keble College 04 sequence (not built)"
+title: "Hands-on: count the beams that stopped and the beams that passed"
+subtitle: "Chapter 25 · A likelihood of what each beam met"
 ---
 
 ```{python}
@@ -8,64 +8,516 @@ subtitle: "Chapter 25 · Batch reconstruction of the Keble College 04 sequence (
 exec(open("../_setup.py").read())
 ```
 
-This chapter needs a fit that finds the right answer where the answer is known. The records of Chapter 23's synthetic tests, in `results/ch23`, show that it does not.
+A person walks through the quadrangle while the scanner looks. Their returns are fused like all others, and the mesh keeps a thin sheet of surface where they walked. Later beams run straight through that sheet and end on the wall behind it. This page cuts a fused mesh into small elements, counts for each one the beams that stopped there and the beams that went through, and removes the elements that let most beams pass.
+
+```{mermaid}
+flowchart LR
+  R["returns"] --> F["fused mesh<br/>(Chapter 18)"]
+  F --> E["one plane<br/>per 5 cm voxel"]
+  E --> C["per element: h beams stopped,<br/>m went through"]
+  R --> C
+  C --> P["p = h / (h + m)"]
+  P --> K["keep it if<br/>0.85 h ≥ 0.4 m"]
+```
 
 Run from the repository root, in the [course environment](../setup/index.qmd):
 
 ```python
-from pathlib import Path
+import numpy as np
+import matplotlib.pyplot as plt
 ```
 
-## Step 1. Elements against their truth {#ch25-step-b3}
+## Step 1. Cut the mesh into elements {#ch25-step-elements}
 
-Of the offsets, of the backscatters and of the transmittances, at least 90 % should lie within three standard errors of the truth, and existence should be right for at least 95 % of the elements. The full and the small scene were fitted from a start computed from the data, the small one also from the truth:
+A mesh of a 10 m square has several hundred thousand triangles, many of them smaller than a fingernail, too small to be hit by enough beams. All triangles whose centre lies in the same 5 cm voxel are therefore joined into one element, a plane through their mean centre with their mean normal. Both means are weighted by area, so slivers count little.
+
+The cross product of two sides of a triangle is a vector along its normal whose length is twice its area. Adding these vectors gives the area-weighted normal directly.
 
 ```{python}
-import json
-
-runs = {
-    "full scene": "full.batch.json",
-    "small scene": "smoke.batch.json",
-    "small, from the truth": "smoke_truth.batch.json",
-}
-names = {"d": "offsets", "lb": "backscatters", "lt": "transmittances"}
-fits = [json.loads(Path("results/ch23", f).read_text()) for f in runs.values()]
+# recon3d/passes.py
+import numpy as np
 
 
-def line(label, cells):
-    print(f"{label:23s}" + "".join(f"{c:>7s}" for c in cells))
+def elements(v, f, size=0.05):
+    a, b, c = (v[f[:, j]].astype(float) for j in range(3))
+    N = 0.5 * np.cross(b - a, c - a)  # <1>
+    area = np.linalg.norm(N, axis=1)
+    mid = (a + b + c) / 3
+    voxel = np.floor(mid / size).astype(np.int64)
+    k, of = np.unique(voxel, axis=0, return_inverse=True)
+    of = of.ravel()
+
+    def total(w):
+        return np.stack([np.bincount(of, w[:, j], len(k)) for j in range(3)], 1)
+
+    w = np.maximum(area, 1e-15)
+    centre = total(mid * w[:, None]) / np.bincount(of, w, len(k))[:, None]
+    n = total(N)
+    length = np.linalg.norm(n, axis=1)
+    flat = length > 1e-12
+    n[flat] /= length[flat, None]
+    n[~flat] = 0.0  # <2>
+    return k, centre, n, of
 
 
-line("start", ["data", "data", "truth"])
-line("scene", ["full", "small", "small"])
-for k, name in names.items():
-    line(name, [f"{fit['B3'][k]['share_within_3se']:.0%}" for fit in fits])
-line("existence right", [f"{fit['B3']['existence']['accuracy']:.1%}" for fit in fits])
-line("test passed", ["yes" if fit["B3"]["PASS"] else "no" for fit in fits])
+corner = np.array([[1, 1, 2], [4, 1, 2], [4, 4, 2], [1, 4, 2.0]]) / 100
+k, centre, normal, of = elements(corner, np.array([[0, 1, 2], [0, 2, 3]]))
+print("voxel", k[0], " centre", centre[0], " normal", normal[0], " element", of)
 ```
+1. The vector area of each triangle
+2. An element whose triangles cancel out has no side to cross, and no beam will be counted for it
 
-Started from the data, the fit fails this test in both scenes. In the full scene fewer than half of the transmittances lie within three standard errors. Started at the truth it passes, so the search stops at the wrong maximum.
+Two triangles of a 3 cm square at a height of 2 cm become one element with the centre of the square. `of` says which element each triangle belongs to, so that a verdict on the element can be handed back to its triangles.
 
-## Step 2. Shared parameters against their truth {#ch25-step-b4}
+## Step 2. Follow one beam {#ch25-step-one}
 
-Each of the six shared parameters should lie within three standard errors of its truth. The cell prints the distance in standard errors and marks those beyond three:
+A beam starts at $\mathbf o$ and returns from $\mathbf p$, at the range $r$. It crosses the plane of an element with centre $\mathbf c$ and normal $\mathbf n$ at the distance
+
+$$t = \frac{(\mathbf c - \mathbf o)\cdot\mathbf n}{\mathbf u\cdot\mathbf n}, \qquad \mathbf u = \frac{\mathbf p - \mathbf o}{r},$$
+
+and it meets the element if that point lies in the element's voxel. Three things can follow:
+
+- The return lies within 15 cm of the crossing along the beam. The beam stopped there, a hit. If this holds for several elements, only the nearest gets it
+- The return lies further on, and more than 5 cm behind the element's plane. The beam went through, a pass
+- Neither. The beam ended before the element, or it runs so flat along the surface that the return is no evidence against it
+
+The 5 cm behind the plane protect the ground. A beam that reaches the lawn 20 m away comes in at 5° and crosses the planes of many elements on its last metre, each a few millimetres above its end point. Counted as passes, they would erase the lawn, as [carving did](../17-occupancy-and-free-space/17-04-free-space-as-evidence-on-keble-college-04.qmd).
 
 ```{python}
-names = {
-    "pf": "foreground probability",
-    "pc": "clutter probability",
-    "kap": "range scale",
-    "off": "range offset",
-    "cinc": "incidence term",
-    "sig": "noise",
-}
-line("start", ["data", "data", "truth"])
-line("scene", ["full", "small", "small"])
-for k, name in names.items():
-    v = [fit["B4"]["values"][k] for fit in fits]
-    z = [(x["estimate"] - x["truth"]) / x["se"] for x in v]
-    line(name, [f"{x:+.1f}{'<' if abs(x) > 3 else ' '}" for x in z])
-line("test passed", ["yes " if fit["B4"]["PASS"] else "no " for fit in fits])
+def meet(o, p, k, centre, normal, size=0.05, along=0.15, behind=0.05):
+    r = np.linalg.norm(p - o)
+    u = (p - o) / r
+    d = normal @ u
+    met = []
+    for e in np.nonzero(np.abs(d) > 1e-9)[0]:
+        t = (centre[e] - o) @ normal[e] / d[e]
+        if t > 0 and (np.floor((o + t * u) / size) == k[e]).all():
+            met.append((t, e))
+    near = [(abs(t - r), e) for t, e in met if abs(t - r) <= along]
+    hit = int(min(near)[1]) if near else None
+    passed = [
+        int(e) for t, e in met if t < r - along and (r - t) * abs(d[e]) > behind
+    ]
+    return hit, passed
+
+
+# three small walls, 1.01, 2.01 and 3.01 m in front of the sensor
+walls = np.array([[1.01, 0.025, 0.025], [2.01, 0.025, 0.025], [3.01, 0.025, 0.025]])
+wall_k = np.floor(walls / 0.05).astype(int)
+wall_n = np.tile([1.0, 0, 0], (3, 1))
+o = np.array([0, 0.025, 0.025])
+for x in (3.00, 2.03, 1.50, 1.05):
+    hit, passed = meet(o, np.array([x, 0.025, 0.025]), wall_k, walls, wall_n)
+    print(f"return at {x:.2f} m: stopped at wall {hit}, passed {passed}")
+
+g = np.arange(100)
+floor_k = np.c_[g, 0 * g, 0 * g]
+floor_c = (floor_k + 0.5) * 0.05
+floor_c[:, 2] = 0.02 + 0.015 * np.sin(2 * g)  # uneven by 1.5 cm
+floor_n = np.tile([0, 0, 1.0], (100, 1))
+o, p = np.array([0, 0.025, 0.3]), np.array([4.5, 0.025, 0.02])
+for behind in (0.05, 0.0):
+    hit, passed = meet(o, p, floor_k, floor_c, floor_n, behind=behind)
+    print(f"flat beam, {100 * behind:.0f} cm asked: stopped at {hit}, passed {passed}")
 ```
 
-No run passes. The incidence term is 6.5 standard errors from its truth in both fits from the data, and we do not know why. The noise in the third fit has a cause, which [Section 23.6](../23-a-batch-reference-implementation/23-06-tests-with-known-answers.qmd) gives together with what its correction and a wider search changed. Both tests still fail after that.
+The third beam ends in the air between two walls. It passed the first wall and stopped at none, which happens in real data when it hits something that is not in the mesh. It still says that the first wall let it through. The flat beam ends on the uneven floor. Without the 5 cm behind the plane it would count as a pass through an element 15 to 20 cm before its end, which belongs to the same floor.
+
+## Step 3. All beams at once {#ch25-step-all}
+
+`meet` tests every element for every beam. With 160,000 elements and two million beams that is 3 × 10¹¹ tests. The function below walks each beam from voxel to voxel, as in [Chapter 17](../17-occupancy-and-free-space/00-hands-on.qmd#ch17-step-rays), and looks only at the element in the voxel it is in, if there is one. Numba compiles the loop and shares the beams among the threads. Each part keeps its own counters, because two threads that add to the same counter can lose a count.
+
+```{python}
+# recon3d/passes.py
+from numba import njit, prange
+
+
+@njit(parallel=True)
+def _count(o, p, grid, lo, centre, normal, size, along, behind, parts):
+    n, m = len(p), len(centre)
+    H, M = np.zeros((parts, m), np.int64), np.zeros((parts, m), np.int64)
+    top = np.array(grid.shape)
+    for q in prange(parts):
+        k, step = np.zeros(3, np.int64), np.zeros(3, np.int64)
+        tn, dt, u = np.zeros(3), np.zeros(3), np.zeros(3)
+        for i in range(q * n // parts, (q + 1) * n // parts):
+            r = 0.0
+            for a in range(3):
+                u[a] = p[i, a] - o[i, a]
+                r += u[a] ** 2
+            r = np.sqrt(r)
+            if not r > 0:
+                continue
+            t0, t1 = 0.0, r + along
+            for a in range(3):  # <1>
+                u[a] /= r
+                lo_a, hi_a = lo[a] * size, (lo[a] + top[a]) * size
+                if abs(u[a]) < 1e-12:
+                    if o[i, a] < lo_a or o[i, a] >= hi_a:
+                        t1 = -1.0
+                else:
+                    x, y = (lo_a - o[i, a]) / u[a], (hi_a - o[i, a]) / u[a]
+                    t0, t1 = max(t0, min(x, y)), min(t1, max(x, y))
+            if t0 >= t1:
+                continue
+            for a in range(3):  # <2>
+                x = o[i, a] + (t0 + 1e-9) * u[a]
+                k[a] = min(max(int(np.floor(x / size)) - lo[a], 0), top[a] - 1)
+                step[a] = 1 if u[a] > 0 else -1
+                moves = abs(u[a]) > 1e-12
+                dt[a] = size / abs(u[a]) if moves else np.inf
+                edge = (k[a] + lo[a] + (1 if u[a] > 0 else 0)) * size
+                tn[a] = (edge - o[i, a]) / u[a] if moves else np.inf
+            near, best = along, -1
+            while True:
+                e = grid[k[0], k[1], k[2]]
+                if e >= 0:
+                    d = s = 0.0
+                    for a in range(3):
+                        d += u[a] * normal[e, a]
+                        s += (centre[e, a] - o[i, a]) * normal[e, a]
+                    if abs(d) > 1e-9:
+                        t = s / d
+                        inside = t > 0
+                        for a in range(3):
+                            x = (o[i, a] + t * u[a]) / size - lo[a] - k[a]
+                            inside = inside and x >= -1e-9 and x < 1 + 1e-9
+                        if inside and abs(t - r) <= near:  # <3>
+                            near, best = abs(t - r), e
+                        elif inside and t < r - along and (r - t) * abs(d) > behind:
+                            M[q, e] += 1
+                a = 0 if tn[0] <= min(tn[1], tn[2]) else (1 if tn[1] <= tn[2] else 2)
+                if tn[a] >= t1:
+                    break
+                k[a] += step[a]
+                tn[a] += dt[a]
+                if k[a] < 0 or k[a] >= top[a]:
+                    break
+            if best >= 0:
+                H[q, best] += 1
+    hits, passes = np.zeros(m, np.int64), np.zeros(m, np.int64)
+    for q in range(parts):
+        hits += H[q]
+        passes += M[q]
+    return hits, passes
+
+
+def count(o, p, k, centre, normal, size=0.05, along=0.15, behind=0.05, parts=16):
+    lo = k.min(0) - 1
+    grid = np.full(k.max(0) - lo + 2, -1, np.int32)
+    grid[tuple((k - lo).T)] = np.arange(len(k))  # <4>
+    o, p = np.asarray(o, float), np.asarray(p, float)
+    return _count(o, p, grid, lo, centre, normal, size, along, behind, parts)
+
+
+O = np.tile([0, 0.025, 0.025], (4, 1))
+P = np.array([[x, 0.025, 0.025] for x in (3.00, 2.03, 1.50, 1.05)])
+h, m = count(O, P, wall_k, walls, wall_n)
+print("three walls: stopped", h, " went through", m)
+```
+1. Cuts the beam to the box that holds the elements. Most beams of a walk only cross a corner of the box
+2. The first voxel inside the box, the direction of travel on each axis, the distance to the next voxel face and the distance between faces
+3. The same three cases as in `meet`
+4. The box as an array of element numbers, with −1 in empty voxels
+
+The totals are those of the four single beams: walls 1, 2 and 3 were hit by one beam each and passed by three, one and none.
+
+## Step 4. A wall, a curtain and a person {#ch25-step-room}
+
+In a simulated scene the share of stopped beams is known for every surface. The sensor walks 2 m along the y axis and looks towards x. A wall stands at 4 m. A curtain at 3 m stops 40 % of the beams that reach it. A person of 60 cm width, 2 m away, crosses the view during the first fifth of the time.
+
+::: {.callout-tip appearance="simple"}
+## Predict
+The wall and the person's path both return thousands of beams. Which share of the beams that meet them do they stop?
+:::
+
+```{python}
+from recon3d.tsdf import fade, fuse, mesh
+from recon3d.voxels import unpack
+
+rng = np.random.default_rng(25)
+n = 1_500_000
+when = rng.random(n)
+O = np.c_[rng.normal(0, 0.05, n), -1 + 2 * when, np.full(n, 1.4)]
+aim = np.c_[np.full(n, 4.0), rng.uniform(-2, 2, n), rng.uniform(0.2, 2.4, n)]
+u = aim - O
+r = np.linalg.norm(u, axis=1)
+u /= r[:, None]
+met = np.zeros(n, int)  # 0 wall, 1 curtain, 2 person
+
+s = (3.0 - O[:, 0]) / u[:, 0]
+y = O[:, 1] + s * u[:, 1]
+stop = (y > 0.5) & (y < 1.5) & (rng.random(n) < 0.4)
+r[stop], met[stop] = s[stop], 1
+
+walk_y = -3 + 30 * when  # reaches y = 3 after a fifth of the time
+dx, dy = O[:, 0] - 2.0, O[:, 1] - walk_y
+a = u[:, 0] ** 2 + u[:, 1] ** 2
+b = dx * u[:, 0] + dy * u[:, 1]
+q = b**2 - a * (dx**2 + dy**2 - 0.3**2)
+s = (-b - np.sqrt(np.maximum(q, 0))) / a
+stop = (q > 0) & (s < r) & (O[:, 2] + s * u[:, 2] < 1.8)
+r[stop], met[stop] = s[stop], 2
+P = O + (r + rng.normal(0, 0.02, n))[:, None] * u
+print("beams that end on wall, curtain, person:", np.bincount(met))
+
+key, D, W = fuse(O, P, shelf=0.05)
+V, F = mesh(key, D, W, np.array([-10, -80]), np.array([110, 80]))
+k, centre, normal, of = elements(V, F)
+h, m = count(O, P, k, centre, normal)
+print(f"{len(F):,} triangles in {len(k):,} elements")
+```
+
+The likelihood of [Section 25.1](25-01-the-likelihood-of-a-first-echo.qmd) is largest at $p = h/(h+m)$. An element that no beam met has no estimate.
+
+```{python}
+# recon3d/passes.py
+def stops(hits, passes):
+    n = hits + passes
+    return np.where(n > 0, hits / np.maximum(n, 1), np.nan)
+
+
+p = stops(h, m)
+x, y, z = centre.T
+seen = h + m >= 30
+inner = seen & (z > 0.4) & (z < 1.7)
+places = {
+    "wall": inner & (np.abs(x - 4) < 0.05) & (np.abs(y) < 1.5),
+    "curtain": inner & (np.abs(x - 3) < 0.05) & (y > 0.6) & (y < 1.4),
+    "person's path": inner & (x > 1.5) & (x < 2.5),
+}
+for name, at in places.items():
+    lo, mid, hi = np.quantile(p[at], [0.1, 0.5, 0.9])
+    print(f"{name:14s} {at.sum():5d} elements  p {mid:.2f} (80 % in {lo:.2f}-{hi:.2f})")
+```
+
+```{python}
+#| label: fig-ch25-hands-room
+#| fig-cap: "The simulated scene from above. Each dot is an element of the fused surface met by at least 30 beams, coloured by the share of beams it stopped."
+#| fig-alt: "Plan view. A straight line at x = 4 m is the wall with shares near 1. A shorter line at x = 3 m, the curtain, has shares near 0.4. A line at x = 1.75 m and a patch behind its right end are where the person walked, with shares near 0."
+from matplotlib.colors import LinearSegmentedColormap
+
+fig, ax = plt.subplots(figsize=(7, 3.6))
+blue_orange = LinearSegmentedColormap.from_list("", ["#257de0", "#b05fa8", "#f47230"])
+look = dict(s=5, cmap=blue_orange, vmin=0, vmax=1)
+dots = ax.scatter(y[inner], x[inner], c=p[inner], **look)
+ax.set(xlabel="y (m)", ylabel="x, away from the sensor (m)")
+ax.set(xlim=(-2.1, 2.1), ylim=(1.4, 4.3))
+fig.colorbar(dots, ax=ax, label="share of beams stopped")
+plt.show()
+```
+
+The wall stopped every beam that met it, and the path of the person let 99 % pass. The curtain comes out at 0.39 for a true 0.40, with a tenth of its elements below 0.29.
+
+## Step 5. Decide what stays {#ch25-step-rule}
+
+OctoMap adds 0.85 to the log-odds of a voxel for a hit and subtracts 0.4 for a pass [@hornung2013octomap, sec. 5.1]. With the same two numbers an element stays while $0.85\,h \ge 0.4\,m$, which is the case if at least $0.4/1.25 = 32\,\%$ of its beams stopped. We take the published numbers because a threshold tuned on the survey would make the score of this map worthless.
+
+```{python}
+# recon3d/passes.py: stays
+def stays(hits, passes, hit=0.85, miss=0.4):
+    return hit * hits >= miss * passes
+
+
+for name, at in places.items():
+    print(f"{name:14s} {stays(h, m)[at].mean():7.1%} stay")
+for a, b in ((1, 2), (1, 3), (0, 0)):
+    print(f"{a} stopped, {b} passed: {'stays' if stays(a, b) else 'goes'}")
+
+
+def on_path(c):
+    return np.sum((c[:, 0] > 1.5) & (c[:, 0] < 2.5) & (c[:, 2] > 0.4) & (c[:, 2] < 1.7))
+
+
+V10, F10 = mesh(key, D, W, np.array([-10, -80]), np.array([110, 80]), least=10)
+c10 = elements(V10, F10)[1]
+print(f"person's path: {on_path(centre)} elements, {on_path(c10)} at a weight of 10")
+```
+
+An element that no beam met stays, because nothing speaks against it. The rule clears the whole path of the person. A minimum weight of 10 would leave three quarters of it, since the person returned thousands of beams on the way. Part of the curtain goes too, because its true share of 0.40 lies close to the limit of 0.32.
+
+## Step 6. A square of the walk {#ch25-step-real}
+
+The next cell reads every 16th sweep of the walk. The mesh is made from all returns that end in a 10 m square. The count needs more, namely every beam that crosses the square, wherever it ended. A firing that recorded two echoes gives one beam to the count, up to the first echo.
+
+```{python}
+from concurrent.futures import ThreadPoolExecutor
+from recon3d import spires as SP
+from recon3d.pcd import xyz
+
+VOX = 0.05
+lo_k, hi_k = np.array([-800, 0]), np.array([-600, 200])  # 10 m in 5 cm voxels
+lo_m, hi_m = lo_k * VOX, hi_k * VOX
+ts, T = SP.tum(SP.seq_dir("kb04") / "processed/trajectory/gt-tum.txt")
+sw = SP.Sweeps("kb04")
+
+
+def crosses(o, p):
+    d = np.where(p == o, 1e-12, p - o)[:, :2]
+    a, b = (lo_m - o[:, :2]) / d, (hi_m - o[:, :2]) / d
+    t0, t1 = np.minimum(a, b).max(1), np.maximum(a, b).min(1)
+    return (t1 > 0) & (t0 < 1.2) & (t0 < t1)
+
+
+def read(i):
+    s = sw[i]
+    s = s[~SP.dual_duplicate_mask(s)]
+    q = xyz(s).astype(float)
+    r = np.linalg.norm(q, axis=1)
+    s, q, r = (x[(r >= 1) & (r <= 60)] for x in (s, q, r))
+    az = np.degrees(np.arctan2(q[:, 1], q[:, 0])) % 360
+    order = np.lexsort((r, np.round(az / 0.05), s["ring"]))  # <1>
+    s, q, az, ring = s[order], q[order], az[order], s["ring"][order].astype(int)
+    first = np.r_[True, (np.diff(ring) != 0) | (np.diff(az) > 0.05)]
+    t, at = np.unique(s["timestamp"].astype(float), return_inverse=True)  # <2>
+    pose = SP.interp(ts, T, t) @ SP.T_BASE_LIDAR
+    o = pose[at, :3, 3]
+    p = np.einsum("nij,nj->ni", pose[at, :3, :3], q) + o
+    ok = np.isfinite(p[:, 0])
+    p, o, first = p[ok], o[ok], first[ok]
+    own = np.all((p[:, :2] >= lo_m - 0.4) & (p[:, :2] < hi_m + 0.4), 1)
+    beam = first & crosses(o, p)
+    return p[own], o[own], p[beam], o[beam]
+
+
+with ThreadPoolExecutor(6) as pool:
+    parts = list(pool.map(read, range(0, len(sw), 16)))
+P, O, Pb, Ob = (np.concatenate([x[j] for x in parts]) for j in range(4))
+print(f"{len(parts)} sweeps: {len(P):,} returns in the square, {len(Pb):,} beams")
+```
+1. The echoes of one firing share ring and azimuth. Sorted by range, the first of them is the first echo
+2. The pose at the time of every return, as in [Chapter 14](../14-motion-distortion-and-de-skewing/00-hands-on.qmd#ch14-step-interp). Returns of one firing share a time, so each pose is computed once
+
+```{python}
+key, D, W = fuse(O, P, shelf=0.05)
+near = np.all((unpack(key)[:, :2] >= lo_k - 1) & (unpack(key)[:, :2] < hi_k + 1), 1)
+key, D, W = key[near], D[near], W[near]
+V, F = mesh(key, D, W, lo_k, hi_k)
+k, centre, normal, of = elements(V, F)
+h, m = count(Ob, Pb, k, centre, normal)
+keep = stays(h, m)
+print(f"{len(k):,} elements: {h.sum():,} beams stopped, {m.sum():,} passes")
+print(f"never met {np.mean(h + m == 0):.1%}, removed {np.mean(~keep):.1%}")
+```
+
+```{python}
+#| label: fig-ch25-hands-square
+#| fig-cap: "The square of the walk from above. Left, the elements that stay, right, the elements that at least two thirds of the beams went through. Only elements more than 0.4 m above the lowest ground of the square are drawn."
+#| fig-alt: "Two plan views of the same 10 m square, of which only the upper 4 m hold raised surface. Left, blue, dense areas and a V-shaped outline. Right, orange, thin scatter along the edges of these areas and a few small patches."
+above = centre[:, 2] > np.quantile(centre[:, 2], 0.02) + 0.4
+fig, axes = plt.subplots(1, 2, figsize=(7, 2.6), sharey=True, layout="constrained")
+for ax, which, title in zip(axes, (keep, ~keep), ("stay", "removed")):
+    at = above & which
+    colour = "#257de0" if title == "stay" else "#f47230"
+    ax.scatter(*centre[at, :2].T, s=0.4, color=colour)
+    ax.set(title=f"{title}: {at.sum():,}", xlabel="x (m)", aspect="equal")
+axes[0].set_ylabel("y (m)")
+plt.show()
+```
+
+Of all meetings of a beam with the surface 96 % are stops. The elements to be removed are 2.7 % of all, along the edges of surfaces and in a few patches. One element in five was met by no beam, because these are only a sixteenth of the sweeps. With all of them it is one in twenty on this square.
+
+## Step 7. Score it {#ch25-step-score}
+
+Precision and recall at 5 cm are those of [Chapter 18](../18-truncated-signed-distance-fusion/00-hands-on.qmd#ch18-step-score). Their combination $F_1 = 2PR/(P+R)$ is high only if both are. The survey enters here and nowhere earlier.
+
+```{python}
+from scipy.spatial import cKDTree
+from recon3d.pcd import read_pcd
+from labs.ch16.surfaces import sample
+
+survey = read_pcd(SP.tls_path("kb04"))
+box = np.ones(len(survey), bool)
+for j, axis in enumerate("xy"):
+    box &= (survey[axis] > lo_m[j] - 1) & (survey[axis] < hi_m[j] + 1)
+G = xyz(survey[box]).astype(float)
+walked = SP.interp(ts, T, np.arange(ts[0], ts[-1], 0.5))[:, :3, 3]
+walked = walked[np.isfinite(walked[:, 0])]
+inside = np.all((G[:, :2] >= lo_m) & (G[:, :2] < hi_m), 1)
+Gs = G[inside & (cKDTree(walked).query(G)[0] < 15)]  # <1>
+tree = cKDTree(G)
+
+
+def f1(V, F):
+    X = sample(V, F, np.random.default_rng(18), spacing=0.02)
+    P = np.mean(tree.query(X, workers=-1)[0] < 0.05)
+    R = np.mean(cKDTree(X).query(Gs, workers=-1)[0] < 0.05)
+    return P, R, 2 * P * R / (P + R)
+
+
+V5, F5 = mesh(key, D, W, lo_k, hi_k, least=5)
+k5, c5, n5, of5 = elements(V5, F5)
+keep5 = stays(*count(Ob, Pb, k5, c5, n5))
+print("                                 precision  recall     F1")
+for name, v, f in (
+    ("fused", V, F),
+    ("fused, passes", V, F[keep[of]]),
+    ("fused, weight at least 5", V5, F5),
+    ("the same, passes", V5, F5[keep5[of5]]),
+):
+    a, b, c = f1(v, f)
+    print(f"{name:32s} {a:9.3f} {b:7.3f} {c:6.3f}")
+```
+1. The part of the survey within 15 m of the path, as in the chapters before
+
+Removing what the beams went through raises precision by 1.5 points and leaves recall as it was. The minimum weight of 5 costs a third of the recall, because on so few sweeps many voxels of real walls have not been seen five times. With all sweeps the order turns round, and the two filters work best together ([Section 25.2](25-02-what-the-passes-add-on-the-walk.qmd)).
+
+## Step 8. Your turn: ask for evidence {#ch25-step-turn}
+
+One beam that went through an element removes it if none stopped there. That single beam may have slipped past the edge of the element. The interval of [Section 25.1](25-01-the-likelihood-of-a-first-echo.qmd#how-sure) says how little one beam proves. Remove an element only if the whole 95 % interval lies below 0.32, and compare the score with the rule of Step 5.
+
+```python
+from recon3d.passes import interval
+
+def stays_unless_sure(h, m, share=0.32):
+    # gap: the upper end of the interval decides
+    return ...
+
+for a, b in ((0, 1), (0, 5), (0, 9), (3, 20)):
+    print(a, b, stays_unless_sure(a, b))
+```
+
+## Solution
+
+```{python}
+from recon3d.passes import interval
+
+
+def stays_unless_sure(h, m, share=0.32):
+    return interval(h, m)[1] >= share
+
+
+for a, b in ((0, 1), (0, 5), (0, 9), (3, 20)):
+    lo, hi = interval(a, b)
+    verdict = "stays" if stays_unless_sure(a, b) else "goes"
+    print(f"{a} stopped, {b:2d} passed: p {lo:.2f} to {hi:.2f}, {verdict}")
+sure = stays_unless_sure(h, m)
+print(f"removed: {np.mean(~keep):.1%} by the rule, {np.mean(~sure):.1%} if sure")
+print("precision, recall, F1:", np.round(f1(V, F[sure[of]]), 3))
+```
+
+Asking for certainty keeps nearly everything, and most of the gain is gone. The elements that the rule removes were mostly met by a few beams each. For a single one of them that is weak evidence, but over thousands of elements the rule is right far more often than wrong, or precision would not have risen without a loss of recall.
+
+## The two regions of the walk {#ch25-step-full}
+
+The lab does the same with every sweep on two regions of 50 m × 50 m and estimates the error of each difference. [Section 25.2](25-02-what-the-passes-add-on-the-walk.qmd) has the results. The program reads the returns that the program of [Chapter 20](../20-error-against-the-number-of-observations/index.qmd) has stored.
+
+```bash
+python -m labs.ch25.passes runs --room
+python -m labs.ch25.passes runs --smoke
+python -m labs.ch25.passes runs --region 1
+python -m labs.ch25.passes runs --region 2
+```
+
+## Save it
+
+`recon3d/passes.py` now holds `elements`, `count`, `stops` and `stays`, with `loglik` and `interval` of [Section 25.1](25-01-the-likelihood-of-a-first-echo.qmd). The course's own copy gives the same counts on the square:
+
+```{python}
+from recon3d import passes
+
+k2, c2, n2, _ = passes.elements(V, F)
+h2, m2 = passes.count(Ob, Pb, k2, c2, n2)
+same = np.array_equal(h2, h) and np.array_equal(m2, m)
+print("same elements:", np.array_equal(k2, k), "  same counts:", same)
+```

@@ -1,0 +1,110 @@
+---
+title: "Exercises"
+subtitle: "Chapter 25 · A likelihood of what each beam met"
+---
+
+1. A beam meets three elements with $p$ = 0.1, 0.3 and 0.8. With which probability does its first echo come from the third, and with which does it return none?
+
+   <details><summary>Solution</summary>$0.9 \cdot 0.7 \cdot 0.8 = 0.504$ and $0.9 \cdot 0.7 \cdot 0.2 = 0.126$</details>
+
+2. An element was hit by 40 beams. After how many passes does the rule of the [hands-on page](00-hands-on.qmd#ch25-step-rule) remove it, and what is its share then?
+
+   <details><summary>Solution</summary>It goes when $0.4\,m > 0.85 \cdot 40 = 34$, with the 86th pass. The share is $40/126 = 0.32$</details>
+
+3. A post 2 cm wide stands in the middle of a 5 cm voxel, and beams cross the voxel evenly over its width. The post stops every beam that meets it. Which share does the element get, and does it stay? What about a wire of 5 mm?
+
+   <details><summary>Solution</summary>The post gets $2/5 = 0.4$ and stays. The wire gets 0.1 and is removed, although it is solid</details>
+
+4. A beam with an end point 1 m behind an element crosses it at 87° from the normal. How far behind the element's plane does it end, and does it count as a pass?
+
+   <details><summary>Solution</summary>$1\,\text{m} \cdot \cos 87° = 5.2$ cm, just more than the 5 cm asked for, so it counts. At 88° it would end 3.5 cm behind and not count</details>
+
+5. The rule treats beams as independent. Neighbouring beams of one sweep hit the same person at the same moment. Does this change $\hat p$, and does it change the interval of [Section 25.1](25-01-the-likelihood-of-a-first-echo.qmd#how-sure)?
+
+   <details><summary>Solution</summary>The estimate stays $h/(h+m)$. The interval becomes too narrow, because ten beams of one sweep say little more than one about whether a surface is there at all times</details>
+
+## Programming {.unnumbered}
+
+Put the starter and the test in one file, write the missing part, and run it. No dataset is needed.
+
+### 6. The day the van left {#change}
+
+A van stood in the yard during the first half of the recording and stopped 1,000 beams. After it had left, 200 beams went through its place. Its share is $1000/1200 = 0.83$, so it stays in the map although nothing is there any more.
+
+The likelihood can answer this too. Order the beams that met the element in time and cut the list in two. Each part gets its own share, and the log-likelihood of the two parts together is at least that of one share for all. The best cut is the one with the largest gain.
+
+Write `change`. If no cut gains anything, it returns the cut 0 and the gain 0. The list can hold hundreds of thousands of beams, so do not sum over the list again for every cut.
+
+```{.python .starter}
+import numpy as np
+from scipy.special import xlogy
+
+
+def change(stopped):
+    """stopped (n,): True where the beam ended at the element, False where it went
+    through, in the order of time. Returns the number of beams before the best cut and
+    the gain in log-likelihood over one share for all beams."""
+    ...
+```
+
+```{.python .test}
+import time
+
+# by hand: three stops, then two passes. Two shares of 1 and 0 explain them fully
+cut, gain = change([True, True, True, False, False])
+assert cut == 3 and abs(gain + 3 * np.log(0.6) + 2 * np.log(0.4)) < 1e-12
+assert change([True] * 7) == (0, 0) and change([False] * 7) == (0, 0)
+
+
+def loglik(s):
+    p = np.mean(s)
+    return sum(np.log(p) if x else np.log(1 - p) for x in s)
+
+
+# against the slow way, on short lists where chance decides
+rng = np.random.default_rng(6)
+for _ in range(200):
+    s = rng.random(rng.integers(2, 30)) < rng.random()
+    slow = [loglik(s[:c]) + loglik(s[c:]) - loglik(s) for c in range(1, len(s))]
+    cut, gain = change(s)
+    assert abs(gain - max(max(slow), 0)) < 1e-9
+    assert (cut == 0 and gain == 0) or abs(slow[cut - 1] - gain) < 1e-9
+
+# the van
+s = np.r_[rng.random(1000) < 0.95, rng.random(200) < 0.02]
+cut, gain = change(s)
+assert abs(cut - 1000) <= 3 and gain > 300
+began = time.process_time()
+change(rng.random(300_000) < 0.5)
+assert time.process_time() - began < 5
+```
+
+<details><summary>Solution</summary>
+
+```{.python .solution}
+import numpy as np
+from scipy.special import xlogy
+
+
+def change(stopped):
+    s = np.asarray(stopped, bool)
+    n = len(s)
+    before = np.arange(1, n)
+    h = np.cumsum(s)[:-1]
+    total = int(s.sum())
+
+    def ll(h, n):
+        return xlogy(h, h / n) + xlogy(n - h, (n - h) / n)
+
+    gain = ll(h, before) + ll(total - h, n - before) - ll(total, n)
+    if len(gain) == 0 or gain.max() <= 1e-9:
+        return 0, 0
+    best = int(gain.argmax())
+    return best + 1, float(gain[best])
+```
+
+One running sum of the stops gives the counts before every cut, and the counts after it follow from the total. The log-likelihood of a part with $h$ stops among $n$ beams at its best share is $h \ln(h/n) + (n-h)\ln((n-h)/n)$.
+
+A gain above zero is no proof of a change, because two shares always fit at least as well as one. In 1,200 beams with a constant share the best of all cuts gains a few units by chance. The van gains hundreds.
+
+</details>

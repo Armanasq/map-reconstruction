@@ -45,12 +45,14 @@ GROUPS = [
         ("Plain average", "plain average", (8, -4, "left"), "fusion", 20, "ch20/obs/full/obs.json", "curves/real/precision/-1", "curves/real/recall/-1", None),
         ("Every return", "every return", (-8, 0, "right"), "fusion", 20, "ch20/obs/full/obs.json", "curves/every/precision/-1", "curves/every/recall/-1", None),
         ("Huber weights", "Huber weights", (8, 4, "left"), "fusion", 20, "ch20/obs/full/obs.json", "curves/huber/precision/-1", "curves/huber/recall/-1", None),
-        ("Keyframes only", "keyframes", (0, -9, "center"), "fusion", 20, "ch20/obs/full/obs.json", "curves/keyframes/precision/-1", "curves/keyframes/recall/-1", None),
+        ("Keyframes only", "keyframes", (8, 3, "left"), "fusion", 20, "ch20/obs/full/obs.json", "curves/keyframes/precision/-1", "curves/keyframes/recall/-1", None),
         ("Count filter before fusion", "count filter", (8, 0, "left"), "fusion", 20, "ch20/obs/full/obs.json", "curves/countfilter/precision/-1", "curves/countfilter/recall/-1", None),
         ("Gaussian and outliers, by EM", "EM, outliers", (0, 8, "center"), "model", 21, "ch21/em/full/em.json", "models/mix/precision", "models/mix/recall", None),
         ("Student-t, by ECM", None, None, "model", 21, "ch21/em/full/em.json", "models/t/precision", "models/t/recall", None),
         ("Variational mixture", "variational", (-8, 0, "right"), "model", 21, "ch21/em/full/em.json", "models/vb/precision", "models/vb/recall", None),
         ("Mixture in one pass", "one pass", (0, 8, "center"), "model", 21, "ch21/em/full/em.json", "models/online/precision", "models/online/recall", None),
+        ("Fading weights, at least 10 updates", "10 updates", (-8, 0, "right"), "fusion", 25, "ch25/passes/region1/passes.json", "arms/count 1/precision/5", "arms/count 1/recall/5", None),
+        ("The same, without what most beams passed", "beams that pass", (12, -11, "right"), "model", 25, "ch25/passes/region1/passes.json", "arms/model 1/precision/5", "arms/model 1/recall/5", None),
      ]),
     ("own", "Whole walk, the course's own trajectory",
      "Every fifth sweep in 10 cm voxels, moved onto the survey by one rigid alignment of the trajectory. The map built in the same way from the reference trajectory is "
@@ -153,6 +155,8 @@ def tally():
     # Chapter 24: surfaces.py stores the verdicts of its four checks as plain values, two of them one for each variant of the fit.
     for name, v in zip(("G1", "G2", "G3", "G4"), (read("ch24/surfaces/full.json")["checks"][k] for k in ("K1", "K2", "K3", "power"))):
         seen[24][name].append(("full", all(v.values()) if isinstance(v, dict) else v))
+    # Chapter 25: the first comparison with the earlier program, whose record a later run replaced, and the curtain with enough beams.
+    seen[25]["R1"].append(("full", read("ch25/passes/first_block.json")["agrees"])); seen[25]["K2b"].append(("full", read("ch25/passes/curtain/curtain.json")["PASS"]))
     out = {}
     for ch, by in seen.items():
         failed = []
@@ -198,7 +202,7 @@ HUE = dict(points="#1f6fc9", mesh="#d1551a", fusion="#0a8f73", model="#d1551a", 
 SIGN = dict(points="o", mesh="s", fusion="D", model="s", keble="o", obs="s", image="s")
 NAMES = dict(points="point clouds", mesh="meshes from points", fusion="fused distances", model="mixture models", keble="Keble", obs="Observatory", image="from images")
 PANELS = [("walk", (.2, 1.0), (.722, .935), "Whole walk of Keble College 04, reference poses", dict(loc="lower left", bbox_to_anchor=(0, .1))),
-          ("region", (.46, .83), (.845, .885), "50 m × 50 m region", dict(loc="upper right")),
+          ("region", (.40, .95), (.836, .893), "50 m × 50 m region", dict(loc="upper right")),
           ("own", (-.03, .6), (-.03, .5), "Own trajectory", dict(loc="upper left")), ("images", (0, 1.0), (0, .85), "Images against LiDAR", dict(loc="center right"))]
 BELOW = "Ball pivoting"                                                      # far under the other surfaces: a mark at the edge with its numbers
 

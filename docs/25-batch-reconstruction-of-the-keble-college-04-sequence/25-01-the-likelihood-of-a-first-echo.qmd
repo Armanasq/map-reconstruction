@@ -1,0 +1,88 @@
+---
+title: "25.1 The likelihood of a first echo"
+subtitle: "Chapter 25 · A likelihood of what each beam met"
+---
+
+```{python}
+#| include: false
+exec(open("../_setup.py").read())
+```
+
+## One number per element {#one-number}
+
+A beam runs through a thin curtain, then through a second one, and reaches a wall. The first curtain stops it with probability $p_1 = 0.2$, the second with $p_2 = 0.5$, the wall with $p_3 = 0.9$. Each of the four possible outcomes has a probability:
+
+- Echo from the first curtain, $0.2$
+- Echo from the second, $0.8 \cdot 0.5 = 0.4$
+- Echo from the wall, $0.8 \cdot 0.5 \cdot 0.9 = 0.36$
+- No echo from any of them, $0.8 \cdot 0.5 \cdot 0.1 = 0.04$
+
+They add up to one, whatever the three numbers are. In general the first echo comes from the $k$-th element on the beam with probability
+
+$$P(k) = p_k \prod_{i<k} (1 - p_i),$$
+
+because the beam has to get through all elements before it. This is the model of @schaefer2017analytical [sec. III], who give each voxel a decay rate, and of @berquin2022physics, who give each cell a probability to let the beam pass. Here the elements are pieces of the fused surface instead of voxels.
+
+[Chapter 22](../22-the-physical-firing-model/index.qmd) gave each element two numbers, how much light it scatters back and how much it lets through, and its range an error. [Chapter 23](../23-a-batch-reference-implementation/index.qmd) could not recover them. An element that lets the light pass and one that swallows it both return nothing, and where the scan sees no difference a search has nothing to follow. The single number $p$ asks only what the recording can answer, whether the beam stopped here or went on.
+
+## The maximum is a count {#the-maximum}
+
+Take all beams of the recording together. Every beam that stopped at element $e$ contributes a factor $p_e$, and every beam that went through contributes $1 - p_e$. With $h_e$ stops and $m_e$ passes the likelihood of the whole recording is
+
+$$L = \prod_e p_e^{h_e} (1 - p_e)^{m_e}.$$
+
+Each element has its own factor, so each can be maximised alone. Setting the slope of $h \ln p + m \ln(1-p)$ to zero gives $h/p = m/(1-p)$, and
+
+$$\hat p = \frac{h}{h + m}.$$
+
+The logarithm is concave in $p$, so there is no second maximum to get stuck in. There is no starting value and no iteration either. The program walks once along every beam and adds up. The decay rate of @schaefer2017analytical [sec. III] has a closed-form maximum too, the number of stops divided by the path length inside the voxel.
+
+```{python}
+# recon3d/passes.py: loglik
+import numpy as np
+
+
+def loglik(p, hits, passes):
+    from scipy.special import xlog1py, xlogy
+
+    return float((xlogy(hits, p) + xlog1py(passes, -p)).sum())
+
+
+h, m = np.array([3]), np.array([9])
+for p in (0.15, 0.20, 0.25, 0.30, 0.35):
+    print(f"p = {p:.2f}  log-likelihood {loglik(np.array([p]), h, m):.3f}")
+```
+
+With 3 stops and 9 passes the best value is $3/12 = 0.25$. `xlogy` sets $0 \cdot \ln 0$ to zero, which an element that stopped every beam needs.
+
+## How sure is a share {#how-sure}
+
+An element with 1 stop and 3 passes has the same $\hat p$ as one with 100 and 300, but the first could easily be a wall seen past its edge. Bayes' rule puts a distribution on $p$ instead of a single value. Starting from Jeffreys' prior $\text{Beta}(\tfrac12, \tfrac12)$, the counts turn it into $\text{Beta}(h + \tfrac12, m + \tfrac12)$, and we take the middle 95 %. This interval is recommended for small counts [@brown2001interval].
+
+```{python}
+# recon3d/passes.py: interval
+def interval(hits, passes, level=0.95):
+    from scipy.stats import beta
+
+    a = (1 - level) / 2
+    return (
+        beta.ppf(a, hits + 0.5, passes + 0.5),
+        beta.ppf(1 - a, hits + 0.5, passes + 0.5),
+    )
+
+
+print("stops passes  share   95 % interval")
+for h, m in ((1, 3), (10, 30), (100, 300), (0, 1), (0, 10)):
+    lo, hi = interval(h, m)
+    print(f"{h:5d} {m:6d}  {h / (h + m):5.2f}   {lo:.2f} to {hi:.2f}")
+```
+
+Ten passes and no stop leave little room for a solid wall. A single pass leaves almost all values possible.
+
+## What the number does not say {#limits}
+
+- An element that is black and one that is absent both have a low $p$. The model removes both
+- $p$ mixes the material with the geometry. A lamp post 3 cm wide in a 5 cm voxel stops only the beams that meet it, so it has a low share although it is solid
+- Somebody who stood still while the sensor looked and left while it looked elsewhere has $p$ near one. Without a beam through the place afterwards there is no evidence
+- Beams without any echo are left out. The recording does not say whether the sky, a dark surface or the range limit is the reason
+- The poses and the ranges are taken as given. An element 10 cm behind the true wall because of a pose error is passed by few beams, but not by none

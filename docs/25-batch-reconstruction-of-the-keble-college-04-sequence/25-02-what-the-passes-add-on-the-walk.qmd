@@ -1,0 +1,78 @@
+---
+title: "25.2 What the passes add on the walk"
+subtitle: "Chapter 25 · A likelihood of what each beam met"
+---
+
+```{python}
+#| include: false
+exec(open("../_setup.py").read())
+```
+
+## The rivals {#rivals}
+
+A likelihood is worth its trouble only if it beats something simpler. The simplest filter of a fused map asks for a minimum number of updates per voxel, since a person who walks by leaves few and a wall collects many. VDBFusion is run with a minimum weight of 10 in its published example ([Section 19.1](../19-vdbfusion-on-spires/19-01-configuration-by-a-stated-rule.qmd#what-a-weight-of-10-means)). Together with weights that fade behind the surface ([Section 18.3](../18-truncated-signed-distance-fusion/18-03-truncation-and-weighting.qmd)) it gives a better map than every method compared in [Chapter 20](../20-error-against-the-number-of-observations/index.qmd).
+
+So we compare three maps of the same returns:
+
+- Plain average, the mesh of all returns with equal weights
+- Count, fading weights and at least 10 updates in every voxel that carries a triangle
+- Count and passes, the same mesh without the elements that fail the rule of the [hands-on page](00-hands-on.qmd#ch25-step-rule)
+
+Neither the 10 nor the numbers of the rule were chosen on this recording. The two regions are the 50 m × 50 m blocks with the most returns that do not overlap. The first has 79.1 million beams across it.
+
+## All sweeps {#all-sweeps}
+
+| Region | Map | Precision | Recall | F1 |
+|---|---|---:|---:|---:|
+| 1 | Plain average | 0.629 | 0.860 | 72.6 |
+| 1 | Count | 0.868 | 0.848 | 85.8 |
+| 1 | Count and passes | 0.883 | 0.848 | 86.5 |
+| 2 | Plain average | 0.526 | 0.855 | 65.2 |
+| 2 | Count | 0.800 | 0.803 | 80.1 |
+| 2 | Count and passes | 0.814 | 0.802 | 80.8 |
+
+: Scores at 5 cm against the survey, with every sweep of the walk. F1 is in percent. {#tbl-ch25-scores}
+
+The passes raise F1 by 0.74 points in the first region and 0.67 in the second, with standard errors of 0.14 and 0.15 from resampling blocks of 10 m ([Section 13.4](../13-experiments-statistics-and-reproducibility/13-04-paired-comparisons-of-two-maps.qmd)). The gain is all in precision, and recall falls by less than 0.001. It is real and small. The count of updates had already done most of the work, 13 to 15 points together with the fading weights.
+
+Counting the beams takes at most about one minute for each 25 m square, 14 to 28 % of the time of the fusion before it.
+
+## With more sweeps {#with-more-sweeps}
+
+[Section 20.5](../20-error-against-the-number-of-observations/20-05-the-decision.qmd) asked for a map that does not get worse as the walk goes on. The plain average does. Each sweep adds a few returns that lie off every surface, and they never leave again.
+
+```{python}
+#| label: fig-ch25-sweeps
+#| echo: false
+#| fig-cap: "F1 against the share of the sweeps used, in the first region (left) and the second (right). Solid lines keep every triangle, dashed lines ask for 10 updates."
+#| fig-alt: "Two panels with the same pattern. Without a minimum count all three solid lines fall from a sixteenth of the sweeps to all of them, the plain average most and the map with passes least. The dashed lines start far lower, at 20 to 33 percent, and end above all solid ones."
+import json
+from pathlib import Path
+
+fig, axes = plt.subplots(1, 2, figsize=(7, 3.6), sharey=True, layout="constrained")
+xs, colours = (16, 4, 1), {"plain": "#4a4741", "count": "#257de0", "model": "#f47230"}
+names = {"plain": "plain average", "count": "fading weights", "model": "fading, passes"}
+for ax, region in zip(axes, (1, 2)):
+    record = Path(f"results/ch25/passes/region{region}/passes.json")
+    arms = json.loads(record.read_text())["arms"]
+    for a, c in colours.items():
+        for j, style in ((0, "-"), (5, "--")):
+            if a == "plain" and j:
+                continue
+            ys = [arms[f"{a} {e}"]["F1"][j] for e in xs]
+            label = names[a] + (", 10 updates" if j else "")
+            ax.plot(range(3), ys, style, marker="o", ms=4, color=c, label=label)
+    ax.set(xticks=range(3), title=f"region {region}", xlabel="sweeps used")
+    ax.set_xticklabels(["1/16", "1/4", "all"])
+axes[0].set_ylabel("F1 (%)")
+axes[1].legend(fontsize=8, loc="lower right")
+plt.show()
+```
+
+Without a minimum count the passes slow the fall but do not stop it. In the first region the plain average loses 8.8 points from a sixteenth of the sweeps to all of them, the map with passes 5.3. False surface that no beam crosses later stays, and more sweeps bring more of it. In the first region 18 % of the elements were met by no beam at all.
+
+The fixed count of 10 has the opposite weakness. On a sixteenth of the sweeps it removes most of the true surface, because few voxels have been updated ten times. With the survey at hand one would pick a count of 1 for a sixteenth of the sweeps, 3 for a quarter and 12 for all. The rule on the passes is a share, and the same share helps in each of these cases. With the best count for each number of sweeps, chosen with the survey and therefore an upper bound, F1 with passes goes from 84.0 over 86.3 to 86.6. So the map improves with more sweeps only if the count grows along.
+
+## What this settles {#what-this-settles}
+
+The model is a normalised likelihood of the first echoes over an explicit surface of any shape. It is solved exactly and it adds a small, repeatable gain to the best simple filter we have. That is less than the full model of [Chapter 22](../22-the-physical-firing-model/index.qmd) was meant to give. It does not separate a dark surface from a thin one, does not use second echoes or missing ones, and does not touch an error that all ranges share.
