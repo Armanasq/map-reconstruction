@@ -152,6 +152,10 @@ def tally():
             lines = [l for l in text.splitlines() if re.match(rf"[|-] {name}\b", l)]
             assert lines, f"Chapter {ch}: {name} is not in CHECKS.md"
             seen[ch][name].append(("full", not any("**fail**" in l for l in lines)))
+    # Chapter 23: the tests with joint standard errors, on the fit that decides: from the data, on the scene where nothing had been tried.
+    fit = read("ch23/joint/scene_2301.json")["fits"]["smoke_file/fit"]
+    for name in ("B3J", "B4J"):
+        seen[23][name].append(("full", fit[name]["PASS"]))
     # Chapter 24: surfaces.py stores the verdicts of its four checks as plain values, two of them one for each variant of the fit.
     for name, v in zip(("G1", "G2", "G3", "G4"), (read("ch24/surfaces/full.json")["checks"][k] for k in ("K1", "K2", "K3", "power"))):
         seen[24][name].append(("full", all(v.values()) if isinstance(v, dict) else v))

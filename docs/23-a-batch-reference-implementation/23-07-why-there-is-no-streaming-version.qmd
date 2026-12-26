@@ -1,0 +1,46 @@
+---
+title: "23.7 Why there is no streaming version"
+subtitle: "Chapter 23 · A batch reference implementation and synthetic validation"
+---
+
+The first outline of this course had a different Chapter 26: the firing model of this chapter in C++, on the sparse volumes of OpenVDB [@museth2013vdb], updating the map sweep by sweep while the walk goes on. It was to be built once the batch fit had passed its tests on synthetic data, and then to be compared with that fit element by element. The batch fit did not pass, so there was nothing to compare with, and [Chapter 26](../26-state-estimation/index.qmd) treats state estimation instead.
+
+That reason would fall away if the search were repaired. We therefore asked again, with a faster program and better error bars, whether it can be, and what a streaming version would cost.
+
+## Could the batch fit be repaired? {#ch23-repair}
+
+A fit from the data is limited by its search, so we started one at the true parameters, close to the best maximum we know, and judged it with standard errors that let everything else vary ([Section 23.6](23-06-tests-with-known-answers.qmd#joint-errors)). The six shared parameters come out right in both scenes we tried. The elements do not, in either: 20 of 344 determined backscatters lie outside three standard errors where 5 are allowed, because the likelihood gives a bright surface no upper limit. So even a search that found this maximum every time would fail the test on the elements.
+
+The search can be improved, but not enough. A finer one recovers the six shared parameters from the data on the scene where it was developed. On the second scene, where it was tried once, it misses the noise by 3.5 standard errors ([the table](23-06-tests-with-known-answers.qmd#tbl-ch23-judged)).
+
+## What it would cost {#ch23-streaming-cost}
+
+The inner loops already run as machine code, compiled from Python by Numba. A C++ program would execute much the same instructions. It could gain from vector instructions, which we have not tried, but not from leaving Python. The table takes the measured time per firing of the small scene to the first region of Chapter 25, 50 m × 50 m of the walk.
+
+| | Firing model, this chapter | Stops and passes, Chapter 25 |
+|:---|---:|---:|
+| Beams across the region | 79.1 million | 79.1 million |
+| Work per beam | about 10 passes per iteration, 60 iterations | 1 pass for each of the four squares of 25 m |
+| Time per beam | 1.2 ms per iteration on one core | 3.2 µs on the whole machine |
+| Time for the region, 12 cores | 5.6 days | 4.2 min |
+| Stored per element | 22 numbers | 2 counts |
+
+: Cost of a fit and of a count. The first column is an estimate from the small scene, where a beam meets 0.74 elements on average, and leaves out the wide searches. The second was measured. Both on a 12-core Threadripper 1920X that was also running other programs {#tbl-ch23-streaming}
+
+A night of ten hours pays for four or five iterations of the 60. For a live map the sensor sends 38,400 beams per sweep, ten sweeps a second. One look at each of them with gradients takes 0.12 ms, so a single pass without any iteration already needs 47 cores. Memory is no obstacle: the 22 numbers are the four parameters, their gradient and curvature and the coupling to the range errors, 176 bytes for each of the region's 2.7 million elements or half a gigabyte.
+
+## What one look per beam cannot do {#ch23-one-look}
+
+Speed aside, a streaming program has to do with one look at each beam what the batch fit does with hundreds. Online versions of EM exist [@cappe2009line]. They keep running sums and forget old ones slowly, and that works while the parameters move little. Three steps on which this fit depends are not of that kind:
+
+- An element that is off by several centimetres is brought back by trying distant offsets on all beams that ever met it. The sums describe only the neighbourhood of the present offset, so the beams themselves would have to be kept
+- An element whose existence has gone to zero collects no more evidence, because each beam's evidence is weighted by that existence. The batch fit asks again with all beams
+- Six numbers are shared by all elements. When the range offset moves by a millimetre, every sum computed with the old one is slightly wrong
+
+OpenVDB would help with none of the three. It stores sparse volumes and steps rays through them past empty blocks. On the walk, finding the elements on a beam is a real cost, since it is all that the right column of the table contains, but the time of the left column goes into the probabilities of the possible echoes.
+
+## The verdict
+
+We do not build it. The batch fit it would be compared with does not recover the elements even when it starts at the truth, a region of the walk would take days instead of a night, and the one-pass form lacks the steps that bring lost elements back. Writing the same method in another language changes none of the three.
+
+What can run beam by beam is the count of [Chapter 25](../25-batch-reconstruction-of-the-keble-college-04-sequence/index.qmd). Two integers per element, one for the beams that stopped and one for those that passed, hold everything its likelihood needs, in any order and without a second look. At 3.2 µs per beam a sweep of 28,400 first echoes takes 0.09 s, just under the 0.1 s until the next. One piece is missing. Chapter 25 counts on the elements of the finished surface, while in a live map the surface still moves, so the counters would have to live in the voxels, where OctoMap [@hornung2013octomap] keeps its log-odds. How much of the gain of Chapter 25 survives that change has not been measured.

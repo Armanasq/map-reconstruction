@@ -31,6 +31,42 @@ From the true start (smoke): B1, B2, B3 pass, B4 fails (sigma -6.2). Bound 71,54
 
 On the second scene B2 fails on 1 of 20 parameters: two gradients differ by 1.2 % at a kink in the likelihood of one firing of 20, and agree to one part in a billion without it. The full scene was not fitted again.
 
+## Joint errors, and what a perfect search would give, 26 December (`joint/`)
+
+Question: can B3 and B4 pass on generator 1 from the default start, with the data alone? Rules are in the docstrings of `labs/ch23/joint.py`, `diag_null.py`, `diag_wald.py`, `quick.py` and in the History of `batch.py`. B3 and B4 keep their definition and their result. B3J and B4J are new checks.
+
+Correction: until this day the pages compared a fit's bound, which includes the prior and entropy of existence, with the firings' terms alone at the truth ("1,637 below", "101 above", "3,286 below"). On the same terms (`joint/bounds.json`, without the elements no firing reaches) the fits lie 371 below, 1,566 above and, in the full scene, 1,941 below the truth.
+
+| Check | Result |
+|:---|:---|
+| Q1, Q1b, Q2: the compiled pass with threads (`quick.py`) equals `fast.py`, and its element steps and searches keep exact sums | pass. The searches were checked on 5 % of the elements |
+| J0a, J0b: per-firing gradients against the E-pass and central differences, 3 x 3 blocks | pass on both scenes |
+| J0c: the direction (b, c, all offsets) holds less than 1e-3 of the information on c | **fail**, 0.032 and 0.031 |
+| Cause of J0c (`null.json`) | merged echoes: refuted (20 %); different angles inside a footprint: refuted (0.04 %); the 8 fixed foreground distances of the generator: supported (2,280 firings hold 82 %) |
+| J2: miss of the incidence term within 3 joint se (0.54 mm; 0.07 mm with the rest held) | yes in every fit judged, at most 1.0 se |
+| B3 from the true start, present code | first scene passes (fit of 17 December, noise count corrected), second scene **fails**, transmittances 86.3 % (99.3 % offsets, 90.1 % backscatters, existence 98.2 %) |
+| B4 from the true start | passes on both scenes with the corrected noise count |
+| H_wald: missed backscatters are values the likelihood allows | supported, 17 of 20 and 17 of 21 cost 4.5 or less; its control **failed**, 85 % and 88 % where 90 % were asked |
+| H_fine: the search is caught between jumps closer than 1 cm | undecided: 267 of the 600 nats to the true-start fit won (44 %; supported above half, refuted below a quarter), 253 of them by the first search |
+
+| Fit | B3J: offsets, backscatters, transmittances outside 3 joint se (allowed 6, 5, 2) | existence | B4J |
+|:---|:---|---:|:---|
+| first scene, default start of 17 December | 23, 49, 9 of 525, 332, 63 **fail** | 95.2 % | **fail**, clutter +3.2 |
+| the same continued with the wider search | 16, 36, 7 **fail** | 96.0 % | pass |
+| the same continued with the fine search (H_fine) | 12, 33, 7 **fail** | 96.0 % | pass |
+| first scene, true start of 17 December | 7, 21, 0 **fail** | 98.3 % | pass |
+| second scene, true start, 45 iterations | 4, 20, 0 of 536, 344, 55 **fail** | 98.2 % | pass |
+| second scene, default start of 22 December (shared parameters only, elements not stored) | | 96.9 % | **fail**, noise +4.7 |
+| second scene, default start, wide and fine search (the verdict) | 19, 52, 4 **fail** | 96.9 % | **fail**, noise +3.5 |
+
+By the old checks the fit after the fine search fails B3 (97.2 %, 79.4 %, 69.1 %, existence 96.0 %) and passes B4 (largest miss -2.2, incidence term). It is the first fit from the data to pass B4. The search was developed on this scene.
+
+The verdict run, second scene, nothing tried on it before (30 iterations from the default start, then 35 with both searches twice): B1 passes; B2 **fails** on 1 of 20 parameters (not traced); B3 **fails** (95.9 %, 76.0 %, 56.8 %, existence 96.9 %); B4 **fails** (incidence term -3.8, noise +3.7); B3J and B4J **fail**. Bound 71,594 against 70,613 at the truth and 72,143 from the true start. The full scene was not fitted again.
+
+Answer: no. The search still loses 549, and even the fits from the true start fail B3J on both scenes and B3 on the second.
+
+Cost, for Section 23.7: one pass with gradients over 57,600 firings 7.1 s on one core (0.12 ms per firing), one iteration of a fit near its end 70 s of processor time (1.2 ms per firing), on a machine loaded by other work. Region 1 of Chapter 25 has 79,123,216 beams: 60 iterations are 67 days of one core, 5.6 days of 12. The count of Chapter 25 took 249.5 s for the same beams (`results/ch25/passes/region1/passes.json`, four squares).
+
 ## HELIOS++ (generator 2)
 
 - H0, count of firings: pass after a correction of the pulse index across legs.

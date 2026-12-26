@@ -168,7 +168,7 @@ after: 0.0011 m, 0.018 deg off
 
 | Task | Modules in `recon3d/` |
 |---|---|
-| Read the dataset | `pcd`, `spires` |
+| Find and read the dataset | `datafiles`, `pcd`, `spires` |
 | Poses, frames, local geometry | `se3`, `geom`, `cloud` |
 | Sensors | `lidar`, `firing`, `camera`, `imu` |
 | Registration and trajectory | `register`, `coarse`, `odometry`, `estimate`, `inertial`, `graph`, `deskew` |

@@ -68,6 +68,18 @@ on the incidence term alone (-3.7 se; it was -6.5; clutter +3.3 -> +0.8). Not su
 (about 370, the layers' shares of light) and in lost ground elements. One of those stood 14 cm off, where no firing reached it, and
 relocate() only moved elements that are reached: corrected, every element reached anywhere on the grid may move. B1 to B4 are unchanged. If supported, the verdict comes from a full run from the default start, and
 a second scene with another random seed, on which nothing was tried, guards against tuning to this one.
+History (26 Dec), how bounds are compared: the "bound at the truth" of the records, 71,447, leaves out the prior and entropy of
+existence, which the bounds of the fits contain. On the same footing, over the elements that a firing reaches (the others only
+carry their start value of eps, 0.9 or 0.99), the small scene gives: truth 70,445, fit from the truth 72,011, default fit of
+17 December 70,074, the one continued with relocate() 71,411. A fit is expected to lie above the truth, by about half the
+number of fitted parameters, so what counts is the distance to the fit from the truth: 1,937 and 600.
+H_fine, rule written before its run: "the search is caught between jumps of the bound that lie closer together than the 1 cm
+grid of relocate()". Test: continue the fit of 22 December (71,411) by 12 iterations, relocate(fine=True) at the first and the
+seventh, no other search. Supported if more than half of the 600 is won, refuted below a quarter. Control: the same fit
+continued by 31 iterations with the wide search won 153 (fix/continued_search_every_15.json).
+Result: 267 of 600 won, 44 %: undecided. The verdict on the whole search comes from the second scene (seed 2301), on which
+nothing was tried, written before its run: default start, 30 iterations with the wide search at the tenth, then 35 from
+the saved fit with both searches at the first and the sixteenth. B3, B4 and joint.py's B3J, B4J judge it as they stand.
 History: the first full run stopped before its first iteration: inverting one element's 3 x 3 information matrix at the
 truth gave a negative variance (RuntimeWarning under -W error). The B3 standard errors now come from se_informative
 (eigen-directions above 1e-12 of the largest), the same computation G1 already used; on every smoke element with a
@@ -203,8 +215,9 @@ G = {}
 START = os.environ.get("CH23_START", "default")     # "truth" starts the fit at the true parameters (cause test)
 GEN = os.environ.get("CH23_GEN", "model")           # "helios": fit generator 2's events (helios_gen.py, CH23_EVENTS)
 RELOCATE = int(os.environ.get("CH23_RELOCATE", "15"))  # every so many iterations; 0: never, as in the runs up to 17 Dec
+FINE = int(os.environ.get("CH23_FINE", "0"))             # relocate's fine search every so many iterations; 0: never
 JOINT = int(os.environ.get("CH23_JOINT", "0"))           # a joint step every so many iterations; 0: never (it gains nothing, see its docstring)
-ENGINE = os.environ.get("CH23_ENGINE", "fast")       # "reference": the per-firing Python below; "fast": fast.py
+ENGINE = os.environ.get("CH23_ENGINE", "fast")       # "reference": the per-firing Python below; "fast": fast.py; "quick": quick.py
 
 
 # ---------------------------------------------------------------- the scene
@@ -476,7 +489,7 @@ def _init(P, off, pl, o, u, obs):
 
 def _chunk(args):
     a, b, th, eps, want = args
-    if ENGINE == "fast":
+    if ENGINE != "reference":
         from labs.ch23 import fast
         return fast.chunk(a, b, th, eps, want, G, crossings)
     cr = crossings(G["o"][a:b], G["u"][a:b], th["d"]); nE = len(th["d"])
@@ -522,13 +535,31 @@ def _chunk_sub(args):
 
 def epass_sub(pool, th, eps, sel, fsel, nchunk):
     """Per-firing bound terms only where a firing touches an element in sel now or a firing in fsel (NaN elsewhere),
-    incidence everywhere. Compiled engine only."""
+    incidence everywhere. Compiled engines only."""
+    if ENGINE == "quick":
+        return _quick().epass_sub(_threads(), th, eps, sel, fsel, nchunk)
     n = len(G["obs"]); cuts = np.linspace(0, n, nchunk + 1).astype(int)
     R = list(pool.map(_chunk_sub, [(a, b, th, eps, sel, fsel) for a, b in zip(cuts[:-1], cuts[1:])]))
     return {k: np.concatenate([r[k] for r in R]) for k in ("Lf", "cnt", "jsf")}
 
 
+def _quick():
+    from labs.ch23 import quick
+    if quick.B.G is not G:                                               # run as a script, batch.py is a second module object
+        quick.B.G.update(G)
+    return quick
+
+
+def _threads(_p=[]):
+    if not _p:
+        from concurrent.futures import ThreadPoolExecutor
+        _p.append(ThreadPoolExecutor(int(os.environ.get("WORKERS", "8"))))
+    return _p[0]
+
+
 def epass(pool, th, eps, want, nchunk):
+    if ENGINE == "quick":
+        return _quick().epass(_threads(), th, eps, want, nchunk)
     n = len(G["obs"]); cuts = np.linspace(0, n, nchunk + 1).astype(int)
     R = list(pool.map(_chunk, [(a, b, th, eps, want) for a, b in zip(cuts[:-1], cuts[1:])]))
     cat = ("Lf", "cnt", "jsf")                                            # per firing, in firing order
@@ -630,6 +661,10 @@ def element_block(pool, th, eps, S, part, nh, nch):
     (before or after the move) no other pending element touches is accepted if the bound summed over those firings does
     not fall, else its step is halved (at most nh times). The full bound is recomputed after the block; if it fell (it
     cannot, up to rounding) the block keeps its old values. Returns th, S (with gradients), L, accepted share."""
+    if ENGINE == "quick":                                                 # the same rule with lists made once (quick.py)
+        cur, _, acc, moving = _quick().block(_threads(), th, eps, S, mstep(th, S, 1.0, part), nh)
+        S3 = epass(pool, cur, eps, "lean", nch); L3 = S3["L"] + prior_entropy(eps); L0 = S["L"] + prior_entropy(eps)
+        return (cur, S3, L3, float(acc[moving].mean()) if moving.any() else 0.0) if L3 >= L0 else (th, S, L0, 0.0)
     keys = ("d",) if part == "d" else ("lb", "lt"); nE = len(th["d"])
     prop = mstep(th, S, 1.0, part); delta = {k: prop[k] - th[k] for k in keys}
     moving = np.zeros(nE, bool)
@@ -650,7 +685,7 @@ def element_block(pool, th, eps, S, part, nh, nch):
             for k in keys:
                 cand[k][pend] = cur[k][pend] + delta[k][pend] / 2 ** h
             ja, fa = _pairs(Sc)
-            if ENGINE == "fast":                                         # only firings a pending element touches
+            if ENGINE != "reference":                                    # only firings a pending element touches
                 fsel = np.zeros(len(Sc["Lf"]), bool); fsel[fa[pend[ja]]] = True
                 S2 = epass_sub(pool, cand, eps, pend, fsel, nch)
             else:
@@ -679,15 +714,24 @@ LB_GRID = np.log([0.001, 0.003, 0.01, 0.03, 0.1, 0.3, 1.0])
 T_GRID = np.array([1e-3, 0.1, 0.3, 0.5, 0.7, 0.9, 0.99])
 
 
-def relocate(pool, th, eps, S, nch):
+FINE_D = (np.arange(-20, 21) * 1e-3, np.arange(-9, 10) * 1e-4)             # m, around the present offset, then around the best of them
+FINE_LB, FINE_LT = (0.0, -0.6, -0.3, -0.1, 0.1, 0.3, 0.6), (0.0, -0.8, -0.3, 0.3, 0.8)
+
+
+def relocate(pool, th, eps, S, nch, fine=False):
     """Search beyond the reach of small steps, from the data alone. Every element reached by a firing tries, as existing
     (eps 1 - 1e-6), all offsets of D_GRID with its own backscatter and three fixed ones, then all pairs of LB_GRID and
     T_GRID at its best offset. A proposal is taken only if the exact bound over the element's firings, with the prior and
     entropy of its existence, rises. One colour of elements at a time, as in element_block, so that each change is exact.
+    fine: the search near the present place instead, for a bound with jumps: offsets within 20 mm every 1 mm, then every
+    0.1 mm around the best, then small changes of backscatter and transmittance there. Existence keeps its value.
     Returns th, eps, S (with gradients), the bound and the number of elements moved."""
+    if ENGINE == "quick":
+        cur, e, _, acc = _quick().search(_threads(), th, eps, S, fine); S3 = epass(pool, cur, e, True, nch); L0, L3 = S["L"] + prior_entropy(eps), S3["L"] + prior_entropy(e)
+        return (cur, e, S3, L3, int(acc.sum())) if L3 >= L0 else (th, eps, S, L0, 0)
     nE = len(th["d"]); cur = {k: (v.copy() if isinstance(v, np.ndarray) else v) for k, v in th.items()}; e = eps.copy(); L0 = S["L"] + prior_entropy(eps)
     H = lambda q: np.log(0.5) - np.clip(q, 1e-300, 1) * np.log(np.clip(q, 1e-300, 1)) - (1 - q) * np.log(np.maximum(1 - q, 1e-300))
-    at = [_pairs(S)] + [_pairs(epass(pool, dict(cur, d=np.full(nE, s)), e, False, nch)) for s in (-0.1, 0.0, 0.1)]      # everywhere it may go
+    at = [_pairs(S)] + [_pairs(epass(pool, dict(cur, d=s), e, False, nch)) for s in ((cur["d"] - 0.02, cur["d"], cur["d"] + 0.02) if fine else (np.full(nE, -0.1), np.zeros(nE), np.full(nE, 0.1)))]      # everywhere it may go
     j, f = (np.concatenate(x) for x in zip(*at)); col = colours(j, f, nE)
     Sc, moved = S, np.zeros(nE, bool); alive = np.zeros(nE, bool); alive[j] = True      # also those that no firing reaches where they are now
 
@@ -710,11 +754,18 @@ def relocate(pool, th, eps, S, nch):
             for a, v in ((D, d), (B, lb), (T, lt), (X, ex)):
                 a[w] = np.broadcast_to(v, nE)[w]
         one = 1 - 1e-6
-        for d in D_GRID:
+        for g in FINE_D if fine else ():
+            at = D.copy()
+            for x in g:
+                keep(trial(pend, at + x, cur["lb"], cur["lt"], e)[0], at + x, cur["lb"], cur["lt"], e)
+        at = D.copy()
+        for x, y in product(FINE_LB, FINE_LT) if fine else ():
+            keep(trial(pend, at, cur["lb"] + x, cur["lt"] + y, e)[0], at, cur["lb"] + x, cur["lt"] + y, e)
+        for d in () if fine else D_GRID:
             for lb in (cur["lb"], np.log(0.3), np.log(0.05), np.log(0.003)):
                 keep(trial(pend, d, lb, cur["lt"], one)[0], d, lb, cur["lt"], one)
         at = D.copy()
-        for lb in LB_GRID:
+        for lb in () if fine else LB_GRID:
             for tt in T_GRID:
                 keep(trial(pend, at, lb, _logit(tt), one)[0], at, lb, _logit(tt), one)
         go = pend & (best > 1e-6)
@@ -807,6 +858,8 @@ def _globals(th, S, step, new):
 
 def _subset(args):
     idx, th, eps = args
+    if ENGINE == "quick":
+        return _quick().subset(idx, th, eps)
     cr = crossings(G["o"][idx], G["u"][idx], th["d"]); L = 0.0
     for f, c in zip(idx, cr):
         if len(c) > MMAX:
@@ -853,7 +906,7 @@ INIT = dict(pf=0.1, pc=0.05, kap=0.0, off=0.0, cinc=0.0, sig=0.03)
 def main(out, smoke):
     out = Path(out) / (("smoke" if smoke else "full") + ("" if START == "default" else "_file" if START.startswith("file:") else "_" + START) + ("" if GEN == "model" else "_" + GEN)); out.mkdir(parents=True, exist_ok=True); rng = np.random.default_rng(int(os.environ.get("CH23_SEED", "2300")))
     W = int(os.environ.get("WORKERS", "8")); iters = int(os.environ.get("CH23_ITERS", "150"))
-    with RunRecord(out, dict(seed=int(os.environ.get("CH23_SEED", "2300")), relocate=RELOCATE, joint=JOINT, start=os.path.basename(START), engine=ENGINE, generator=GEN, smoke=smoke, V=V, K=K, DELTA=DELTA, SP=SP, S0=S0, SD=SD, NQ=NQ, MMAX=MMAX, truth=TRUTH, init=INIT, iters=iters), []) as rec:
+    with RunRecord(out, dict(seed=int(os.environ.get("CH23_SEED", "2300")), relocate=RELOCATE, fine=FINE, joint=JOINT, start=os.path.basename(START), engine=ENGINE, generator=GEN, smoke=smoke, V=V, K=K, DELTA=DELTA, SP=SP, S0=S0, SD=SD, NQ=NQ, MMAX=MMAX, truth=TRUTH, init=INIT, iters=iters), []) as rec:
         P, off, tr, pl = scene(rng); o, u = firings(smoke); _init(P, off, pl, o, u, None)
         th_true = dict(d=tr["d"], lb=tr["lb"], lt=tr["lt"], **TRUTH); t0 = time.time()
         if GEN == "helios":                                               # generator 2: events from helios_gen.py
@@ -867,7 +920,7 @@ def main(out, smoke):
         _init(P, off, pl, o, u, obs)
         counts = np.bincount([c for c, *_ in obs], minlength=3).tolist(); log("firings", len(obs), "events none/one/two", counts, round(time.time() - t0, 1))
         with ProcessPoolExecutor(W, initializer=_init, initargs=(P, off, pl, o, u, obs)) as pool:
-            nch = 8 * W; nE = len(tr["d"])
+            nch = 8 * W; nE = len(tr["d"]); pool.submit(int).result()      # the processes start before any thread does
             # standard errors at the truth (before any fit): outer-product information with existence known
             St = epass(pool, th_true, tr["z"].astype(float), True, nch)
             se = np.full((nE, 3), np.inf)
@@ -903,18 +956,22 @@ def main(out, smoke):
             for it in range(iters):
                 if RELOCATE and it >= burn and (it - burn) % RELOCATE == 0 and it < iters - 10:
                     t1 = time.time(); th, eps, S, Lr, nm = relocate(pool, th, eps, S, nch); hist.append(Lr); log("relocate", nm, "elements, bound", Lr, "s", round(time.time() - t1))
+                if FINE and it >= burn and (it - burn) % FINE == 0 and it < iters - 5:
+                    t1 = time.time(); th, eps, S, Lr, nm = relocate(pool, th, eps, S, nch, True); hist.append(Lr); log("fine", nm, "elements, bound", Lr, "s", round(time.time() - t1))
                 if JOINT and it >= burn + JOINT and (it - burn) % JOINT == 0:
                     t1 = time.time(); th, S, Lj, lam, h = joint_step(pool, th, eps, S, nch, lam); hist.append(Lj); log("joint", "bound", Lj, "damping", lam, "tries", h, "off", th["off"], "cinc", th["cinc"], "s", round(time.time() - t1))
-                bt = (__import__("labs.ch23.fast", fromlist=["x"]).bound_from_tables if ENGINE == "fast" else bound_from_tables)
+                if S["tables"] is None:                                   # a pass of quick.py that left them out
+                    S = epass(pool, th, eps, True, nch)
+                bt = (__import__("labs.ch23.fast", fromlist=["x"]).bound_from_tables if ENGINE != "reference" else bound_from_tables)
                 Lt = bt(S["tables"], eps)                                 # same state as hist[-1]: must agree
                 if abs(Lt - hist[-1]) > 1e-9 * abs(hist[-1]):
                     log("bound mismatch before eps step", Lt, hist[-1], "kernel", S["L"] + prior_entropy(eps), "iteration", it)
                 if it < burn:                                         # existence held while elements adapt
                     Le, he = hist[-1], -1
                 else:
-                    eps, Le, he = (__import__("labs.ch23.fast", fromlist=["x"]).eps_step if ENGINE == "fast" else eps_step)(S["tables"], eps, active)
+                    eps, Le, he = (__import__("labs.ch23.fast", fromlist=["x"]).eps_step if ENGINE != "reference" else eps_step)(S["tables"], eps, active)
                     if he < 13:                                           # S was weighted by the old eps: refresh it
-                        S = epass(pool, th, eps, True, nch)
+                        S = epass(pool, th, eps, "lean" if ENGINE == "quick" else True, nch)
                 if it == 0:
                     S = epass(pool, th, eps, True, nch); B2 = grad_check(pool, th, eps, S, np.random.default_rng(2301), 20 if smoke else 60); log("B2", B2["max_rel"], B2["PASS"])
                 L0, hs = Le, {}; hist.append(Le)

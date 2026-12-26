@@ -137,6 +137,8 @@ def firing_nb(m, js, msk, s, r, drdd, cs, c, r1, r2, lb, lt, gl, want, logp, Gz,
     cn = np.empty(1 << m, np.int64); cmin = np.empty(1 << m); cP = np.empty((1 << m, MAXR)); cC = np.empty((1 << m, MAXR))
     cD = np.empty((1 << m, MAXR, NP))
     for z in range(nz):
+        if logp[z] != logp[z]:                                           # NaN on entry: the caller does not need this pattern
+            continue
         cn[:] = -1
         ne = 0
         for e in range(m):
@@ -371,6 +373,8 @@ def chunk_nb(st, js, msk, s, r, drdd, cs, oc, o1, o2, lb, lt, eps, gl, want, nE,
             q = 1.0
             for e in range(m):
                 q *= eps[js[a + e]] if (z >> e) & 1 else 1 - eps[js[a + e]]
+            if lp[z] != lp[z]:                                           # left out on request (see firing_nb)
+                continue
             if q > 0:
                 Lf += q * lp[z]
             if not want or q == 0 or lp[z] == -np.inf:
