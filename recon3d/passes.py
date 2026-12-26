@@ -1,6 +1,9 @@
 """How often a surface element stopped the beams that met it: the likelihood of first echoes with one number per element. Chapter 25. Metres."""
 import numpy as np
-from numba import njit, prange
+from numba import config, njit, prange
+
+# OpenMP first: where the machine's TBB is too old, numba would warn at the first parallel loop, and warnings are errors in this course
+config.THREADING_LAYER_PRIORITY = ["omp", "tbb", "workqueue"]
 
 MISS_WEIGHT, HIT_WEIGHT = 0.4, 0.85          # log-odds of a pass and of a hit, the published defaults of OctoMap
 
